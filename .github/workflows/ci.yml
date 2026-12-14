@@ -6,6 +6,9 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
@@ -35,6 +38,15 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings
+      # Builds the crate from the packaged files, which catches files missing
+      # from the package (default features only: a file used just by `gui` or
+      # `torrent-native` is not covered). A version already on crates.io is only
+      # a warning here.
+      # Runs before the tests because they write into the checkout, and cargo
+      # refuses to package a dirty tree.
+      - name: Package for crates.io (dry run)
+        if: runner.os == 'Linux'
+        run: cargo publish -p Kget --dry-run --locked
       - name: Tests
         run: cargo test --all-targets
       - name: Doctests

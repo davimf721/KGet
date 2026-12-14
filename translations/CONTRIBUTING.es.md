@@ -110,6 +110,22 @@ docker run --rm -it \
 
 - El montaje de volumen (`-v "$(pwd)":/work`) te permite editar archivos en el host y compilar/probar dentro del contenedor, manteniendo consistencia con CI y otros contribuidores.
 
+## Espacio en disco y `target/`
+
+Los builds ocupan varios GB, y cada worktree de git tiene su propio `target/`. Para
+ver cuánto se usa y elegir qué borrar (macOS/Linux):
+
+```bash
+./scripts/clean-space.sh --dry-run   # solo lista
+./scripts/clean-space.sh             # lista y pregunta antes de borrar nada
+```
+
+Deja `target/` donde Cargo lo crea, dentro del checkout. Si el disco interno es
+pequeño, pon el checkout entero en un disco externo con formato APFS (macOS) u otro
+sistema de archivos nativo. Evita exFAT: macOS crea archivos `._*` en él, lo que puede
+romper builds. `build-native-macos.sh` lee `target/release` directamente, así que no
+funciona con `CARGO_TARGET_DIR` apuntando a otro lugar.
+
 ## Publicar una versión (mantenedores)
 
 GitHub Actions compila y publica todas las versiones. No se compila nada en tu
