@@ -110,6 +110,22 @@ docker run --rm -it \
 
 - O mount de volume (`-v "$(pwd)":/work`) permite editar arquivos no host e compilar/testar no container, mantendo consistência com CI e outros contribuintes.
 
+## Espaço em disco e `target/`
+
+Os builds ocupam vários GB, e cada worktree do git tem o seu próprio `target/`. Para
+ver quanto está em uso e escolher o que apagar (macOS/Linux):
+
+```bash
+./scripts/clean-space.sh --dry-run   # só lista
+./scripts/clean-space.sh             # lista e pergunta antes de apagar qualquer coisa
+```
+
+Deixe o `target/` onde o Cargo o cria, dentro do checkout. Se o disco interno for
+pequeno, coloque o checkout inteiro em um disco externo formatado em APFS (macOS) ou
+em outro sistema de arquivos nativo. Evite exFAT: o macOS cria arquivos `._*` nele, o
+que pode quebrar builds. O `build-native-macos.sh` lê `target/release` diretamente,
+então não funciona com `CARGO_TARGET_DIR` apontando para outro lugar.
+
 ## Publicar uma versão (mantenedores)
 
 O GitHub Actions compila e publica todas as versões. Nada é compilado na sua
