@@ -150,6 +150,16 @@ apple-native-keyring-store = { version = "1.0.2", optional = true, features = ["
 [target.'cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))'.dependencies]
 zbus-secret-service-keyring-store = { version = "1.0.1", optional = true, features = ["crypto-rust"] }
 
+# Smaller target/ and faster builds: backtraces keep file and line for KGet's own
+# code, dependencies carry no debug info. To inspect KGet's variables in a debugger,
+# run cargo with CARGO_PROFILE_DEV_DEBUG=full. Profiles are ignored when KGet is used
+# as a dependency.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
 [lints.rust]
 # `reqwest_unstable` comes from RUSTFLAGS when building the `http3` feature.
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(reqwest_unstable)"] }
