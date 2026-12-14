@@ -145,6 +145,27 @@ docker run --rm -it \
 
 - Volume mount (`-v "$(pwd)":/work`) lets you edit files on the host and build/test inside the container so CI and contributors see consistent results.
 
+## Releasing (maintainers)
+
+GitHub Actions builds and publishes every release. Nothing is compiled on your
+machine, and Docker is not needed.
+
+1. Open a PR that sets the new version in `Cargo.toml`, `crates/kget-ffi/Cargo.toml`, `Cargo.lock`,
+   `macos-app/KGet/Info.plist`, `macos-app/ShareExtension/Info.plist`,
+   `browser-extension/manifest.json`,
+   and adds a `## [X.Y.Z]` section to `CHANGELOG.md` (it becomes the release notes).
+2. Merge it and wait for CI to pass on `main`.
+3. On an up-to-date `main`, run `./release.sh --dry-run` to check everything, then
+   `./release.sh`. It asks for confirmation and starts the Release workflow.
+4. The workflow builds all platforms, creates the `vX.Y.Z` tag and the GitHub
+   release, publishes to crates.io and updates the Homebrew tap.
+
+Do not create or push the tag yourself: the workflow creates it only after every
+build has passed. If crates.io or Homebrew fails after the release is out, use
+"Re-run failed jobs" on that run.
+
+To test a macOS build without publishing, use `./release.sh --local-build`.
+
 ## Styleguides
 
 ### Git Commit Messages

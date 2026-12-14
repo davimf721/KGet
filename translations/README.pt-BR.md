@@ -88,11 +88,10 @@ A maioria das ferramentas de download é simples demais (clones de wget com cone
 ### Homebrew (macOS / Linux)
 
 ```bash
-brew tap davimf721/kget
-brew install kget                           # somente CLI
-brew install kget --with-gui                # com interface gráfica egui
-brew install kget --with-torrent            # com cliente BitTorrent nativo
-brew install kget --with-gui --with-torrent # todas as features opcionais
+brew install davimf721/kget/kget                           # somente CLI
+brew install davimf721/kget/kget --with-gui                # com interface gráfica egui
+brew install davimf721/kget/kget --with-torrent            # com cliente BitTorrent nativo
+brew install davimf721/kget/kget --with-gui --with-torrent # todas as features opcionais
 ```
 
 ### Binários prontos
@@ -528,11 +527,9 @@ RUSTFLAGS="--cfg reqwest_unstable" cargo build --release --features http3
 
 # App macOS nativo + DMG (requer Xcode)
 ./build-native-macos.sh
-
-# Cross-compilar Linux/Windows a partir do macOS (requer zig)
-brew install zig && cargo install cargo-zigbuild
-./build-cross.sh
 ```
+
+Os binários de Linux e Windows são compilados no GitHub Actions; veja o [CONTRIBUTING](CONTRIBUTING.pt-BR.md#publicar-uma-versão-mantenedores).
 
 ### Features
 
