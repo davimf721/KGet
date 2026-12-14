@@ -13,7 +13,8 @@
 #      images of `cross` if Docker is already running
 #
 # A directory is only offered if git ignores it, it has no tracked files, it is
-# not reached through a symlink and no build is using it.
+# not reached through a symlink, and no running build or program started from it
+# is found (needs lsof; a test run between two programs can still be missed).
 
 set -euo pipefail
 
@@ -28,15 +29,24 @@ for arg in "$@"; do
     esac
 done
 
+command -v git >/dev/null 2>&1 || { echo "git not found" >&2; exit 1; }
+# Inherited from git aliases and hooks, these would make the checks below look at
+# another repository or index.
+# shellcheck disable=SC2046
+unset $(git rev-parse --local-env-vars)
+unset CDPATH
+
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 BUILD_DIRS=("target" "target 2" "macos-app/.build" "build" "fuzz/target")
 
 ASK=true
-if $DRY_RUN || [ ! -t 0 ]; then ASK=false; fi
+if $DRY_RUN || [ ! -t 0 ] || [ ! -t 1 ]; then ASK=false; fi
 FAILED=0
 
 # The answer goes to $REPLY; anything but a typed line leaves it empty.
+# Input typed before the question was on screen is thrown away.
 ask() {
+    perl -MPOSIX -e 'tcflush(0, TCIFLUSH)' 2>/dev/null || true
     printf '%s ' "$1"
     read -r REPLY || { REPLY=""; echo; }
 }
@@ -49,14 +59,40 @@ confirm() {
 kilobytes() { du -sk "$1" 2>/dev/null | cut -f1 || true; }
 human() { awk -v k="$1" 'BEGIN { if (k >= 1048576) printf "%.1fG", k/1048576; else if (k >= 1024) printf "%.0fM", k/1024; else printf "%dK", k }'; }
 
+TOP=$(git -C "$ROOT" rev-parse --show-toplevel 2>/dev/null || true)
+if [ -z "$TOP" ] || [ ! "$TOP" -ef "$ROOT" ] || ! grep -qx 'name = "Kget"' "$ROOT/Cargo.toml" 2>/dev/null; then
+    echo "$ROOT is not a git checkout of KGet; run scripts/clean-space.sh from one" >&2
+    exit 1
+fi
+
 # Registered worktrees, one physical path per line. Deleted ones are left out.
+# Paths are compared with -ef (same inode): on a case-insensitive disk the same
+# directory can be spelled in more than one way.
 WORKTREES=()
 WORKTREE_LIST=$(git -C "$ROOT" worktree list --porcelain)
 while IFS= read -r line; do
     case "$line" in "worktree "*) ;; *) continue ;; esac
     path="${line#worktree }"
-    [ -d "$path" ] && WORKTREES+=("$(cd "$path" && pwd -P)")
+    [ -d "$path" ] || continue
+    path="$(cd "$path" && pwd -P)"
+    WORKTREES+=("$path")
+    [ ! "$path" -ef "$ROOT" ] || ROOT="$path"
 done <<< "$WORKTREE_LIST"
+
+# Is directory $2 the same as $1 or inside it?
+contains() {
+    local path="$2"
+    while :; do
+        [ ! "$path" -ef "$1" ] || return 0
+        [ "$path" != / ] || return 1
+        path="$(dirname "$path")"
+    done
+}
+
+# Number of open executables below directory $1, ignoring case as above.
+running_from() {
+    lsof -d txt -Fn 2>/dev/null | PREFIX="n$1/" awk 'index(tolower($0), tolower(ENVIRON["PREFIX"])) == 1 { n++ } END { print n + 0 }' || true
+}
 
 # Why $1/$2 (checkout, relative path) must not be deleted; empty if it may be.
 refusal() {
@@ -66,13 +102,14 @@ refusal() {
     [ -z "$tracked" ] || { echo "has files tracked by git"; return; }
     git -C "$checkout" check-ignore -q -- "$rel/" || { echo "not ignored by git"; return; }
     for other in "${WORKTREES[@]}"; do
-        case "$other/" in "$dir/"*) echo "contains the worktree $other"; return ;; esac
+        if contains "$dir" "$other"; then echo "contains the worktree $other"; return; fi
     done
     # cargo (.cargo*lock) and swift build (.lock) keep these open while building
     if command -v lsof >/dev/null 2>&1; then
         while IFS= read -r lock; do
             if [ -n "$(lsof -t -- "$lock" 2>/dev/null)" ]; then echo "in use by a running build"; return; fi
         done < <(find "$dir" -maxdepth 3 \( -name '.cargo*lock' -o -name .lock \) 2>/dev/null)
+        [ "$(running_from "$dir")" = 0 ] || { echo "a program started from it is running"; return; }
     fi
 }
 
@@ -111,13 +148,16 @@ add_item() {
 echo "Build output (cargo and swift recreate it):"
 for rel in "${BUILD_DIRS[@]}"; do add_item "$ROOT" "$rel"; done
 for worktree in "${WORKTREES[@]}"; do
-    [ "$worktree" = "$ROOT" ] || add_item "$worktree" target
+    [ "$worktree" -ef "$ROOT" ] || add_item "$worktree" target
 done
 COUNT=${#ITEM_REL[@]}
 printf '  %7s  total, %d item(s)\n' "$(human "$TOTAL")" "$COUNT"
 [ -z "${CARGO_TARGET_DIR:-}" ] || echo "  note: CARGO_TARGET_DIR=$CARGO_TARGET_DIR is not checked or deleted"
 
 if $ASK && [ "$COUNT" -gt 0 ]; then
+    if [ "${#WORKTREES[@]}" -gt 1 ]; then
+        echo "  'all' includes the other worktrees listed above; someone may be working in them."
+    fi
     ask "Type 'all' to delete these, 'each' to choose one by one, Enter to keep them:"
     MODE="$REPLY"
     if [ "$MODE" = all ] || [ "$MODE" = each ]; then
@@ -172,14 +212,16 @@ done
 
 # `docker info` only talks to a running daemon; it does not start one.
 if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
-    IMAGES=$(docker image ls --filter 'reference=ghcr.io/cross-rs/*' --format '{{.Repository}}:{{.Tag}} {{.Size}}') || IMAGES=""
+    IMAGES=$(docker image ls --filter 'reference=ghcr.io/cross-rs/*' --format '{{.Repository}}:{{.Tag}} {{.ID}} {{.Size}}') || IMAGES=""
     # Read on fd 3 so the questions can still read the terminal.
-    while read -r image size <&3; do
+    while read -r image id size <&3; do
         case "$image" in ghcr.io/cross-rs/*) ;; *) continue ;; esac
         SHARED=1
         printf '  %7s  %s (Docker image)\n' "$size" "$image"
+        # An untagged image can only be removed by ID.
+        case "$image" in *":<none>") target="$id" ;; *) target="$image" ;; esac
         if $ASK && confirm "Delete this image?"; then
-            docker image rm "$image" >/dev/null || FAILED=1
+            docker image rm "$target" >/dev/null || FAILED=1
         fi
     done 3<<< "$IMAGES"
 else
@@ -192,6 +234,6 @@ if $DRY_RUN; then
     echo "Dry run: nothing was deleted."
 elif ! $ASK; then
     echo
-    echo "Not running in a terminal: nothing was deleted."
+    echo "Input or output is not a terminal: nothing was deleted."
 fi
 exit "$FAILED"
