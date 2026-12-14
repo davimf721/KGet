@@ -5,12 +5,6 @@ the [CHANGELOG](../CHANGELOG.md) has the full list of changes per version.
 
 ## Next
 
-### v1.8.1: cloud releases and fixes
-- Release binaries, the crates.io package and the Homebrew formula built and published only by GitHub Actions.
-- Dependency updates for published security advisories.
-- Smaller development builds and tools to free build disk space.
-- Documentation brought up to date with 1.8.
-
 ### v1.9: desktop app for Linux and Windows
 - The egui interface (`kget --gui`) as a desktop app for Linux and Windows.
 - Installers for both systems, so using it does not need Rust or a terminal.
@@ -34,6 +28,12 @@ Not planned for a version yet:
 - iPhone and iPad app: shared SwiftUI code on top of the UniFFI bindings, share sheet, Files integration.
 
 ## Shipped
+
+### v1.8.1
+- Release binaries, the crates.io package and the Homebrew formula built and published only by GitHub Actions.
+- Dependency updates for published security advisories.
+- Smaller development builds and tools to free build disk space.
+- Documentation brought up to date with 1.8.
 
 ### v1.8.0
 - Persistent daemon and local MCP server for agents, plus a browser native-messaging extension.
