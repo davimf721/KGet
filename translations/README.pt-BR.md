@@ -528,11 +528,9 @@ RUSTFLAGS="--cfg reqwest_unstable" cargo build --release --features http3
 
 # App macOS nativo + DMG (requer Xcode)
 ./build-native-macos.sh
-
-# Cross-compilar Linux/Windows a partir do macOS (requer zig)
-brew install zig && cargo install cargo-zigbuild
-./build-cross.sh
 ```
+
+Os binários de Linux e Windows são compilados no GitHub Actions; veja o [CONTRIBUTING](CONTRIBUTING.pt-BR.md#publicar-uma-versão-mantenedores).
 
 ### Features
 

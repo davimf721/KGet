@@ -4,9 +4,13 @@ name: Release
 # all binaries + SHA256SUMS, publishes the crate to crates.io and updates the
 # Homebrew tap (davimf721/homebrew-kget).
 #
-# Trigger it by pushing a tag (git tag v1.8.0 && git push origin v1.8.0) or by
-# running it manually from the Actions tab ("Run workflow"), which creates the
-# tag on the selected commit.
+# Start it with ./release.sh, which validates main first, or from the Actions tab
+# ("Run workflow" on main). There is deliberately no tag trigger: this workflow
+# creates the tag itself, only after every build has passed, so a failed build
+# leaves no tag behind and the same version can never be released twice.
+#
+# If a job fails after the GitHub release exists (crates.io, Homebrew), use
+# "Re-run failed jobs" on that run instead of starting a new one.
 #
 # Secrets (Settings → Secrets and variables → Actions):
 #   CARGO_REGISTRY_TOKEN  crates.io API token (publish-update scope for "Kget")
@@ -15,16 +19,22 @@ name: Release
 # Jobs whose secret is missing are skipped with a warning.
 
 on:
-  push:
-    tags: ["v*.*.*"]
   workflow_dispatch:
     inputs:
       tag:
         description: "Tag to release (e.g. v1.8.0); created on the selected commit if missing"
         required: true
+      commit:
+        description: "Commit that was validated; the run stops if the branch has moved (optional)"
+        required: false
 
 permissions:
   contents: write
+
+# One release at a time; a second run waits and then stops in `prepare`.
+concurrency:
+  group: release
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
@@ -40,12 +50,35 @@ jobs:
       - uses: actions/checkout@v4
       - id: v
         shell: bash
+        env:
+          TAG: ${{ inputs.tag }}
+          EXPECTED_COMMIT: ${{ inputs.commit }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Tag must look like vX.Y.Z"
+            exit 1
+          fi
+          if [ -n "$EXPECTED_COMMIT" ] && [ "$EXPECTED_COMMIT" != "$GITHUB_SHA" ]; then
+            echo "::error::Validated commit $EXPECTED_COMMIT, but this run is on $GITHUB_SHA; validate again"
+            exit 1
+          fi
           VERSION="${TAG#v}"
           CRATE_VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           if [ "$VERSION" != "$CRATE_VERSION" ]; then
             echo "::error::Tag $TAG does not match Cargo.toml version $CRATE_VERSION"
+            exit 1
+          fi
+          # An existing tag is only acceptable on this very commit (^{} is the
+          # commit behind an annotated tag and sorts after the tag itself).
+          TAG_COMMIT=$(git ls-remote origin "refs/tags/$TAG" "refs/tags/$TAG^{}" | tail -n 1 | cut -f1)
+          if [ -n "$TAG_COMMIT" ] && [ "$TAG_COMMIT" != "$GITHUB_SHA" ]; then
+            echo "::error::Tag $TAG already exists on another commit ($TAG_COMMIT)"
+            exit 1
+          fi
+          RELEASES=$(gh release list -R "$GITHUB_REPOSITORY" --limit 1000 --json tagName --jq '.[].tagName')
+          if grep -qxF "$TAG" <<< "$RELEASES"; then
+            echo "::error::Release $TAG already exists (maybe as a draft); use 'Re-run failed jobs' on its original run"
             exit 1
           fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"

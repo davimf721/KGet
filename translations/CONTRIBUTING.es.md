@@ -110,6 +110,27 @@ docker run --rm -it \
 
 - El montaje de volumen (`-v "$(pwd)":/work`) te permite editar archivos en el host y compilar/probar dentro del contenedor, manteniendo consistencia con CI y otros contribuidores.
 
+## Publicar una versión (mantenedores)
+
+GitHub Actions compila y publica todas las versiones. No se compila nada en tu
+máquina y no hace falta Docker.
+
+1. Abre un PR que ponga la nueva versión en `Cargo.toml`, `crates/kget-ffi/Cargo.toml`, `Cargo.lock`,
+   `macos-app/KGet/Info.plist`, `macos-app/ShareExtension/Info.plist`,
+   `browser-extension/manifest.json`,
+   y añada una sección `## [X.Y.Z]` a `CHANGELOG.md` (se convierte en las notas de la release).
+2. Fusiónalo y espera a que el CI pase en `main`.
+3. Con `main` actualizada, ejecuta `./release.sh --dry-run` para comprobarlo todo y luego
+   `./release.sh`. Pide confirmación e inicia el workflow Release.
+4. El workflow compila todas las plataformas, crea el tag `vX.Y.Z` y la release en GitHub,
+   publica en crates.io y actualiza el tap de Homebrew.
+
+No crees ni envíes el tag por tu cuenta: el workflow solo lo crea cuando todos los
+builds han pasado. Si crates.io o Homebrew falla después de publicar la release, usa
+"Re-run failed jobs" en esa ejecución.
+
+Para probar un build de macOS sin publicar, usa `./release.sh --local-build`.
+
 ## Guías de Estilo
 
 ### Mensajes de Commit de Git

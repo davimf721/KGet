@@ -623,11 +623,9 @@ RUSTFLAGS="--cfg reqwest_unstable" cargo build --release --features http3
 
 # Native macOS app + DMG (requires Xcode)
 ./build-native-macos.sh
-
-# Cross-compile Linux/Windows from macOS (requires zig)
-brew install zig && cargo install cargo-zigbuild
-./build-cross.sh
 ```
+
+Linux and Windows binaries are built by GitHub Actions; see [Releases](#releases).
 
 ### Feature flags
 
@@ -643,10 +641,11 @@ brew install zig && cargo install cargo-zigbuild
 
 ### Releases
 
-Releases are built by GitHub Actions (`.github/workflows/release.yml`): pushing a
-`vX.Y.Z` tag (or running the workflow manually) builds Linux, macOS and Windows
-binaries plus the macOS DMG, publishes the GitHub release with `SHA256SUMS`,
-publishes the crate to crates.io and updates the Homebrew tap.
+Releases are built by GitHub Actions (`.github/workflows/release.yml`), never on a
+developer machine. `./release.sh` validates `main` and starts the workflow, which
+builds Linux, macOS and Windows binaries plus the macOS DMG, creates the `vX.Y.Z`
+tag and the GitHub release with `SHA256SUMS`, publishes the crate to crates.io and
+updates the Homebrew tap. See [CONTRIBUTING.md](CONTRIBUTING.md#releasing-maintainers).
 
 ## Testing
 
