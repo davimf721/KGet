@@ -27,8 +27,9 @@ comportamiento de las descargas son los mismos que en 1.8.0.
   Para inspeccionar variables en un depurador, define `CARGO_PROFILE_DEV_DEBUG=full`.
 - `scripts/clean-space.sh` muestra cuánto disco ocupan las compilaciones y ofrece borrarlas. No borra nada sin
   confirmación.
-- `release.sh` ya no compila nada: comprueba que `main` está lista e inicia el workflow de publicación. Enviar una tag
-  ya no inicia una publicación, y se eliminó `build-cross.sh`.
+- Por defecto, `release.sh` no compila nada: comprueba que `main` está lista e inicia el workflow de publicación.
+  `--local-build` genera los archivos de macOS sin publicarlos. Enviar una tag ya no inicia una publicación, y se
+  eliminó `build-cross.sh`.
 - El CI comprueba el paquete de crates.io con `cargo publish --dry-run`.
 - Documentación actualizada para 1.8, incluidos los ejemplos de la biblioteca en portugués y español que ya no
   compilaban.

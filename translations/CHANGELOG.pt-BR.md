@@ -26,8 +26,9 @@ downloads são os mesmos da 1.8.0.
   `cargo build` foi de 1,5 GB para menos de 1 GB. Os backtraces ainda mostram arquivo e linha do código do KGet. Para
   inspecionar variáveis em um depurador, defina `CARGO_PROFILE_DEV_DEBUG=full`.
 - `scripts/clean-space.sh` mostra quanto disco os builds ocupam e oferece apagá-los. Nada é apagado sem confirmação.
-- `release.sh` não compila mais nada: confere se a `main` está pronta e inicia o workflow de release. Enviar uma tag
-  não inicia mais uma release, e o `build-cross.sh` foi removido.
+- Por padrão, `release.sh` não compila nada: confere se a `main` está pronta e inicia o workflow de release.
+  `--local-build` gera os arquivos do macOS sem publicar. Enviar uma tag não inicia mais uma release, e o
+  `build-cross.sh` foi removido.
 - O CI confere o pacote do crates.io com `cargo publish --dry-run`.
 - Documentação atualizada para a 1.8, incluindo os exemplos da biblioteca em português e espanhol que não compilavam
   mais.

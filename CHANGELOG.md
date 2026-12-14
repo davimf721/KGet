@@ -27,8 +27,9 @@ in 1.8.0.
   `CARGO_PROFILE_DEV_DEBUG=full`.
 - `scripts/clean-space.sh` shows how much disk space the builds use and offers to delete them. It deletes nothing
   without confirmation.
-- `release.sh` no longer compiles anything: it checks that `main` is ready and starts the Release workflow. Pushing a
-  tag no longer starts a release, and `build-cross.sh` was removed.
+- By default, `release.sh` compiles nothing: it checks that `main` is ready and starts the Release workflow.
+  `--local-build` builds the macOS files without publishing them. Pushing a tag no longer starts a release, and
+  `build-cross.sh` was removed.
 - CI checks the crates.io package with `cargo publish --dry-run`.
 - Documentation updated for 1.8, including the library examples in Portuguese and Spanish that no longer compiled.
 
