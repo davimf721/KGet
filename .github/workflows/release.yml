@@ -257,8 +257,7 @@ jobs:
             echo
             echo '**Homebrew (macOS / Linux):**'
             echo '```bash'
-            echo 'brew tap davimf721/kget'
-            echo 'brew install kget'
+            echo 'brew install davimf721/kget/kget'
             echo '```'
             echo
             echo '**Rust / crates.io:**'

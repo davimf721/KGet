@@ -105,16 +105,16 @@ Most download tools are either too simple (single-connection wget-clones) or too
 ### Homebrew (macOS / Linux)
 
 ```bash
-brew tap davimf721/kget
-brew install kget                           # CLI only
-brew install kget --with-gui                # with egui graphical interface
-brew install kget --with-torrent            # with native BitTorrent client
-brew install kget --with-gui --with-torrent # all optional features
+brew install davimf721/kget/kget                           # CLI only
+brew install davimf721/kget/kget --with-gui                # with egui graphical interface
+brew install davimf721/kget/kget --with-torrent            # with native BitTorrent client
+brew install davimf721/kget/kget --with-gui --with-torrent # all optional features
 ```
 
 ### Trust the formula or tap
 
-Choose one of the two options below:
+Installing with the full name above already makes Homebrew trust this formula, and
+only this formula. To set the trust yourself, choose one of the two options below:
 
 * **Option A (Recommended):** Trust only this specific formula for better security:
 ```bash

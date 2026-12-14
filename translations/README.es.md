@@ -88,11 +88,10 @@ La mayoría de las herramientas de descarga son demasiado simples (clones de wge
 ### Homebrew (macOS / Linux)
 
 ```bash
-brew tap davimf721/kget
-brew install kget                           # solo CLI
-brew install kget --with-gui                # con interfaz gráfica egui
-brew install kget --with-torrent            # con cliente BitTorrent nativo
-brew install kget --with-gui --with-torrent # todas las características opcionales
+brew install davimf721/kget/kget                           # solo CLI
+brew install davimf721/kget/kget --with-gui                # con interfaz gráfica egui
+brew install davimf721/kget/kget --with-torrent            # con cliente BitTorrent nativo
+brew install davimf721/kget/kget --with-gui --with-torrent # todas las características opcionales
 ```
 
 ### Binarios precompilados
