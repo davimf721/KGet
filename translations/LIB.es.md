@@ -10,13 +10,13 @@ de descargas, proxy y verificación de checksum multi-algoritmo.
 
 ```toml
 [dependencies]
-Kget = "1.8.0"
+Kget = "1.8.1"
 
 # Opcional: cliente torrent nativo
-Kget = { version = "1.8.0", features = ["torrent-native"] }
+Kget = { version = "1.8.1", features = ["torrent-native"] }
 
 # Opcional: API async
-Kget = { version = "1.8.0", features = ["async"] }
+Kget = { version = "1.8.1", features = ["async"] }
 ```
 
 ## Quick Start — API Builder (recomendada)
@@ -62,7 +62,7 @@ Métodos terminales:
 | `.download()` | `Result<DownloadResult, KgetError>` | Descarga a disco |
 | `.download_to_bytes()` | `Result<Vec<u8>, KgetError>` | Descarga en memoria |
 | `.download_to_reader()` | `Result<impl Read, KgetError>` | Reader de streaming |
-| `.spawn()` | `Result<(JoinHandle, Receiver<DownloadEvent>), KgetError>` | Hilo en background con canal de eventos |
+| `.spawn()` | `(JoinHandle<Result<DownloadResult, KgetError>>, Receiver<DownloadEvent>)` | Hilo en background con canal de eventos |
 | `.download_async()` | `impl Future<…>` | API async (feature `async`) |
 
 ## Descargas en Lote
@@ -78,7 +78,7 @@ let results = kget::batch([
 
 for r in results {
     match r.result {
-        Ok(d) => println!("✓ {} — {:.1} MB/s", r.url, d.avg_speed_bps / 1e6),
+        Ok(d) => println!("✓ {} — {:.1} MB/s", r.url, d.avg_speed_bps as f64 / 1e6),
         Err(e) => eprintln!("✗ {}: {}", r.url, e),
     }
 }
@@ -91,15 +91,15 @@ use kget::{DownloadEvent, KgetError};
 
 let (handle, rx) = kget::builder("https://example.com/grande.iso")
     .connections(4)
-    .spawn()?;
+    .spawn();
 
 for event in rx {
     match event {
         DownloadEvent::Progress { percent, speed_bps, eta_secs } => {
-            print!("\r{:.1}%  {:.1} MB/s  eta {}s", percent, speed_bps / 1e6, eta_secs.unwrap_or(0));
+            print!("\r{:.1}%  {:.1} MB/s  eta {}s", percent, speed_bps as f64 / 1e6, eta_secs.unwrap_or(0));
         }
-        DownloadEvent::Completed { path, bytes, .. } => {
-            println!("\nGuardados {bytes} bytes en {path}");
+        DownloadEvent::Completed { path, .. } => {
+            println!("\nGuardado en {path}");
         }
         DownloadEvent::Error(e) => eprintln!("Error: {e}"),
         _ => {}
@@ -113,12 +113,13 @@ handle.join().ok();
 
 ```rust
 pub enum KgetError {
-    Network(reqwest::Error),
+    Network(String),
     Io(std::io::Error),
     ChecksumMismatch { algorithm: String, expected: String, got: String },
     Protocol(String),
     Cancelled,
     NotFound(String),
+    Http { status: u16, url: String },
     SidecarError(String),
     Other(String),
 }
@@ -131,7 +132,7 @@ Los errores permanentes (`Cancelled`, `NotFound`, `ChecksumMismatch`) nunca se r
 ```rust,no_run
 use kget::checksum::{compute_checksum, ChecksumAlgorithm};
 
-let hash = compute_checksum(ChecksumAlgorithm::Blake3, std::path::Path::new("archivo.bin"))?;
+let hash = compute_checksum(std::path::Path::new("archivo.bin"), &ChecksumAlgorithm::Blake3)?;
 println!("BLAKE3: {hash}");
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
@@ -283,15 +284,20 @@ dl.download()?;
 ## yt-dlp
 
 ```rust,no_run
-use kget::ytdlp::{download_video, VideoQuality, is_video_url};
+use kget::ytdlp::{download_video, is_video_url, VideoEvent, VideoQuality};
 
 if is_video_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ") {
-    download_video(
+    let saved = download_video(
         "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
-        VideoQuality::Quality720p,
         "./downloads",
-        None,
+        &VideoQuality::P720,
+        |ev| {
+            if let VideoEvent::Progress(p) = ev {
+                println!("{:.1}%", p.percent);
+            }
+        },
     )?;
+    println!("{saved}");
 }
 # Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
 ```
@@ -371,7 +377,7 @@ async fn main() -> Result<(), kget::KgetError> {
 - Los llamadores de la biblioteca nunca bloquean en `stdin` cuando `ResumePolicy` está configurada.
 - Progreso y estado se exponen via callbacks y canales de eventos.
 - Los archivos se transmiten a disco (excepto `.download_to_bytes()`).
-- Los nombres de archivo se validan: rechaza bytes nulos, path traversal, >255 bytes y nombres reservados de Windows.
-- Solo los errores 5xx y de conexión se reintentan; los 4xx fallan inmediatamente.
+- Los nombres de salida que indicas se validan (sin separadores, bytes nulos, `.`/`..`, más de 255 bytes ni nombres reservados de Windows); los nombres que da el servidor se sanean.
+- Solo se reintentan 408/429/5xx y los errores de conexión (respetando `Retry-After`); los demás 4xx fallan inmediatamente.
 
 Ver [examples/lib_usage.rs](../examples/lib_usage.rs) para más ejemplos.

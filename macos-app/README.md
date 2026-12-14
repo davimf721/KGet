@@ -4,28 +4,30 @@ A native macOS frontend for KGet built with SwiftUI, providing deep system integ
 
 ## Features
 
-### Modern SwiftUI Interface (v1.7.0 redesign)
+### SwiftUI Interface
 - `NavigationSplitView` layout with collapsible sidebar
-- Sidebar: All / Active / Completed / Failed nav items with live count badges
+- Sidebar: All Downloads / Active / Completed / Failed / History, with live count badges
 - Clean URL input bar with inline Turbo toggle
-- 3px thin progress bar with shimmer animation
-- Download cards: status dot, type badges (Turbo / ISO / Torrent), compact action icons
+- Thin progress bar with shimmer animation
+- Download cards: type badges (Turbo / ISO / Torrent), pause / resume / stop / retry actions, verifying and extracting states
 - Empty state with protocol chips
 
 ### Download Features
-- **Drag-and-drop URLs** — drag any HTTP/HTTPS/FTP/magnet link into the window
+- **Drag-and-drop URLs** — drag any HTTP/HTTPS/FTP/SFTP/WebDAV/magnet link into the window to fill the URL bar
 - **Clipboard monitor** — detects new URLs every 1.5s, shows dismissable banner with one-click download
 - **Speed sparkline** — 44×16pt real-time speed graph per active download (last 30 samples)
-- **History tab** — full download history from `kget-bin --history --json`; hover to re-download
+- **History tab** — the latest 1,000 entries of the shared history, from `kget-bin --history --json`; hover to re-download
+- **Torrents** — per-file progress and a swarm summary (peers, upload speed, ratio) with the built-in client
 - **yt-dlp auto-detection** — video URLs routed through yt-dlp; quality picker in Settings
 - **WebDAV support** — `webdav://` and `webdavs://` auto-detected from URL scheme
 - **Auto-extract archives** — toggle in Settings → Downloads
 
 ### System Integration
-- **Menu bar icon** — always-accessible, shows active download count
+- **Menu bar icon** — always accessible; its panel lists the active downloads and takes a URL
 - **Share Extension** — share URLs from Safari (or any app) directly to KGet
 - **URL scheme** — `kget://download?url=<encoded>` opens KGet and starts a download
-- **Magnet links** — `.torrent` and magnet: links handled directly
+- **Torrents** — `.torrent` files and `magnet:` links open directly in KGet
+- **Services menu** — "Download with KGet" for a selected URL in any app
 - **Native notifications** — download completion and error notifications
 
 ## Building
@@ -37,7 +39,7 @@ A native macOS frontend for KGet built with SwiftUI, providing deep system integ
 
 The script:
 1. Builds the Rust binary with the native torrent client (`--features torrent-native`)
-2. Compiles the Swift app via `swift build`
+2. Compiles the Swift app with `swiftc` (Apple Silicon, `arm64`)
 3. Assembles `KGet.app` bundle with the Rust binary renamed to `kget-bin`
 4. Compiles and embeds `KGetShareExtension.appex` into `Contents/PlugIns/`
 5. Creates `release/KGet-<version>-macOS-Native.dmg`
@@ -66,14 +68,14 @@ KGet.app/
 The Swift frontend handles:
 - UI rendering (SwiftUI + AppKit integration)
 - System integration (URL schemes, Share Extension, notifications, drag-and-drop)
-- Download queue management and history display
+- Its own download list and history display
 - Clipboard monitoring and sparkline charting
 
 The Rust backend (`kget-bin`) handles:
 - All actual file downloads (HTTP/HTTPS, FTP, SFTP, WebDAV, torrent)
 - Progress, verification/extraction phases and errors via the versioned `--jsonl` protocol (`src/events.rs`); the app never parses human-readable text
 - yt-dlp subprocess management
-- History persistence
+- History persistence (SQLite `history.db`, shared with the CLI)
 
 ## Key Source Files
 
@@ -81,8 +83,8 @@ The Rust backend (`kget-bin`) handles:
 |------|---------|
 | `KGet/ContentView.swift` | Main `NavigationSplitView` UI, sidebar, download list |
 | `KGet/DownloadManager.swift` | ObservableObject driving Rust subprocess, clipboard monitor, history |
-| `KGet/MenuBarView.swift` | Menu bar extra with active download count |
-| `KGet/SettingsView.swift` | Settings panel (connections, speed limit, yt-dlp quality, auto-extract) |
+| `KGet/MenuBarView.swift` | Menu bar extra: quick URL field and active downloads |
+| `KGet/SettingsView.swift` | Settings panel (turbo by default, speed limit, ISO verification, yt-dlp quality and path, auto-extract, diagnostics) |
 | `KGet/KGetApp.swift` | App entry point, URL scheme handler (`kget://download?url=`) |
 | `ShareExtension/ShareViewController.swift` | Share Extension entry point |
 | `Package.swift` | Swift package manifest |

@@ -7,6 +7,39 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0.html),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.8.1] - 2026-12-14
+
+Maintenance release: updated dependencies and a new release process. Download features and behavior are the same as
+in 1.8.0.
+
+### Changed
+- **Releases are built and published only by GitHub Actions:** the binaries, the macOS DMG, the crates.io package and
+  the Homebrew formula all come from the same workflow run.
+- **Homebrew:** the formula now lives only in the tap. Install with `brew install davimf721/kget/kget`.
+
+### Security
+- Updated four dependencies that had published security advisories (RustSec): `libsqlite3-sys` (through `rusqlite`),
+  `libz-sys`, `serde_json` and `url`. We did not determine whether KGet itself was affected by them.
+
+### Developer
+- Development builds take less disk space: in a measurement on an Apple Silicon Mac, `target/` after `cargo build` went
+  from 1.5 GB to under 1 GB. Backtraces still show file and line for KGet code. To inspect variables in a debugger, set
+  `CARGO_PROFILE_DEV_DEBUG=full`.
+- `scripts/clean-space.sh` shows how much disk space the builds use and offers to delete them. It deletes nothing
+  without confirmation.
+- By default, `release.sh` compiles nothing: it checks that `main` is ready and starts the Release workflow.
+  `--local-build` builds the macOS files without publishing them. Pushing a tag no longer starts a release, and
+  `build-cross.sh` was removed.
+- CI checks the crates.io package with `cargo publish --dry-run`.
+- Documentation updated for 1.8, including the library examples in Portuguese and Spanish that no longer compiled.
+
+### Upgrade notes
+- **Library (possibly breaking):** `rusqlite` went from 0.40 to 0.41. If your project uses the `Kget` crate together
+  with another version of `rusqlite`, Cargo may refuse to build because only one version of `libsqlite3-sys` can be
+  linked. Move your project to `rusqlite` 0.41.
+- **Library:** your project has its own `Cargo.lock`, so run `cargo update` to get the newer `libz-sys`, `serde_json`
+  and `url` too.
+
 ## [1.8.0] - 2026-10-23
 
 ### Added

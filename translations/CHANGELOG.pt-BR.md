@@ -7,6 +7,39 @@ Todas as mudanças notáveis neste projeto serão documentadas neste arquivo.
 O formato é baseado em [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 e este projeto adere ao [Versionamento Semântico](https://semver.org/spec/v2.0.0.html).
 
+## [1.8.1] - 2026-12-14
+
+Versão de manutenção: dependências atualizadas e um novo processo de release. Os recursos e o comportamento dos
+downloads são os mesmos da 1.8.0.
+
+### Alterado
+- **Releases montadas e publicadas só pelo GitHub Actions:** os binários, o DMG do macOS, o pacote no crates.io e a
+  fórmula do Homebrew saem todos da mesma execução do workflow.
+- **Homebrew:** a fórmula agora fica só no tap. Instale com `brew install davimf721/kget/kget`.
+
+### Segurança
+- Atualizadas quatro dependências que tinham alertas de segurança publicados (RustSec): `libsqlite3-sys` (pelo
+  `rusqlite`), `libz-sys`, `serde_json` e `url`. Não determinamos se o próprio KGet era afetado por eles.
+
+### Desenvolvimento
+- Builds de desenvolvimento ocupam menos disco: numa medição em um Mac Apple Silicon, o `target/` depois de
+  `cargo build` foi de 1,5 GB para menos de 1 GB. Os backtraces ainda mostram arquivo e linha do código do KGet. Para
+  inspecionar variáveis em um depurador, defina `CARGO_PROFILE_DEV_DEBUG=full`.
+- `scripts/clean-space.sh` mostra quanto disco os builds ocupam e oferece apagá-los. Nada é apagado sem confirmação.
+- Por padrão, `release.sh` não compila nada: confere se a `main` está pronta e inicia o workflow de release.
+  `--local-build` gera os arquivos do macOS sem publicar. Enviar uma tag não inicia mais uma release, e o
+  `build-cross.sh` foi removido.
+- O CI confere o pacote do crates.io com `cargo publish --dry-run`.
+- Documentação atualizada para a 1.8, incluindo os exemplos da biblioteca em português e espanhol que não compilavam
+  mais.
+
+### Notas de atualização
+- **Biblioteca (possível quebra):** o `rusqlite` foi da 0.40 para a 0.41. Se o seu projeto usa a crate `Kget` junto com
+  outra versão do `rusqlite`, o Cargo pode recusar o build, porque só uma versão de `libsqlite3-sys` pode ser linkada.
+  Passe o seu projeto para o `rusqlite` 0.41.
+- **Biblioteca:** o seu projeto tem o próprio `Cargo.lock`, então rode `cargo update` para receber também as versões
+  novas de `libz-sys`, `serde_json` e `url`.
+
 ## [1.8.0] - 2026-10-23
 
 ### Adicionado
