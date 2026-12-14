@@ -298,47 +298,49 @@ jobs:
     runs-on: ubuntu-latest
     env:
       TAG: ${{ needs.prepare.outputs.tag }}
-      HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
     steps:
       - uses: actions/checkout@v4
+      # The tap is the only home of the formula. Without the secret it is still
+      # checked out (it is public) so the updated formula ends up in the artifact.
+      - name: Check out davimf721/homebrew-kget
+        uses: actions/checkout@v4
+        with:
+          repository: davimf721/homebrew-kget
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN || github.token }}
+          path: tap
       - name: Update formula
+        id: formula
         shell: bash
         run: |
-          URL="https://github.com/davimf721/KGet/archive/refs/tags/${TAG}.tar.gz"
-          for i in 1 2 3 4 5; do
-            if curl -fsSL "$URL" -o source.tar.gz; then break; fi
-            sleep 10
-          done
+          FORMULA=tap/kget.rb
+          if [ -f tap/Formula/kget.rb ]; then FORMULA=tap/Formula/kget.rb; fi
+          curl -fsSL --retry 5 --retry-delay 10 --retry-all-errors -o source.tar.gz \
+            "https://github.com/davimf721/KGet/archive/refs/tags/${TAG}.tar.gz"
           SHA=$(sha256sum source.tar.gz | cut -d' ' -f1)
-          sed -i -E "s|refs/tags/v[0-9]+\.[0-9]+\.[0-9]+\.tar\.gz|refs/tags/${TAG}.tar.gz|" Formula/kget.rb
-          sed -i -E "s/sha256 \"[a-f0-9]{64}\"/sha256 \"${SHA}\"/" Formula/kget.rb
-          grep -E "url|sha256" Formula/kget.rb
-      - name: Push to davimf721/homebrew-kget
-        shell: bash
-        run: |
-          if [ -z "$HOMEBREW_TAP_TOKEN" ]; then
-            echo "::warning::HOMEBREW_TAP_TOKEN is not set; skipping the tap update"
-            exit 0
-          fi
-          git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/davimf721/homebrew-kget.git" tap
-          # Keep the formula where the tap already has it (root level by default)
-          if [ -f tap/Formula/kget.rb ]; then
-            cp Formula/kget.rb tap/Formula/kget.rb
-          else
-            cp Formula/kget.rb tap/kget.rb
-          fi
-          cd tap
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -A
-          if git diff --cached --quiet; then
-            echo "Tap already up to date"
-            exit 0
-          fi
-          git commit -m "kget ${TAG#v}"
-          git push origin HEAD
+          ./scripts/update-homebrew-formula.sh "$FORMULA" "$TAG" "$SHA"
+          git -C tap diff
+          echo "path=$FORMULA" >> "$GITHUB_OUTPUT"
       - name: Formula with checksum
         uses: actions/upload-artifact@v4
         with:
           name: homebrew-formula
-          path: Formula/kget.rb
+          path: ${{ steps.formula.outputs.path }}
+          overwrite: true
+      - name: Push to davimf721/homebrew-kget
+        shell: bash
+        env:
+          HAS_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN != '' }}
+        run: |
+          if git -C tap diff --quiet; then
+            echo "Tap already up to date"
+            exit 0
+          fi
+          if [ "$HAS_TOKEN" != "true" ]; then
+            echo "::warning::HOMEBREW_TAP_TOKEN is not set; skipping the tap update"
+            exit 0
+          fi
+          cd tap
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -am "kget ${TAG#v}"
+          git push origin HEAD
