@@ -145,6 +145,22 @@ docker run --rm -it \
 
 - Volume mount (`-v "$(pwd)":/work`) lets you edit files on the host and build/test inside the container so CI and contributors see consistent results.
 
+## Disk space and `target/`
+
+Builds take several GB, and every git worktree has its own `target/`. To see how
+much is in use and choose what to delete (macOS/Linux):
+
+```bash
+./scripts/clean-space.sh --dry-run   # only list
+./scripts/clean-space.sh             # list, then ask before deleting anything
+```
+
+Keep `target/` where Cargo puts it, inside the checkout. If the internal disk is
+small, put the whole checkout on an external drive formatted as APFS (macOS) or
+another native filesystem. Avoid exFAT: macOS adds `._*` files there, which can
+break builds. `build-native-macos.sh` reads `target/release` directly, so it does
+not work with `CARGO_TARGET_DIR` pointing elsewhere.
+
 ## Releasing (maintainers)
 
 GitHub Actions builds and publishes every release. Nothing is compiled on your

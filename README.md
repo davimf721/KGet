@@ -627,6 +627,9 @@ RUSTFLAGS="--cfg reqwest_unstable" cargo build --release --features http3
 
 Linux and Windows binaries are built by GitHub Actions; see [Releases](#releases).
 
+Builds take several GB. `./scripts/clean-space.sh` shows what they use and offers to
+delete it; see [CONTRIBUTING.md](CONTRIBUTING.md#disk-space-and-target).
+
 ### Feature flags
 
 | Flag | Default | Adds |
