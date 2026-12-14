@@ -8,6 +8,8 @@ name: Release
 # ("Run workflow" on main). There is deliberately no tag trigger: this workflow
 # creates the tag itself, only after every build has passed, so a failed build
 # leaves no tag behind and the same version can never be released twice.
+# crates.io and Homebrew come last, after the GitHub release exists.
+# Only release.sh checks that CI passed; when using the Actions tab, check it yourself.
 #
 # If a job fails after the GitHub release exists (crates.io, Homebrew), use
 # "Re-run failed jobs" on that run instead of starting a new one.
@@ -63,6 +65,10 @@ jobs:
             echo "::error::Validated commit $EXPECTED_COMMIT, but this run is on $GITHUB_SHA; validate again"
             exit 1
           fi
+          if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "::error::Releases are only made from main, not $GITHUB_REF"
+            exit 1
+          fi
           VERSION="${TAG#v}"
           CRATE_VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           if [ "$VERSION" != "$CRATE_VERSION" ]; then
@@ -79,6 +85,14 @@ jobs:
           RELEASES=$(gh release list -R "$GITHUB_REPOSITORY" --limit 1000 --json tagName --jq '.[].tagName')
           if grep -qxF "$TAG" <<< "$RELEASES"; then
             echo "::error::Release $TAG already exists (maybe as a draft); use 'Re-run failed jobs' on its original run"
+            exit 1
+          fi
+          # Publishing a crate version is irreversible, so anything but a clear
+          # "not found" stops the release.
+          STATUS=$(curl -sS --retry 3 -o /dev/null -w '%{http_code}' -A "release-check/1.0" \
+            "https://crates.io/api/v1/crates/Kget/${VERSION}") || true
+          if [ "$STATUS" != 404 ]; then
+            echo "::error::Kget $VERSION is already on crates.io, or crates.io could not be checked (HTTP $STATUS)"
             exit 1
           fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
@@ -270,7 +284,7 @@ jobs:
 
   crates-io:
     name: Publish to crates.io
-    needs: [prepare, build]
+    needs: [prepare, github-release]
     runs-on: ubuntu-latest
     env:
       CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}

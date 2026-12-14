@@ -5,7 +5,8 @@
 #
 # Usage: scripts/update-homebrew-formula.sh <kget.rb> <vX.Y.Z> <source-tarball-sha256>
 #
-# Fails without touching the file unless each line matches exactly once.
+# Fails without touching the file unless each line matches exactly once, and
+# refuses to move the formula to an older version.
 # Running it again with the same values leaves the file unchanged.
 
 set -euo pipefail
@@ -22,7 +23,7 @@ FORMULA=$1 TAG=$2 SHA=$3
 # Two-space indentation = top level of the class, so url/sha256 lines inside
 # `resource` or `bottle` blocks are never touched.
 URL_PREFIX='https://github.com/davimf721/KGet/archive/refs/tags/'
-URL_RE="^  url \"${URL_PREFIX//./\\.}v[^\"/]+\\.tar\\.gz\""
+URL_RE="^  url \"${URL_PREFIX//./\\.}v[0-9]+\\.[0-9]+\\.[0-9]+\\.tar\\.gz\""
 SHA_RE='^  sha256 "[0-9a-f]{64}"'
 VERSION_RE='^  version "[^"]*"'
 
@@ -34,6 +35,16 @@ n=$(count "$SHA_RE")
 [ "$n" = 1 ] || die "expected exactly 1 top-level sha256 line in $FORMULA, found $n"
 n=$(count "$VERSION_RE")
 [ "$n" -le 1 ] || die "expected at most 1 top-level version line in $FORMULA, found $n"
+
+CURRENT=$(grep -E "$URL_RE" "$FORMULA" | sed -E 's|.*/v([0-9.]+)\.tar\.gz".*|\1|')
+if [ "$CURRENT" != "${TAG#v}" ]; then
+    # e.g. "Re-run failed jobs" on an old release after a newer one is out
+    NEWEST=$(printf '%s\n' "$CURRENT" "${TAG#v}" | sort -V | tail -n 1)
+    [ "$NEWEST" = "${TAG#v}" ] || die "$FORMULA is at v${CURRENT}, newer than ${TAG}; not downgrading"
+    if grep -qE '^  revision ' "$FORMULA"; then
+        die "$FORMULA has a 'revision' line, which must be removed for a new version"
+    fi
+fi
 
 TMP=$(mktemp)
 trap 'rm -f "$TMP"' EXIT

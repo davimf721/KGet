@@ -13,7 +13,7 @@
 #   ./release.sh --local-build   # build the macOS CLI and DMG on this Mac; publishes nothing
 #   ./release.sh --help
 #
-# Requires: git and an authenticated gh. --local-build needs macOS, cargo and Xcode.
+# Requires: git, curl and an authenticated gh. --local-build needs macOS, cargo and Xcode.
 
 set -euo pipefail
 
@@ -127,8 +127,10 @@ check_version_files() {
 }
 
 check_git() {
-    local refs remote_head
-    if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
+    local changes refs remote_head
+    if ! changes=$(git status --porcelain --untracked-files=no); then
+        problem "git status failed"
+    elif [ -n "$changes" ]; then
         problem "The working tree has uncommitted changes"
     else
         ok "No uncommitted changes"
@@ -195,6 +197,18 @@ check_github() {
     fi
 }
 
+check_crates_io() {
+    local status
+    # Anything but a clear "not found" counts as a failure.
+    status=$(curl -sS -o /dev/null -w '%{http_code}' -A "release-check/1.0" \
+        "https://crates.io/api/v1/crates/Kget/${VERSION}") || true
+    case "$status" in
+        404) ok "Kget ${VERSION} is not on crates.io yet" ;;
+        200) problem "Kget ${VERSION} is already on crates.io" ;;
+        *)   problem "Could not check crates.io (HTTP ${status:-none})" ;;
+    esac
+}
+
 if $LOCAL_BUILD; then
     local_build
     exit 0
@@ -202,12 +216,14 @@ fi
 
 command -v git >/dev/null 2>&1 || die "git not found"
 command -v gh >/dev/null 2>&1 || die "gh not found"
+command -v curl >/dev/null 2>&1 || die "curl not found"
 HEAD_SHA=$(git rev-parse HEAD)
 
 info "Checking KGet ${VERSION}"
 check_version_files
 check_git
 check_github
+check_crates_io
 [ "$PROBLEMS" -eq 0 ] || die "${PROBLEMS} check(s) failed; nothing was started"
 
 # `commit` makes the workflow stop if main moved after these checks.
