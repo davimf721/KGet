@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What This Project Is
 
-KGet is a Rust download manager published both as a CLI binary and a reusable library (`crate name: Kget`). It supports HTTP/HTTPS, FTP, SFTP, and magnet/torrent links. There is also a native macOS SwiftUI shell in `macos-app/` that wraps the Rust binary.
+KGet is a Rust download manager published both as a CLI binary and a reusable library (`crate name: Kget`). It supports HTTP/HTTPS, FTP, SFTP, WebDAV, Metalink, magnet/torrent links, video sites (through yt-dlp) and AI models (`hf://`, `ollama://`). It also has a background daemon, an MCP server, a terminal UI and a browser extension (`browser-extension/`). There is also a native macOS SwiftUI shell in `macos-app/` that wraps the Rust binary.
 
 ## Build Commands
 
@@ -40,6 +40,9 @@ The Rust binary is `target/release/kget`. The macOS `.app` bundle and `.dmg` go 
 ./target/release/kget "magnet:?xt=urn:btih:…" # torrent
 ./target/release/kget --interactive            # REPL mode
 ./target/release/kget --jsonl <url>            # machine-readable JSONL events
+./target/release/kget tui                      # terminal UI
+./target/release/kget daemon                   # background daemon (manage with `kget queue ...`)
+./target/release/kget mcp                      # MCP server on stdio
 ```
 
 ## Testing
@@ -60,24 +63,32 @@ cargo fmt -- --check                           # format check
 
 ## Architecture
 
-The repository is a single Rust crate with both a `lib` and a `bin` target.
+The root package is the published `Kget` crate, with both a `lib` and a `bin` target. The workspace also has `crates/kget-ffi` (UniFFI bindings for Swift and Kotlin); plain `cargo build`/`test` skip it, so use `-p kget-ffi`. `fuzz/` is outside the workspace.
 
 **Core library** (`src/lib.rs` re-exports everything):
 - `src/download.rs` — single-stream HTTP/HTTPS download with retry and optional SHA256 verification; bodies are saved byte-for-byte (no transparent decompression)
-- `src/advanced_download.rs` — resumable multi-connection HTTP downloader (`AdvancedDownloader`); splits file into byte ranges, parallelizes via rayon
+- `src/advanced_download.rs` — resumable multi-connection HTTP downloader (`AdvancedDownloader`); splits the file into byte ranges and downloads them as tokio tasks with async reqwest (idle connections split the slowest range)
+- `src/runner.rs` — `run_job`, the dispatcher every frontend uses (protocol, resume, checksum, rules, history, extraction); also runs `--batch` on a rayon pool
+- `src/jobs.rs` — `JobManager`, the download queue with bounded concurrency behind the GUI worker, daemon, MCP server and TUI
+- `src/builder.rs` — fluent API (`kget::builder()`, `kget::batch()`); `BatchBuilder::download_all` uses a rayon pool. This and `runner.rs` are the only direct uses of rayon
 - `src/ftp/` and `src/sftp/` — protocol adapters for FTP (suppaftp) and SFTP (ssh2)
 - `src/torrent/` — torrent support: `native.rs` (librqbit, behind `torrent-native` feature), `transmission.rs` (Transmission RPC, behind `torrent-transmission` feature), `external.rs`, and `mod.rs` which dispatches
-- `src/config.rs` — JSON config persisted to the OS config dir; owns proxy, optimization, torrent settings
-- `src/optimization.rs` — `Optimizer` selects connection count/strategy based on file type/size
+- `src/daemon/`, `src/mcp/`, `src/native_host/` — background daemon (JSON-RPC over a local socket), MCP server and the browser extension's native-messaging host
+- `src/hf/`, `src/ollama/`, `src/fetch.rs` — AI model downloads and the multi-file transfer they share
+- `src/queue.rs` — download history in SQLite (`history.db`)
+- `src/rules/`, `src/organize.rs`, `src/dedupe.rs` — smart rules, tags and duplicate detection
+- `src/credentials.rs` — passwords in the OS keychain
+- `src/config.rs` — JSON config persisted to the OS config dir; owns proxy, optimization, torrent, FTP/SFTP, rules and daemon settings
+- `src/optimization.rs` — `Optimizer` holds the speed limit and the connection count from the config
 - `src/events.rs` — `DownloadEvent` (builder channel) and `JsonEvent`, the versioned `--jsonl` protocol (`"v":1`; additive changes keep the version)
 - `src/http.rs` — shared reqwest client (proxy, timeouts, user agent) for every HTTP path
 - `src/progress.rs` — indicatif progress bar factory
 - `src/utils.rs` — filename extraction, output path resolution, print helpers
-- `src/app.rs` — `DownloadCommand`/`WorkerToGuiMessage` channel contract + `spawn_download_worker`; this is the shared orchestration layer that all frontends should use
+- `src/app.rs` — `DownloadCommand`/`WorkerToGuiMessage` channel contract + `spawn_download_worker`, a thin adapter over `JobManager` used by the egui GUI
 
 **Binary** (`src/main.rs`):
 - Parses CLI args with clap
-- Routes to: interactive REPL (`src/interactive.rs`), egui GUI (feature-gated, `src/gui.rs`), or CLI mode
+- Routes to: interactive REPL (`src/interactive.rs`), egui GUI (feature-gated, `src/gui.rs`), terminal UI (`src/tui/`, feature-gated), the `daemon`/`queue`/`mcp`/`native-host` subcommands, or CLI mode
 - JSONL event emission for machine-readable output (`--jsonl` flag)
 
 **macOS native app** (`macos-app/`):
@@ -89,15 +100,19 @@ The repository is a single Rust crate with both a `lib` and a `bin` target.
 
 | Flag | Adds |
 |------|------|
+| `keychain` (default) | Saved passwords in the OS credential store |
+| `tui` (default) | `kget tui` terminal UI (ratatui) |
 | `gui` | egui desktop UI, `torrent-native`, desktop notifications |
 | `torrent-native` | librqbit BitTorrent client |
 | `torrent-transmission` | Transmission RPC client |
+| `async` | `download_async()` / `download_all_async()` builder helpers |
+| `http3` | Experimental HTTP/3; needs `RUSTFLAGS="--cfg reqwest_unstable"` |
 
-Default build has none of these — CLI + FTP/SFTP + torrent stubs only.
+The default build has `keychain` and `tui`. Without a torrent feature, magnet links open in the system's torrent app.
 
 ## Architecture Direction
 
-Per `docs/ARCHITECTURE.md`: the goal is a thin `main.rs` that only parses args and launches modes, with all download logic in the library. Frontends should communicate through `DownloadCommand`/`WorkerToGuiMessage` (defined in `src/app.rs`), not by parsing text output. CLI output for machine consumers should be JSONL (`--jsonl`), not localized text. Core download code must not import GUI crates.
+Per `docs/ARCHITECTURE.md`: the goal is a thin `main.rs` that only parses args and launches modes, with all download logic in the library. Frontends should run downloads through `JobManager` or `run_job` (the egui GUI does it through `DownloadCommand`/`WorkerToGuiMessage` in `src/app.rs`), not by parsing text output. CLI output for machine consumers should be JSONL (`--jsonl`), not localized text. Core download code must not import GUI crates.
 
 ## Config File Location
 

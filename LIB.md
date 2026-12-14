@@ -153,12 +153,13 @@ println!("{:.1} MB/s avg", result.avg_speed_bps as f64 / 1e6);
 
 ```rust
 pub enum KgetError {
-    Network(reqwest::Error),
+    Network(String),
     Io(std::io::Error),
     ChecksumMismatch { algorithm: String, expected: String, got: String },
     Protocol(String),
     Cancelled,
     NotFound(String),
+    Http { status: u16, url: String },
     SidecarError(String),
     Other(String),
 }
@@ -484,9 +485,10 @@ download_metalink(
 ```
 
 `download_metalink` parses the RFC 5854 manifest, sorts mirrors by `priority`
-(lowest first), tries each in order, and verifies the strongest hash it lists
-(SHA-256, then SHA-512, then MD5) after a successful download. A corrupted
-mirror (hash mismatch) is deleted and the next mirror is tried automatically.
+(lowest first) and downloads different chunks from all of them at once, dropping
+mirrors that fail. It then verifies one of the listed hashes (SHA-256, else
+SHA-512, else MD5). If the parallel download fails or the hash does not match,
+the mirrors are tried one by one in order.
 `download_metalink_with_status` takes an extra status callback that receives a
 `kget::events::verifying_status` message before each hash is computed.
 
