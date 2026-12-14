@@ -732,7 +732,7 @@ mod turbo {
     use super::*;
     use kget::http::HttpVersion;
     use kget::{AdvancedDownloader, Config, Optimizer, ProxyConfig};
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, Condvar, Mutex};
     use std::time::Duration;
     use wiremock::{Request, Respond};
 
@@ -753,15 +753,43 @@ mod turbo {
         Optimizer::from_config(cfg)
     }
 
-    /// Serves any `Range` of `body` and records every range it was asked for.
-    /// Requests whose range starts at `slow_start` are delayed; once
-    /// `fail_after` ranges were served, every further request gets a 403.
+    /// A one-shot signal between two mock servers.
+    #[derive(Default)]
+    struct Gate {
+        open: Mutex<bool>,
+        changed: Condvar,
+    }
+
+    impl Gate {
+        fn open(&self) {
+            *self.open.lock().unwrap() = true;
+            self.changed.notify_all();
+        }
+
+        /// Block until the gate opens. The limit only keeps a broken engine
+        /// from hanging the test; it is shorter than the client's timeout.
+        fn wait(&self) {
+            let open = self.open.lock().unwrap();
+            let _ = self
+                .changed
+                .wait_timeout_while(open, Duration::from_secs(30), |open| !*open)
+                .unwrap();
+        }
+    }
+
+    /// Serves any `Range` of `body` and records every range it was asked for
+    /// (a request without `Range` counts as the whole body).
+    /// Requests whose range starts at `slow_start` are delayed.
     #[derive(Clone)]
     struct Ranges {
         body: Arc<Vec<u8>>,
         seen: Arc<Mutex<Vec<(u64, u64)>>>,
         slow_start: Option<(u64, Duration)>,
-        fail_after: Option<usize>,
+        /// Answer request number `n` (from 0) with a 403 and open the gate.
+        fail_nth: Option<(usize, Arc<Gate>)>,
+        /// Answer nothing until this gate opens. Blocks the server's thread,
+        /// which is fine because every `MockServer` has its own.
+        wait_for: Option<Arc<Gate>>,
     }
 
     impl Ranges {
@@ -770,7 +798,8 @@ mod turbo {
                 body: Arc::new(body.to_vec()),
                 seen: Arc::default(),
                 slow_start: None,
-                fail_after: None,
+                fail_nth: None,
+                wait_for: None,
             }
         }
 
@@ -807,15 +836,23 @@ mod turbo {
                 .and_then(|v| v.strip_prefix("bytes="))
                 .and_then(|v| v.split_once('-'))
                 .and_then(|(a, b)| Some((a.parse::<u64>().ok()?, b.parse::<u64>().ok()? + 1)));
+            let nth = {
+                let mut seen = self.seen.lock().unwrap();
+                seen.push(range.unwrap_or((0, len)));
+                seen.len() - 1
+            };
+            if let Some((n, gate)) = &self.fail_nth
+                && *n == nth
+            {
+                gate.open();
+                return ResponseTemplate::new(403);
+            }
+            if let Some(gate) = &self.wait_for {
+                gate.wait();
+            }
             let Some((start, end)) = range else {
                 return ResponseTemplate::new(200).set_body_bytes(self.body.to_vec());
             };
-            let mut seen = self.seen.lock().unwrap();
-            let fail = self.fail_after.is_some_and(|n| seen.len() >= n);
-            seen.push((start, end));
-            if fail {
-                return ResponseTemplate::new(403);
-            }
             let end = end.min(len);
             let mut t = ResponseTemplate::new(206)
                 .set_body_bytes(self.body[start as usize..end as usize].to_vec())
@@ -924,17 +961,21 @@ mod turbo {
     async fn metalink_mirror_failing_mid_download_is_dropped() {
         let bad = MockServer::start().await;
         let good = MockServer::start().await;
-        // Two workers are assigned deterministically: worker 0 starts on the
-        // primary (bad) source and worker 1 starts on the mirror.  Delay the
-        // mirror's first range so the primary receives another range and its
-        // mid-download failure is actually exercised, rather than allowing a
-        // fast mirror to finish every remaining chunk first.
+        // Worker 0 uses the primary (bad) source and worker 1 the mirror, but
+        // either may claim the first chunk, and a fast mirror could finish all
+        // the others before the primary gets a second request. So the mirror
+        // serves nothing until the primary has failed: worker 1 is stuck on
+        // one of the four chunks and worker 0 must ask the primary for two.
         let body = pattern(20 * MIB);
+        let failed = Arc::new(Gate::default());
         let mut flaky = Ranges::new(&body);
-        flaky.fail_after = Some(1); // serves one range, then 403 forever
+        // Only the second request fails. If the engine kept using this source
+        // the extra requests would succeed and be counted below, instead of
+        // looping on errors forever.
+        flaky.fail_nth = Some((1, failed.clone()));
         flaky.mount(&bad, "/m.bin").await;
         let mut healthy = Ranges::new(&body);
-        healthy.slow_start = Some((4 * MIB as u64, Duration::from_millis(500)));
+        healthy.wait_for = Some(failed);
         healthy.mount(&good, "/m.bin").await;
 
         let dir = TempDir::new().unwrap();
@@ -980,15 +1021,21 @@ mod turbo {
 
         assert_eq!(fs::read(out_dir.join("m.bin")).unwrap(), body);
         let (bad_seen, good_seen) = (flaky.seen(), healthy.seen());
-        assert!(
-            bad_seen.len() >= 2,
-            "the bad mirror served and then failed: {bad_seen:?}"
+        // One range served, one failed, then nothing: neither the parallel
+        // engine nor a one-mirror-at-a-time retry went back to it.
+        assert_eq!(
+            bad_seen.len(),
+            2,
+            "the bad mirror served, failed and was dropped: {bad_seen:?}"
         );
-        // Parallel path: the good mirror never had to fetch the whole file.
-        let good_bytes: u64 = good_seen.iter().map(|(s, e)| e - s).sum();
+        // Only starts are compared: work stealing may shorten a range.
         assert!(
-            good_bytes < body.len() as u64,
-            "the healthy mirror only fetched what the bad one did not: {good_seen:?}"
+            good_seen.iter().any(|r| r.0 == bad_seen[1].0),
+            "the healthy mirror took over the failed range: {good_seen:?}"
+        );
+        assert!(
+            good_seen.iter().all(|r| r.0 != bad_seen[0].0),
+            "the range served by the bad mirror was kept: {good_seen:?}"
         );
     }
 
