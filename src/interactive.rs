@@ -143,7 +143,7 @@ fn install_ctrlc(cancel: Arc<AtomicBool>, cancel_aware: Arc<AtomicBool>) {
         } else if n == 0 {
             eprintln!("\nThis transfer can't be paused cleanly. Press Ctrl+C again to quit KGet.");
         } else {
-            std::process::exit(130);
+            kget::config::exit_after_pending_writes(130, std::time::Duration::from_secs(2));
         }
     });
 }
