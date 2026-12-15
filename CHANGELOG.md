@@ -65,14 +65,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   use Ctrl+V or the clipboard monitor there.
 - **Clipboard monitor in the desktop app:** "Suggest copied links" in the sidebar offers to download links copied
   while KGet is open. It is off by default and saved as `gui.clipboard_monitor` in the config.
+- **Linux packages in every release:** `KGet-<version>-x86_64.AppImage` runs on any x86_64 distribution with glibc
+  2.35 or newer (`chmod +x` and open it), and `kget_<version>_amd64.deb` installs `kget` and `kget-gui` on Debian 12,
+  Ubuntu 22.04 and newer, with an app menu entry, the KGet icon and `kget://` links. The `.deb` declares the libraries
+  the app loads (X11, Wayland, xkbcommon, OpenGL) and recommends `zenity`.
 
 ### Changed
 - The daemon's queue database (`jobs.db`) moves to schema version 3, with a `scheduled_at` column and a `settings`
   table. The upgrade happens automatically on the first start and keeps the queued jobs.
+- The `kget-<version>-linux-x64` CLI is now built on Ubuntu 22.04 (glibc 2.35), like the desktop app, so it also runs
+  on Ubuntu 22.04 and Debian 12.
 
 ### Developer
 - CI builds `kget-gui` on Linux and Windows and checks that it reports its version.
 - CI runs the desktop app's unit tests on Linux and Windows.
+- CI builds the `.deb` and the AppImage, installs the `.deb` on a clean Ubuntu 22.04 (files, `desktop-file-validate`,
+  the `kget://` handler, both programs' `--version`, removal) and runs the extracted AppImage. The release runs the
+  same check before publishing.
 - CI builds the Windows installer, installs it silently, checks the files, the Start menu shortcut, PATH and the
   `kget://` registration, then uninstalls it and checks that they are gone. The release runs the same check.
 

@@ -110,7 +110,7 @@ jobs:
         run: |
           apt-get update
           apt-get install -y --no-install-recommends build-essential pkg-config perl curl git \
-            ca-certificates libxkbcommon-dev libwayland-dev libx11-dev
+            ca-certificates libxkbcommon-dev libwayland-dev libx11-dev dpkg-dev file desktop-file-utils
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
@@ -130,6 +130,36 @@ jobs:
           objdump -T "$BIN" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1
       - name: GUI tests
         run: cargo test --locked --features gui --bin kget-gui
+      # The release builds the same packages from release binaries; debug ones
+      # are enough to check how they install.
+      - name: Linux packages (.deb, AppImage)
+        shell: bash
+        run: |
+          cargo build --locked --bin kget
+          VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          bash scripts/build-linux-packages.sh "$VERSION" target/debug/kget target/debug/kget-gui packages
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-packages-ci
+          path: packages/*
+          if-no-files-found: error
+          retention-days: 3
+
+  linux-packages-test:
+    name: Linux packages (install test, clean Ubuntu 22.04)
+    needs: gui-linux
+    runs-on: ubuntu-latest
+    container: ubuntu:22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-packages-ci
+          path: packages
+      - name: Install and run
+        run: |
+          VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          bash scripts/test-linux-packages.sh "$VERSION" packages
 
   fuzz:
     name: Fuzz (smoke)
