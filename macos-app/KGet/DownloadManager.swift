@@ -356,7 +356,7 @@ class DownloadManager: ObservableObject {
     func retryDownload(_ download: Download) {
         DispatchQueue.main.async {
             guard let index = self.downloads.firstIndex(where: { $0.id == download.id }),
-                  [.failed, .cancelled].contains(self.downloads[index].status) else { return }
+                  [.failed, .cancelled, .completed].contains(self.downloads[index].status) else { return }
             self.downloads[index].status = .pending
             self.downloads[index].progress = 0
             self.downloads[index].error = nil

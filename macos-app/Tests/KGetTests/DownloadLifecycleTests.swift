@@ -157,6 +157,19 @@ final class DownloadLifecycleTests: XCTestCase {
         XCTAssertEqual(resumedStarts(), 0, logLines().joined(separator: "\n"))
     }
 
+    func testRestartOfACompletedDownloadRunsItAgain() {
+        let id = start("a")
+        manager.pauseDownload(download(id))
+        XCTAssertTrue(waitUntil { self.status(id) == .paused })
+        manager.resumeDownload(download(id))
+        XCTAssertTrue(waitUntil { self.status(id) == .completed })
+        XCTAssertEqual(resumedStarts(), 1)
+
+        manager.retryDownload(download(id))
+        XCTAssertTrue(waitUntil { self.resumedStarts() == 2 }, logLines().joined(separator: "\n"))
+        XCTAssertTrue(waitUntil { self.status(id) == .completed })
+    }
+
     func testPauseAllSkipsDownloadsThatCannotPause() {
         let a = start("a")
         manager.pauseDownload(download(a))
