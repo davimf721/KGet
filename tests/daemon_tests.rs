@@ -829,6 +829,16 @@ async fn gui_worker_uses_the_daemon_queue_across_sessions() {
             matches!(m, WorkerToGuiMessage::Bandwidth { status } if !status.metered.on)
         });
 
+        // Pause and Resume keep the daemon's job: same id, same start time.
+        tx.send(DownloadCommand::PauseAll).unwrap();
+        next(&rx, &|m| matches!(m, WorkerToGuiMessage::Paused { id } if id == waiting_id));
+        assert_eq!(c.get(2).unwrap()["state"], "paused");
+        tx.send(DownloadCommand::Resume { id: *waiting_id }).unwrap();
+        next(&rx, &|m| matches!(m, WorkerToGuiMessage::Queued { id, .. } if id == waiting_id));
+        let resumed = c.get(2).unwrap();
+        assert_eq!(resumed["state"], "queued");
+        assert_eq!(resumed["scheduled_at"], later);
+
         // Remove takes the scheduled job out of the daemon's queue.
         tx.send(DownloadCommand::Remove { id: *waiting_id }).unwrap();
         let deadline = Instant::now() + Duration::from_secs(20);

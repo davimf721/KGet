@@ -58,8 +58,10 @@ pub enum DownloadCommand {
     },
     /// Cancel one running job (its partial data is kept for resume).
     Cancel { id: JobId },
-    /// Queue a paused, cancelled or failed job again (it continues its
-    /// partial data).
+    /// Queue a paused, cancelled or failed job again: the same job, so it
+    /// keeps its start time, its daemon id and its partial data. If the
+    /// queue no longer has it, the worker answers
+    /// [`WorkerToGuiMessage::Forgotten`].
     Resume { id: JobId },
     /// Forget a job: a finished one at once, a running one once it stops.
     /// With a daemon, it leaves the daemon's queue too.
@@ -115,6 +117,9 @@ pub enum WorkerToGuiMessage {
     Attached { id: JobId, info: Box<JobInfo> },
     /// The job is gone from the queue (removed here or by another client).
     Removed { id: JobId },
+    /// Answer to [`DownloadCommand::Resume`] for a job the queue no longer
+    /// has (its submit failed, or the daemon was lost): start it again.
+    Forgotten { id: JobId },
     /// Where downloads run: the daemon (they outlive the app) or this
     /// process. Sent first, and again if the daemon stops.
     Backend { daemon: bool, label: String },
@@ -146,7 +151,8 @@ impl WorkerToGuiMessage {
             | WorkerToGuiMessage::Queued { id, .. }
             | WorkerToGuiMessage::Started { id }
             | WorkerToGuiMessage::Attached { id, .. }
-            | WorkerToGuiMessage::Removed { id } => Some(*id),
+            | WorkerToGuiMessage::Removed { id }
+            | WorkerToGuiMessage::Forgotten { id } => Some(*id),
             WorkerToGuiMessage::Backend { .. }
             | WorkerToGuiMessage::Bandwidth { .. }
             | WorkerToGuiMessage::Notice { .. } => None,
@@ -179,6 +185,7 @@ impl fmt::Display for WorkerToGuiMessage {
                 write!(f, "[{id}] Attached: {} ({})", info.job.url, info.state)
             }
             WorkerToGuiMessage::Removed { id } => write!(f, "[{id}] Removed"),
+            WorkerToGuiMessage::Forgotten { id } => write!(f, "[{id}] Not in the queue"),
             WorkerToGuiMessage::Backend { label, .. } => write!(f, "Backend: {label}"),
             WorkerToGuiMessage::Bandwidth { status } => match status.limit {
                 Some(limit) => write!(f, "Bandwidth: {limit} B/s"),
@@ -421,10 +428,17 @@ impl Worker {
             }
             DownloadCommand::Resume { id } => {
                 let Some(job_id) = self.by_gui.get(&id).copied() else {
+                    self.send(WorkerToGuiMessage::Forgotten { id });
                     return;
                 };
                 if let Err(message) = self.source.resume(job_id) {
-                    self.send(WorkerToGuiMessage::Error { id, message });
+                    if self.source.get(job_id).is_some() {
+                        // It is there but cannot resume (e.g. it already runs).
+                        self.send(WorkerToGuiMessage::Error { id, message });
+                    } else {
+                        self.forget(job_id);
+                        self.send(WorkerToGuiMessage::Forgotten { id });
+                    }
                 }
             }
             DownloadCommand::Remove { id } => {
@@ -757,6 +771,40 @@ mod tests {
             assert!(Instant::now() < deadline, "job still in the queue");
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    #[test]
+    fn resume_keeps_the_job_and_its_start_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let (manager, tx, rx) = local_worker();
+        let later = manager.now() + 3600;
+        tx.send(start(3, dir.path(), Some(later))).unwrap();
+        wait_for(&rx, |m| {
+            matches!(m, WorkerToGuiMessage::Queued { id: 3, .. })
+        });
+        tx.send(DownloadCommand::PauseAll).unwrap();
+        wait_for(&rx, |m| matches!(m, WorkerToGuiMessage::Paused { id: 3 }));
+        let job_id = manager.list()[0].id;
+
+        tx.send(DownloadCommand::Resume { id: 3 }).unwrap();
+        let queued = wait_for(&rx, |m| {
+            matches!(m, WorkerToGuiMessage::Queued { id: 3, .. })
+        });
+        assert!(
+            matches!(queued, WorkerToGuiMessage::Queued { scheduled_at: Some(at), .. } if at == later),
+            "{queued}"
+        );
+        // The same job, still waiting for its time.
+        let jobs = manager.list();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].id, job_id);
+        assert!(jobs[0].is_waiting_for_schedule(manager.now()));
+
+        // A job the queue does not have is answered with Forgotten.
+        tx.send(DownloadCommand::Resume { id: 99 }).unwrap();
+        wait_for(&rx, |m| {
+            matches!(m, WorkerToGuiMessage::Forgotten { id: 99 })
+        });
     }
 
     #[test]

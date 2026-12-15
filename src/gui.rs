@@ -343,7 +343,8 @@ fn spawn_status_hub(
                 }
                 WorkerToGuiMessage::Cancelled { .. }
                 | WorkerToGuiMessage::Paused { .. }
-                | WorkerToGuiMessage::Removed { .. } => true,
+                | WorkerToGuiMessage::Removed { .. }
+                | WorkerToGuiMessage::Forgotten { .. } => true,
                 // Waiting for its start time is not active.
                 WorkerToGuiMessage::Queued { scheduled_at, .. } => {
                     scheduled_at.is_some_and(|at| at > unix_now())
@@ -800,11 +801,18 @@ impl DownloadItem {
     /// A job of the daemon's queue the app did not start.
     fn attached(id: u64, info: &kget::jobs::JobInfo) -> Self {
         use kget::jobs::DownloadState as S;
-        let output = info
-            .path
-            .clone()
-            .or_else(|| info.job.output.clone())
-            .unwrap_or_default();
+        let output = match (&info.path, &info.job.output) {
+            (Some(path), _) => path.clone(),
+            // yt-dlp saves into a folder; the app keeps a file path in it.
+            (None, Some(dir)) if info.protocol == kget::Protocol::Video => {
+                std::path::Path::new(dir)
+                    .join("video")
+                    .to_string_lossy()
+                    .into_owned()
+            }
+            (None, Some(out)) => out.clone(),
+            (None, None) => String::new(),
+        };
         let mut item = Self::new(
             id,
             info.job.url.clone(),
@@ -1017,6 +1025,10 @@ impl KGetGui {
                     self.downloads.retain(|d| d.id != id);
                     continue;
                 }
+                WorkerToGuiMessage::Forgotten { id } => {
+                    self.restart_download(id);
+                    continue;
+                }
                 other => other,
             };
             let id = msg.id();
@@ -1134,6 +1146,7 @@ impl KGetGui {
                 // Handled above.
                 WorkerToGuiMessage::Attached { .. }
                 | WorkerToGuiMessage::Removed { .. }
+                | WorkerToGuiMessage::Forgotten { .. }
                 | WorkerToGuiMessage::Backend { .. }
                 | WorkerToGuiMessage::Bandwidth { .. }
                 | WorkerToGuiMessage::Notice { .. } => {}
@@ -1456,34 +1469,66 @@ impl KGetGui {
             .ok();
     }
 
-    fn retry_download(&mut self, id: u64) {
-        if let Some(download) = self.downloads.iter().find(|d| d.id == id).cloned() {
-            let new_download = DownloadItem::new(
-                self.next_download_id,
-                download.url.clone(),
-                download.output_path.clone(),
-                download.is_advanced,
-                download.verify_integrity,
-                download.expected_sha256.clone(),
-            );
-            let new_id = new_download.id;
-            self.downloads.insert(0, new_download);
-            self.downloads[0].status = DownloadStatus::Downloading;
-            self.downloads[0].start_time = Some(Instant::now());
-            self.next_download_id += 1;
-            self.remove_download(id);
-            self.download_tx
-                .send(DownloadCommand::Start {
-                    id: new_id,
-                    url: download.url,
-                    output_path: download.output_path,
-                    is_advanced: download.is_advanced,
-                    verify_iso: download.verify_integrity,
-                    expected_sha256: download.expected_sha256,
-                    scheduled_at: None,
-                })
-                .ok();
+    /// Resume (Paused) or Retry (Failed, Cancelled): the queue continues
+    /// the same job, with its start time and partial data. If the queue no
+    /// longer has it, the worker says so and [`Self::restart_download`]
+    /// starts a new one.
+    fn resume_download(&mut self, id: u64) {
+        if let Some(download) = self.downloads.iter_mut().find(|d| d.id == id) {
+            download.status = DownloadStatus::Pending;
+            download.error = None;
+            download.speed.clear();
+            download.eta.clear();
+            self.download_tx.send(DownloadCommand::Resume { id }).ok();
         }
+    }
+
+    /// Start a download again as a new job (the queue forgot the old one).
+    /// It continues a partial file left in place.
+    fn restart_download(&mut self, id: u64) {
+        let Some(download) = self.downloads.iter().find(|d| d.id == id).cloned() else {
+            return;
+        };
+        // A job from the daemon may have had no output of its own.
+        let output_path = if download.output_path.is_empty() {
+            kget::utils::resolve_output_path(
+                Some(self.output_path.clone()),
+                &download.url,
+                "downloaded_file",
+            )
+        } else {
+            download.output_path.clone()
+        };
+        let now = unix_now();
+        let scheduled_at = download.scheduled_at.filter(|at| *at > now);
+        let mut new_download = DownloadItem::new(
+            self.next_download_id,
+            download.url.clone(),
+            output_path.clone(),
+            download.is_advanced,
+            download.verify_integrity,
+            download.expected_sha256.clone(),
+        );
+        new_download.scheduled_at = scheduled_at;
+        if scheduled_at.is_none() {
+            new_download.status = DownloadStatus::Downloading;
+            new_download.start_time = Some(Instant::now());
+        }
+        let new_id = new_download.id;
+        self.downloads.retain(|d| d.id != id);
+        self.downloads.insert(0, new_download);
+        self.next_download_id += 1;
+        self.download_tx
+            .send(DownloadCommand::Start {
+                id: new_id,
+                url: download.url,
+                output_path,
+                is_advanced: download.is_advanced,
+                verify_iso: download.verify_integrity,
+                expected_sha256: download.expected_sha256,
+                scheduled_at,
+            })
+            .ok();
     }
 
     fn filtered_downloads(&self) -> Vec<DownloadItem> {
@@ -2765,7 +2810,7 @@ impl eframe::App for KGetGui {
                                                 Self::copy_to_clipboard(&sha);
                                             }
                                         }
-                                        "retry" => self.retry_download(id),
+                                        "retry" => self.resume_download(id),
                                         _ => {}
                                     }
                                 }
@@ -3027,6 +3072,21 @@ mod tests {
         assert_eq!(done.progress, 1.0);
         assert_eq!(done.filename, "later.iso");
         assert_eq!(done.waits_until(unix_now()), None);
+
+        // A video job saves into a folder; starting it again from the card
+        // must use that folder, not the one above it.
+        info.path = None;
+        info.protocol = kget::Protocol::Video;
+        info.job.output = Some("/data/videos".into());
+        let video = DownloadItem::attached(8, &info);
+        let job = kget::app::gui_job(
+            "https://www.youtube.com/watch?v=x",
+            &video.output_path,
+            false,
+            false,
+            None,
+        );
+        assert_eq!(job.output.as_deref(), Some("/data/videos"));
     }
 
     #[test]
