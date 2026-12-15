@@ -253,7 +253,31 @@ impl RulesView {
     }
 
     /// Write `change`; on success the file is read again.
+    ///
+    /// A change to the rules writes the whole list as this tab shows it.
+    /// If `config.json` has other rules now (`kget --rules add` in a
+    /// terminal, another window), writing would drop them: the change is
+    /// refused and the tab shows the rules as they are.
     fn apply(&mut self, change: Change, done: &str) -> bool {
+        if matches!(change, Change::Rules(_)) {
+            let shown = self.config().ok().map(|c| c.rules.clone());
+            match Config::load() {
+                Ok(now) if Some(&now.rules) != shown.as_ref() => {
+                    self.config = Some(Ok(now));
+                    self.notice = Some((
+                        false,
+                        "The rules changed outside KGet; reloaded them. Make your change again."
+                            .into(),
+                    ));
+                    return false;
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    self.notice = Some((false, format!("Not saved: {e}")));
+                    return false;
+                }
+            }
+        }
         match change.write() {
             Ok(()) => {
                 self.config = None;
@@ -701,7 +725,7 @@ mod tests {
 
         let mut view = RulesView::new();
         assert_eq!(view.count(), 0);
-        let rule = RuleForm {
+        let isos = RuleForm {
             name: "ISOs".into(),
             extensions: "iso".into(),
             folder: "ISOs".into(),
@@ -710,7 +734,7 @@ mod tests {
         }
         .to_rule()
         .unwrap();
-        let rules = with_rule(&[], None, rule).unwrap();
+        let rules = with_rule(&[], None, isos).unwrap();
         assert!(view.apply(Change::Rules(rules), "Saved."));
         assert!(view.apply(Change::Organizing(true), "On."));
         assert_eq!(view.count(), 1);
@@ -735,6 +759,33 @@ mod tests {
                 assert!(!view.show(ui, &c, true));
             });
         });
+
+        // A rule added from a terminal while the tab is open is not lost:
+        // the tab's next change to the rules is refused and it reloads.
+        let mut outside = Config::load().unwrap();
+        rules::add_rule(&mut outside, rule("From CLI"), None).unwrap();
+        Config::set_value(&["rules"], serde_json::to_value(&outside.rules).unwrap()).unwrap();
+        let shown = view.config().unwrap().rules.clone();
+        assert_eq!(shown.len(), 1, "the tab still shows its copy");
+        let mut toggled = shown.clone();
+        toggled[0].enabled = false;
+        assert!(!view.apply(Change::Rules(toggled), "Disabled."));
+        let (ok, notice) = view.notice.clone().unwrap();
+        assert!(!ok && notice.contains("changed outside KGet"), "{notice}");
+        let on_disk = Config::load().unwrap().rules;
+        assert_eq!(on_disk.len(), 2);
+        assert!(on_disk[0].enabled, "nothing was written");
+        // Reloaded: the next change keeps both rules.
+        assert_eq!(view.count(), 2);
+        let moved_list = moved(&view.config().unwrap().rules.clone(), 1, true);
+        assert!(view.apply(Change::Rules(moved_list), "Moved."));
+        let names: Vec<_> = Config::load()
+            .unwrap()
+            .rules
+            .into_iter()
+            .map(|r| r.name)
+            .collect();
+        assert_eq!(names, ["From CLI", "ISOs"]);
 
         // An invalid file is never overwritten.
         std::fs::write(&path, "{ not json").unwrap();
