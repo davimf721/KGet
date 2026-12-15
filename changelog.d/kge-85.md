@@ -39,6 +39,20 @@
   cambios se guardan en `config.json`; el daemon los usa después de reiniciarse. Un campo "Tags" añade etiquetas a una
   descarga, como `--tag`.
 
+## Fixed
+
+### en
+- The desktop app no longer crashes when a download's error, its link or a copied link is long and has non-ASCII
+  characters (for example an accented file name) where the text is shortened.
+
+### pt-BR
+- O app de desktop não fecha mais quando o erro de um download, o seu link ou um link copiado é longo e tem
+  caracteres fora do ASCII (por exemplo um nome de arquivo acentuado) no ponto em que o texto é encurtado.
+
+### es
+- La app de escritorio ya no se cierra cuando el error de una descarga, su enlace o un enlace copiado es largo y tiene
+  caracteres fuera del ASCII (por ejemplo un nombre de archivo con tildes) donde el texto se acorta.
+
 ## Developer
 
 ### en

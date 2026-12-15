@@ -2007,11 +2007,7 @@ impl KGetGui {
             None => return,
         };
 
-        let truncated = if banner_url.len() > 60 {
-            format!("{}…", &banner_url[..60])
-        } else {
-            banner_url.clone()
-        };
+        let truncated = ellipsize(&banner_url, 60);
 
         egui::Frame::new()
             .fill(c.card)
@@ -2502,11 +2498,7 @@ impl KGetGui {
 
                 // URL row
                 ui.add_space(2.0);
-                let url_display = if download.url.len() > 80 {
-                    format!("{}…", &download.url[..80])
-                } else {
-                    download.url.clone()
-                };
+                let url_display = ellipsize(&download.url, 80);
                 ui.label(
                     egui::RichText::new(&url_display)
                         .size(11.0)
@@ -2614,7 +2606,7 @@ impl KGetGui {
                                     if ui.small_button("Copy SHA256").clicked() {
                                         action = Some((download.id, "copy_sha"));
                                     }
-                                    let short = if sha.len() > 16 { &sha[..16] } else { sha };
+                                    let short = sha.get(..16).unwrap_or(sha);
                                     ui.label(
                                         egui::RichText::new(format!("SHA256: {short}…"))
                                             .size(10.0)
@@ -2646,11 +2638,7 @@ impl KGetGui {
                 // Error
                 if let Some(ref error) = download.error {
                     ui.add_space(4.0);
-                    let display = if error.len() > 90 {
-                        format!("{}…", &error[..90])
-                    } else {
-                        error.clone()
-                    };
+                    let display = ellipsize(error, 90);
                     ui.label(
                         egui::RichText::new(format!("Error: {display}"))
                             .size(11.0)
@@ -2833,6 +2821,22 @@ impl KGetGui {
 // ============================================================================
 // Small formatting helper
 // ============================================================================
+
+/// `text` cut to at most `max` bytes, with "…" when cut. The cut falls on a
+/// character boundary: error texts, links and file names may hold any
+/// character, and slicing inside one panics.
+fn ellipsize(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_string();
+    }
+    let end = text
+        .char_indices()
+        .map(|(i, _)| i)
+        .take_while(|i| *i <= max)
+        .last()
+        .unwrap_or(0);
+    format!("{}…", &text[..end])
+}
 
 /// The "Tags" field: comma-separated, as `--tag` takes them; blank entries
 /// are skipped, so an empty field means no tags.
@@ -3322,6 +3326,26 @@ mod tests {
             None,
         );
         assert_eq!(job.output.as_deref(), Some("/data/videos"));
+    }
+
+    #[test]
+    fn long_texts_are_cut_between_characters() {
+        // Byte 90 falls inside a character: slicing there used to panic.
+        let error = format!("{}{}", "e".repeat(89), "é ü 下载 失败 ".repeat(10));
+        assert!(!error.is_char_boundary(90));
+        let cut = ellipsize(&error, 90);
+        assert!(cut.ends_with('…'));
+        assert_eq!(cut.trim_end_matches('…'), &error[..89]);
+        // Up to the limit nothing changes, and a cut on a boundary keeps it.
+        assert_eq!(ellipsize("short", 90), "short");
+        let ascii = "a".repeat(100);
+        assert_eq!(ellipsize(&ascii, 90), format!("{}…", "a".repeat(90)));
+        // Links and paths with only wide characters.
+        let path = "/下载/".repeat(30);
+        for max in [60, 80, 90] {
+            let cut = ellipsize(&path, max);
+            assert!(cut.len() <= max + '…'.len_utf8(), "{max}: {cut}");
+        }
     }
 
     #[test]
