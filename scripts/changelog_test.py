@@ -157,14 +157,75 @@ class Validation(unittest.TestCase):
         self.assertLess(en.index("Middle"), en.index("Second"))  # kge-10 before kge-75
         self.assertLess(en.index("### Added"), en.index("### Developer"))
 
-    def test_assemble_refuses_unreleased_and_existing_version(self):
+    def test_assemble_refuses_an_existing_version_and_unknown_headings(self):
+        frag = cl.parse(self.write("kge-1.md", GOOD))
+        with self.assertRaises(cl.FragmentError):
+            cl.assemble_text("# C\n\n## [1.1.0] - 2026-01-01\n", [frag], "en", "## [1.1.0] - x", "1.1.0")
+        with self.assertRaises(cl.FragmentError):
+            cl.assemble_text("# C\n\n## [Unreleased]\n\n### Misc\n- a\n\n## [1.0.0]\n", [frag], "en", "h", "1.1.0")
+
+    def test_hidden_and_backup_files_are_not_fragments(self):
         self.write("kge-1.md", GOOD)
-        with self.assertRaises(cl.FragmentError):
-            cl.insert("# C\n\n## [Unreleased]\n\n## [1.0.0]\n", "x", "1.1.0")
-        with self.assertRaises(cl.FragmentError):
-            cl.insert("# C\n\n## [Sin publicar]\n\n## [1.0.0]\n", "x", "1.1.0")
-        with self.assertRaises(cl.FragmentError):
-            cl.insert("# C\n\n## [1.1.0] - 2026-01-01\n", "x", "1.1.0")
+        for name in (".DS_Store", "._kge-1.md", "kge-1.md~", ".kge-1.md.swp", "kge-1.md.swp"):
+            (self.tmp / name).write_bytes(b"\x00\x01 not a fragment")
+        code, out, err = run("--dir", str(self.tmp), "list")
+        self.assertEqual((code, out), (0, "kge-1.md\n"), err)
+        self.assertEqual(run("--dir", str(self.tmp), "check")[0], 0)
+
+    def test_crlf_is_reported(self):
+        (self.tmp / "kge-1.md").write_bytes(GOOD.replace("\n", "\r\n").encode())
+        code, _, err = run("--dir", str(self.tmp), "check")
+        self.assertNotEqual(code, 0)
+        self.assertIn("CRLF", err)
+
+
+class MergeIntoTheRealUnreleasedSection(unittest.TestCase):
+    """While the CHANGELOGs still have an unreleased section, assemble keeps
+    its entries, adds the fragments' entries after them and renames it."""
+
+    def test_assemble_1_9_0_over_todays_changelogs(self):
+        frag_text = GOOD + "\n" + GOOD.replace("## Added", "## Developer").replace("Thing", "Tool")
+        frag_text = frag_text.replace("## Added", "## Intro\n\n### en\nIntro.\n\n### pt-BR\nIntro pt.\n\n### es\nIntro es.\n\n## Added", 1)
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            (tmp / "changelog.d").mkdir()
+            (tmp / "changelog.d" / "kge-1.md").write_text(frag_text, encoding="utf-8")
+            frag = cl.parse(tmp / "changelog.d" / "kge-1.md")
+            originals = {}
+            for lang, rel in cl.LANGUAGES.items():
+                originals[lang] = (cl.ROOT / rel).read_text(encoding="utf-8")
+                (tmp / rel).parent.mkdir(parents=True, exist_ok=True)
+                (tmp / rel).write_text(originals[lang], encoding="utf-8")
+            code, _, err = run("--dir", str(tmp / "changelog.d"), "--root", str(tmp), "assemble", "1.9.0", "--date", "2027-01-15")
+            self.assertEqual(code, 0, err)
+            for lang, rel in cl.LANGUAGES.items():
+                old = originals[lang]
+                new = (tmp / rel).read_text(encoding="utf-8")
+                span = cl.unreleased_span(old)
+                if span is None:
+                    self.skipTest(f"{rel} has no unreleased section any more")
+                start, end = span
+                heading = "## [1.9.0] - 2027-01-15"
+                self.assertTrue(new.startswith(old[:start] + heading + "\n"), rel)
+                tail = old[end:]
+                self.assertTrue(new.endswith(tail), f"{rel}: the released versions changed")
+                block = new[start : len(new) - len(tail)]
+                # Without the fragment's lines, the block is the old one renamed.
+                frag_lines = {l for langs in frag.sections.values() for l in langs[lang] if l}
+                titles = {cl.SECTIONS[s][lang] for s in ("Added", "Developer")}
+                kept = [l for l in block.split("\n") if l not in frag_lines]
+                old_block = old[start:end].split("\n")
+                old_block[0] = heading
+                # A section heading may be new (only in the fragment) or a blank
+                # line may separate the intro; compare without them.
+                norm = lambda ls: [l for l in ls if l and not (l.startswith("### ") and l[4:] in titles)]
+                self.assertEqual(norm(kept), norm(old_block), rel)
+                # Fragment entries come right after the existing entries of their section.
+                added = cl.SECTIONS["Added"][lang]
+                section_text = block.split(f"### {added}\n", 1)[1].split("\n### ", 1)[0]
+                self.assertTrue(section_text.rstrip("\n").endswith(frag.sections["Added"][lang][-1]), rel)
+                self.assertNotIn(f"## [{cl.UNRELEASED[lang]}]", new, rel)
+            self.assertEqual(list((tmp / "changelog.d").iterdir()), [])
 
 
 class RepositoryFragments(unittest.TestCase):

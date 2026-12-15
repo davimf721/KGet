@@ -106,7 +106,8 @@ check_changelog_fragments() {
         echo "$out" | sed 's/^/         /' >&2
         return
     fi
-    pending=$(find changelog.d -maxdepth 1 -type f ! -name README.md 2> /dev/null | wc -l | tr -d ' ')
+    # The script decides what counts (README.md, .DS_Store and backups do not).
+    pending=$(python3 scripts/changelog.py list | wc -l | tr -d ' ')
     if [ "$pending" = 0 ]; then
         ok "No changelog fragments waiting in changelog.d/"
         return

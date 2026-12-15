@@ -8,8 +8,15 @@ release is prepared, `assemble` writes the fragments into the three CHANGELOGs
 as the new version's section and deletes them.
 
     scripts/changelog.py check                     # validate every fragment (CI runs this)
+    scripts/changelog.py list                      # fragment file names (release.sh counts them)
     scripts/changelog.py preview [--version X.Y.Z] # print the section each CHANGELOG would get
     scripts/changelog.py assemble X.Y.Z [--date YYYY-MM-DD]
+
+If a CHANGELOG still has an unreleased section ([Unreleased], [Não lançado],
+[Sin publicar]), assemble keeps its entries, adds the fragments' entries after
+them in each section and renames it to the version; otherwise the new section
+goes above the latest version. Hidden files (.DS_Store) and editor backups
+(*~, *.swp) in changelog.d/ are ignored.
 
 A fragment has one or more sections, each with the text in the three languages:
 
@@ -86,10 +93,15 @@ def natural_key(name: str):
     return [int(p) if p.isdigit() else p for p in re.split(r"(\d+)", name)]
 
 
+def is_ignored(name: str) -> bool:
+    """README.md, hidden files (.DS_Store) and editor backups are not fragments."""
+    return name == "README.md" or name.startswith(".") or name.endswith(("~", ".swp", ".swo"))
+
+
 def fragment_paths(directory: Path) -> list[Path]:
     if not directory.is_dir():
         return []
-    paths = [p for p in directory.iterdir() if p.is_file() and p.name != "README.md"]
+    paths = [p for p in directory.iterdir() if p.is_file() and not is_ignored(p.name)]
     return sorted(paths, key=lambda p: natural_key(p.name))
 
 
@@ -100,7 +112,9 @@ def parse(path: Path) -> Fragment:
     if not NAME_RE.match(path.name):
         errors.append("file name must be lowercase letters, digits, '.', '_' or '-' and end in .md")
     try:
-        text = path.read_text(encoding="utf-8")
+        # newline="" keeps "\r\n" visible, so the CRLF check below can see it.
+        with open(path, encoding="utf-8", newline="") as f:
+            text = f.read()
     except UnicodeDecodeError:
         raise FragmentError(f"{path.name}: not UTF-8")
     if "\r" in text:
@@ -198,11 +212,22 @@ def load(directory: Path) -> tuple[list[Fragment], list[str]]:
     return fragments, errors
 
 
-def render(fragments: list[Fragment], lang: str, heading: str) -> str:
-    """The section for one language, from '## [...]' to the blank line before the next one."""
+def render(
+    fragments: list[Fragment],
+    lang: str,
+    heading: str,
+    existing: dict[str, list[str]] | None = None,
+) -> str:
+    """The section for one language, from '## [...]' to the blank line before the next one.
+
+    `existing` holds the entries of an unreleased section already in the
+    CHANGELOG (from `split_unreleased`); they come first in each section.
+    """
+    existing = existing or {}
     out = [heading, ""]
     for section, titles in SECTIONS.items():
-        blocks = [f.sections[section][lang] for f in fragments if section in f.sections]
+        blocks = [existing[section]] if existing.get(section) else []
+        blocks += [f.sections[section][lang] for f in fragments if section in f.sections]
         if not blocks:
             continue
         if titles is None:
@@ -216,16 +241,57 @@ def render(fragments: list[Fragment], lang: str, heading: str) -> str:
     return "\n".join(out) + "\n"
 
 
-def insert(changelog: str, section: str, version: str) -> str:
+def unreleased_span(changelog: str) -> tuple[int, int] | None:
+    """Offsets of an unreleased section ([Unreleased], [Não lançado]...), if any:
+    any '## [' heading that is not a version number."""
+    m = re.search(r"^## \[(?!\d).*$", changelog, re.M)
+    if not m:
+        return None
+    nxt = re.search(r"^## \[", changelog[m.end() :], re.M)
+    end = m.end() + nxt.start() if nxt else len(changelog)
+    return m.start(), end
+
+
+def split_unreleased(block: str, lang: str) -> dict[str, list[str]]:
+    """Entries of an unreleased section by canonical section name ('Intro' for
+    text before the first '###'), each without surrounding blank lines."""
+    titles = {t[lang]: name for name, t in SECTIONS.items() if t}
+    parts: dict[str, list[str]] = {"Intro": []}
+    current = "Intro"
+    for line in block.split("\n")[1:]:
+        if line.startswith("### "):
+            title = line[4:].strip()
+            if title not in titles:
+                raise FragmentError(f"unreleased section has a heading assemble does not know: '{line}'")
+            current = titles[title]
+            if current in parts:
+                raise FragmentError(f"unreleased section has '{line}' twice")
+            parts[current] = []
+            continue
+        parts[current].append(line)
+    for lines in parts.values():
+        while lines and not lines[-1]:
+            lines.pop()
+        while lines and not lines[0]:
+            lines.pop(0)
+    return parts
+
+
+def assemble_text(changelog: str, fragments: list[Fragment], lang: str, heading: str, version: str) -> str:
+    """The CHANGELOG with the fragments added as `heading`. An unreleased
+    section already there is merged in (its entries first) and renamed;
+    otherwise the new section goes before the first version."""
     if re.search(rf"^## \[{re.escape(version)}\]", changelog, re.M):
         raise FragmentError(f"already has a '## [{version}]' section")
-    # Any non-version heading is an unreleased section ([Unreleased], [Não lançado]...).
-    if re.search(r"^## \[(?!\d)", changelog, re.M):
-        raise FragmentError("still has an unreleased section; move its entries into fragments first")
+    span = unreleased_span(changelog)
+    if span:
+        start, end = span
+        existing = split_unreleased(changelog[start:end], lang)
+        return changelog[:start] + render(fragments, lang, heading, existing) + changelog[end:]
     m = re.search(r"^## \[", changelog, re.M)
     if not m:
         raise FragmentError("has no '## [' version heading to insert before")
-    return changelog[: m.start()] + section + changelog[m.start() :]
+    return changelog[: m.start()] + render(fragments, lang, heading) + changelog[m.start() :]
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -234,6 +300,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--root", type=Path, default=ROOT, help=argparse.SUPPRESS)
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("check", help="validate every fragment")
+    sub.add_parser("list", help="print the fragment file names, one per line")
     p = sub.add_parser("preview", help="print the section each CHANGELOG would get")
     p.add_argument("--version", default="Unreleased")
     p.add_argument("--date", default=None)
@@ -250,6 +317,10 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "check":
         print(f"{len(fragments)} changelog fragment(s) OK")
+        return 0
+    if args.command == "list":
+        for frag in fragments:
+            print(frag.path.name)
         return 0
 
     if args.command == "assemble" and not re.fullmatch(r"\d+\.\d+\.\d+", args.version):
@@ -268,9 +339,16 @@ def main(argv: list[str] | None = None) -> int:
         if not fragments:
             print("No changelog fragments in changelog.d/.")
             return 0
-        for lang, path in LANGUAGES.items():
-            print(f"===== {path}")
-            print(render(fragments, lang, heading(lang)), end="")
+        for lang, rel in LANGUAGES.items():
+            existing = None
+            path = args.root / rel
+            if path.exists():
+                text = path.read_text(encoding="utf-8")
+                span = unreleased_span(text)
+                if span:
+                    existing = split_unreleased(text[span[0] : span[1]], lang)
+            print(f"===== {rel}")
+            print(render(fragments, lang, heading(lang), existing), end="")
         return 0
 
     if not fragments:
@@ -281,13 +359,16 @@ def main(argv: list[str] | None = None) -> int:
     for lang, rel in LANGUAGES.items():
         path = args.root / rel
         try:
-            section = render(fragments, lang, heading(lang))
-            updated[path] = insert(path.read_text(encoding="utf-8"), section, args.version)
+            with open(path, encoding="utf-8", newline="") as f:
+                text = f.read()
+            updated[path] = assemble_text(text, fragments, lang, heading(lang), args.version)
         except FragmentError as e:
             print(f"{rel}: {e}", file=sys.stderr)
             return 1
     for path, text in updated.items():
-        path.write_text(text, encoding="utf-8")
+        # newline="\n": no CRLF on Windows.
+        with open(path, "w", encoding="utf-8", newline="\n") as f:
+            f.write(text)
     for frag in fragments:
         frag.path.unlink()
     print(f"Wrote '{heading('en')}' into {len(updated)} CHANGELOGs from {len(fragments)} fragment(s), and deleted them.")

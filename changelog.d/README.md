@@ -5,7 +5,10 @@ here instead, named after the card or the branch, for example `changelog.d/kge-7
 Two pull requests then never change the same lines, so they do not conflict.
 
 When a release is prepared, `scripts/changelog.py assemble X.Y.Z` writes every fragment
-into the three CHANGELOGs as the `## [X.Y.Z]` section and deletes the fragments.
+into the three CHANGELOGs as the `## [X.Y.Z]` section and deletes the fragments. If a
+CHANGELOG still has an `[Unreleased]` section (`[Não lançado]`, `[Sin publicar]`), its
+entries stay first and the section becomes `## [X.Y.Z]`. If `assemble` stops halfway,
+undo it with `git checkout -- CHANGELOG.md translations/ changelog.d/` and run it again.
 
 ## Format
 
@@ -34,7 +37,8 @@ One or more sections. Each section has the same entries in English, Portuguese a
   per release may have one; it usually comes with the version bump.
 - Every section has `### en`, `### pt-BR` and `### es`, each with the same number of
   entries. An entry starts with `- `; its next lines start with two spaces.
-- Lines are at most 120 characters, without tabs, trailing spaces or emoji.
+- Lines are at most 120 characters, with LF line endings and without tabs, trailing
+  spaces or emoji. Hidden files (`.DS_Store`) and editor backups (`*~`, `*.swp`) are ignored.
 - Inside a section, entries follow the fragment file names in natural order
   (`kge-9.md` before `kge-75.md`).
 
