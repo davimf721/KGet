@@ -1160,3 +1160,50 @@ async fn via_daemon_jsonl_matches_a_local_download() {
     .await
     .unwrap();
 }
+
+/// A daemon job that ends without a download event (cancelled or paused
+/// while it waits for its time) still ends the --jsonl stream with an
+/// `error` line; a cancel has the same code and message as a local one.
+#[cfg(unix)]
+#[test]
+fn via_daemon_jsonl_always_ends_with_a_terminal_event() {
+    let dirs = Dirs::new();
+    let daemon = Daemon::start(&dirs, &[], &[]);
+    let c = client(&dirs);
+    let spec = time_spec_tomorrow();
+    let out = dirs.downloads.join("later.iso");
+    let args = [
+        "--jsonl",
+        "--via-daemon",
+        "--at",
+        &spec,
+        "-O",
+        out.to_str().unwrap(),
+        "http://127.0.0.1:9/later.iso",
+    ];
+    for (id, method, code, message) in [
+        (1, "cancel", "cancelled", "Download cancelled"),
+        (
+            2,
+            "pause",
+            "paused",
+            "The job was paused in the daemon queue",
+        ),
+    ] {
+        let mut run = ClientRun::spawn(&dirs, &args);
+        let first = run.expect_line("\"queued\"");
+        assert_eq!(jsonl_lines(&first)[0]["job_id"], id, "{first}");
+        c.call(method, json!({ "id": id })).unwrap();
+        assert_eq!(run.exit_code(Duration::from_secs(10)), 1, "{method}");
+        let rest: Vec<String> = run.lines.try_iter().collect();
+        let events = jsonl_lines(&rest.join("\n"));
+        assert_eq!(
+            events.last(),
+            Some(
+                &json!({"v": 1, "event": "error", "code": code, "message": message, "retryable": false})
+            ),
+            "{method}: {rest:?}"
+        );
+    }
+    daemon.shutdown(&dirs);
+}

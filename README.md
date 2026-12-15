@@ -514,7 +514,8 @@ identify the daemon job:
 ```
 
 `job_id` is the id for `kget queue status|cancel <id>`; `scheduled_at` is Unix seconds. After `detached`, the job
-stays in the daemon in the given `state`.
+stays in the daemon in the given `state`. Otherwise the stream ends with `completed` or `error`, also when the job is
+cancelled (`code` `cancelled`), paused (`paused`) or removed (`removed`) in the daemon before it starts.
 
 Exit codes: `0` success, `1` error, `130` cancelled (Ctrl+C — partial data is kept for resume).
 

@@ -161,6 +161,11 @@ and adds two `DaemonJobEvent`s about the job itself:
 | `queued` | `job_id`, `scheduled_at` (Unix seconds or `null`) | First line: the daemon accepted the job |
 | `detached` | `job_id`, `state`, `scheduled_at` (while still waiting) | Last line on Ctrl+C (exit 130); the job stays in the daemon |
 
+Without a detach, the stream always ends with `completed` or `error`. A job
+that ends without a download event of its own (cancelled or paused before it
+started, removed from the queue) gets a final `error`: a cancel has code
+`cancelled`, as in a local download; a pause has `paused`, a removal `removed`.
+
 Versioning: new event types and new fields are additive and keep `"v": 1`;
 consumers must ignore events and fields they do not know. `"v"` is bumped only
 for breaking changes (an event or field removed, renamed, or given a different

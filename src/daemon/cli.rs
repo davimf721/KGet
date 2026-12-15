@@ -156,7 +156,6 @@ pub fn add(
     }
 }
 
-/// Print events of job `id` until it finishes; exit code 0 when completed.
 /// How [`follow`] prints a job's events.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Shown {
@@ -169,6 +168,7 @@ enum Shown {
     Jsonl,
 }
 
+/// Print events of job `id` until it finishes; exit code 0 when completed.
 fn follow(
     c: &DaemonClient,
     id: u64,
@@ -184,6 +184,8 @@ fn follow(
         Duration::from_secs(1)
     };
     let mut last_get = Instant::now();
+    // --jsonl: whether a `completed` or `error` line was relayed.
+    let mut ended = false;
     loop {
         if detach.is_some_and(|d| d.load(Ordering::SeqCst)) {
             if shown == Shown::Text {
@@ -201,6 +203,9 @@ fn follow(
                 // Missed the final event (e.g. reconnect): ask directly.
                 let job = c.get(id)?;
                 if is_finished(&job["state"]) {
+                    if shown == Shown::Jsonl && !ended {
+                        jsonl_end(Some(&job));
+                    }
                     return Ok(finish(&job, shown));
                 }
                 continue;
@@ -212,7 +217,10 @@ fn follow(
         }
         match shown {
             Shown::DaemonJson => println!("{ev}"),
-            Shown::Jsonl if ev["type"] == "download" => print_jsonl(&ev["event"]),
+            Shown::Jsonl if ev["type"] == "download" => {
+                ended |= matches!(ev["event"]["event"].as_str(), Some("completed" | "error"));
+                print_jsonl(&ev["event"])
+            }
             Shown::Text if ev["type"] == "download" && ev["event"]["event"] == "progress" => {
                 print_progress(&ev["event"])
             }
@@ -222,9 +230,16 @@ fn follow(
             if shown == Shown::Text {
                 eprintln!();
             }
-            return Ok(finish(&c.get(id)?, shown));
+            let job = c.get(id)?;
+            if shown == Shown::Jsonl && !ended {
+                jsonl_end(Some(&job));
+            }
+            return Ok(finish(&job, shown));
         }
         if ev["type"] == "removed" {
+            if shown == Shown::Jsonl && !ended {
+                jsonl_end(None);
+            }
             return Ok(1);
         }
     }
@@ -245,8 +260,53 @@ fn finish(job: &Value, shown: Shown) -> i32 {
     if job["state"] == "completed" { 0 } else { 1 }
 }
 
+/// Last `--jsonl` line for a job that ended without relaying `completed` or
+/// `error` (cancelled or paused before it started, removed from the queue,
+/// or its last event lost on a reconnect), so the stream always ends with a
+/// terminal event. A cancel looks exactly as in a local download; `None` is
+/// a job removed from the queue.
+fn jsonl_end(job: Option<&Value>) {
+    use crate::events::JsonEvent;
+    let error = |code: &str, message: String, retryable: bool| JsonEvent::Error {
+        code: code.to_string(),
+        message,
+        retryable,
+    };
+    let Some(job) = job else {
+        return error(
+            "removed",
+            "The job was removed from the daemon queue".into(),
+            false,
+        )
+        .emit();
+    };
+    let event = match job["state"].as_str().unwrap_or("unknown") {
+        "completed" => JsonEvent::Completed,
+        "cancelled" => {
+            let e = crate::KgetError::Cancelled;
+            error(&e.code(), e.to_string(), false)
+        }
+        "paused" => error(
+            "paused",
+            "The job was paused in the daemon queue".into(),
+            false,
+        ),
+        state => {
+            let message = job["error"]
+                .as_str()
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("The job ended as {state}"));
+            // Same code as `runner::error_code` gives an unclassified failure.
+            error("error", message, true)
+        }
+    };
+    event.emit();
+}
+
 /// Print a daemon download event as a `--jsonl` line, in the same shape as a
-/// local download.
+/// local download. A known event is rebuilt from this kget's [`JsonEvent`],
+/// so a field that only a newer daemon sends is dropped; an unknown event is
+/// passed on as is.
 fn print_jsonl(event: &Value) {
     match serde_json::from_value::<crate::events::JsonEvent>(event.clone()) {
         Ok(ev) => ev.emit(),
