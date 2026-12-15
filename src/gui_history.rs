@@ -18,6 +18,11 @@ use super::{Colors, format_bytes};
 const PAGE: usize = 500;
 /// Pause after the last keystroke before the history is read again.
 const SETTLE: Duration = Duration::from_millis(250);
+/// Height of one card, gap included. Every card has the same height so the
+/// list lays out only the visible ones ([`egui::ScrollArea::show_rows`]).
+const CARD_HEIGHT: f32 = 104.0;
+/// Space between two cards.
+const CARD_GAP: f32 = 6.0;
 
 const STATUSES: [(&str, &str); 5] = [
     ("", "Any status"),
@@ -41,6 +46,15 @@ pub(super) enum HistoryAction {
     Redownload(String),
     Open(PathBuf),
     ShowInFolder(PathBuf),
+    CopyUrl(String),
+}
+
+/// An entry and its saved file, checked once per read of the history (not
+/// every frame: a stat on a sleeping disk or dead share would freeze the
+/// window).
+struct Row {
+    entry: HistoryEntry,
+    saved: Option<PathBuf>,
 }
 
 /// The filter fields as typed; blank means "any".
@@ -148,7 +162,7 @@ pub(super) struct HistoryView {
     /// Filters the list was last read with; `None` reads it again.
     applied: Option<Filters>,
     edited_at: Option<Instant>,
-    entries: Vec<HistoryEntry>,
+    rows: Vec<Row>,
     matching: usize,
     all: usize,
     error: Option<String>,
@@ -162,7 +176,7 @@ impl HistoryView {
             filters: Filters::default(),
             applied: None,
             edited_at: None,
-            entries: Vec::new(),
+            rows: Vec::new(),
             matching: 0,
             all: 0,
             error: None,
@@ -194,12 +208,23 @@ impl HistoryView {
         self.edited_at = None;
         match load(&self.filters.to_cli()) {
             Ok((entries, matching, all)) => {
-                self.entries = entries;
+                self.rows = entries
+                    .into_iter()
+                    .map(|entry| Row {
+                        saved: saved_path(&entry),
+                        entry,
+                    })
+                    .collect();
                 self.matching = matching;
                 self.all = all;
                 self.error = None;
             }
-            Err(e) => self.error = Some(e),
+            Err(e) => {
+                // The old list did not come from these filters.
+                self.rows.clear();
+                self.matching = 0;
+                self.error = Some(e);
+            }
         }
         self.applied = Some(self.filters.clone());
         false
@@ -229,8 +254,10 @@ impl HistoryView {
             ui.add_space(6.0);
         }
 
-        if self.entries.is_empty() {
-            let (title, detail) = if self.all == 0 {
+        if self.rows.is_empty() {
+            let (title, detail) = if self.error.is_some() {
+                ("No results", "Fix the filter above to see downloads")
+            } else if self.all == 0 {
                 ("No history yet", "Finished downloads will appear here")
             } else {
                 ("No matches", "No download matches these filters")
@@ -247,16 +274,28 @@ impl HistoryView {
         let mut action = None;
         let mut removed = None;
         let item_width = ui.available_width();
+        // Only the visible cards are laid out, so a long list costs nothing
+        // per frame while a download repaints the window.
+        let spacing = ui.spacing().item_spacing.y;
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
-            .show(ui, |ui| {
-                for entry in &self.entries {
-                    match entry_card(ui, c, entry, item_width) {
-                        Some(Click::Remove) => removed = Some(entry.clone()),
+            .show_rows(ui, CARD_HEIGHT - spacing, self.rows.len(), |ui, range| {
+                for row in &self.rows[range] {
+                    let (rect, _) = ui.allocate_exact_size(
+                        egui::vec2(item_width, CARD_HEIGHT - spacing),
+                        egui::Sense::hover(),
+                    );
+                    let card = rect.with_max_y(rect.max.y - CARD_GAP);
+                    let click = ui
+                        .scope_builder(egui::UiBuilder::new().max_rect(card), |ui| {
+                            entry_card(ui, c, row, item_width)
+                        })
+                        .inner;
+                    match click {
+                        Some(Click::Remove) => removed = Some(row.entry.clone()),
                         Some(Click::Action(a)) => action = Some(a),
                         None => {}
                     }
-                    ui.add_space(6.0);
                 }
             });
         if let Some(entry) = removed {
@@ -280,9 +319,9 @@ impl HistoryView {
                 format!("{} of {} downloads", self.matching, self.all)
             };
             ui.label(egui::RichText::new(count).size(11.0).color(c.text_muted));
-            if self.matching > self.entries.len() {
+            if self.matching > self.rows.len() {
                 ui.label(
-                    egui::RichText::new(format!("(first {} shown)", self.entries.len()))
+                    egui::RichText::new(format!("(first {} shown)", self.rows.len()))
                         .size(11.0)
                         .color(c.text_muted),
                 );
@@ -414,19 +453,15 @@ enum Click {
     Remove,
 }
 
-fn entry_card(
-    ui: &mut egui::Ui,
-    c: &Colors,
-    entry: &HistoryEntry,
-    item_width: f32,
-) -> Option<Click> {
+fn entry_card(ui: &mut egui::Ui, c: &Colors, row: &Row, item_width: f32) -> Option<Click> {
+    let entry = &row.entry;
     let status_color = match entry.status {
         EntryStatus::Completed => c.success,
         EntryStatus::Failed => c.error,
         EntryStatus::Cancelled => c.warning,
         EntryStatus::HandedOff => c.text_secondary,
     };
-    let saved = saved_path(entry);
+    let saved = &row.saved;
     let mut click = None;
 
     egui::Frame::new()
@@ -434,6 +469,12 @@ fn entry_card(
         .corner_radius(10.0)
         .inner_margin(egui::Margin::same(12))
         .stroke(egui::Stroke::new(0.5_f32, c.border))
+        .shadow(egui::epaint::Shadow {
+            offset: [0, 1],
+            blur: 4,
+            spread: 0,
+            color: egui::Color32::from_black_alpha(if c.is_dark { 30 } else { 8 }),
+        })
         .show(ui, |ui| {
             ui.set_width(item_width - 28.0);
 
@@ -471,7 +512,10 @@ fn entry_card(
                     {
                         click = Some(Click::Action(HistoryAction::Redownload(entry.url.clone())));
                     }
-                    if let Some(path) = &saved {
+                    if ui.small_button("Copy URL").clicked() {
+                        click = Some(Click::Action(HistoryAction::CopyUrl(entry.url.clone())));
+                    }
+                    if let Some(path) = saved {
                         if ui.small_button("Show in folder").clicked() {
                             click = Some(Click::Action(HistoryAction::ShowInFolder(path.clone())));
                         }
@@ -525,10 +569,13 @@ fn entry_card(
 
             if let Some(err) = &entry.error {
                 ui.add_space(2.0);
-                ui.label(
-                    egui::RichText::new(format!("Error: {}", shorten(err, 100)))
-                        .size(10.0)
-                        .color(c.error),
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(format!("Error: {}", shorten(err, 100)))
+                            .size(10.0)
+                            .color(c.error),
+                    )
+                    .truncate(),
                 )
                 .on_hover_text(err);
             }
@@ -539,6 +586,10 @@ fn entry_card(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `set_config_dir_override` is process-wide: tests that use it hold
+    /// this lock so they never see each other's history database.
+    static CONFIG_DIR: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
     fn blank_fields_are_not_filters_and_set_ones_match_the_cli() {
@@ -579,6 +630,41 @@ mod tests {
     }
 
     #[test]
+    fn a_card_fits_its_fixed_row() {
+        // The tallest card: an error line and every button.
+        let mut entry = HistoryEntry::new("https://a.example/f.iso", ".", None);
+        entry.error = Some("connection reset ".repeat(20));
+        entry.bytes_total = Some(1 << 30);
+        entry.protocol = Some("http".into());
+        entry.tags = vec!["work".into()];
+        let row = Row {
+            entry,
+            saved: Some(PathBuf::from("f.iso")),
+        };
+        // Measured with the window's own text sizes and spacing.
+        let ctx = egui::Context::default();
+        let _ = super::super::KGetGui::configure_context(&ctx);
+        let mut height = 0.0;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                for c in [Colors::light(), Colors::dark()] {
+                    // A wide window and the narrowest one.
+                    for width in [1200.0, 420.0] {
+                        let r = ui.scope(|ui| {
+                            ui.set_max_width(width);
+                            entry_card(ui, &c, &row, width)
+                        });
+                        height = f32::max(height, r.response.rect.height());
+                    }
+                }
+            });
+        });
+        assert!(height > 40.0, "measured {height}");
+        let room = CARD_HEIGHT - CARD_GAP - ctx.style().spacing.item_spacing.y;
+        assert!(height <= room, "card is {height} px, row leaves {room} px");
+    }
+
+    #[test]
     fn shorten_cuts_on_characters_not_bytes() {
         assert_eq!(shorten("abc", 5), "abc");
         assert_eq!(shorten("abcdef", 3), "abc…");
@@ -590,6 +676,7 @@ mod tests {
     /// the history database.
     #[test]
     fn the_tab_lists_filters_and_removes_entries_from_history_db() {
+        let _lock = CONFIG_DIR.lock().unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         kget::config::set_config_dir_override(Some(dir.path().to_path_buf()));
         let downloads = dir.path().join("downloads");
@@ -606,13 +693,13 @@ mod tests {
 
         let mut view = HistoryView::new();
         assert!(!view.refresh());
-        assert_eq!((view.entries.len(), view.matching, view.all), (3, 3, 3));
+        assert_eq!((view.rows.len(), view.matching, view.all), (3, 3, 3));
 
         // Same filters as `kget --history --status failed`.
         view.filters.status = "failed".into();
         view.refresh();
         assert_eq!(view.matching, 1);
-        assert_eq!(view.entries[0].url, "https://b.example/broken.iso");
+        assert_eq!(view.rows[0].entry.url, "https://b.example/broken.iso");
 
         // Typing waits for a pause before reading again.
         view.filters = Filters {
@@ -625,22 +712,29 @@ mod tests {
         assert!(!view.refresh());
         assert_eq!((view.matching, view.all), (2, 3));
 
-        // Only a file that is still on disk can be opened.
-        let kept = view
-            .entries
-            .iter()
-            .find(|e| e.filename == "kept.iso")
-            .unwrap();
-        assert_eq!(saved_path(kept), Some(downloads.join("kept.iso")));
-        let broken = view
-            .entries
-            .iter()
-            .find(|e| e.filename == "broken.iso")
-            .unwrap();
-        assert_eq!(saved_path(broken), None);
+        // Only a file that is still on disk can be opened; that is checked
+        // when the history is read, not per frame.
+        let row = |view: &HistoryView, name: &str| {
+            view.rows
+                .iter()
+                .position(|r| r.entry.filename == name)
+                .unwrap()
+        };
+        let kept = &view.rows[row(&view, "kept.iso")];
+        assert_eq!(kept.saved, Some(downloads.join("kept.iso")));
+        assert_eq!(view.rows[row(&view, "broken.iso")].saved, None);
+
+        // A filter the CLI rejects shows its error and no stale results.
+        view.filters.since = "last tuesday".into();
+        view.refresh();
+        assert!(view.error.is_some());
+        assert_eq!((view.rows.len(), view.matching, view.all), (0, 0, 3));
+        view.filters.since.clear();
+        view.refresh();
+        assert!(view.error.is_none());
 
         // Removing an entry leaves the file and the other entries.
-        let kept = kept.clone();
+        let kept = view.rows[row(&view, "kept.iso")].entry.clone();
         view.remove(&kept);
         view.refresh();
         assert_eq!((view.matching, view.all), (1, 2));

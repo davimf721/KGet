@@ -2038,6 +2038,7 @@ impl KGetGui {
             Some(history::HistoryAction::ShowInFolder(path)) => {
                 self.open_download_folder(&path.to_string_lossy());
             }
+            Some(history::HistoryAction::CopyUrl(url)) => Self::copy_to_clipboard(&url),
             None => {}
         }
     }
