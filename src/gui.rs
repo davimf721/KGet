@@ -1141,35 +1141,13 @@ impl KGetGui {
             .parent()
             .map(|p| p.to_path_buf())
             .unwrap_or_else(|| PathBuf::from(&self.output_path));
-        use kget::system_open::{Action, allow};
-        if !matches!(allow(Action::Open, folder_path.as_os_str()), Ok(true)) {
-            return;
-        }
-        #[cfg(target_os = "macos")]
-        let _ = std::process::Command::new("open").arg(&folder_path).spawn();
-        #[cfg(target_os = "linux")]
-        let _ = std::process::Command::new("xdg-open")
-            .arg(&folder_path)
-            .spawn();
-        #[cfg(target_os = "windows")]
-        let _ = std::process::Command::new("explorer")
-            .arg(&folder_path)
-            .spawn();
+        use kget::system_open::{Action, open};
+        let _ = open(Action::Open, folder_path.as_os_str());
     }
 
     fn open_download_file(&self, path: &str) {
-        use kget::system_open::{Action, allow};
-        if !matches!(allow(Action::Open, path.as_ref()), Ok(true)) {
-            return;
-        }
-        #[cfg(target_os = "macos")]
-        let _ = std::process::Command::new("open").arg(path).spawn();
-        #[cfg(target_os = "linux")]
-        let _ = std::process::Command::new("xdg-open").arg(path).spawn();
-        #[cfg(target_os = "windows")]
-        let _ = std::process::Command::new("cmd")
-            .args(["/C", "start", "", path])
-            .spawn();
+        use kget::system_open::{Action, open};
+        let _ = open(Action::Open, path.as_ref());
     }
 
     fn copy_to_clipboard(text: &str) {

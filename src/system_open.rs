@@ -1,7 +1,11 @@
-//! The one gate in front of every "open with the system" call: `open`
-//! (macOS), `xdg-open` (Linux), `explorer` and `cmd /C start` (Windows).
-//! Magnet links, files, folders and the Transmission web page all go
-//! through [`allow`] before the platform command runs.
+//! The one way kget opens something with the system: [`open`] checks
+//! [`allow`], then runs `open` (macOS), `xdg-open` (Linux), or on Windows
+//! `ShellExecuteW` (open) and `explorer /select,` (reveal). Magnet links,
+//! files, folders and the Transmission web page all go through it.
+//!
+//! Windows never goes through `cmd.exe`: its command line treats
+//! `& | < > ^ %` as syntax, and a file name chosen by a server may contain
+//! them. `ShellExecuteW` takes the target as one string and parses nothing.
 //!
 //! `KGET_OPEN_COMMAND` replaces the system opener:
 //!
@@ -103,6 +107,124 @@ fn apply(mode: Mode, action: Action, target: &OsStr) -> io::Result<bool> {
     }
 }
 
+/// Open (`Action::Open`) or show in the file manager (`Action::Reveal`)
+/// `target` with the system, after [`allow`]. The opener gets no stdin,
+/// stdout or stderr (the native host's stdout is its protocol) and is not
+/// waited for. `Ok(true)`: the system opener was started; `Ok(false)`:
+/// `KGET_OPEN_COMMAND` handled it instead.
+pub fn open(action: Action, target: &OsStr) -> io::Result<bool> {
+    if !allow(action, target)? {
+        return Ok(false);
+    }
+    platform_open(action, target)?;
+    Ok(true)
+}
+
+/// Start `cmd` detached from our stdio and reap it in the background.
+#[cfg(not(windows))]
+fn spawn_detached(mut cmd: std::process::Command) -> io::Result<()> {
+    use std::process::Stdio;
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    std::thread::spawn(move || child.wait());
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn platform_open(action: Action, target: &OsStr) -> io::Result<()> {
+    let mut cmd = std::process::Command::new("open");
+    if action == Action::Reveal {
+        cmd.arg("-R");
+    }
+    cmd.arg(target);
+    spawn_detached(cmd)
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn platform_open(action: Action, target: &OsStr) -> io::Result<()> {
+    let path = std::path::Path::new(target);
+    // xdg-open cannot select a file: reveal opens its folder.
+    let target = match action {
+        Action::Reveal => path.parent().unwrap_or(path).as_os_str(),
+        Action::Open => target,
+    };
+    let mut cmd = std::process::Command::new("xdg-open");
+    cmd.arg(target);
+    spawn_detached(cmd)
+}
+
+#[cfg(windows)]
+fn platform_open(action: Action, target: &OsStr) -> io::Result<()> {
+    match action {
+        Action::Open => shell_execute(target),
+        Action::Reveal => {
+            use std::os::windows::process::CommandExt;
+            use std::process::Stdio;
+            // explorer parses its own command line (not cmd syntax); Windows
+            // paths cannot contain `"`, so quoting the path is enough.
+            let mut child = std::process::Command::new("explorer")
+                .raw_arg(format!("/select,\"{}\"", target.to_string_lossy()))
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()?;
+            std::thread::spawn(move || child.wait());
+            Ok(())
+        }
+    }
+}
+
+/// The target as a NUL-terminated UTF-16 string, exactly as given.
+#[cfg(windows)]
+fn to_wide(target: &OsStr) -> io::Result<Vec<u16>> {
+    use std::os::windows::ffi::OsStrExt;
+    let mut wide: Vec<u16> = target.encode_wide().collect();
+    if wide.contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path contains a NUL character",
+        ));
+    }
+    wide.push(0);
+    Ok(wide)
+}
+
+/// `ShellExecuteW` with the default verb: the file, folder or link is one
+/// UTF-16 string, with no command line and no environment expansion.
+#[cfg(windows)]
+fn shell_execute(target: &OsStr) -> io::Result<()> {
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let file = to_wide(target)?;
+    // SAFETY: `file` is a NUL-terminated UTF-16 string that outlives the
+    // call; a null window, verb (the default one), parameters and directory
+    // are allowed.
+    let result = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            file.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    // Values above 32 mean success.
+    if result as isize > 32 {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!(
+            "Windows could not open {} (ShellExecuteW error {})",
+            target.to_string_lossy(),
+            result as isize
+        )))
+    }
+}
+
 /// Call before starting the system opener for `target`. `Ok(true)`: go on
 /// and start it. `Ok(false)`: `KGET_OPEN_COMMAND` handled it (nothing to
 /// start). `Err`: refused, which is the default in tests.
@@ -184,37 +306,111 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Every file that starts a system opener must go through `allow`.
-    #[test]
-    fn every_system_opener_is_gated() {
-        let openers = [
-            "Command::new(\"open\")",
-            "Command::new(\"xdg-open\")",
-            "Command::new(\"explorer\")",
-            "\"/C\", \"start\"",
-        ];
-        let mut ungated = Vec::new();
+    /// Rust source files under `src/`, with their text.
+    fn sources() -> Vec<(PathBuf, String)> {
+        let mut files = Vec::new();
         let mut stack = vec![PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src")];
         while let Some(dir) = stack.pop() {
             for entry in std::fs::read_dir(&dir).unwrap() {
                 let path = entry.unwrap().path();
                 if path.is_dir() {
                     stack.push(path);
-                } else if path.extension().is_some_and(|e| e == "rs")
-                    && !path.ends_with("system_open.rs")
-                {
+                } else if path.extension().is_some_and(|e| e == "rs") {
                     let text = std::fs::read_to_string(&path).unwrap();
-                    if openers.iter().any(|o| text.contains(o))
-                        && !(text.contains("system_open::") && text.contains("allow("))
-                    {
-                        ungated.push(path.display().to_string());
-                    }
+                    files.push((path, text));
                 }
             }
         }
+        files
+    }
+
+    /// Only this module starts a system opener, so every one goes through
+    /// `allow` (and, on Windows, never through cmd).
+    #[test]
+    fn every_system_opener_is_in_this_module() {
+        let q = '"';
+        let openers = [
+            format!("Command::new({q}open{q})"),
+            format!("Command::new({q}xdg-open{q})"),
+            format!("Command::new({q}explorer{q})"),
+            "ShellExecute".to_string(),
+        ];
+        let elsewhere: Vec<String> = sources()
+            .into_iter()
+            .filter(|(path, text)| {
+                !path.ends_with("system_open.rs") && openers.iter().any(|o| text.contains(o))
+            })
+            .map(|(path, _)| path.display().to_string())
+            .collect();
         assert!(
-            ungated.is_empty(),
-            "system opener without system_open::allow: {ungated:?}"
+            elsewhere.is_empty(),
+            "system opener outside system_open::open: {elsewhere:?}"
         );
+    }
+
+    /// No code starts cmd.exe: its command line treats `& | < > ^ %` in a
+    /// file name as syntax. Comments are skipped; the patterns are built at
+    /// run time so this test does not match itself.
+    #[test]
+    fn nothing_runs_cmd() {
+        let q = '"';
+        let patterns = [
+            format!("Command::new({q}cmd"),
+            format!("{q}cmd.exe{q}"),
+            format!("{q}/C{q}"),
+            format!("{q}/c{q}"),
+            format!("{q}start{q}, {q}{q}"),
+        ];
+        let mut found = Vec::new();
+        for (path, text) in sources() {
+            for (n, line) in text.lines().enumerate() {
+                let code = line.trim_start();
+                if code.starts_with("//") {
+                    continue;
+                }
+                if patterns.iter().any(|p| code.contains(p.as_str())) {
+                    found.push(format!("{}:{}: {}", path.display(), n + 1, code));
+                }
+            }
+        }
+        assert!(found.is_empty(), "cmd.exe started in: {found:#?}");
+    }
+
+    /// On Windows the target reaches ShellExecuteW unchanged, with no
+    /// quoting added.
+    #[cfg(windows)]
+    #[test]
+    fn the_target_reaches_shell_execute_intact() {
+        for t in [
+            "C:\\Users\\ana\\Downloads\\relatorio&calc",
+            "C:\\d\\report&calc ^x %PATH% y.txt",
+            "magnet:?xt=urn:btih:a&dn=b^c%PATH%|d e",
+        ] {
+            let wide = to_wide(OsStr::new(t)).unwrap();
+            assert_eq!(wide.last(), Some(&0));
+            assert_eq!(String::from_utf16(&wide[..wide.len() - 1]).unwrap(), t);
+        }
+        assert!(to_wide(OsStr::new("a\0b")).is_err());
+    }
+
+    /// Targets with characters that are syntax for cmd.exe reach the
+    /// opener as one intact string.
+    #[test]
+    fn special_characters_reach_the_opener_intact() {
+        let dir = std::env::temp_dir().join(format!("kget-open-special-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("opened.txt");
+        let targets = [
+            "C:\\Users\\ana\\Downloads\\relatorio&calc",
+            "report&calc ^x %PATH% y.txt",
+            "a|b<c>d^^e%%f&&g",
+            "magnet:?xt=urn:btih:a&dn=b^c%PATH%|d e",
+        ];
+        for t in targets {
+            assert!(!apply(Mode::Record(file.clone()), Action::Open, OsStr::new(t)).unwrap());
+        }
+        let want: String = targets.iter().map(|t| format!("open\t{t}\n")).collect();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), want);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

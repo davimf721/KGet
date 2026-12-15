@@ -334,6 +334,53 @@ fn test_cli_magnet_link_detection() {
     );
 }
 
+/// A magnet link with characters that are syntax for cmd.exe reaches the
+/// system opener as one intact target.
+#[cfg(not(feature = "torrent-native"))]
+#[test]
+fn magnet_with_special_characters_reaches_the_opener_intact() {
+    let dir = test_config_dir().join("magnet-special");
+    std::fs::create_dir_all(&dir).unwrap();
+    let record = dir.join("opened.txt");
+    let _ = std::fs::remove_file(&record);
+    let magnet = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=a^b%PATH%|c&calc";
+    kget_in(&dir)
+        .env("KGET_OPEN_COMMAND", format!("record:{}", record.display()))
+        .args(["-q", magnet])
+        .timeout(std::time::Duration::from_secs(20))
+        .assert()
+        .success();
+    assert_eq!(
+        std::fs::read_to_string(&record).unwrap(),
+        format!("open\t{magnet}\n")
+    );
+}
+
+/// A file name a server could choose (`&`, `^`, `%` and spaces, all valid
+/// on Windows) reaches the system opener intact from the REPL's `open` and
+/// `reveal`.
+#[test]
+fn repl_open_passes_a_special_file_name_intact() {
+    let dir = test_config_dir().join("open-special");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("report&calc ^x %PATH% y.txt");
+    std::fs::write(&file, b"x").unwrap();
+    let record = dir.join("opened.txt");
+    let _ = std::fs::remove_file(&record);
+    let path = file.display().to_string();
+    kget_in(&dir)
+        .env("KGET_OPEN_COMMAND", format!("record:{}", record.display()))
+        .arg("--interactive")
+        .write_stdin(format!("open '{path}'\nreveal '{path}'\nexit\n"))
+        .timeout(std::time::Duration::from_secs(20))
+        .assert()
+        .success();
+    assert_eq!(
+        std::fs::read_to_string(&record).unwrap(),
+        format!("open\t{path}\nreveal\t{path}\n")
+    );
+}
+
 /// The guard: in a test run (KGET_TEST, set by .cargo/config.toml) kget
 /// refuses to start the system opener unless KGET_OPEN_COMMAND allows it.
 #[cfg(not(feature = "torrent-native"))]
