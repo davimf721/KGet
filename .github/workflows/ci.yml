@@ -69,6 +69,12 @@ jobs:
       # the gui-linux job, in the same container the release uses.
       # Unit tests of the desktop app (src/gui.rs, src/gui_tray.rs), whose
       # tray code only compiles on Linux and Windows.
+      # Without gui above; this lints the Windows-only parts of the desktop app
+      # (tray message loop, windows_subsystem, error dialog). Linux does the
+      # same in the gui-linux job.
+      - name: Clippy (gui)
+        if: runner.os == 'Windows'
+        run: cargo clippy --locked --all-targets --features gui -- -D warnings
       - name: GUI tests
         if: runner.os == 'Windows'
         run: cargo test --locked --features gui --bin kget-gui
