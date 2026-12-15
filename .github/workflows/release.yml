@@ -448,9 +448,11 @@ jobs:
             on && /^## \[/ { exit }
             on { print }
           ' CHANGELOG.md > section.md
-          # A rehearsal usually runs before `changelog.py assemble`: show the
-          # English section the fragments in changelog.d/ would give.
-          if [ "$DRY_RUN" = true ] && ! grep -q '[^[:space:]]' section.md; then
+          # A rehearsal usually runs before `changelog.py assemble`: while
+          # fragments wait in changelog.d/ (release.sh refuses a real release
+          # then), show the English section they would give instead of the
+          # current version's old one.
+          if [ "$DRY_RUN" = true ] && [ -n "$(python3 -B scripts/changelog.py list)" ]; then
             python3 -B scripts/changelog.py preview --version "$VERSION" |
               awk '/^===== CHANGELOG.md$/ { on=1; getline; next } /^===== / { on=0 } on' > section.md
           fi
