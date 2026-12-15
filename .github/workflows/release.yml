@@ -335,6 +335,19 @@ jobs:
           name: dist-windows-installer
           path: dist/*.msi
           if-no-files-found: error
+      # For the winget manifest; WiX makes a new ProductCode for every build.
+      # Not named dist-*, so it is not a release file.
+      - name: MSI ProductCode
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force msi-info | Out-Null
+          ./scripts/msi-product-code.ps1 -Msi "dist/KGet-$env:VERSION-windows-x64.msi" | Set-Content -NoNewline msi-info/product-code.txt
+          Get-Content msi-info/product-code.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: msi-product-code
+          path: msi-info/product-code.txt
+          if-no-files-found: error
 
   macos-dmg:
     name: macOS app (DMG)
@@ -406,6 +419,22 @@ jobs:
             echo '- Windows installer: `KGet-'"${VERSION}"'-windows-x64.msi` (desktop app, Start menu shortcut, optional `kget` in PATH, `kget://` links; unsigned, so SmartScreen may ask for confirmation)'
             echo '- Windows desktop app: `kget-'"${VERSION}"'-windows-x64-gui.exe` / `.zip`'
           } >> notes.md
+      - uses: actions/download-artifact@v4
+        with:
+          name: msi-product-code
+          path: msi-info
+      # winget, Scoop and AUR manifests for this release, filled from the
+      # files and SHA256SUMS above and attached as one archive. Nothing is
+      # submitted: packaging/README.md describes each manual step.
+      - name: Package-manager manifests
+        shell: bash
+        run: |
+          CODE=$(tr -d '\r\n' < msi-info/product-code.txt)
+          python3 -B scripts/package-manifests.py --version "$VERSION" --tag "$TAG" \
+            --sums "dist/SHA256SUMS-${VERSION}.txt" --product-code "$CODE" --out manifests
+          ARCHIVE="KGet-${VERSION}-package-manifests.tar.gz"
+          tar -C manifests -czf "dist/${ARCHIVE}" .
+          (cd dist && sha256sum "$ARCHIVE" >> "SHA256SUMS-${VERSION}.txt")
       - name: Create release
         uses: softprops/action-gh-release@v2
         with:

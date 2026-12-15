@@ -1,0 +1,41 @@
+{
+    "version": "@VERSION@",
+    "description": "Download manager for HTTP, FTP, SFTP, torrents, video sites and AI models (command line and desktop app).",
+    "homepage": "https://github.com/davimf721/KGet",
+    "license": "MIT",
+    "notes": "Run 'kget' in a terminal, or open KGet from the Start menu (Scoop Apps). kget:// links (browser extension) are not registered; the winget/MSI install registers them.",
+    "architecture": {
+        "64bit": {
+            "url": [
+                "https://github.com/davimf721/KGet/releases/download/@TAG@/kget-@VERSION@-windows-x64.exe#/kget.exe",
+                "https://github.com/davimf721/KGet/releases/download/@TAG@/kget-@VERSION@-windows-x64-gui.exe#/kget-gui.exe"
+            ],
+            "hash": [
+                "@EXE_SHA256@",
+                "@GUI_EXE_SHA256@"
+            ]
+        }
+    },
+    "bin": "kget.exe",
+    "shortcuts": [
+        [
+            "kget-gui.exe",
+            "KGet"
+        ]
+    ],
+    "checkver": "github",
+    "autoupdate": {
+        "architecture": {
+            "64bit": {
+                "url": [
+                    "https://github.com/davimf721/KGet/releases/download/v$version/kget-$version-windows-x64.exe#/kget.exe",
+                    "https://github.com/davimf721/KGet/releases/download/v$version/kget-$version-windows-x64-gui.exe#/kget-gui.exe"
+                ]
+            }
+        },
+        "hash": {
+            "url": "https://github.com/davimf721/KGet/releases/download/v$version/SHA256SUMS-$version.txt",
+            "regex": "$sha256\\s+\\*?$basename"
+        }
+    }
+}

@@ -213,8 +213,11 @@ kget --ytdlp --quality audio https://www.youtube.com/watch?v=dQw4w9WgXcQ
 # Lote — una URL por línea, # = comentario
 kget --batch urls.txt -O ~/Downloads/
 
-# Programar para las 23h de hoy
+# Programar para las 23h de hoy (esta terminal espera hasta entonces)
 kget --at "23:00" -a https://example.com/archivo-grande.iso
+
+# El daemon guarda la programación y esta terminal la sigue (Ctrl+C deja de seguirla; el job sigue programado)
+kget --via-daemon --at "23:00" -a https://example.com/archivo-grande.iso
 ```
 
 ### Checksums y verificación
@@ -306,7 +309,7 @@ kget queue add -a https://example.com/grande.iso --wait   # encola una descarga 
 kget queue add https://example.com/grande.iso --at "03:00"   # empieza a las 03:00, incluso con la terminal cerrada
 kget queue throttle on --limit 500K   # red medida: limita toda la cola (--pause la pausa; off vuelve a los perfiles)
 kget queue list                      # también: status <id>, pause, resume, cancel, rm, watch [ids]
-kget https://example.com/archivo.zip --via-daemon         # cualquier descarga a través del daemon
+kget https://example.com/archivo.zip --via-daemon         # cualquier descarga a través del daemon (Ctrl+C la deja en marcha)
 kget daemon status                   # código de salida 3 si no está en marcha
 kget daemon stop                     # los trabajos sin terminar continúan en el siguiente inicio
 ```

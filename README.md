@@ -275,6 +275,9 @@ kget --at "23:00" -a https://example.com/large-file.iso
 
 # Same, kept by the daemon even if the terminal is closed
 kget queue add --at "23:00" -a https://example.com/large-file.iso
+
+# Kept by the daemon, and this terminal follows it (Ctrl+C stops following; the job stays scheduled)
+kget --via-daemon --at "23:00" -a https://example.com/large-file.iso
 ```
 
 ### Checksums & verification
@@ -365,7 +368,7 @@ kget daemon                          # start the background daemon (detaches; --
 kget queue add -a https://example.com/big.iso --wait   # queue a download and follow it
 kget queue add https://example.com/big.iso --at "03:00"   # start at 03:00, even with the terminal closed
 kget queue list                      # also: status <id>, pause, resume, cancel, rm, watch [ids]
-kget https://example.com/file.zip --via-daemon         # any download through the daemon
+kget https://example.com/file.zip --via-daemon         # any download through the daemon (Ctrl+C leaves it running)
 kget daemon status                   # exit code 3 if not running
 kget daemon stop                     # unfinished jobs resume on the next start
 ```
@@ -379,7 +382,10 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#daemon-and-mcp) for the protocol
 (`"2026-12-20 03:00"`). The job waits in the daemon's queue: `kget queue list` shows it as `scheduled` with its start
 time, it survives a daemon restart, and `kget queue cancel <id>` before the time means it never starts. A date in the
 past is rejected; a time that passes while the daemon is stopped starts the job when the daemon starts again.
-`kget --at` without the queue still waits in the foreground.
+`kget --via-daemon --at "HH:MM"` also hands the schedule to the daemon, then follows the job to the end with the usual
+exit codes. The first Ctrl+C only stops following: the job stays scheduled, and `kget queue list` and
+`kget queue cancel <id>` manage it. `kget --at` without `--via-daemon` still waits in this terminal, and Ctrl+C
+cancels it; when a daemon is running, it prints a hint to add `--via-daemon`.
 
 #### Bandwidth by time of day and metered networks
 

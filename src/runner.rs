@@ -1374,6 +1374,14 @@ pub fn format_local_time(ts: u64) -> String {
         .unwrap_or_else(|| ts.to_string())
 }
 
+/// Unix time of the next occurrence of `time` (`HH:MM`, local time), the
+/// form `kget --at` takes.
+pub fn next_start_time(time: &str) -> Result<u64, BoxError> {
+    chrono::NaiveTime::parse_from_str(time.trim(), "%H:%M")
+        .map_err(|_| format!("Invalid time '{time}'. Expected HH:MM (24-hour)"))?;
+    parse_start_time(time)
+}
+
 /// Sleep until the next occurrence of `time` (format `HH:MM`, local time).
 ///
 /// Uses the system time zone (including on Windows) and re-checks the clock

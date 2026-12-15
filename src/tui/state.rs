@@ -49,6 +49,8 @@ pub struct JobRow {
     pub status: Option<String>,
     pub files: Vec<FileRow>,
     pub torrent: Option<TorrentStats>,
+    /// Start time set by the daemon (`kget queue add --at`), Unix seconds
+    pub scheduled_at: Option<u64>,
 }
 
 impl JobRow {
@@ -71,6 +73,22 @@ impl JobRow {
             status: None,
             files: Vec::new(),
             torrent: info.progress.torrent.clone(),
+            scheduled_at: info.scheduled_at,
+        }
+    }
+
+    /// Start time of a job still waiting for it (`now` in Unix seconds).
+    pub fn starts_at(&self, now: u64) -> Option<u64> {
+        self.scheduled_at
+            .filter(|&at| self.state == DownloadState::Queued && at > now)
+    }
+
+    /// State shown to the user: `scheduled` while the job waits for its
+    /// start time, like `kget queue list`.
+    pub fn state_label(&self, now: u64) -> &'static str {
+        match self.starts_at(now) {
+            Some(_) => "scheduled",
+            None => self.state.as_str(),
         }
     }
 
