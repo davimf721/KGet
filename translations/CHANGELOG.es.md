@@ -84,6 +84,12 @@ y este proyecto se adhiere al [Versionado Semántico](https://semver.org/spec/v2
 - La CLI `kget-<versión>-linux-x64` ahora se compila en Ubuntu 22.04 (glibc 2.35), como la app de escritorio, así que
   también funciona en Ubuntu 22.04 y Debian 12.
 
+### Corregido
+- **Pausar y cancelar detienen las descargas FTP y SFTP a mitad del archivo.** Antes, solo tenían efecto cuando el
+  archivo terminaba. Ahora la transferencia se detiene en menos de un segundo (también cuando un servidor FTP deja de
+  enviar), el archivo `.part` se conserva y reanudar continúa desde donde se detuvo. Ctrl+C en la CLI ahora cancela una
+  descarga FTP o SFTP de forma limpia, en lugar de salir de inmediato.
+
 ### Desarrollo
 - El CI compila `kget-gui` en Linux y Windows y comprueba que informa su versión.
 - El CI ejecuta las pruebas unitarias de la app de escritorio en Linux y Windows.

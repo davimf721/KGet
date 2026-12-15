@@ -69,6 +69,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::ToSocketAddrs;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use url::Url;
 
@@ -94,6 +95,7 @@ pub struct SftpDownloader {
     resume: bool,
     progress_callback: Option<ByteProgressCallback>,
     credentials: Option<Arc<CredentialResolver>>,
+    cancel: Option<Arc<AtomicBool>>,
 }
 
 impl SftpDownloader {
@@ -123,7 +125,22 @@ impl SftpDownloader {
             resume: true,
             progress_callback: None,
             credentials: None,
+            cancel: None,
         }
+    }
+
+    /// Stop when `cancel` becomes true: the transfer ends at the next 64 KiB
+    /// block, keeps the `.part` file for a later resume and returns
+    /// [`crate::KgetError::Cancelled`].
+    pub fn with_cancel_token(mut self, cancel: Arc<AtomicBool>) -> Self {
+        self.cancel = Some(cancel);
+        self
+    }
+
+    fn cancelled(&self) -> bool {
+        self.cancel
+            .as_ref()
+            .is_some_and(|c| c.load(Ordering::SeqCst))
     }
 
     /// Private key tried before the default `~/.ssh/id_*` files.
@@ -155,6 +172,9 @@ impl SftpDownloader {
 
     /// Download the file via SFTP.
     pub fn download(&self) -> Result<(), Box<dyn Error + Send + Sync>> {
+        if self.cancelled() {
+            return Err(Box::new(crate::KgetError::Cancelled));
+        }
         let parsed =
             Url::parse(&self.url).map_err(|e| format!("Invalid SFTP URL '{}': {}", self.url, e))?;
 
@@ -316,6 +336,12 @@ impl SftpDownloader {
         let mut throttle = Throttle::new(200);
         let mut buffer = vec![0u8; 64 * 1024];
         loop {
+            if self.cancelled() {
+                // Keep what arrived for a later resume.
+                dest.flush()?;
+                progress.abandon();
+                return Err(Box::new(crate::KgetError::Cancelled));
+            }
             let n = remote_file
                 .read(&mut buffer)
                 .map_err(|e| format!("SFTP read error: {}", e))?;
@@ -324,7 +350,7 @@ impl SftpDownloader {
             }
             dest.write_all(&buffer[..n])
                 .map_err(|e| format!("Write error to '{}': {}", part.display(), e))?;
-            self.optimizer.pace(n as u64, || false);
+            self.optimizer.pace(n as u64, || self.cancelled());
             downloaded += n as u64;
             progress.set_position(downloaded);
             if let Some(cb) = &self.progress_callback {

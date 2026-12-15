@@ -79,6 +79,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The `kget-<version>-linux-x64` CLI is now built on Ubuntu 22.04 (glibc 2.35), like the desktop app, so it also runs
   on Ubuntu 22.04 and Debian 12.
 
+### Fixed
+- **Pause and cancel stop FTP and SFTP downloads mid-file.** Before, they only took effect when the file ended. Now
+  the transfer stops within a second (also when an FTP server stops sending), the `.part` file is kept, and resuming
+  continues from where it stopped. Ctrl+C in the CLI now cancels an FTP or SFTP download cleanly instead of exiting at
+  once.
+
 ### Developer
 - CI builds `kget-gui` on Linux and Windows and checks that it reports its version.
 - CI runs the desktop app's unit tests on Linux and Windows.
