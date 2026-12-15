@@ -23,6 +23,11 @@ let package = Package(
                 "MenuBarView.swift",
                 "SettingsView.swift"
             ]
+        ),
+        .testTarget(
+            name: "KGetTests",
+            dependencies: ["KGet"],
+            path: "Tests/KGetTests"
         )
     ]
 )

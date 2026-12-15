@@ -12,8 +12,19 @@ struct MenuBarView: View {
     @State private var quickURL = ""
     @FocusState private var inputFocused: Bool
 
-    private var activeDownloads: [Download] {
-        Array(downloadManager.downloads.filter { $0.status == .downloading }.prefix(4))
+    /// Rows the panel lists. Paused downloads stay so they can be resumed here.
+    private static let maxRows = 4
+
+    private var inFlightDownloads: [Download] {
+        downloadManager.downloads.filter(\.isInFlight)
+    }
+
+    private var panelDownloads: [Download] {
+        Array(inFlightDownloads.prefix(Self.maxRows))
+    }
+
+    private var downloadingCount: Int {
+        downloadManager.downloads.filter { $0.status == .downloading }.count
     }
 
     var body: some View {
@@ -72,7 +83,7 @@ struct MenuBarView: View {
             Spacer()
 
             // Active badge
-            let activeCount = activeDownloads.count
+            let activeCount = downloadingCount
             if activeCount > 0 {
                 HStack(spacing: 4) {
                     Circle()
@@ -183,7 +194,7 @@ struct MenuBarView: View {
 
     private var downloadsSection: some View {
         VStack(alignment: .leading, spacing: 0) {
-            if activeDownloads.isEmpty {
+            if panelDownloads.isEmpty {
                 HStack(spacing: 10) {
                     ZStack {
                         Circle().fill(.ultraThinMaterial)
@@ -199,15 +210,49 @@ struct MenuBarView: View {
                 .padding(.horizontal, 14)
                 .padding(.vertical, 13)
             } else {
+                bulkControls
                 VStack(spacing: 6) {
-                    ForEach(activeDownloads) { dl in
+                    ForEach(panelDownloads) { dl in
                         MenuBarDownloadRow(download: dl)
                     }
                 }
                 .padding(.horizontal, 10)
-                .padding(.vertical, 10)
+                .padding(.bottom, 10)
+
+                let hidden = inFlightDownloads.count - panelDownloads.count
+                if hidden > 0 {
+                    Text("\(hidden) more in the main window")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 14)
+                        .padding(.bottom, 10)
+                }
             }
         }
+    }
+
+    /// "Pause All" / "Resume All". They act on every download, not only the
+    /// rows shown, and are disabled (not hidden) when nothing applies.
+    private var bulkControls: some View {
+        let canPauseAny = downloadManager.downloads.contains(where: \.canPause)
+        let canResumeAny = downloadManager.downloads.contains(where: \.canResume)
+        return HStack(spacing: 6) {
+            Text("Downloads")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(.secondary)
+            Spacer()
+            Button("Pause All") { downloadManager.pauseAll() }
+                .buttonStyle(GlassButtonStyle())
+                .disabled(!canPauseAny)
+                .help("Pause every download that can be paused")
+            Button("Resume All") { downloadManager.resumeAll() }
+                .buttonStyle(GlassButtonStyle())
+                .disabled(!canResumeAny)
+                .help("Resume every paused download")
+        }
+        .padding(.horizontal, 14)
+        .padding(.top, 10)
+        .padding(.bottom, 8)
     }
 
     // MARK: - Footer
@@ -271,6 +316,16 @@ struct GlassButtonStyle: ButtonStyle {
     var isDestructive: Bool = false
 
     func makeBody(configuration: Configuration) -> some View {
+        GlassButtonBody(configuration: configuration, isDestructive: isDestructive)
+    }
+}
+
+private struct GlassButtonBody: View {
+    let configuration: ButtonStyleConfiguration
+    let isDestructive: Bool
+    @Environment(\.isEnabled) private var isEnabled
+
+    var body: some View {
         configuration.label
             .font(.system(size: 12, weight: .medium))
             .foregroundStyle(isDestructive ? Color.red : Color.primary)
@@ -295,6 +350,7 @@ struct GlassButtonStyle: ButtonStyle {
                     )
             }
             .scaleEffect(configuration.isPressed ? 0.97 : 1.0)
+            .opacity(isEnabled ? 1.0 : 0.45)
             .animation(.easeInOut(duration: 0.1), value: configuration.isPressed)
     }
 }
@@ -302,18 +358,23 @@ struct GlassButtonStyle: ButtonStyle {
 // MARK: - Menu Bar Download Row
 
 struct MenuBarDownloadRow: View {
+    @EnvironmentObject var downloadManager: DownloadManager
     let download: Download
     @State private var isHovered = false
+
+    private var dotColor: Color {
+        download.status == .paused ? .yellow : .accentColor
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 8) {
                 // Animated status dot
                 ZStack {
-                    Circle().fill(Color.accentColor.opacity(0.22)).frame(width: 10, height: 10)
-                    Circle().fill(Color.accentColor).frame(width: 6, height: 6)
+                    Circle().fill(dotColor.opacity(0.22)).frame(width: 10, height: 10)
+                    Circle().fill(dotColor).frame(width: 6, height: 6)
                 }
-                .shadow(color: .accentColor.opacity(0.55), radius: 3)
+                .shadow(color: dotColor.opacity(0.55), radius: 3)
 
                 Text(download.filename)
                     .font(.system(size: 12, weight: .medium))
@@ -323,13 +384,19 @@ struct MenuBarDownloadRow: View {
 
                 Text("\(Int(download.progress))%")
                     .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(Color.accentColor)
+                    .foregroundStyle(dotColor)
+
+                controls
             }
 
-            LiquidProgressBar(progress: download.progress / 100.0, color: .accentColor)
+            LiquidProgressBar(progress: download.progress / 100.0, color: dotColor)
                 .frame(height: 4)
 
-            if !download.speed.isEmpty || !download.eta.isEmpty {
+            if download.status != .downloading {
+                Text(download.status.displayName)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            } else if !download.speed.isEmpty || !download.eta.isEmpty {
                 HStack(spacing: 10) {
                     if !download.speed.isEmpty {
                         HStack(spacing: 3) {
@@ -352,6 +419,41 @@ struct MenuBarDownloadRow: View {
         .glassCard(cornerRadius: 9, isHovered: isHovered)
         .onHover { isHovered = $0 }
         .animation(.easeInOut(duration: 0.15), value: isHovered)
+    }
+
+    /// Same actions and rules as the main window's row (see `Download.canPause` etc.).
+    private var controls: some View {
+        HStack(spacing: 2) {
+            if download.canPause {
+                controlButton("pause.circle", label: "Pause", color: .yellow) {
+                    downloadManager.pauseDownload(download)
+                }
+            }
+            if download.canResume {
+                controlButton("play.circle", label: "Resume", color: .accentColor) {
+                    downloadManager.resumeDownload(download)
+                }
+            }
+            if download.canCancel {
+                controlButton("stop.circle", label: "Cancel", color: .red) {
+                    downloadManager.cancelDownload(download)
+                }
+            }
+        }
+    }
+
+    private func controlButton(_ symbol: String, label: String, color: Color,
+                               action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: 14))
+                .foregroundStyle(color)
+                .frame(width: 22, height: 22)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(label)
+        .accessibilityLabel("\(label) \(download.filename)")
     }
 }
 
