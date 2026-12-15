@@ -557,7 +557,9 @@ pub fn download_via_daemon(
             ),
             (None, Some("queued")) => "stays queued".to_string(),
             (None, Some("paused")) => "stays paused".to_string(),
-            _ => "keeps running".to_string(),
+            (None, Some("running" | "verifying")) => "keeps running".to_string(),
+            // Finished between the Ctrl+C and this check.
+            (None, state) => format!("is {}", state.unwrap_or("unknown")),
         };
         eprintln!(
             "Detached: job {id} {where_} in the daemon. \
