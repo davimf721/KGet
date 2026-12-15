@@ -534,3 +534,117 @@ async fn mcp_uses_a_running_daemon() {
     .await
     .unwrap();
 }
+
+/// Run `kget queue …` against the test daemon; returns (success, stdout, stderr).
+fn queue_cli(dirs: &Dirs, args: &[&str]) -> (bool, String, String) {
+    let out = dirs
+        .command()
+        .arg("queue")
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .expect("run kget queue");
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scheduled_jobs_survive_a_restart_and_start_on_time() {
+    let server = MockServer::start().await;
+    mount(&server, "night.iso", b"night").await;
+    mount(&server, "soon.bin", b"soon").await;
+    let uri = server.uri();
+
+    tokio::task::spawn_blocking(move || {
+        let dirs = Dirs::new();
+        let daemon = Daemon::start(&dirs, &[], &[]);
+        let night_url = format!("{uri}/night.iso");
+
+        // A full date in the past is rejected and nothing is queued.
+        let (ok, _, err) = queue_cli(
+            &dirs,
+            &["add", &night_url, "--at", "2020-01-01 00:00", "--no-start"],
+        );
+        assert!(!ok);
+        assert!(err.contains("in the past"), "{err}");
+        assert!(client(&dirs).list().unwrap().is_empty());
+
+        // Two days ahead (local time), through the CLI.
+        let when = (chrono::Local::now() + chrono::Duration::days(2))
+            .format("%Y-%m-%d %H:%M")
+            .to_string();
+        let (ok, out, err) = queue_cli(&dirs, &["add", &night_url, "--at", &when, "--no-start"]);
+        assert!(ok, "{out}{err}");
+        assert!(
+            out.contains("Scheduled job 1") && out.contains(&when),
+            "{out}"
+        );
+        let (ok, out, _) = queue_cli(&dirs, &["list"]);
+        assert!(ok);
+        assert!(
+            out.contains("scheduled") && out.contains(&format!("at {when}")),
+            "{out}"
+        );
+        let job = client(&dirs).get(1).unwrap();
+        assert_eq!(job["state"], "queued");
+        let at = job["scheduled_at"].as_u64().unwrap();
+
+        // Restart: the schedule is kept and nothing starts early.
+        daemon.shutdown(&dirs);
+        let daemon = Daemon::start(&dirs, &[], &[]);
+        let c = client(&dirs);
+        let job = c.get(1).unwrap();
+        assert_eq!(job["state"], "queued", "{job}");
+        assert_eq!(job["scheduled_at"], at);
+        assert!(job["started_at"].is_null(), "{job}");
+
+        // Cancel before the time.
+        let (ok, out, err) = queue_cli(&dirs, &["cancel", "1"]);
+        assert!(ok, "{out}{err}");
+        let job = c.get(1).unwrap();
+        assert_eq!(job["state"], "cancelled");
+        assert!(job["started_at"].is_null());
+
+        // Two seconds ahead over JSON-RPC: the daemon starts it by itself,
+        // with no client waiting, and not before its time.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let mut p = SubmitParams::new(format!("{uri}/soon.bin"));
+        p.scheduled_at = Some(now + 2);
+        let soon = c.submit(&p).unwrap();
+        assert_eq!(soon["state"], "queued");
+        let id = soon["id"].as_u64().unwrap();
+        drop(c);
+        let c = client(&dirs);
+        let done = wait_state(&c, id, &["completed", "failed"]);
+        assert_eq!(done["state"], "completed", "{done}");
+        assert!(done["started_at"].as_u64().unwrap() >= now + 2, "{done}");
+        assert_eq!(
+            std::fs::read(done["path"].as_str().unwrap()).unwrap(),
+            b"soon"
+        );
+
+        // Past times over JSON-RPC are rejected too.
+        let mut p = SubmitParams::new(format!("{uri}/soon.bin"));
+        p.scheduled_at = Some(now - 3600);
+        assert_eq!(c.submit(&p).unwrap_err().code, codes::INVALID_PARAMS);
+        daemon.shutdown(&dirs);
+    })
+    .await
+    .unwrap();
+
+    // The cancelled night job never reached the server.
+    let night_hits = server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| r.url.path() == "/night.iso")
+        .count();
+    assert_eq!(night_hits, 0);
+}

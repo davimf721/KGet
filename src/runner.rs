@@ -1284,6 +1284,86 @@ pub fn parse_extra_headers(raw: &[String]) -> Vec<(String, String)> {
         .collect()
 }
 
+/// When a queued download should start, as Unix seconds (`kget queue add
+/// --at`, the MCP `start_at` argument). Accepted forms:
+///
+/// - `HH:MM` — the next occurrence of that local time (today, or tomorrow
+///   when it has passed), like `kget --at`; never in the past.
+/// - `YYYY-MM-DD HH:MM[:SS]` (also with `T` instead of the space) — local time.
+/// - RFC 3339 with an offset (`2026-12-20T03:00:00-03:00`).
+///
+/// A full date that is not in the future is an error. A local time skipped
+/// by a DST jump starts one hour later; an ambiguous one (clocks going back)
+/// is the earlier of the two.
+pub fn parse_start_time(spec: &str) -> Result<u64, BoxError> {
+    parse_start_time_at(spec, &chrono::Local::now())
+}
+
+/// [`parse_start_time`] relative to `now` (its time zone is the local one).
+pub fn parse_start_time_at<Tz: chrono::TimeZone>(
+    spec: &str,
+    now: &chrono::DateTime<Tz>,
+) -> Result<u64, BoxError> {
+    use chrono::{NaiveDateTime, NaiveTime};
+
+    let spec = spec.trim();
+    let tz = now.timezone();
+    let resolve = |naive: NaiveDateTime| {
+        tz.from_local_datetime(&naive)
+            .earliest()
+            .or_else(|| {
+                tz.from_local_datetime(&(naive + chrono::Duration::hours(1)))
+                    .earliest()
+            })
+            .map(|t| t.timestamp())
+            .ok_or_else(|| {
+                BoxError::from(format!("'{spec}' does not exist in the local time zone"))
+            })
+    };
+
+    let ts = if let Ok(time) = NaiveTime::parse_from_str(spec, "%H:%M") {
+        let mut date = now.date_naive();
+        if now.time() >= time {
+            date = date.succ_opt().ok_or("Invalid date")?;
+        }
+        resolve(date.and_time(time))?
+    } else {
+        let local = [
+            "%Y-%m-%d %H:%M",
+            "%Y-%m-%d %H:%M:%S",
+            "%Y-%m-%dT%H:%M",
+            "%Y-%m-%dT%H:%M:%S",
+        ]
+        .iter()
+        .find_map(|f| NaiveDateTime::parse_from_str(spec, f).ok());
+        let ts = match local {
+            Some(naive) => resolve(naive)?,
+            None => chrono::DateTime::parse_from_rfc3339(spec)
+                .map_err(|_| {
+                    format!(
+                        "Invalid time '{spec}'. Expected HH:MM, \"YYYY-MM-DD HH:MM\" or an RFC 3339 timestamp"
+                    )
+                })?
+                .timestamp(),
+        };
+        if ts <= now.timestamp() {
+            return Err(format!("The time '{spec}' is in the past").into());
+        }
+        ts
+    };
+    u64::try_from(ts).map_err(|_| format!("The time '{spec}' is out of range").into())
+}
+
+/// `YYYY-MM-DD HH:MM` in local time for a Unix timestamp (seconds).
+pub fn format_local_time(ts: u64) -> String {
+    use chrono::TimeZone;
+    i64::try_from(ts)
+        .ok()
+        .and_then(|t| chrono::Local.timestamp_opt(t, 0).single())
+        .map(|t| t.format("%Y-%m-%d %H:%M").to_string())
+        .unwrap_or_else(|| ts.to_string())
+}
+
 /// Sleep until the next occurrence of `time` (format `HH:MM`, local time).
 ///
 /// Uses the system time zone (including on Windows) and re-checks the clock
@@ -1342,6 +1422,55 @@ pub fn wait_until(time: &str, quiet: bool) -> Result<(), BoxError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn start_time_parsing() {
+        use chrono::{FixedOffset, TimeZone};
+        let tz = FixedOffset::west_opt(3 * 3600).unwrap();
+        let now = tz.with_ymd_and_hms(2026, 12, 15, 10, 0, 0).unwrap();
+        let at =
+            |y, mo, d, h, mi| tz.with_ymd_and_hms(y, mo, d, h, mi, 0).unwrap().timestamp() as u64;
+
+        // HH:MM is the next occurrence: later today, else tomorrow.
+        assert_eq!(
+            parse_start_time_at("23:30", &now).unwrap(),
+            at(2026, 12, 15, 23, 30)
+        );
+        assert_eq!(
+            parse_start_time_at("09:59", &now).unwrap(),
+            at(2026, 12, 16, 9, 59)
+        );
+        assert_eq!(
+            parse_start_time_at("10:00", &now).unwrap(),
+            at(2026, 12, 16, 10, 0)
+        );
+
+        // Full dates, local or with an offset.
+        let want = at(2026, 12, 20, 3, 0);
+        for spec in [
+            "2026-12-20 03:00",
+            "2026-12-20T03:00",
+            " 2026-12-20 03:00:00 ",
+            "2026-12-20T06:00:00Z",
+            "2026-12-20T03:00:00-03:00",
+        ] {
+            assert_eq!(parse_start_time_at(spec, &now).unwrap(), want, "{spec}");
+        }
+
+        // A full date in the past (or exactly now) is rejected.
+        for spec in [
+            "2026-12-15 09:59",
+            "2026-12-15 10:00",
+            "2020-01-01T00:00:00Z",
+        ] {
+            let err = parse_start_time_at(spec, &now).unwrap_err().to_string();
+            assert!(err.contains("in the past"), "{spec}: {err}");
+        }
+        for spec in ["", "25:00", "tomorrow", "2026-13-01 00:00", "12:00pm"] {
+            let err = parse_start_time_at(spec, &now).unwrap_err().to_string();
+            assert!(err.contains("Invalid time"), "{spec}: {err}");
+        }
+    }
 
     #[test]
     fn checksum_spec_parsing() {

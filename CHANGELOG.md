@@ -7,6 +7,25 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0.html),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Scheduled downloads in the daemon queue:** `kget queue add <url> --at "HH:MM"` (the next time the clock shows it)
+  or `--at "2026-12-20 03:00"` (local time). The daemon keeps the job and starts it at that time, even after the
+  terminal is closed. The time survives a daemon restart and the job never starts early. Cancel the job before its time
+  and it never starts. `kget queue list` shows scheduled jobs as `scheduled` with their start time.
+- A full date in the past is rejected. When a scheduled time passes while the daemon is stopped, the job starts as soon
+  as the daemon starts again.
+- **Daemon protocol:** `submit` accepts `scheduled_at` (Unix seconds) and every job snapshot has a `scheduled_at`
+  field (`null` when not scheduled). A waiting job is still in the `queued` state, so existing clients keep working.
+  `submit` rejects a time more than 60 seconds in the past or more than a year ahead.
+- **MCP:** the `download` tool accepts `start_at` (`HH:MM`, `YYYY-MM-DD HH:MM` or RFC 3339) and job results include
+  `scheduled_at`.
+
+### Changed
+- The daemon's queue database (`jobs.db`) moves to schema version 2 with a `scheduled_at` column. The upgrade happens
+  automatically on the first start and keeps the queued jobs.
+
 ## [1.8.1] - 2026-12-14
 
 Maintenance release: updated dependencies and a new release process. Download features and behavior are the same as

@@ -12,6 +12,14 @@
 //! The manager is cheap to clone (`Arc` inside) and `Send + Sync`, so a
 //! daemon can share it across threads.
 //!
+//! # Scheduled jobs
+//!
+//! [`submit_scheduled`](JobManager::submit_scheduled) queues a job that must
+//! not start before a given time. Until then it is `Queued` with
+//! [`JobInfo::scheduled_at`] in the future and does not take a slot; a timer
+//! thread moves it into the run queue when its time comes. The clock is
+//! replaceable ([`JobManager::set_clock`]) so tests never wait in real time.
+//!
 //! # Example
 //!
 //! ```rust,no_run
@@ -38,11 +46,11 @@ use crate::events::{JsonEvent, Phase};
 use crate::protocol::Protocol;
 use crate::runner::{self, DownloadJob, Outcome, Reporter, RunContext};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Identifier of one download job, unique within a [`JobManager`].
@@ -50,6 +58,13 @@ pub type JobId = u64;
 
 /// Concurrency used by [`JobManager::new`].
 pub const DEFAULT_MAX_CONCURRENT: usize = 3;
+
+/// Longest the scheduler sleeps before looking at the clock again, so a
+/// changed system clock or a machine waking from sleep is noticed.
+const SCHEDULER_TICK: Duration = Duration::from_secs(30);
+
+/// Source of the current time in Unix seconds (see [`JobManager::set_clock`]).
+pub type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
 
 // ============================================================================
 // Public types
@@ -163,6 +178,19 @@ pub struct JobInfo {
     pub error: Option<String>,
     /// The data was handed to an external application (system torrent client)
     pub handed_off: bool,
+    /// Unix timestamp (seconds) before which the job does not start. A
+    /// `Queued` job whose time is still in the future is waiting for it.
+    /// Snapshots written before KGet 1.9 have no such field.
+    #[serde(default)]
+    pub scheduled_at: Option<u64>,
+}
+
+impl JobInfo {
+    /// The job is queued and waits for its scheduled time (`now` in Unix
+    /// seconds).
+    pub fn is_waiting_for_schedule(&self, now: u64) -> bool {
+        self.state == DownloadState::Queued && self.scheduled_at.is_some_and(|at| at > now)
+    }
 }
 
 /// Event broadcast to every subscriber of a [`JobManager`].
@@ -238,6 +266,7 @@ impl fmt::Debug for JobManager {
         f.debug_struct("JobManager")
             .field("jobs", &st.jobs.len())
             .field("queued", &st.queue.len())
+            .field("scheduled", &st.scheduled.len())
             .field("running", &st.running)
             .field("max_concurrent", &st.max_concurrent)
             .finish()
@@ -247,6 +276,8 @@ impl fmt::Debug for JobManager {
 struct Inner {
     state: Mutex<State>,
     changed: Condvar,
+    /// Wakes the scheduler thread when the earliest scheduled time changes
+    timer: Condvar,
     subscribers: Mutex<Vec<Sender<JobEvent>>>,
     next_id: AtomicU64,
 }
@@ -257,7 +288,35 @@ struct State {
     max_concurrent: usize,
     running: usize,
     queue: VecDeque<JobId>,
+    /// Queued jobs waiting for their time, earliest first
+    scheduled: BTreeSet<(u64, JobId)>,
+    /// The scheduler thread is alive
+    timer_running: bool,
+    clock: Clock,
     jobs: BTreeMap<JobId, Entry>,
+}
+
+impl State {
+    /// Put a queued job in the run queue, or in the schedule when its time
+    /// (`at`) is still in the future. Returns `true` when it was scheduled.
+    fn enqueue(&mut self, id: JobId, at: Option<u64>) -> bool {
+        match at {
+            Some(at) if at > (self.clock)() => {
+                self.scheduled.insert((at, id));
+                true
+            }
+            _ => {
+                self.queue.push_back(id);
+                false
+            }
+        }
+    }
+
+    /// Take `id` out of the run queue and the schedule.
+    fn dequeue(&mut self, id: JobId) {
+        self.queue.retain(|q| *q != id);
+        self.scheduled.retain(|(_, j)| *j != id);
+    }
 }
 
 struct Entry {
@@ -283,9 +342,13 @@ impl JobManager {
                     max_concurrent: max_concurrent.max(1),
                     running: 0,
                     queue: VecDeque::new(),
+                    scheduled: BTreeSet::new(),
+                    timer_running: false,
+                    clock: Arc::new(unix_now),
                     jobs: BTreeMap::new(),
                 }),
                 changed: Condvar::new(),
+                timer: Condvar::new(),
                 subscribers: Mutex::new(Vec::new()),
                 next_id: AtomicU64::new(1),
             }),
@@ -320,6 +383,26 @@ impl JobManager {
         self.inner.lock().config = config;
     }
 
+    /// Replace the clock that decides when scheduled jobs are due (default:
+    /// the system clock). Meant for tests and simulations; call
+    /// [`poll_schedule`](Self::poll_schedule) after moving a fake clock.
+    pub fn set_clock(&self, clock: impl Fn() -> u64 + Send + Sync + 'static) {
+        self.inner.lock().clock = Arc::new(clock);
+        self.inner.timer.notify_all();
+    }
+
+    /// The current time in Unix seconds, as the scheduler sees it.
+    pub fn now(&self) -> u64 {
+        (self.inner.lock().clock)()
+    }
+
+    /// Start every scheduled job whose time has come (as far as slots
+    /// allow). The manager does this by itself; call it after moving a clock
+    /// given to [`set_clock`](Self::set_clock).
+    pub fn poll_schedule(&self) {
+        self.inner.schedule();
+    }
+
     /// Subscribe to events of every job. Each call returns a new channel;
     /// dropping the receiver unsubscribes.
     pub fn subscribe(&self) -> Receiver<JobEvent> {
@@ -330,6 +413,16 @@ impl JobManager {
 
     /// Queue a job and return its id. It starts as soon as a slot is free.
     pub fn submit(&self, job: DownloadJob) -> JobId {
+        self.submit_scheduled(job, None)
+    }
+
+    /// Queue a job that starts no earlier than `at` (Unix seconds). Until
+    /// then it is `Queued` and takes no slot; a time that is not in the
+    /// future starts it like [`submit`](Self::submit). `None` is `submit`.
+    ///
+    /// Callers decide whether a time in the past is an error; the daemon
+    /// rejects one (see [`crate::daemon::protocol::SubmitParams`]).
+    pub fn submit_scheduled(&self, job: DownloadJob, at: Option<u64>) -> JobId {
         let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
         let info = JobInfo {
             id,
@@ -343,6 +436,7 @@ impl JobManager {
             path: None,
             error: None,
             handed_off: false,
+            scheduled_at: at,
         };
         {
             let mut st = self.inner.lock();
@@ -354,7 +448,9 @@ impl JobManager {
                     stop: None,
                 },
             );
-            st.queue.push_back(id);
+            if st.enqueue(id, at) {
+                self.inner.wake_timer(&mut st);
+            }
             self.inner
                 .broadcast(state_event(id, DownloadState::Queued, None));
         }
@@ -366,6 +462,8 @@ impl JobManager {
     /// queue), keeping its id. A `Queued`, `Running` or `Verifying` snapshot
     /// is queued again and continues from its partial data; any other state
     /// is restored as is. Ids handed out later are greater than `info.id`.
+    /// A queued job keeps waiting for its `scheduled_at`, and starts at once
+    /// when that time passed while no process was running.
     ///
     /// Returns `false` (and changes nothing) when the id is already in use.
     pub fn restore(&self, mut info: JobInfo) -> bool {
@@ -395,7 +493,10 @@ impl JobManager {
                 },
             );
             if queued {
-                st.queue.push_back(id);
+                let at = st.jobs[&id].info.scheduled_at;
+                if st.enqueue(id, at) {
+                    self.inner.wake_timer(&mut st);
+                }
                 self.inner
                     .broadcast(state_event(id, DownloadState::Queued, None));
             }
@@ -417,7 +518,8 @@ impl JobManager {
     }
 
     /// Queue a paused, cancelled or failed job again; it continues from its
-    /// partial data where the protocol supports it.
+    /// partial data where the protocol supports it. A job whose
+    /// `scheduled_at` is still in the future waits for it again.
     pub fn resume(&self, id: JobId) -> Result<(), JobError> {
         {
             let mut st = self.inner.lock();
@@ -438,7 +540,10 @@ impl JobManager {
             entry.info.finished_at = None;
             entry.cancel = Arc::new(AtomicBool::new(false));
             entry.stop = None;
-            st.queue.push_back(id);
+            let at = entry.info.scheduled_at;
+            if st.enqueue(id, at) {
+                self.inner.wake_timer(&mut st);
+            }
             self.inner
                 .broadcast(state_event(id, DownloadState::Queued, None));
         }
@@ -531,7 +636,8 @@ impl JobManager {
     }
 
     /// Block until no job is queued or running (or `timeout` elapses).
-    /// Returns `false` on timeout.
+    /// Jobs waiting for their scheduled time do not count. Returns `false`
+    /// on timeout.
     pub fn wait_idle(&self, timeout: Option<Duration>) -> bool {
         let deadline = timeout.map(|t| Instant::now() + t);
         let mut st = self.inner.lock();
@@ -566,7 +672,7 @@ impl JobManager {
             DownloadState::Queued => {
                 entry.info.state = target;
                 entry.info.finished_at = Some(unix_now());
-                st.queue.retain(|q| *q != id);
+                st.dequeue(id);
                 self.inner.broadcast(state_event(id, target, None));
                 drop(st);
                 self.inner.changed.notify_all();
@@ -600,8 +706,68 @@ impl Inner {
             .retain(|tx| tx.send(event.clone()).is_ok());
     }
 
+    /// Move scheduled jobs whose time has come to the run queue, earliest
+    /// first (ties by id).
+    fn promote_due(st: &mut State) {
+        let now = (st.clock)();
+        while let Some(&(at, id)) = st.scheduled.first() {
+            if at > now {
+                break;
+            }
+            st.scheduled.pop_first();
+            st.queue.push_back(id);
+        }
+    }
+
+    /// Make sure the scheduler thread runs and sees the current schedule.
+    fn wake_timer(self: &Arc<Self>, st: &mut State) {
+        if st.timer_running {
+            self.timer.notify_all();
+            return;
+        }
+        st.timer_running = true;
+        let weak = Arc::downgrade(self);
+        let spawned = std::thread::Builder::new()
+            .name("kget-scheduler".into())
+            .spawn(move || Self::timer_loop(weak));
+        if spawned.is_err() {
+            // Due jobs still start whenever anything else calls `schedule`.
+            st.timer_running = false;
+        }
+    }
+
+    /// Sleep until the earliest scheduled time (at most [`SCHEDULER_TICK`]),
+    /// then start what is due. Exits when nothing is scheduled or the
+    /// manager is gone.
+    fn timer_loop(weak: Weak<Self>) {
+        loop {
+            let Some(inner) = weak.upgrade() else {
+                return;
+            };
+            {
+                let mut st = inner.lock();
+                let Some(&(at, _)) = st.scheduled.first() else {
+                    st.timer_running = false;
+                    return;
+                };
+                let now = (st.clock)();
+                if at > now {
+                    let wait = Duration::from_secs(at - now).min(SCHEDULER_TICK);
+                    drop(
+                        inner
+                            .timer
+                            .wait_timeout(st, wait)
+                            .unwrap_or_else(|e| e.into_inner()),
+                    );
+                }
+            }
+            inner.schedule();
+        }
+    }
+
     /// Start queued jobs while slots are free.
     fn schedule(self: &Arc<Self>) {
+        Self::promote_due(&mut self.lock());
         loop {
             let (id, job, ctx) = {
                 let mut st = self.lock();
@@ -774,6 +940,7 @@ fn unix_now() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::{Value, json};
 
     fn assert_send_sync<T: Send + Sync>() {}
 
@@ -876,6 +1043,160 @@ mod tests {
         let again = m.submit(DownloadJob::new(PANIC_URL));
         assert!(m.wait_idle(Some(Duration::from_secs(20))));
         assert_eq!(m.get(again).unwrap().state, DownloadState::Failed);
+    }
+
+    /// A manager on a fake clock starting at `t0`, and the clock's handle.
+    fn fake_clock_manager(t0: u64) -> (JobManager, Arc<AtomicU64>) {
+        let m = JobManager::with_concurrency(Config::default(), 2);
+        m.set_record_history(false);
+        let clock = Arc::new(AtomicU64::new(t0));
+        let c = clock.clone();
+        m.set_clock(move || c.load(Ordering::SeqCst));
+        (m, clock)
+    }
+
+    /// Wait (briefly, in real time) until the job has run to its end.
+    fn wait_finished(m: &JobManager, id: JobId) -> JobInfo {
+        m.wait(id, Some(Duration::from_secs(20)))
+            .expect("job did not finish")
+    }
+
+    #[test]
+    fn scheduled_job_waits_for_its_time() {
+        let (m, clock) = fake_clock_manager(1_000);
+        let id = m.submit_scheduled(DownloadJob::new(PANIC_URL), Some(1_600));
+        let info = m.get(id).unwrap();
+        assert_eq!(info.state, DownloadState::Queued);
+        assert_eq!(info.scheduled_at, Some(1_600));
+        assert!(info.is_waiting_for_schedule(m.now()));
+        // Waiting jobs take no slot and do not keep the manager busy.
+        assert!(m.wait_idle(Some(Duration::from_secs(5))));
+        assert_eq!(m.running(), 0);
+
+        clock.store(1_599, Ordering::SeqCst);
+        m.poll_schedule();
+        assert!(m.get(id).unwrap().started_at.is_none(), "started early");
+
+        clock.store(1_600, Ordering::SeqCst);
+        m.poll_schedule();
+        let done = wait_finished(&m, id);
+        assert!(done.started_at.is_some());
+        assert_eq!(done.state, DownloadState::Failed);
+        assert_eq!(done.scheduled_at, Some(1_600));
+    }
+
+    #[test]
+    fn scheduled_jobs_start_in_time_order() {
+        let (m, clock) = fake_clock_manager(0);
+        m.set_max_concurrent(1);
+        let events = m.subscribe();
+        let late = m.submit_scheduled(DownloadJob::new(PANIC_URL), Some(200));
+        let early = m.submit_scheduled(DownloadJob::new(PANIC_URL), Some(100));
+        clock.store(300, Ordering::SeqCst);
+        m.poll_schedule();
+        wait_finished(&m, early);
+        wait_finished(&m, late);
+        let started: Vec<JobId> = events
+            .try_iter()
+            .filter_map(|ev| match ev {
+                JobEvent::State {
+                    id,
+                    state: DownloadState::Running,
+                    ..
+                } => Some(id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(started, vec![early, late]);
+    }
+
+    #[test]
+    fn a_time_that_is_not_in_the_future_starts_now() {
+        let (m, _clock) = fake_clock_manager(5_000);
+        let id = m.submit_scheduled(DownloadJob::new(PANIC_URL), Some(4_000));
+        let done = wait_finished(&m, id);
+        assert!(done.started_at.is_some());
+        assert_eq!(done.scheduled_at, Some(4_000));
+    }
+
+    #[test]
+    fn cancel_before_the_time_never_starts_the_job() {
+        let (m, clock) = fake_clock_manager(1_000);
+        let id = m.submit_scheduled(DownloadJob::new(PANIC_URL), Some(2_000));
+        m.cancel(id).unwrap();
+        assert_eq!(m.get(id).unwrap().state, DownloadState::Cancelled);
+        clock.store(3_000, Ordering::SeqCst);
+        m.poll_schedule();
+        let info = m.get(id).unwrap();
+        assert_eq!(info.state, DownloadState::Cancelled);
+        assert!(info.started_at.is_none());
+        m.remove(id).unwrap();
+    }
+
+    #[test]
+    fn resume_keeps_a_future_schedule() {
+        let (m, clock) = fake_clock_manager(1_000);
+        let id = m.submit_scheduled(DownloadJob::new(PANIC_URL), Some(2_000));
+        m.pause(id).unwrap();
+        m.resume(id).unwrap();
+        assert!(m.get(id).unwrap().is_waiting_for_schedule(m.now()));
+        clock.store(2_000, Ordering::SeqCst);
+        m.poll_schedule();
+        assert!(wait_finished(&m, id).started_at.is_some());
+    }
+
+    #[test]
+    fn restore_keeps_the_schedule_and_runs_missed_ones() {
+        let (old, _) = fake_clock_manager(1_000);
+        let future = old.submit_scheduled(DownloadJob::new(PANIC_URL), Some(5_000));
+        let missed = old.submit_scheduled(DownloadJob::new(PANIC_URL), Some(1_500));
+        let saved: Vec<JobInfo> = old.list();
+        drop(old);
+
+        // A new process after the second job's time, before the first's.
+        let (m, clock) = fake_clock_manager(2_000);
+        for info in saved {
+            // Round-trip through JSON like the daemon's store does.
+            let json = serde_json::to_string(&info).unwrap();
+            assert!(m.restore(serde_json::from_str(&json).unwrap()));
+        }
+        assert!(wait_finished(&m, missed).started_at.is_some());
+        let waiting = m.get(future).unwrap();
+        assert!(waiting.is_waiting_for_schedule(m.now()));
+        assert!(waiting.started_at.is_none());
+
+        clock.store(5_000, Ordering::SeqCst);
+        m.poll_schedule();
+        assert!(wait_finished(&m, future).started_at.is_some());
+    }
+
+    #[test]
+    fn the_timer_thread_starts_due_jobs_by_itself() {
+        // The real clock, one second ahead: no poll_schedule call.
+        let m = JobManager::new(Config::default());
+        m.set_record_history(false);
+        let at = unix_now() + 1;
+        let id = m.submit_scheduled(DownloadJob::new(PANIC_URL), Some(at));
+        let done = wait_finished(&m, id);
+        assert!(done.started_at.unwrap() >= at);
+    }
+
+    #[test]
+    fn snapshots_without_scheduled_at_still_parse() {
+        // Written by KGet 1.8, before the field existed.
+        let job = serde_json::to_value(DownloadJob::new("https://example.com/a")).unwrap();
+        let old = json!({
+            "id": 7, "job": job, "protocol": "http", "state": "queued",
+            "created_at": 1, "started_at": null, "finished_at": null,
+            "progress": {"bytes": 0, "total": null, "percent": null, "speed_bps": 0, "eta_secs": null},
+            "path": null, "error": null, "handed_off": false
+        });
+        let info: JobInfo = serde_json::from_value(old).unwrap();
+        assert_eq!(info.scheduled_at, None);
+        assert!(!info.is_waiting_for_schedule(0));
+        // New snapshots always carry the field (null when unset).
+        let v = serde_json::to_value(&info).unwrap();
+        assert!(v.get("scheduled_at").is_some_and(Value::is_null));
     }
 
     #[test]

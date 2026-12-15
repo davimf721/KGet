@@ -27,9 +27,20 @@
 //! ```json
 //! {"id":1,"state":"running","protocol":"http","created_at":1760000000,
 //!  "started_at":1760000001,"finished_at":null,"path":null,"error":null,
-//!  "handed_off":false,"progress":{"bytes":1024,"total":4096,"percent":25.0,
-//!  "speed_bps":2048,"eta_secs":1},"job":{"url":"https://example.com/a.iso",…}}
+//!  "handed_off":false,"scheduled_at":null,"progress":{"bytes":1024,
+//!  "total":4096,"percent":25.0,"speed_bps":2048,"eta_secs":1},
+//!  "job":{"url":"https://example.com/a.iso",…}}
 //! ```
+//!
+//! **Scheduled jobs** (KGet 1.9): `submit` with `scheduled_at` (Unix
+//! seconds) queues a job that starts no earlier than that time. Until then
+//! its state is `queued` and its snapshot has `scheduled_at` in the future;
+//! clients compare it with the current time to show "starts at …". The time
+//! survives a daemon restart; a time that passed while the daemon was
+//! stopped starts the job when the daemon starts again. `submit` rejects a
+//! `scheduled_at` more than [`SCHEDULE_PAST_GRACE_SECS`] in the past or more
+//! than [`SCHEDULE_MAX_AHEAD_SECS`] ahead (a timestamp in milliseconds is a
+//! common mistake). `cancel` before the time means the job never starts.
 //!
 //! Events are notifications on the subscribed connection; `params` is a
 //! [`JobEvent`](crate::jobs::JobEvent):
@@ -51,6 +62,14 @@ use std::path::Path;
 
 /// Version of the daemon protocol.
 pub const PROTOCOL_VERSION: u32 = 1;
+
+/// How far in the past `submit`'s `scheduled_at` may be (clock jitter
+/// between a client computing "the next 03:00" and the daemon); such a job
+/// starts at once.
+pub const SCHEDULE_PAST_GRACE_SECS: u64 = 60;
+
+/// How far ahead `submit`'s `scheduled_at` may be (366 days).
+pub const SCHEDULE_MAX_AHEAD_SECS: u64 = 366 * 24 * 3600;
 
 /// Method name of event notifications sent after `subscribe`.
 pub const EVENT_METHOD: &str = "job.event";
@@ -206,7 +225,8 @@ pub fn parse_params<T: for<'de> Deserialize<'de> + Default>(params: Value) -> Re
 ///
 /// ```json
 /// {"url":"https://example.com/a.iso","dir":"isos","filename":"a.iso",
-///  "checksum":"sha256:9f86d0…","headers":{"Referer":"https://example.com/"}}
+///  "checksum":"sha256:9f86d0…","headers":{"Referer":"https://example.com/"},
+///  "scheduled_at":1797735600}
 /// ```
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -311,6 +331,10 @@ pub struct SubmitParams {
     /// Torrent: keep seeding for this many seconds
     #[serde(skip_serializing_if = "Option::is_none")]
     pub seed_time_secs: Option<u64>,
+    /// Do not start before this time (Unix seconds); see the
+    /// [module documentation](self) for the limits
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scheduled_at: Option<u64>,
 }
 
 impl SubmitParams {
@@ -389,6 +413,7 @@ impl SubmitParams {
             select_glob: job.torrent.select.globs.clone(),
             seed_ratio: job.torrent.seed_ratio,
             seed_time_secs: job.torrent.seed_time_secs,
+            scheduled_at: None,
         }
     }
 }
@@ -557,6 +582,12 @@ mod tests {
         assert!(serde_json::from_value::<SubmitParams>(json!({"url": "u", "bogus": 1})).is_err());
         let t: SubmitParams = serde_json::from_value(json!({"url": "u", "turbo": true})).unwrap();
         assert!(t.advanced);
+        let s: SubmitParams =
+            serde_json::from_value(json!({"url": "u", "scheduled_at": 1797735600u64})).unwrap();
+        assert_eq!(s.scheduled_at, Some(1797735600));
+        // Absent stays absent on the wire (older daemons reject unknown fields).
+        let wire = serde_json::to_value(SubmitParams::new("u")).unwrap();
+        assert!(wire.get("scheduled_at").is_none());
     }
 
     #[test]
@@ -591,6 +622,7 @@ mod tests {
             path: None,
             error: None,
             handed_off: false,
+            scheduled_at: None,
         };
         let text = redact_info(&info).to_string();
         assert!(!text.contains("secret"), "{text}");
