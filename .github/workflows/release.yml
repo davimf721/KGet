@@ -422,9 +422,34 @@ jobs:
           DRY_RUN: ${{ inputs.dry_run }}
         run: |
           cd dist
+          # Copies of the app installers without the version in the name, so
+          # the README can link to releases/latest/download/<name> and the
+          # link keeps working for every release. Keep in step with the
+          # "Download KGet" section of the three READMEs.
+          cp "KGet-${VERSION}-macOS-Native.dmg" KGet-macOS.dmg
+          cp "KGet-${VERSION}-windows-x64.msi" KGet-windows-x64.msi
+          cp "KGet-${VERSION}-x86_64.AppImage" KGet-x86_64.AppImage
+          cp "kget_${VERSION}_amd64.deb" kget_amd64.deb
           sha256sum * > "SHA256SUMS-${VERSION}.txt"
           cat "SHA256SUMS-${VERSION}.txt"
           cd ..
+          DL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}"
+          {
+            echo "## Download KGet"
+            echo
+            echo "| System | Download | How to install |"
+            echo "|--------|----------|----------------|"
+            echo "| macOS 13+ (Apple Silicon) | [KGet-${VERSION}-macOS-Native.dmg](${DL}/KGet-${VERSION}-macOS-Native.dmg) | Open it and drag KGet to Applications |"
+            echo "| Windows 10 / 11 (x64) | [KGet-${VERSION}-windows-x64.msi](${DL}/KGet-${VERSION}-windows-x64.msi) | Run it; it adds KGet to the Start menu. It is not signed, so SmartScreen may ask: More info, Run anyway |"
+            echo "| Linux x86_64, any distro | [KGet-${VERSION}-x86_64.AppImage](${DL}/KGet-${VERSION}-x86_64.AppImage) | \`chmod +x\` the file and run it |"
+            echo "| Debian, Ubuntu (x86_64) | [kget_${VERSION}_amd64.deb](${DL}/kget_${VERSION}_amd64.deb) | \`sudo apt install ./kget_${VERSION}_amd64.deb\` |"
+            echo "| Command line only | Homebrew, crates.io or a single binary, see Install below | |"
+            echo
+            echo "The Linux packages need glibc 2.35 or newer (Ubuntu 22.04, Debian 12). To run the desktop app without"
+            echo "installing it: [kget-${VERSION}-linux-x64-gui](${DL}/kget-${VERSION}-linux-x64-gui) (Linux x86_64) or"
+            echo "[kget-${VERSION}-windows-x64-gui.exe](${DL}/kget-${VERSION}-windows-x64-gui.exe) (Windows x64)."
+            echo
+          } > notes.md
           # Section of CHANGELOG.md for this version
           awk -v v="$VERSION" '
             $0 ~ "^## \\[" v "\\]" { on=1; next }
@@ -439,7 +464,7 @@ jobs:
             python3 -B scripts/changelog.py preview --version "$VERSION" |
               awk '/^===== CHANGELOG.md$/ { on=1; getline; next } /^===== / { on=0 } on' > section.md
           fi
-          cat section.md > notes.md
+          cat section.md >> notes.md
           {
             echo
             echo "## Install"

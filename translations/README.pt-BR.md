@@ -16,6 +16,22 @@ HTTP/HTTPS · FTP/SFTP · WebDAV · BitTorrent · Metalink · yt-dlp · Hugging 
 
 ---
 
+## Baixar o KGet
+
+| Sistema | Download | Como instalar |
+|---------|----------|---------------|
+| macOS 13+ (Apple Silicon) | [KGet para macOS (.dmg)](https://github.com/davimf721/KGet/releases/latest/download/KGet-macOS.dmg) | Abra e arraste o KGet para Aplicativos |
+| Windows 10 / 11 (x64) | [Instalador do KGet (.msi)](https://github.com/davimf721/KGet/releases/latest/download/KGet-windows-x64.msi) | Execute; ele coloca o KGet no menu Iniciar. Não é assinado, então o SmartScreen pode perguntar: **Mais informações**, **Executar assim mesmo** |
+| Linux x86_64, qualquer distro | [AppImage do KGet](https://github.com/davimf721/KGet/releases/latest/download/KGet-x86_64.AppImage) | `chmod +x KGet-x86_64.AppImage` e execute |
+| Debian, Ubuntu (x86_64) | [Pacote do KGet (.deb)](https://github.com/davimf721/KGet/releases/latest/download/kget_amd64.deb) | `sudo apt install ./kget_amd64.deb` |
+| Só a linha de comando | `brew install davimf721/kget/kget` ou `cargo install Kget` | Ou um binário único para o seu sistema na [última release](https://github.com/davimf721/KGet/releases/latest) |
+
+Os links apontam sempre para a última release. Os pacotes Linux precisam da glibc 2.35 ou mais nova (Ubuntu 22.04,
+Debian 12). Macs Intel: use a linha de comando (Homebrew). Checksums: `SHA256SUMS-<versão>.txt` na [release](https://github.com/davimf721/KGet/releases/latest).
+Para usar o app desktop sem instalar, ou um binário único da linha de comando, veja [Binários prontos](#binários-prontos).
+
+---
+
 ## Por que KGet?
 
 A maioria das ferramentas de download é simples demais (clones de wget com conexão única) ou pesada demais (apps Electron). O KGet é um **motor de download nativo em Rust** que oferece:
@@ -98,8 +114,14 @@ brew install davimf721/kget/kget --with-gui --with-torrent # todas as features o
 ### Binários prontos
 
 Baixe a versão mais recente em [Releases](https://github.com/davimf721/KGet/releases):
-- **macOS** — `KGet-1.8.2-macOS-Native.dmg` (app SwiftUI nativo, sem necessidade de Rust)
-- **Linux/Windows** — binário CLI ou GUI (veja os assets do release)
+- **App para macOS** — `KGet-1.8.2-macOS-Native.dmg` (app SwiftUI nativo para Apple Silicon, sem necessidade de Rust)
+- **Instalador para Windows** — `KGet-1.8.2-windows-x64.msi` (app desktop, atalho no menu Iniciar, `kget` no PATH opcional)
+- **Pacotes Linux** — `KGet-1.8.2-x86_64.AppImage` (qualquer distro) e `kget_1.8.2_amd64.deb` (Debian, Ubuntu); os dois precisam da glibc 2.35 ou mais nova
+- **App desktop sem instalar** — `kget-1.8.2-linux-x64-gui` / `.tar.gz` (Linux x86_64), `kget-1.8.2-windows-x64-gui.exe` / `.zip` (Windows x64)
+- **CLI para macOS** — `kget-1.8.2-macos-arm64` (Apple Silicon) / `kget-1.8.2-macos-x64` (Intel)
+- **CLI para Linux** — `kget-1.8.2-linux-x64`, `kget-1.8.2-linux-x64-static` (musl), `kget-1.8.2-linux-arm64`
+- **CLI para Windows** — `kget-1.8.2-windows-x64.exe` / `.zip`
+- Confira com `SHA256SUMS-1.8.2.txt`
 
 ### Via crates.io
 
