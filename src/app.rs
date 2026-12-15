@@ -345,6 +345,34 @@ mod tests {
         }
     }
 
+    /// The desktop app's tray counts a download from its first message, so
+    /// the worker answers Start before it submits the job (which may then
+    /// wait in the queue).
+    #[test]
+    fn start_is_answered_before_the_job_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = JobManager::with_concurrency(Config::default(), 1);
+        manager.set_record_history(false);
+        let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
+        let (msg_tx, msg_rx) = std::sync::mpsc::channel();
+        let _worker = spawn_download_worker_with_manager(manager, cmd_rx, msg_tx);
+        cmd_tx
+            .send(DownloadCommand::Start {
+                id: 9,
+                url: "http://127.0.0.1:9/never.iso".into(),
+                output_path: dir.path().join("never.iso").to_string_lossy().into_owned(),
+                is_advanced: false,
+                verify_iso: false,
+                expected_sha256: None,
+            })
+            .unwrap();
+        let first = msg_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(
+            matches!(&first, WorkerToGuiMessage::StatusUpdate { id: 9, text } if text.starts_with("Initializing")),
+            "{first}"
+        );
+    }
+
     #[test]
     fn paused_and_cancelled_jobs_end_with_their_own_message() {
         let manager = JobManager::with_concurrency(Config::default(), 1);

@@ -17,18 +17,7 @@ mod tray;
 
 #[cfg(not(any(target_os = "linux", target_os = "windows")))]
 mod tray {
-    // Never built here: no tray exists, so no action is ever sent.
-    #[allow(dead_code)]
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum TrayAction {
-        Open,
-        PauseAll,
-        Quit,
-    }
-
-    pub struct Tray {
-        pub actions: std::sync::mpsc::Receiver<TrayAction>,
-    }
+    pub struct Tray;
 
     impl Tray {
         pub fn can_hold_app(&self) -> bool {
@@ -37,16 +26,52 @@ mod tray {
     }
 }
 
+use kget::single_instance::{self, Claim};
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use tray::{Tray, TrayAction};
+use std::time::Duration;
+use tray::Tray;
+
+/// What the tray, or a later launch of the app, asks the main thread to do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+// Without a tray (macOS) only later launches send actions, all of them Show.
+#[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(dead_code))]
+enum AppAction {
+    /// Show the window; fill the URL field when a URL came with the request.
+    Show(Option<String>),
+    PauseAll,
+    Quit,
+}
+
+/// Sends [`AppAction`]s from other threads and wakes the window, if one is
+/// open, so it handles them at once.
+#[derive(Clone)]
+struct Actions {
+    tx: mpsc::Sender<AppAction>,
+    repaint: Arc<Mutex<Option<egui::Context>>>,
+}
+
+impl Actions {
+    fn send(&self, action: AppAction) {
+        let _ = self.tx.send(action);
+        if let Ok(ctx) = self.repaint.lock()
+            && let Some(ctx) = ctx.as_ref()
+        {
+            ctx.request_repaint();
+        }
+    }
+}
 
 /// Opens the main window and runs until the user quits.
 ///
 /// Shared by `kget --gui` and the standalone `kget-gui` binary
 /// (`src/bin/kget-gui.rs`), so window options and startup live in one place.
+///
+/// Only one app runs per user: when one is already running, its window is
+/// shown (with `initial_url` filled in) and this call returns at once.
 ///
 /// On Linux and Windows a tray icon keeps KGet running when the window is
 /// closed: the window really closes (eframe returns) and opens again from
@@ -55,6 +80,39 @@ use tray::{Tray, TrayAction};
 /// `initial_url` only fills the URL field; nothing starts until the user does.
 pub fn run(config: kget::config::Config, initial_url: Option<String>) -> Result<(), eframe::Error> {
     use kget::app::spawn_download_worker;
+
+    let (action_tx, action_rx) = mpsc::channel::<AppAction>();
+    let repaint: Arc<Mutex<Option<egui::Context>>> = Arc::default();
+    let actions = Actions {
+        tx: action_tx,
+        repaint: repaint.clone(),
+    };
+
+    // Before anything else: a running app takes over this launch.
+    let request = single_instance::Request {
+        url: initial_url.clone(),
+    };
+    let claim = single_instance::gui_paths().and_then(|paths| {
+        single_instance::claim(
+            &paths,
+            kget::daemon::transport::TransportKind::from_env(),
+            &request,
+        )
+    });
+    let _instance_server = match claim {
+        Ok(Claim::Forwarded) => return Ok(()),
+        Ok(Claim::Primary(primary)) => {
+            let actions = actions.clone();
+            primary
+                .serve(move |request| actions.send(AppAction::Show(request.url)))
+                .map_err(|e| eprintln!("KGet: later launches will open a second app: {e}"))
+                .ok()
+        }
+        Err(e) => {
+            eprintln!("KGet: could not check for a running KGet, starting anyway: {e}");
+            None
+        }
+    };
 
     let (download_tx, download_rx_worker) = mpsc::channel::<DownloadCommand>();
     let (status_tx_worker, status_rx_hub) = mpsc::channel::<WorkerToGuiMessage>();
@@ -71,18 +129,27 @@ pub fn run(config: kget::config::Config, initial_url: Option<String>) -> Result<
         active.clone(),
     );
 
-    let repaint: Arc<Mutex<Option<egui::Context>>> = Arc::default();
     #[cfg(any(target_os = "linux", target_os = "windows"))]
-    let tray: Option<Rc<Tray>> = Tray::spawn(active, repaint.clone()).map(Rc::new);
+    let tray: Option<Tray> = {
+        let actions = actions.clone();
+        Tray::spawn(active, move |action| {
+            actions.send(match action {
+                tray::TrayAction::Open => AppAction::Show(None),
+                tray::TrayAction::PauseAll => AppAction::PauseAll,
+                tray::TrayAction::Quit => AppAction::Quit,
+            })
+        })
+    };
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-    let tray: Option<Rc<Tray>> = {
+    let tray: Option<Tray> = {
         let _ = active;
         None
     };
 
     let gui: Rc<RefCell<Option<KGetGui>>> = Rc::default();
+    let action_rx = Rc::new(action_rx);
     let mut status_rx_gui = Some(status_rx_gui);
-    let mut initial_url = initial_url;
+    let mut url_for_window = initial_url;
     let quit = Rc::new(Cell::new(false));
     let mut told_about_tray = false;
 
@@ -90,12 +157,12 @@ pub fn run(config: kget::config::Config, initial_url: Option<String>) -> Result<
         window_open.store(true, Ordering::Relaxed);
         let result = eframe::run_native("KGet Downloader", native_options(), {
             let gui = gui.clone();
-            let tray = tray.clone();
+            let action_rx = action_rx.clone();
             let quit = quit.clone();
             let repaint = repaint.clone();
             let download_tx = download_tx.clone();
             let status_rx = status_rx_gui.take();
-            let url = initial_url.take();
+            let url = url_for_window.take();
             Box::new(move |cc| {
                 egui_extras::install_image_loaders(&cc.egui_ctx);
                 if let Ok(mut slot) = repaint.lock() {
@@ -106,16 +173,19 @@ pub fn run(config: kget::config::Config, initial_url: Option<String>) -> Result<
                     match (slot.as_mut(), status_rx) {
                         (Some(existing), _) => existing.attach(cc),
                         (None, Some(status_rx)) => {
-                            let mut app = KGetGui::new(cc, download_tx, status_rx);
-                            if let Some(url) = url {
-                                app.url = url;
-                            }
-                            *slot = Some(app);
+                            *slot = Some(KGetGui::new(cc, download_tx, status_rx));
                         }
                         (None, None) => {}
                     }
+                    if let (Some(app), Some(url)) = (slot.as_mut(), url) {
+                        app.url = url;
+                    }
                 }
-                Ok(Box::new(Window { gui, tray, quit }))
+                Ok(Box::new(Window {
+                    gui,
+                    actions: action_rx,
+                    quit,
+                }))
             })
         });
         window_open.store(false, Ordering::Relaxed);
@@ -124,9 +194,10 @@ pub fn run(config: kget::config::Config, initial_url: Option<String>) -> Result<
         }
         result?;
 
-        let Some(tray) = tray.as_deref().filter(|t| !quit.get() && t.can_hold_app()) else {
+        let stay_in_tray = !quit.get() && tray.as_ref().is_some_and(Tray::can_hold_app);
+        if !stay_in_tray {
             break;
-        };
+        }
         if !told_about_tray {
             told_about_tray = true;
             send_native_notification(
@@ -134,14 +205,17 @@ pub fn run(config: kget::config::Config, initial_url: Option<String>) -> Result<
                 "Downloads continue in the background. Use the tray icon to open KGet or quit.",
             );
         }
-        // The window is closed: wait for the tray.
+        // The window is closed: wait for the tray or a later launch.
         let reopen = loop {
-            match tray.actions.recv() {
-                Ok(TrayAction::Open) => break true,
-                Ok(TrayAction::PauseAll) => {
+            match action_rx.recv() {
+                Ok(AppAction::Show(url)) => {
+                    url_for_window = url;
+                    break true;
+                }
+                Ok(AppAction::PauseAll) => {
                     let _ = download_tx.send(DownloadCommand::PauseAll);
                 }
-                Ok(TrayAction::Quit) | Err(_) => break false,
+                Ok(AppAction::Quit) | Err(_) => break false,
             }
         };
         if !reopen {
@@ -175,11 +249,11 @@ fn native_options() -> eframe::NativeOptions {
     native_options
 }
 
-/// The open window: the app state outlives it, so it is shared, and tray
-/// actions are handled here while the window exists.
+/// The open window: the app state outlives it, so it is shared, and
+/// [`AppAction`]s are handled here while the window exists.
 struct Window {
     gui: Rc<RefCell<Option<KGetGui>>>,
-    tray: Option<Rc<Tray>>,
+    actions: Rc<mpsc::Receiver<AppAction>>,
     quit: Rc<Cell<bool>>,
 }
 
@@ -189,18 +263,19 @@ impl eframe::App for Window {
         let Some(gui) = gui.as_mut() else {
             return;
         };
-        if let Some(tray) = &self.tray {
-            while let Ok(action) = tray.actions.try_recv() {
-                match action {
-                    TrayAction::Open => {
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        while let Ok(action) = self.actions.try_recv() {
+            match action {
+                AppAction::Show(url) => {
+                    if let Some(url) = url {
+                        gui.url = url;
                     }
-                    TrayAction::PauseAll => gui.pause_all(),
-                    TrayAction::Quit => {
-                        self.quit.set(true);
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                    }
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                AppAction::PauseAll => gui.pause_all(),
+                AppAction::Quit => {
+                    self.quit.set(true);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             }
         }
@@ -210,8 +285,15 @@ impl eframe::App for Window {
 
 /// Sits between the download worker and the window. Sends the end-of-download
 /// notifications and counts active downloads for the tray, whether or not a
-/// window is open. Progress is dropped while no window is open (the next one
-/// shows fresh numbers); every other message waits for the window.
+/// window is open.
+///
+/// A download counts from its first message: the worker sends "Initializing"
+/// as soon as it gets `Start`, before the job runs or waits in a queue.
+///
+/// While no window is open, nothing piles up: progress and torrent stats are
+/// dropped (the next window gets fresh ones within a second) and only the
+/// latest status line per download is kept, plus its `SHA256:` line. Kept
+/// lines go out before that download's final message, or when a window opens.
 fn spawn_status_hub(
     from_worker: mpsc::Receiver<WorkerToGuiMessage>,
     to_window: mpsc::Sender<WorkerToGuiMessage>,
@@ -220,36 +302,57 @@ fn spawn_status_hub(
 ) {
     let hub = move || {
         let mut running = std::collections::HashSet::new();
-        for message in from_worker {
+        let mut held = HeldStatus::default();
+        loop {
+            let message = match from_worker.recv_timeout(Duration::from_millis(200)) {
+                Ok(message) => message,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if window_open.load(Ordering::Relaxed) {
+                        held.flush_all(&to_window);
+                    }
+                    continue;
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            };
             let id = message.id();
-            match &message {
+            let finished = match &message {
                 WorkerToGuiMessage::Completed { path, .. } => {
-                    running.remove(&id);
                     let name = std::path::Path::new(path)
                         .file_name()
                         .map(|n| n.to_string_lossy().into_owned())
                         .unwrap_or_else(|| path.clone());
                     send_native_notification("Download complete", &name);
+                    true
                 }
                 WorkerToGuiMessage::Error { message: text, .. } => {
-                    running.remove(&id);
                     send_native_notification("Download failed", text);
+                    true
                 }
-                WorkerToGuiMessage::Cancelled { .. } | WorkerToGuiMessage::Paused { .. } => {
-                    running.remove(&id);
-                }
+                WorkerToGuiMessage::Cancelled { .. } | WorkerToGuiMessage::Paused { .. } => true,
                 WorkerToGuiMessage::Progress { .. }
                 | WorkerToGuiMessage::StatusUpdate { .. }
-                | WorkerToGuiMessage::TorrentStats { .. } => {
-                    running.insert(id);
-                }
+                | WorkerToGuiMessage::TorrentStats { .. } => false,
+            };
+            if finished {
+                running.remove(&id);
+            } else {
+                running.insert(id);
             }
             active.store(running.len(), Ordering::Relaxed);
-            let progress = matches!(message, WorkerToGuiMessage::Progress { .. });
-            if progress && !window_open.load(Ordering::Relaxed) {
+
+            if window_open.load(Ordering::Relaxed) {
+                held.flush_all(&to_window);
+                let _ = to_window.send(message);
                 continue;
             }
-            let _ = to_window.send(message);
+            match message {
+                WorkerToGuiMessage::Progress { .. } | WorkerToGuiMessage::TorrentStats { .. } => {}
+                WorkerToGuiMessage::StatusUpdate { id, text } => held.keep(id, text),
+                other => {
+                    held.flush(id, &to_window);
+                    let _ = to_window.send(other);
+                }
+            }
         }
     };
     if let Err(e) = std::thread::Builder::new()
@@ -257,6 +360,47 @@ fn spawn_status_hub(
         .spawn(hub)
     {
         eprintln!("KGet: could not start the status thread: {e}");
+    }
+}
+
+/// Status lines held back by the hub while no window is open.
+#[derive(Default)]
+struct HeldStatus {
+    /// Latest line per download
+    latest: HashMap<u64, String>,
+    /// Latest `SHA256: <hash>` line per download (the window reads the hash
+    /// from it, so a later line must not replace it)
+    sha256: HashMap<u64, String>,
+}
+
+impl HeldStatus {
+    fn keep(&mut self, id: u64, text: String) {
+        if text.starts_with("SHA256: ") {
+            self.sha256.insert(id, text);
+        } else {
+            self.latest.insert(id, text);
+        }
+    }
+
+    fn flush(&mut self, id: u64, to: &mpsc::Sender<WorkerToGuiMessage>) {
+        for text in [self.latest.remove(&id), self.sha256.remove(&id)]
+            .into_iter()
+            .flatten()
+        {
+            let _ = to.send(WorkerToGuiMessage::StatusUpdate { id, text });
+        }
+    }
+
+    fn flush_all(&mut self, to: &mpsc::Sender<WorkerToGuiMessage>) {
+        let ids: Vec<u64> = self
+            .latest
+            .keys()
+            .chain(self.sha256.keys())
+            .copied()
+            .collect();
+        for id in ids {
+            self.flush(id, to);
+        }
     }
 }
 
@@ -2422,7 +2566,6 @@ impl eframe::App for KGetGui {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
     fn progress(id: u64) -> WorkerToGuiMessage {
         WorkerToGuiMessage::Progress {
@@ -2435,37 +2578,117 @@ mod tests {
         }
     }
 
-    /// Waits for the hub thread to catch up with what was sent.
-    fn settle() {
-        std::thread::sleep(Duration::from_millis(100));
+    fn status(id: u64, text: &str) -> WorkerToGuiMessage {
+        WorkerToGuiMessage::StatusUpdate {
+            id,
+            text: text.into(),
+        }
     }
 
-    #[test]
-    fn status_hub_counts_active_downloads_and_holds_progress_while_closed() {
+    struct Hub {
+        to_hub: mpsc::Sender<WorkerToGuiMessage>,
+        window: mpsc::Receiver<WorkerToGuiMessage>,
+        open: Arc<AtomicBool>,
+        active: Arc<AtomicUsize>,
+    }
+
+    fn hub() -> Hub {
         let (to_hub, from_worker) = mpsc::channel();
         let (to_window, window) = mpsc::channel();
         let open = Arc::new(AtomicBool::new(true));
         let active = Arc::new(AtomicUsize::new(0));
         spawn_status_hub(from_worker, to_window, open.clone(), active.clone());
+        Hub {
+            to_hub,
+            window,
+            open,
+            active,
+        }
+    }
 
-        to_hub.send(progress(1)).unwrap();
-        to_hub.send(progress(2)).unwrap();
-        settle();
-        assert_eq!(active.load(Ordering::Relaxed), 2);
-        assert_eq!(window.try_iter().count(), 2);
+    impl Hub {
+        fn next(&self) -> WorkerToGuiMessage {
+            self.window
+                .recv_timeout(Duration::from_secs(5))
+                .expect("the hub forwarded nothing")
+        }
 
-        // Window closed: progress is dropped, the end of a download is kept.
-        open.store(false, Ordering::Relaxed);
-        to_hub.send(progress(1)).unwrap();
-        to_hub.send(WorkerToGuiMessage::Paused { id: 1 }).unwrap();
-        to_hub
+        fn nothing_more(&self) {
+            assert!(
+                self.window
+                    .recv_timeout(Duration::from_millis(300))
+                    .is_err()
+            );
+        }
+
+        fn count(&self) -> usize {
+            self.active.load(Ordering::Relaxed)
+        }
+    }
+
+    fn text(message: &WorkerToGuiMessage) -> &str {
+        match message {
+            WorkerToGuiMessage::StatusUpdate { text, .. } => text,
+            other => panic!("expected a status line, got {other}"),
+        }
+    }
+
+    #[test]
+    fn a_started_download_counts_before_it_makes_progress() {
+        let hub = hub();
+        // What the worker sends for every Start, even when the job is queued.
+        hub.to_hub
+            .send(status(1, "Initializing: https://example.com/a.iso"))
+            .unwrap();
+        hub.next();
+        assert_eq!(hub.count(), 1);
+        hub.to_hub.send(progress(2)).unwrap();
+        hub.next();
+        assert_eq!(hub.count(), 2);
+        hub.to_hub
+            .send(WorkerToGuiMessage::Paused { id: 1 })
+            .unwrap();
+        hub.to_hub
             .send(WorkerToGuiMessage::Cancelled { id: 2 })
             .unwrap();
-        settle();
-        assert_eq!(active.load(Ordering::Relaxed), 0);
-        let kept: Vec<_> = window.try_iter().collect();
-        assert_eq!(kept.len(), 2);
-        assert!(matches!(kept[0], WorkerToGuiMessage::Paused { id: 1 }));
-        assert!(matches!(kept[1], WorkerToGuiMessage::Cancelled { id: 2 }));
+        hub.next();
+        hub.next();
+        assert_eq!(hub.count(), 0);
+    }
+
+    #[test]
+    fn while_closed_progress_and_stats_are_dropped_and_status_is_coalesced() {
+        let hub = hub();
+        hub.open.store(false, Ordering::Relaxed);
+        hub.to_hub.send(progress(1)).unwrap();
+        for n in 0..1000 {
+            hub.to_hub.send(status(1, &format!("line {n}"))).unwrap();
+        }
+        hub.to_hub.send(status(1, "SHA256: abc")).unwrap();
+        hub.to_hub.send(status(1, "Verifying checksum...")).unwrap();
+        hub.nothing_more();
+        assert_eq!(hub.count(), 1);
+
+        // The end of the download goes out at once, after what was kept.
+        hub.to_hub
+            .send(WorkerToGuiMessage::Paused { id: 1 })
+            .unwrap();
+        assert_eq!(text(&hub.next()), "Verifying checksum...");
+        assert_eq!(text(&hub.next()), "SHA256: abc");
+        assert!(matches!(hub.next(), WorkerToGuiMessage::Paused { id: 1 }));
+        hub.nothing_more();
+        assert_eq!(hub.count(), 0);
+    }
+
+    #[test]
+    fn kept_status_goes_out_when_a_window_opens() {
+        let hub = hub();
+        hub.open.store(false, Ordering::Relaxed);
+        hub.to_hub.send(status(3, "first")).unwrap();
+        hub.to_hub.send(status(3, "second")).unwrap();
+        hub.nothing_more();
+        hub.open.store(true, Ordering::Relaxed);
+        assert_eq!(text(&hub.next()), "second");
+        hub.nothing_more();
     }
 }

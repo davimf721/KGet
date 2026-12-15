@@ -9,11 +9,10 @@
 //! [`Tray::can_hold_app`] asks the session bus before the app hides there.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use eframe::egui;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 
@@ -27,32 +26,29 @@ pub enum TrayAction {
 
 /// Running tray icon. Dropping it removes the icon.
 pub struct Tray {
-    pub actions: mpsc::Receiver<TrayAction>,
     shutdown: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Tray {
     /// Starts the tray thread. `active` is the number of active downloads to
-    /// show; `repaint` wakes the window, when one is open, after each action.
+    /// show; `on_action` runs on the tray thread for each choice.
     /// `None` if the icon could not be created.
     pub fn spawn(
         active: Arc<AtomicUsize>,
-        repaint: Arc<Mutex<Option<egui::Context>>>,
+        on_action: impl Fn(TrayAction) + Send + 'static,
     ) -> Option<Tray> {
-        let (action_tx, actions) = mpsc::channel();
         let (ready_tx, ready_rx) = mpsc::channel();
         let shutdown = Arc::new(AtomicBool::new(false));
         let thread = {
             let shutdown = shutdown.clone();
             std::thread::Builder::new()
                 .name("kget-tray".into())
-                .spawn(move || run(action_tx, ready_tx, active, repaint, shutdown))
+                .spawn(move || run(on_action, ready_tx, active, shutdown))
                 .ok()?
         };
         match ready_rx.recv() {
             Ok(Ok(())) => Some(Tray {
-                actions,
                 shutdown,
                 thread: Some(thread),
             }),
@@ -91,10 +87,9 @@ pub fn active_label(active: usize) -> String {
 }
 
 fn run(
-    action_tx: mpsc::Sender<TrayAction>,
+    send: impl Fn(TrayAction),
     ready_tx: mpsc::Sender<Result<(), String>>,
     active: Arc<AtomicUsize>,
-    repaint: Arc<Mutex<Option<egui::Context>>>,
     shutdown: Arc<AtomicBool>,
 ) {
     let status = MenuItem::new(active_label(0), false, None);
@@ -134,14 +129,6 @@ fn run(
         }
     };
 
-    let send = |action| {
-        let _ = action_tx.send(action);
-        if let Ok(ctx) = repaint.lock()
-            && let Some(ctx) = ctx.as_ref()
-        {
-            ctx.request_repaint();
-        }
-    };
     let mut shown = 0;
     while !shutdown.load(Ordering::Relaxed) {
         #[cfg(windows)]
