@@ -21,6 +21,7 @@
 
 use clap::Parser;
 use kget::config::Config;
+use std::io::IsTerminal;
 
 #[path = "../gui.rs"]
 mod gui;
@@ -52,15 +53,18 @@ fn main() {
     }
 }
 
-/// Prints `msg` and also shows it in a dialog: with no console (double-click
-/// on Windows, a desktop launcher on Linux) stderr is invisible. On Linux the
-/// dialog needs `zenity`; without it only stderr gets the message.
+/// Prints `msg`, and when stderr is not a terminal also shows it in a dialog:
+/// with no console (double-click on Windows, a desktop launcher on Linux)
+/// stderr is invisible. In a terminal the dialog would only block it. On
+/// Linux the dialog needs `zenity`; without it only stderr gets the message.
 fn fail(msg: &str, code: i32) -> ! {
     eprintln!("{msg}");
-    rfd::MessageDialog::new()
-        .set_level(rfd::MessageLevel::Error)
-        .set_title("KGet")
-        .set_description(msg.trim_end())
-        .show();
+    if !std::io::stderr().is_terminal() {
+        rfd::MessageDialog::new()
+            .set_level(rfd::MessageLevel::Error)
+            .set_title("KGet")
+            .set_description(msg.trim_end())
+            .show();
+    }
     std::process::exit(code);
 }
