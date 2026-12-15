@@ -1207,3 +1207,165 @@ fn via_daemon_jsonl_always_ends_with_a_terminal_event() {
     }
     daemon.shutdown(&dirs);
 }
+
+/// The desktop app's worker (KGE-82): with a daemon running, a download
+/// started from the app goes on after the app closes and is there when the
+/// app opens again; scheduling, metered mode and remove go to the daemon.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gui_worker_uses_the_daemon_queue_across_sessions() {
+    use kget::app::{
+        ATTACHED_ID_BASE, DownloadCommand, WorkerToGuiMessage, spawn_download_worker_with_source,
+    };
+    use kget::jobs::DownloadState;
+    use kget::source::DaemonSource;
+    use std::sync::mpsc;
+
+    let server = MockServer::start().await;
+    let body = vec![3u8; 300_000];
+    mount(&server, "gui.bin", &body).await;
+    let url = format!("{}/gui.bin", server.uri());
+    let never = format!("{}/later.bin", server.uri());
+
+    tokio::task::spawn_blocking(move || {
+        let dirs = Dirs::new();
+        let daemon = Daemon::start(&dirs, &[], &[]);
+        let open = || {
+            let source = DaemonSource::with_client(client(&dirs)).unwrap();
+            let (cmd_tx, cmd_rx) = mpsc::channel();
+            let (msg_tx, msg_rx) = mpsc::channel();
+            let worker = spawn_download_worker_with_source(
+                Box::new(source),
+                kget::Config::default(),
+                cmd_rx,
+                msg_tx,
+            );
+            (cmd_tx, msg_rx, worker)
+        };
+        let next = |rx: &mpsc::Receiver<WorkerToGuiMessage>,
+                    what: &dyn Fn(&WorkerToGuiMessage) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            loop {
+                let left = deadline.saturating_duration_since(Instant::now());
+                let m = rx.recv_timeout(left).expect("message from the worker");
+                if what(&m) {
+                    return m;
+                }
+            }
+        };
+        let start = |id, url: &str, name: &str, scheduled_at| DownloadCommand::Start {
+            id,
+            url: url.to_string(),
+            output_path: dirs.downloads.join(name).to_string_lossy().into_owned(),
+            is_advanced: false,
+            verify_iso: false,
+            expected_sha256: None,
+            scheduled_at,
+        };
+
+        // First session: one download now, one at a later time.
+        let (tx, rx, worker) = open();
+        let backend = next(&rx, &|m| matches!(m, WorkerToGuiMessage::Backend { .. }));
+        assert!(
+            matches!(&backend, WorkerToGuiMessage::Backend { daemon: true, .. }),
+            "{backend}"
+        );
+        // The daemon saves only inside its folder, and says so.
+        let WorkerToGuiMessage::Backend {
+            download_dir: Some(daemon_dir),
+            ..
+        } = &backend
+        else {
+            panic!("no download_dir in {backend}");
+        };
+        assert!(dirs.downloads.ends_with(daemon_dir.file_name().unwrap()));
+        let outside = tempfile::tempdir().unwrap();
+        tx.send(DownloadCommand::Start {
+            id: 9,
+            url: url.clone(),
+            output_path: outside.path().join("x.bin").to_string_lossy().into_owned(),
+            is_advanced: false,
+            verify_iso: false,
+            expected_sha256: None,
+            scheduled_at: None,
+        })
+        .unwrap();
+        let refused = next(&rx, &|m| matches!(m, WorkerToGuiMessage::Error { id: 9, .. }));
+        let WorkerToGuiMessage::Error { message, .. } = refused else {
+            unreachable!()
+        };
+        assert!(
+            message.starts_with("KGet's daemon only saves inside ")
+                && message.contains("--allow-outside-download-dir"),
+            "{message}"
+        );
+        let later = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 3600;
+        tx.send(start(1, &url, "gui.bin", None)).unwrap();
+        tx.send(start(2, &never, "later.bin", Some(later))).unwrap();
+        next(&rx, &|m| {
+            matches!(m, WorkerToGuiMessage::Queued { id: 2, scheduled_at: Some(at) } if *at == later)
+        });
+        // Close the app: the daemon's jobs must not be cancelled.
+        drop(tx);
+        worker.join().unwrap();
+
+        let c = client(&dirs);
+        let done = wait_state(&c, 1, &["completed"]);
+        assert_eq!(std::fs::read(done["path"].as_str().unwrap()).unwrap(), body);
+        assert_eq!(c.get(2).unwrap()["state"], "queued");
+
+        // Second session: both jobs come back, under ids the worker picks.
+        let (tx, rx, worker) = open();
+        let mut attached = Vec::new();
+        while attached.len() < 2 {
+            if let WorkerToGuiMessage::Attached { id, info } =
+                next(&rx, &|m| matches!(m, WorkerToGuiMessage::Attached { .. }))
+            {
+                assert!(id >= ATTACHED_ID_BASE);
+                attached.push((id, info));
+            }
+        }
+        let (_, finished) = attached.iter().find(|(_, i)| i.job.url == url).unwrap();
+        assert_eq!(finished.state, DownloadState::Completed);
+        assert!(finished.path.is_some());
+        let (waiting_id, waiting) = attached.iter().find(|(_, i)| i.job.url == never).unwrap();
+        assert_eq!(waiting.scheduled_at, Some(later));
+
+        // Metered mode is the daemon's.
+        tx.send(DownloadCommand::SetMetered { on: true }).unwrap();
+        next(&rx, &|m| {
+            matches!(m, WorkerToGuiMessage::Bandwidth { status } if status.metered.on)
+        });
+        assert_eq!(c.call("throttle.get", Value::Null).unwrap()["metered"]["on"], true);
+        tx.send(DownloadCommand::SetMetered { on: false }).unwrap();
+        next(&rx, &|m| {
+            matches!(m, WorkerToGuiMessage::Bandwidth { status } if !status.metered.on)
+        });
+
+        // Pause and Resume keep the daemon's job: same id, same start time.
+        tx.send(DownloadCommand::PauseAll).unwrap();
+        next(&rx, &|m| matches!(m, WorkerToGuiMessage::Paused { id } if id == waiting_id));
+        assert_eq!(c.get(2).unwrap()["state"], "paused");
+        tx.send(DownloadCommand::Resume { id: *waiting_id }).unwrap();
+        next(&rx, &|m| matches!(m, WorkerToGuiMessage::Queued { id, .. } if id == waiting_id));
+        let resumed = c.get(2).unwrap();
+        assert_eq!(resumed["state"], "queued");
+        assert_eq!(resumed["scheduled_at"], later);
+
+        // Remove takes the scheduled job out of the daemon's queue.
+        tx.send(DownloadCommand::Remove { id: *waiting_id }).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while c.get(2).is_ok() {
+            assert!(Instant::now() < deadline, "scheduled job still in the queue");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        drop(tx);
+        worker.join().unwrap();
+        daemon.shutdown(&dirs);
+    })
+    .await
+    .unwrap();
+}
