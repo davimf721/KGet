@@ -320,7 +320,11 @@ fn spawn_status_hub(
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             };
-            let id = message.id();
+            let Some(id) = message.job_id() else {
+                // About the app (where downloads run, bandwidth, notices).
+                let _ = to_window.send(message);
+                continue;
+            };
             let finished = match &message {
                 WorkerToGuiMessage::Completed { path, .. } => {
                     let name = std::path::Path::new(path)
@@ -334,10 +338,17 @@ fn spawn_status_hub(
                     send_native_notification("Download failed", text);
                     true
                 }
-                WorkerToGuiMessage::Cancelled { .. } | WorkerToGuiMessage::Paused { .. } => true,
-                WorkerToGuiMessage::Progress { .. }
-                | WorkerToGuiMessage::StatusUpdate { .. }
-                | WorkerToGuiMessage::TorrentStats { .. } => false,
+                WorkerToGuiMessage::Cancelled { .. }
+                | WorkerToGuiMessage::Paused { .. }
+                | WorkerToGuiMessage::Removed { .. } => true,
+                // Waiting for its start time is not active.
+                WorkerToGuiMessage::Queued { scheduled_at, .. } => {
+                    scheduled_at.is_some_and(|at| at > unix_now())
+                }
+                WorkerToGuiMessage::Attached { info, .. } => {
+                    info.state.is_finished() || info.is_waiting_for_schedule(unix_now())
+                }
+                _ => false,
             };
             if finished {
                 running.remove(&id);
@@ -495,6 +506,61 @@ fn dropped_input(path: Option<&std::path::Path>, bytes: Option<&[u8]>) -> Option
 }
 
 // ============================================================================
+// Times and bandwidth
+// ============================================================================
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// `at` (Unix seconds) as a local time: `03:00` today, else `Tue 16 Dec 03:00`.
+fn local_clock(at: u64, now: u64) -> String {
+    use chrono::{Local, TimeZone};
+    let (Some(at), Some(now)) = (
+        Local.timestamp_opt(at as i64, 0).single(),
+        Local.timestamp_opt(now as i64, 0).single(),
+    ) else {
+        return String::new();
+    };
+    if at.date_naive() == now.date_naive() {
+        at.format("%H:%M").to_string()
+    } else {
+        at.format("%a %d %b %H:%M").to_string()
+    }
+}
+
+/// One line for the bandwidth in force and, when there is one, when it
+/// changes next.
+fn bandwidth_summary(status: &kget::jobs::BandwidthStatus, now: u64) -> (String, Option<String>) {
+    let rate = |limit: u64| format!("{}/s", format_bytes(limit));
+    let main = if status.paused {
+        "Metered network: downloads paused".to_string()
+    } else if status.metered.on {
+        format!("Metered network: {}", rate(status.metered.limit))
+    } else {
+        let limit = match status.limit {
+            Some(limit) if limit > 0 => format!("Limit {}", rate(limit)),
+            _ => "No speed limit".to_string(),
+        };
+        match &status.profile {
+            Some(profile) => match &profile.name {
+                Some(name) => format!("{limit} ({name})"),
+                None => format!("{limit} ({}-{})", profile.start, profile.end),
+            },
+            None => limit,
+        }
+    };
+    let next = (!status.metered.on)
+        .then_some(status.next_change_at)
+        .flatten()
+        .map(|at| format!("Changes at {}", local_clock(at, now)));
+    (main, next)
+}
+
+// ============================================================================
 // Apple-Inspired Color System
 // ============================================================================
 
@@ -602,7 +668,7 @@ pub enum DownloadStatus {
 impl DownloadStatus {
     fn label(&self) -> &str {
         match self {
-            Self::Pending => "Pending",
+            Self::Pending => "Queued",
             Self::Downloading => "Downloading",
             Self::Verifying => "Verifying",
             Self::Completed => "Completed",
@@ -672,6 +738,8 @@ pub struct DownloadItem {
     pub start_time: Option<Instant>,
     /// Torrent swarm summary ("12 peers · ↑ 40 KiB/s · ratio 0.40")
     pub torrent_info: String,
+    /// Does not start before this time (Unix seconds)
+    pub scheduled_at: Option<u64>,
 }
 
 impl DownloadItem {
@@ -722,7 +790,61 @@ impl DownloadItem {
             connections: if is_advanced { 4 } else { 1 },
             start_time: None,
             torrent_info: String::new(),
+            scheduled_at: None,
         }
+    }
+
+    /// A job of the daemon's queue the app did not start.
+    fn attached(id: u64, info: &kget::jobs::JobInfo) -> Self {
+        use kget::jobs::DownloadState as S;
+        let output = info
+            .path
+            .clone()
+            .or_else(|| info.job.output.clone())
+            .unwrap_or_default();
+        let mut item = Self::new(
+            id,
+            info.job.url.clone(),
+            output,
+            info.job.advanced,
+            info.job.verify_iso || info.job.sha256.is_some(),
+            info.job.sha256.clone(),
+        );
+        item.status = match info.state {
+            S::Queued => DownloadStatus::Pending,
+            S::Running => DownloadStatus::Downloading,
+            S::Verifying => DownloadStatus::Verifying,
+            S::Completed => DownloadStatus::Completed,
+            S::Failed => DownloadStatus::Failed,
+            S::Cancelled => DownloadStatus::Cancelled,
+            S::Paused => DownloadStatus::Paused,
+        };
+        if let Some(path) = &info.path
+            && let Some(name) = std::path::Path::new(path).file_name()
+        {
+            item.filename = name.to_string_lossy().into_owned();
+        }
+        let p = &info.progress;
+        item.progress = match (info.state, p.percent) {
+            (S::Completed, _) => 1.0,
+            (_, Some(percent)) => (percent / 100.0) as f32,
+            _ => 0.0,
+        };
+        if let Some(total) = p.total {
+            item.total_size = format_bytes(total);
+        }
+        item.error = info.error.clone();
+        item.scheduled_at = info.scheduled_at;
+        if item.status.is_active() {
+            item.start_time = Some(Instant::now());
+        }
+        item
+    }
+
+    /// Queued until a time still to come.
+    fn waits_until(&self, now: u64) -> Option<u64> {
+        self.scheduled_at
+            .filter(|at| *at > now && self.status == DownloadStatus::Pending)
     }
 }
 
@@ -737,7 +859,13 @@ pub struct KGetGui {
     is_advanced: bool,
     verify_iso: bool,
     expected_sha256: String,
+    /// "Start at" field: empty = now, else `HH:MM` or a date and time
+    start_at: String,
     filter: DownloadFilter,
+    /// Where downloads run: `Some(label)` with the daemon, `None` here
+    daemon: Option<String>,
+    /// Bandwidth in force, from the queue
+    bandwidth: Option<kget::jobs::BandwidthStatus>,
 
     // Downloads
     downloads: Vec<DownloadItem>,
@@ -794,7 +922,10 @@ impl KGetGui {
             is_advanced: true,
             verify_iso: true,
             expected_sha256: String::new(),
+            start_at: String::new(),
             filter: DownloadFilter::All,
+            daemon: None,
+            bandwidth: None,
             downloads: Vec::new(),
             next_download_id: 1,
             status_text: "Ready".into(),
@@ -861,6 +992,32 @@ impl KGetGui {
 
     fn process_status_updates(&mut self) {
         while let Ok(msg) = self.status_rx.try_recv() {
+            let msg = match msg {
+                WorkerToGuiMessage::Backend { daemon, label } => {
+                    self.daemon = daemon.then_some(label);
+                    continue;
+                }
+                WorkerToGuiMessage::Bandwidth { status } => {
+                    self.bandwidth = Some(status);
+                    continue;
+                }
+                WorkerToGuiMessage::Notice { text } => {
+                    self.status_text = text;
+                    continue;
+                }
+                WorkerToGuiMessage::Attached { id, info } => {
+                    if !self.downloads.iter().any(|d| d.id == id) {
+                        // Newest first, like downloads started here.
+                        self.downloads.insert(0, DownloadItem::attached(id, &info));
+                    }
+                    continue;
+                }
+                WorkerToGuiMessage::Removed { id } => {
+                    self.downloads.retain(|d| d.id != id);
+                    continue;
+                }
+                other => other,
+            };
             let id = msg.id();
             let Some(download) = self.downloads.iter_mut().find(|d| d.id == id) else {
                 continue;
@@ -964,6 +1121,21 @@ impl KGetGui {
                     download.eta.clear();
                     self.status_text = "Download paused".into();
                 }
+                WorkerToGuiMessage::Queued { scheduled_at, .. } => {
+                    download.status = DownloadStatus::Pending;
+                    download.scheduled_at = scheduled_at;
+                }
+                WorkerToGuiMessage::Started { .. } => {
+                    download.status = DownloadStatus::Downloading;
+                    download.scheduled_at = None;
+                    download.start_time = Some(Instant::now());
+                }
+                // Handled above.
+                WorkerToGuiMessage::Attached { .. }
+                | WorkerToGuiMessage::Removed { .. }
+                | WorkerToGuiMessage::Backend { .. }
+                | WorkerToGuiMessage::Bandwidth { .. }
+                | WorkerToGuiMessage::Notice { .. } => {}
             }
         }
     }
@@ -1170,6 +1342,16 @@ impl KGetGui {
     }
 
     fn start_download(&mut self) {
+        let scheduled_at = match self.start_at.trim() {
+            "" => None,
+            spec => match kget::runner::parse_start_time(spec) {
+                Ok(at) => Some(at),
+                Err(e) => {
+                    self.validation_error = Some(format!("Start time: {e}"));
+                    return;
+                }
+            },
+        };
         match self.validate_input() {
             Ok(()) => {
                 self.validation_error = None;
@@ -1206,8 +1388,14 @@ impl KGetGui {
                 );
                 let id = download.id;
                 self.downloads.insert(0, download);
-                self.downloads[0].status = DownloadStatus::Downloading;
-                self.downloads[0].start_time = Some(Instant::now());
+                if let Some(at) = scheduled_at {
+                    self.downloads[0].scheduled_at = Some(at);
+                    self.status_text = format!("Scheduled for {}", local_clock(at, unix_now()));
+                } else {
+                    self.downloads[0].status = DownloadStatus::Downloading;
+                    self.downloads[0].start_time = Some(Instant::now());
+                    self.status_text = "Starting download…".into();
+                }
                 self.next_download_id += 1;
                 self.download_tx
                     .send(DownloadCommand::Start {
@@ -1217,11 +1405,12 @@ impl KGetGui {
                         is_advanced: self.is_advanced,
                         verify_iso: self.verify_iso || expected_sha256.is_some(),
                         expected_sha256,
+                        scheduled_at,
                     })
                     .ok();
-                self.status_text = "Starting download…".into();
                 self.url.clear();
                 self.expected_sha256.clear();
+                self.start_at.clear();
                 // Switch to Downloads tab when a download starts.
                 self.sidebar_tab = SidebarTab::Downloads;
             }
@@ -1240,12 +1429,30 @@ impl KGetGui {
         }
     }
 
+    /// Takes the download off the list and out of the queue (the daemon's
+    /// too). A queued or running one is cancelled first.
     fn remove_download(&mut self, id: u64) {
         self.downloads.retain(|d| d.id != id);
+        self.download_tx.send(DownloadCommand::Remove { id }).ok();
     }
 
     fn clear_completed(&mut self) {
-        self.downloads.retain(|d| d.status.is_unfinished());
+        let done: Vec<u64> = self
+            .downloads
+            .iter()
+            .filter(|d| !d.status.is_unfinished())
+            .map(|d| d.id)
+            .collect();
+        for id in done {
+            self.remove_download(id);
+        }
+    }
+
+    /// Turns metered mode on or off in the queue (the daemon saves it).
+    fn set_metered(&mut self, on: bool) {
+        self.download_tx
+            .send(DownloadCommand::SetMetered { on })
+            .ok();
     }
 
     fn retry_download(&mut self, id: u64) {
@@ -1272,6 +1479,7 @@ impl KGetGui {
                     is_advanced: download.is_advanced,
                     verify_iso: download.verify_integrity,
                     expected_sha256: download.expected_sha256,
+                    scheduled_at: None,
                 })
                 .ok();
         }
@@ -1526,6 +1734,8 @@ impl KGetGui {
                 );
             });
             ui.add_space(4.0);
+            self.render_queue_status(ui, c);
+            ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.add_space(14.0);
                 let mut on = self.clipboard_monitor;
@@ -1559,6 +1769,55 @@ impl KGetGui {
                 }
             });
             ui.add_space(6.0);
+        });
+    }
+
+    /// Where downloads run, the bandwidth in force and the metered switch.
+    /// Drawn bottom-up, so the last line added is the top one.
+    fn render_queue_status(&mut self, ui: &mut egui::Ui, c: &Colors) {
+        let muted = |text: String| egui::RichText::new(text).size(11.0).color(c.text_muted);
+        if let Some(status) = self.bandwidth.clone() {
+            let mut on = status.metered.on;
+            ui.horizontal(|ui| {
+                ui.add_space(14.0);
+                let toggle = ui
+                    .checkbox(&mut on, muted("Metered network".into()))
+                    .on_hover_text(
+                        "Slow down or pause downloads on a metered connection, as set \
+                         in the config (bandwidth.metered)",
+                    );
+                if toggle.changed() {
+                    self.set_metered(on);
+                }
+            });
+            let (line, next) = bandwidth_summary(&status, unix_now());
+            if let Some(next) = next {
+                ui.horizontal(|ui| {
+                    ui.add_space(14.0);
+                    ui.label(muted(next));
+                });
+            }
+            ui.horizontal(|ui| {
+                ui.add_space(14.0);
+                ui.label(muted(line));
+            });
+        }
+        ui.horizontal(|ui| {
+            ui.add_space(14.0);
+            match &self.daemon {
+                Some(label) => {
+                    ui.label(muted("Downloads run in the KGet daemon".into()))
+                        .on_hover_text(format!(
+                            "They continue when this window and the app are closed ({label})"
+                        ));
+                }
+                None => {
+                    ui.label(muted("Downloads run in this app".into()))
+                        .on_hover_text(
+                            "Start `kget daemon` to keep downloads going after the app closes",
+                        );
+                }
+            }
         });
     }
 
@@ -1745,6 +2004,20 @@ impl KGetGui {
                     ui.checkbox(&mut self.verify_iso, "");
                     ui.label(egui::RichText::new("Verify").size(12.0).color(verify_color))
                         .on_hover_text("Calculate SHA256 checksum");
+
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+                    ui.label(egui::RichText::new("Start").size(12.0).color(c.text_muted));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.start_at)
+                            .hint_text("now")
+                            .desired_width(110.0),
+                    )
+                    .on_hover_text(
+                        "Leave empty to start now. 03:00 starts at the next 03:00; \
+                         2026-12-20 03:00 on that day.",
+                    );
                 });
 
                 // SHA256 row
@@ -1952,11 +2225,12 @@ impl KGetGui {
 
                     // Right side: status label + action buttons
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(
-                            egui::RichText::new(download.status.label())
-                                .size(11.0)
-                                .color(status_color),
-                        );
+                        let now = unix_now();
+                        let label = match download.waits_until(now) {
+                            Some(at) => format!("Starts {}", local_clock(at, now)),
+                            None => download.status.label().to_string(),
+                        };
+                        ui.label(egui::RichText::new(label).size(11.0).color(status_color));
                         ui.add_space(8.0);
 
                         match download.status {
@@ -2850,6 +3124,123 @@ mod tests {
         hub.next();
         hub.next();
         assert_eq!(hub.count(), 0);
+    }
+
+    /// A real snapshot of a job waiting for its start time.
+    fn scheduled_info(at: u64) -> kget::jobs::JobInfo {
+        let manager = kget::JobManager::with_concurrency(kget::Config::default(), 1);
+        manager.set_record_history(false);
+        let job = kget::DownloadJob::new("http://127.0.0.1:9/later.iso");
+        let id = manager.submit_scheduled(job, Some(at));
+        let info = manager.get(id).unwrap();
+        let _ = manager.cancel(id);
+        info
+    }
+
+    #[test]
+    fn a_scheduled_download_is_not_counted_as_active() {
+        let hub = hub();
+        let later = unix_now() + 3600;
+        hub.to_hub
+            .send(status(1, "Initializing: https://example.com/a.iso"))
+            .unwrap();
+        hub.to_hub
+            .send(WorkerToGuiMessage::Queued {
+                id: 1,
+                scheduled_at: Some(later),
+            })
+            .unwrap();
+        hub.next();
+        hub.next();
+        assert_eq!(hub.count(), 0);
+        hub.to_hub
+            .send(WorkerToGuiMessage::Started { id: 1 })
+            .unwrap();
+        hub.next();
+        assert_eq!(hub.count(), 1);
+
+        // A daemon job found when the app opens counts only while it runs.
+        hub.to_hub
+            .send(WorkerToGuiMessage::Attached {
+                id: 2,
+                info: Box::new(scheduled_info(later)),
+            })
+            .unwrap();
+        hub.next();
+        assert_eq!(hub.count(), 1);
+
+        // Messages about the app pass through and count nothing.
+        hub.to_hub
+            .send(WorkerToGuiMessage::Notice { text: "x".into() })
+            .unwrap();
+        assert!(matches!(hub.next(), WorkerToGuiMessage::Notice { .. }));
+        assert_eq!(hub.count(), 1);
+    }
+
+    #[test]
+    fn a_daemon_job_becomes_a_card_with_its_state_and_start_time() {
+        let later = unix_now() + 3600;
+        let mut info = scheduled_info(later);
+        let card = DownloadItem::attached(kget::app::ATTACHED_ID_BASE + 1, &info);
+        assert_eq!(card.status, DownloadStatus::Pending);
+        assert_eq!(card.waits_until(unix_now()), Some(later));
+        assert_eq!(card.url, "http://127.0.0.1:9/later.iso");
+
+        info.state = kget::jobs::DownloadState::Completed;
+        info.path = Some("/data/later.iso".into());
+        let done = DownloadItem::attached(7, &info);
+        assert_eq!(done.status, DownloadStatus::Completed);
+        assert_eq!(done.progress, 1.0);
+        assert_eq!(done.filename, "later.iso");
+        assert_eq!(done.waits_until(unix_now()), None);
+    }
+
+    #[test]
+    fn the_bandwidth_line_names_the_limit_profile_and_metered_mode() {
+        use kget::bandwidth::{BandwidthProfile, MeteredMode, MeteredState};
+        let mut status = kget::jobs::BandwidthStatus {
+            metered: MeteredState::default(),
+            limit: None,
+            paused: false,
+            profile: None,
+            next_change_at: None,
+        };
+        let now = unix_now();
+        assert_eq!(
+            bandwidth_summary(&status, now),
+            ("No speed limit".into(), None)
+        );
+
+        status.limit = Some(2 * 1024 * 1024);
+        status.profile = Some(BandwidthProfile {
+            name: Some("work".into()),
+            start: "08:00".into(),
+            end: "18:00".into(),
+            limit: Some(2 * 1024 * 1024),
+        });
+        status.next_change_at = Some(now + 60);
+        let (line, next) = bandwidth_summary(&status, now);
+        assert!(
+            line.starts_with("Limit ") && line.ends_with("(work)"),
+            "{line}"
+        );
+        assert!(next.unwrap().starts_with("Changes at "));
+
+        status.metered = MeteredState {
+            on: true,
+            mode: MeteredMode::Limit,
+            limit: 256 * 1024,
+        };
+        let (line, next) = bandwidth_summary(&status, now);
+        assert!(line.starts_with("Metered network: "), "{line}");
+        assert_eq!(next, None);
+
+        status.metered.mode = MeteredMode::Pause;
+        status.paused = true;
+        assert_eq!(
+            bandwidth_summary(&status, now).0,
+            "Metered network: downloads paused"
+        );
     }
 
     #[test]

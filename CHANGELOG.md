@@ -65,6 +65,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   use Ctrl+V or the clipboard monitor there.
 - **Clipboard monitor in the desktop app:** "Suggest copied links" in the sidebar offers to download links copied
   while KGet is open. It is off by default and saved as `gui.clipboard_monitor` in the config.
+- **Desktop app uses the daemon's queue:** when `kget daemon` is running, the desktop app sends its downloads there,
+  so they go on after the window and the app close, and they are back in the list when the app opens again (also
+  downloads added with `kget queue add`). Without a daemon the app runs downloads itself, as before. The sidebar says
+  which one is in use.
+- **Scheduled downloads in the desktop app:** the "Start" field takes `03:00` (the next time the clock shows it) or a
+  date and time; the card shows when the download starts. With a daemon the time survives a restart.
+- **Bandwidth in the desktop app:** the sidebar shows the limit in force, its time-of-day profile and when it changes,
+  and a "Metered network" switch (saved by the daemon; without one it lasts while the app runs).
 
 ### Changed
 - The daemon's queue database (`jobs.db`) moves to schema version 3, with a `scheduled_at` column and a `settings`
@@ -75,6 +83,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - CI runs the desktop app's unit tests on Linux and Windows.
 - CI builds the Windows installer, installs it silently, checks the files, the Start menu shortcut, PATH and the
   `kget://` registration, then uninstalls it and checks that they are gone. The release runs the same check.
+- New `kget::source` module: the `JobSource` trait with `LocalSource` (a `JobManager` in this process) and
+  `DaemonSource` (the daemon's queue), moved from the terminal UI so the desktop app and future frontends share it.
+  It adds `submit_at`, `get`, `bandwidth`, `set_metered`, `is_daemon`, `is_connected` and `connect_or_local`.
+- `kget::app`: `DownloadCommand::Start` has a `scheduled_at` field, and there are new commands (`Resume`, `Remove`,
+  `SetMetered`) and messages (`Queued`, `Started`, `Attached`, `Removed`, `Backend`, `Bandwidth`, `Notice`).
+  `WorkerToGuiMessage::job_id()` returns `None` for messages about the app; `id()` returns 0 for them. Code that builds
+  `Start` or matches every message needs the new field and variants. A finished job stays in the queue until the
+  frontend sends `Remove`.
 
 ## [1.8.1] - 2026-12-14
 

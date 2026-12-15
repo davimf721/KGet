@@ -7,26 +7,40 @@
 //! several downloads can run at the same time: messages carry the id of the
 //! job they belong to and [`DownloadCommand::Cancel`] stops only that job.
 //!
-//! The worker is a thin adapter over [`JobManager`]: commands become
-//! [`JobManager::submit`] / [`JobManager::cancel`] calls and [`JobEvent`]s are
-//! translated back into [`WorkerToGuiMessage`]s. New frontends should use the
-//! manager directly.
+//! The worker is a thin adapter over a [`JobSource`]: the queue of a running
+//! `kget daemon` when there is one (downloads then outlive the app), else a
+//! [`JobManager`] in this process. Commands become source calls and
+//! [`JobEvent`]s are translated back into [`WorkerToGuiMessage`]s. New
+//! frontends should use [`crate::source`] directly.
+//!
+//! With a daemon, the jobs already in its queue are announced with
+//! [`WorkerToGuiMessage::Attached`] under ids the worker picks (from
+//! [`ATTACHED_ID_BASE`] up); the frontend keeps its own ids below that.
 
 use crate::config::Config;
 use crate::events::JsonEvent;
-use crate::jobs::{DownloadState, JobEvent, JobManager};
+use crate::jobs::{BandwidthStatus, DownloadState, JobEvent, JobInfo, JobManager};
 use crate::protocol::{self, Protocol};
 use crate::runner::DownloadJob;
+use crate::source::{JobSource, LocalSource};
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::mpsc::{Receiver as MpscReceiver, RecvTimeoutError, Sender as MpscSender};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Identifier of one download job. In [`DownloadCommand`] and
 /// [`WorkerToGuiMessage`] it is chosen by the frontend; a [`JobManager`]
 /// assigns its own.
 pub use crate::jobs::JobId;
+
+/// First id the worker gives a job it did not start (see
+/// [`WorkerToGuiMessage::Attached`]). Frontend ids must stay below it.
+pub const ATTACHED_ID_BASE: JobId = 1 << 40;
+
+/// How often the worker asks for the bandwidth status (profiles change by
+/// the clock, and another client may switch metered mode).
+const BANDWIDTH_POLL: Duration = Duration::from_secs(10);
 
 /// Command sent from a frontend to the download worker.
 #[derive(Debug, Clone)]
@@ -39,9 +53,20 @@ pub enum DownloadCommand {
         is_advanced: bool,
         verify_iso: bool,
         expected_sha256: Option<String>,
+        /// Start no earlier than this time (Unix seconds); `None` = now
+        scheduled_at: Option<u64>,
     },
     /// Cancel one running job (its partial data is kept for resume).
     Cancel { id: JobId },
+    /// Queue a paused, cancelled or failed job again (it continues its
+    /// partial data).
+    Resume { id: JobId },
+    /// Forget a job: a finished one at once, a running one once it stops.
+    /// With a daemon, it leaves the daemon's queue too.
+    Remove { id: JobId },
+    /// Turn metered mode on or off; answered with
+    /// [`WorkerToGuiMessage::Bandwidth`] (or a [`WorkerToGuiMessage::Notice`]).
+    SetMetered { on: bool },
     /// Pause every queued and running job. Each one answers with
     /// [`WorkerToGuiMessage::Paused`]; starting it again continues its
     /// partial data.
@@ -74,14 +99,42 @@ pub enum WorkerToGuiMessage {
     Error { id: JobId, message: String },
     /// The job was cancelled.
     Cancelled { id: JobId },
-    /// The job was paused (see [`DownloadCommand::PauseAll`]). The worker
-    /// forgets it, like a cancelled job; its partial data is kept.
+    /// The job was paused (see [`DownloadCommand::PauseAll`]). Its partial
+    /// data is kept; [`DownloadCommand::Resume`] continues it.
     Paused { id: JobId },
+    /// The job waits in the queue: for a free slot, or until `scheduled_at`
+    /// (Unix seconds) when that is in the future.
+    Queued {
+        id: JobId,
+        scheduled_at: Option<u64>,
+    },
+    /// The job left the queue and is downloading.
+    Started { id: JobId },
+    /// A job of the daemon's queue this frontend did not start (it was
+    /// there when the app opened, or another client added it).
+    Attached { id: JobId, info: Box<JobInfo> },
+    /// The job is gone from the queue (removed here or by another client).
+    Removed { id: JobId },
+    /// Where downloads run: the daemon (they outlive the app) or this
+    /// process. Sent first, and again if the daemon stops.
+    Backend { daemon: bool, label: String },
+    /// Bandwidth limit, time-of-day profile and metered mode, sent at start,
+    /// when they change and after [`DownloadCommand::SetMetered`].
+    Bandwidth { status: BandwidthStatus },
+    /// Something the user should read that is not about one download.
+    Notice { text: String },
 }
 
 impl WorkerToGuiMessage {
-    /// The job this message belongs to.
+    /// The job this message belongs to; 0 for messages about the app
+    /// ([`Backend`](Self::Backend), [`Bandwidth`](Self::Bandwidth),
+    /// [`Notice`](Self::Notice)). Prefer [`job_id`](Self::job_id).
     pub fn id(&self) -> JobId {
+        self.job_id().unwrap_or(0)
+    }
+
+    /// The job this message belongs to, if it is about one.
+    pub fn job_id(&self) -> Option<JobId> {
         match self {
             WorkerToGuiMessage::Progress { id, .. }
             | WorkerToGuiMessage::StatusUpdate { id, .. }
@@ -89,7 +142,14 @@ impl WorkerToGuiMessage {
             | WorkerToGuiMessage::Completed { id, .. }
             | WorkerToGuiMessage::Error { id, .. }
             | WorkerToGuiMessage::Cancelled { id }
-            | WorkerToGuiMessage::Paused { id } => *id,
+            | WorkerToGuiMessage::Paused { id }
+            | WorkerToGuiMessage::Queued { id, .. }
+            | WorkerToGuiMessage::Started { id }
+            | WorkerToGuiMessage::Attached { id, .. }
+            | WorkerToGuiMessage::Removed { id } => Some(*id),
+            WorkerToGuiMessage::Backend { .. }
+            | WorkerToGuiMessage::Bandwidth { .. }
+            | WorkerToGuiMessage::Notice { .. } => None,
         }
     }
 }
@@ -110,21 +170,37 @@ impl fmt::Display for WorkerToGuiMessage {
             WorkerToGuiMessage::Error { id, message } => write!(f, "[{id}] Error: {message}"),
             WorkerToGuiMessage::Cancelled { id } => write!(f, "[{id}] Cancelled"),
             WorkerToGuiMessage::Paused { id } => write!(f, "[{id}] Paused"),
+            WorkerToGuiMessage::Queued { id, scheduled_at } => match scheduled_at {
+                Some(at) => write!(f, "[{id}] Queued until {at}"),
+                None => write!(f, "[{id}] Queued"),
+            },
+            WorkerToGuiMessage::Started { id } => write!(f, "[{id}] Started"),
+            WorkerToGuiMessage::Attached { id, info } => {
+                write!(f, "[{id}] Attached: {} ({})", info.job.url, info.state)
+            }
+            WorkerToGuiMessage::Removed { id } => write!(f, "[{id}] Removed"),
+            WorkerToGuiMessage::Backend { label, .. } => write!(f, "Backend: {label}"),
+            WorkerToGuiMessage::Bandwidth { status } => match status.limit {
+                Some(limit) => write!(f, "Bandwidth: {limit} B/s"),
+                None => write!(f, "Bandwidth: unlimited"),
+            },
+            WorkerToGuiMessage::Notice { text } => write!(f, "Notice: {text}"),
         }
     }
 }
 
 /// Spawn the blocking download worker used by the desktop GUI.
 ///
-/// Every started job runs immediately (no concurrency limit), as before the
-/// job manager existed.
+/// Uses the running daemon's queue if there is one (never starts a
+/// daemon); otherwise every started job runs at once in this process (no
+/// concurrency limit).
 pub fn spawn_download_worker(
     config: Config,
     download_rx: MpscReceiver<DownloadCommand>,
     status_tx: MpscSender<WorkerToGuiMessage>,
 ) -> thread::JoinHandle<()> {
-    let manager = JobManager::with_concurrency(config, usize::MAX);
-    spawn_download_worker_with_manager(manager, download_rx, status_tx)
+    let source = crate::source::connect_or_local(config.clone(), usize::MAX);
+    spawn_download_worker_with_source(source, config, download_rx, status_tx)
 }
 
 /// Like [`spawn_download_worker`], but runs the jobs on an existing
@@ -134,7 +210,22 @@ pub fn spawn_download_worker_with_manager(
     download_rx: MpscReceiver<DownloadCommand>,
     status_tx: MpscSender<WorkerToGuiMessage>,
 ) -> thread::JoinHandle<()> {
-    thread::spawn(move || download_worker(manager, download_rx, status_tx))
+    let config = manager.config();
+    let source = Box::new(LocalSource::new(manager));
+    spawn_download_worker_with_source(source, config, download_rx, status_tx)
+}
+
+/// Like [`spawn_download_worker`], with any [`JobSource`]. If a daemon
+/// source loses its daemon, new jobs run in this process with `fallback`.
+pub fn spawn_download_worker_with_source(
+    source: Box<dyn JobSource>,
+    fallback: Config,
+    download_rx: MpscReceiver<DownloadCommand>,
+    status_tx: MpscSender<WorkerToGuiMessage>,
+) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        Worker::new(source, fallback, status_tx).run(download_rx);
+    })
 }
 
 /// The [`DownloadJob`] for a GUI [`DownloadCommand::Start`].
@@ -163,97 +254,281 @@ pub fn gui_job(
     job
 }
 
-/// A GUI job tracked by the worker.
+/// A job tracked by the worker.
 struct Tracked {
     gui_id: JobId,
     output_path: String,
     saved: Option<String>,
+    /// Remove it from the source once it stops ([`DownloadCommand::Remove`]
+    /// of a job that was still running).
+    remove_when_done: bool,
 }
 
-fn download_worker(
-    manager: JobManager,
-    download_rx: MpscReceiver<DownloadCommand>,
-    status_tx: MpscSender<WorkerToGuiMessage>,
-) {
-    // Subscribe before submitting anything so no event is missed.
-    let events = manager.subscribe();
-    let mut jobs: HashMap<JobId, Tracked> = HashMap::new();
-    let mut by_gui: HashMap<JobId, JobId> = HashMap::new();
+struct Worker {
+    source: Box<dyn JobSource>,
+    fallback: Config,
+    tx: MpscSender<WorkerToGuiMessage>,
+    /// By source job id
+    jobs: HashMap<JobId, Tracked>,
+    /// Frontend id to source job id
+    by_gui: HashMap<JobId, JobId>,
+    bandwidth: Option<BandwidthStatus>,
+    bandwidth_at: Instant,
+}
 
-    loop {
-        match download_rx.recv_timeout(Duration::from_millis(50)) {
-            Ok(DownloadCommand::Start {
+impl Worker {
+    fn new(
+        source: Box<dyn JobSource>,
+        fallback: Config,
+        tx: MpscSender<WorkerToGuiMessage>,
+    ) -> Self {
+        Self {
+            source,
+            fallback,
+            tx,
+            jobs: HashMap::new(),
+            by_gui: HashMap::new(),
+            bandwidth: None,
+            bandwidth_at: Instant::now(),
+        }
+    }
+
+    fn send(&self, message: WorkerToGuiMessage) {
+        let _ = self.tx.send(message);
+    }
+
+    fn run(mut self, commands: MpscReceiver<DownloadCommand>) {
+        self.announce();
+        loop {
+            match commands.recv_timeout(Duration::from_millis(50)) {
+                Ok(command) => self.command(command),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => {
+                    // The app is closing. A daemon's downloads keep running;
+                    // local ones stop with their partial data kept.
+                    if !self.source.is_daemon() {
+                        for job_id in self.jobs.keys() {
+                            let _ = self.source.cancel(*job_id);
+                        }
+                    }
+                    break;
+                }
+            }
+            for event in self.source.poll_events() {
+                self.event(event);
+            }
+            if !self.source.is_connected() {
+                self.daemon_lost();
+            }
+            if self.bandwidth_at.elapsed() >= BANDWIDTH_POLL {
+                self.refresh_bandwidth(false);
+            }
+        }
+    }
+
+    /// Where downloads run, the bandwidth status and (with a daemon) the
+    /// jobs already in its queue.
+    fn announce(&mut self) {
+        self.send(WorkerToGuiMessage::Backend {
+            daemon: self.source.is_daemon(),
+            label: self.source.label(),
+        });
+        self.refresh_bandwidth(true);
+        let mut infos = self.source.snapshot();
+        infos.sort_by_key(|info| info.id);
+        for info in infos {
+            self.attach(info);
+        }
+    }
+
+    fn attach(&mut self, info: JobInfo) {
+        if self.jobs.contains_key(&info.id) {
+            return;
+        }
+        let gui_id = ATTACHED_ID_BASE + info.id;
+        let output_path = info
+            .path
+            .clone()
+            .or_else(|| info.job.output.clone())
+            .unwrap_or_default();
+        self.jobs.insert(
+            info.id,
+            Tracked {
+                gui_id,
+                output_path,
+                saved: info.path.clone(),
+                remove_when_done: false,
+            },
+        );
+        self.by_gui.insert(gui_id, info.id);
+        self.send(WorkerToGuiMessage::Attached {
+            id: gui_id,
+            info: Box::new(info),
+        });
+    }
+
+    fn refresh_bandwidth(&mut self, always: bool) {
+        self.bandwidth_at = Instant::now();
+        if let Ok(status) = self.source.bandwidth()
+            && (always || self.bandwidth.as_ref() != Some(&status))
+        {
+            self.bandwidth = Some(status.clone());
+            self.send(WorkerToGuiMessage::Bandwidth { status });
+        }
+    }
+
+    fn command(&mut self, command: DownloadCommand) {
+        match command {
+            DownloadCommand::Start {
                 id,
                 url,
                 output_path,
                 is_advanced,
                 verify_iso,
                 expected_sha256,
-            }) => {
-                let _ = status_tx.send(WorkerToGuiMessage::StatusUpdate {
+                scheduled_at,
+            } => {
+                self.send(WorkerToGuiMessage::StatusUpdate {
                     id,
                     text: format!("Initializing: {url}"),
                 });
                 let job = gui_job(&url, &output_path, is_advanced, verify_iso, expected_sha256);
-                let job_id = manager.submit(job);
-                jobs.insert(
-                    job_id,
-                    Tracked {
-                        gui_id: id,
-                        output_path,
-                        saved: None,
-                    },
-                );
-                by_gui.insert(id, job_id);
+                match self.source.submit_at(job, scheduled_at) {
+                    Ok(job_id) => {
+                        self.jobs.insert(
+                            job_id,
+                            Tracked {
+                                gui_id: id,
+                                output_path,
+                                saved: None,
+                                remove_when_done: false,
+                            },
+                        );
+                        self.by_gui.insert(id, job_id);
+                    }
+                    Err(message) => self.send(WorkerToGuiMessage::Error { id, message }),
+                }
             }
-            Ok(DownloadCommand::Cancel { id }) => {
-                if let Some(job_id) = by_gui.get(&id)
-                    && manager.cancel(*job_id).is_ok()
+            DownloadCommand::Cancel { id } => {
+                if let Some(job_id) = self.by_gui.get(&id)
+                    && self.source.cancel(*job_id).is_ok()
                 {
-                    let _ = status_tx.send(WorkerToGuiMessage::StatusUpdate {
+                    self.send(WorkerToGuiMessage::StatusUpdate {
                         id,
                         text: "Cancelling download...".into(),
                     });
                 }
             }
-            Ok(DownloadCommand::PauseAll) => {
-                for job_id in jobs.keys() {
+            DownloadCommand::Resume { id } => {
+                let Some(job_id) = self.by_gui.get(&id).copied() else {
+                    return;
+                };
+                if let Err(message) = self.source.resume(job_id) {
+                    self.send(WorkerToGuiMessage::Error { id, message });
+                }
+            }
+            DownloadCommand::Remove { id } => {
+                let Some(job_id) = self.by_gui.get(&id).copied() else {
+                    return;
+                };
+                let finished = self
+                    .source
+                    .get(job_id)
+                    .is_none_or(|info| info.state.is_finished());
+                if finished {
+                    let _ = self.source.remove(job_id);
+                    self.forget(job_id);
+                } else if let Some(tracked) = self.jobs.get_mut(&job_id) {
+                    tracked.remove_when_done = true;
+                    let _ = self.source.cancel(job_id);
+                }
+            }
+            DownloadCommand::PauseAll => {
+                for job_id in self.jobs.keys() {
                     // Jobs that already finished refuse; they report their own end.
-                    let _ = manager.pause(*job_id);
+                    let _ = self.source.pause(*job_id);
                 }
             }
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => {
-                for job_id in jobs.keys() {
-                    let _ = manager.cancel(*job_id);
+            DownloadCommand::SetMetered { on } => match self.source.set_metered(on) {
+                Ok(status) => {
+                    self.bandwidth = Some(status.clone());
+                    self.bandwidth_at = Instant::now();
+                    self.send(WorkerToGuiMessage::Bandwidth { status });
                 }
-                break;
-            }
+                Err(e) => self.send(WorkerToGuiMessage::Notice {
+                    text: format!("Could not switch metered mode: {e}"),
+                }),
+            },
         }
+    }
 
-        while let Ok(event) = events.try_recv() {
-            let job_id = event.id();
-            let Some(tracked) = jobs.get_mut(&job_id) else {
-                continue;
-            };
-            let (message, finished) = translate(&manager, tracked, event);
-            if let Some(m) = message {
-                let _ = status_tx.send(m);
-            }
-            if finished {
-                if let Some(t) = jobs.remove(&job_id) {
-                    by_gui.remove(&t.gui_id);
+    fn forget(&mut self, job_id: JobId) {
+        if let Some(tracked) = self.jobs.remove(&job_id) {
+            self.by_gui.remove(&tracked.gui_id);
+        }
+    }
+
+    fn event(&mut self, event: JobEvent) {
+        let job_id = event.id();
+        if !self.jobs.contains_key(&job_id) {
+            // Added by another client (or before this one subscribed).
+            match (&event, self.source.get(job_id)) {
+                (JobEvent::Removed { .. }, _) | (_, None) => return,
+                (_, Some(info)) => {
+                    // The snapshot already shows this event's effect.
+                    self.attach(info);
+                    return;
                 }
-                let _ = manager.remove(job_id);
             }
         }
+        let gone = matches!(event, JobEvent::Removed { .. });
+        let source = &self.source;
+        let Some(tracked) = self.jobs.get_mut(&job_id) else {
+            return;
+        };
+        let (message, stopped) = translate(|id| source.get(id), tracked, event);
+        let remove = stopped && tracked.remove_when_done;
+        if let Some(m) = message {
+            self.send(m);
+        }
+        if remove {
+            let _ = self.source.remove(job_id);
+        }
+        if remove || gone {
+            self.forget(job_id);
+        }
+    }
+
+    /// The daemon's event stream ended: say so, and run new jobs here.
+    fn daemon_lost(&mut self) {
+        let gui_ids: Vec<JobId> = self.jobs.values().map(|t| t.gui_id).collect();
+        for id in gui_ids {
+            self.send(WorkerToGuiMessage::Error {
+                id,
+                message: "Lost the KGet daemon. If it is still running, the download goes on \
+                          there; reopen KGet to see it."
+                    .into(),
+            });
+        }
+        self.jobs.clear();
+        self.by_gui.clear();
+        let manager = JobManager::with_concurrency(self.fallback.clone(), usize::MAX);
+        self.source = Box::new(LocalSource::new(manager));
+        self.send(WorkerToGuiMessage::Notice {
+            text: "The KGet daemon stopped; new downloads run in this app.".into(),
+        });
+        self.send(WorkerToGuiMessage::Backend {
+            daemon: false,
+            label: self.source.label(),
+        });
+        self.refresh_bandwidth(true);
     }
 }
 
-/// Translate one manager event into a GUI message; the flag is `true` when
-/// the job is over.
+/// Translate one source event into a frontend message; the flag is `true`
+/// when the job stopped (finished, failed, cancelled or paused).
 fn translate(
-    manager: &JobManager,
+    get: impl Fn(JobId) -> Option<JobInfo>,
     tracked: &mut Tracked,
     event: JobEvent,
 ) -> (Option<WorkerToGuiMessage>, bool) {
@@ -295,7 +570,14 @@ fn translate(
             state,
             error,
         } => match state {
-            DownloadState::Queued | DownloadState::Running => (None, false),
+            DownloadState::Queued => (
+                Some(WorkerToGuiMessage::Queued {
+                    id,
+                    scheduled_at: get(job_id).and_then(|info| info.scheduled_at),
+                }),
+                false,
+            ),
+            DownloadState::Running => (Some(WorkerToGuiMessage::Started { id }), false),
             DownloadState::Verifying => (
                 Some(WorkerToGuiMessage::StatusUpdate {
                     id,
@@ -307,7 +589,7 @@ fn translate(
                 let path = tracked
                     .saved
                     .clone()
-                    .or_else(|| manager.get(job_id).and_then(|i| i.path))
+                    .or_else(|| get(job_id).and_then(|i| i.path))
                     .unwrap_or_else(|| tracked.output_path.clone());
                 (Some(WorkerToGuiMessage::Completed { id, path }), true)
             }
@@ -321,7 +603,7 @@ fn translate(
             DownloadState::Paused => (Some(WorkerToGuiMessage::Paused { id }), true),
             DownloadState::Cancelled => (Some(WorkerToGuiMessage::Cancelled { id }), true),
         },
-        JobEvent::Removed { .. } => (None, true),
+        JobEvent::Removed { .. } => (Some(WorkerToGuiMessage::Removed { id }), true),
     }
 }
 
@@ -334,6 +616,7 @@ mod tests {
             gui_id: 7,
             output_path: "/tmp/a.iso".into(),
             saved: None,
+            remove_when_done: false,
         }
     }
 
@@ -364,9 +647,13 @@ mod tests {
                 is_advanced: false,
                 verify_iso: false,
                 expected_sha256: None,
+                scheduled_at: None,
             })
             .unwrap();
-        let first = msg_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        // Messages about the app (where downloads run, bandwidth) come first.
+        let first = std::iter::from_fn(|| msg_rx.recv_timeout(Duration::from_secs(5)).ok())
+            .find(|m| m.job_id().is_some())
+            .unwrap();
         assert!(
             matches!(&first, WorkerToGuiMessage::StatusUpdate { id: 9, text } if text.starts_with("Initializing")),
             "{first}"
@@ -375,17 +662,112 @@ mod tests {
 
     #[test]
     fn paused_and_cancelled_jobs_end_with_their_own_message() {
-        let manager = JobManager::with_concurrency(Config::default(), 1);
-        let (paused, done) = translate(&manager, &mut tracked(), state(DownloadState::Paused));
+        let (paused, done) = translate(|_| None, &mut tracked(), state(DownloadState::Paused));
         assert!(done);
         assert!(matches!(paused, Some(WorkerToGuiMessage::Paused { id: 7 })));
         let (cancelled, done) =
-            translate(&manager, &mut tracked(), state(DownloadState::Cancelled));
+            translate(|_| None, &mut tracked(), state(DownloadState::Cancelled));
         assert!(done);
         assert!(matches!(
             cancelled,
             Some(WorkerToGuiMessage::Cancelled { id: 7 })
         ));
+    }
+
+    /// A worker on a local queue, its command sender and its messages.
+    fn local_worker() -> (
+        JobManager,
+        std::sync::mpsc::Sender<DownloadCommand>,
+        std::sync::mpsc::Receiver<WorkerToGuiMessage>,
+    ) {
+        let manager = JobManager::with_concurrency(Config::default(), 1);
+        manager.set_record_history(false);
+        let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
+        let (msg_tx, msg_rx) = std::sync::mpsc::channel();
+        let _ = spawn_download_worker_with_manager(manager.clone(), cmd_rx, msg_tx);
+        (manager, cmd_tx, msg_rx)
+    }
+
+    fn wait_for(
+        rx: &std::sync::mpsc::Receiver<WorkerToGuiMessage>,
+        what: impl Fn(&WorkerToGuiMessage) -> bool,
+    ) -> WorkerToGuiMessage {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let m = rx.recv_timeout(left).expect("message from the worker");
+            if what(&m) {
+                return m;
+            }
+        }
+    }
+
+    fn start(id: JobId, dir: &std::path::Path, scheduled_at: Option<u64>) -> DownloadCommand {
+        DownloadCommand::Start {
+            id,
+            url: "http://127.0.0.1:9/never.iso".into(),
+            output_path: dir.join("never.iso").to_string_lossy().into_owned(),
+            is_advanced: false,
+            verify_iso: false,
+            expected_sha256: None,
+            scheduled_at,
+        }
+    }
+
+    #[test]
+    fn the_worker_says_where_downloads_run_and_the_bandwidth_first() {
+        let (_manager, _tx, rx) = local_worker();
+        let first = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(
+            matches!(&first, WorkerToGuiMessage::Backend { daemon: false, .. }),
+            "{first}"
+        );
+        let second = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(
+            matches!(second, WorkerToGuiMessage::Bandwidth { .. }),
+            "{second}"
+        );
+        assert_eq!(first.job_id(), None);
+        assert_eq!(first.id(), 0);
+    }
+
+    #[test]
+    fn a_scheduled_start_waits_and_remove_takes_it_out_of_the_queue() {
+        let dir = tempfile::tempdir().unwrap();
+        let (manager, tx, rx) = local_worker();
+        let later = manager.now() + 3600;
+        tx.send(start(5, dir.path(), Some(later))).unwrap();
+        let queued = wait_for(&rx, |m| {
+            matches!(m, WorkerToGuiMessage::Queued { id: 5, .. })
+        });
+        assert!(
+            matches!(queued, WorkerToGuiMessage::Queued { scheduled_at: Some(at), .. } if at == later),
+            "{queued}"
+        );
+        assert_eq!(manager.list().len(), 1);
+
+        // Still queued, so it is cancelled first and then forgotten.
+        tx.send(DownloadCommand::Remove { id: 5 }).unwrap();
+        wait_for(&rx, |m| {
+            matches!(m, WorkerToGuiMessage::Cancelled { id: 5 })
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !manager.list().is_empty() {
+            assert!(Instant::now() < deadline, "job still in the queue");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn metered_mode_is_switched_through_the_worker() {
+        let (_manager, tx, rx) = local_worker();
+        wait_for(&rx, |m| matches!(m, WorkerToGuiMessage::Bandwidth { .. }));
+        tx.send(DownloadCommand::SetMetered { on: true }).unwrap();
+        let on = wait_for(&rx, |m| matches!(m, WorkerToGuiMessage::Bandwidth { .. }));
+        assert!(matches!(on, WorkerToGuiMessage::Bandwidth { status } if status.metered.on));
+        tx.send(DownloadCommand::SetMetered { on: false }).unwrap();
+        let off = wait_for(&rx, |m| matches!(m, WorkerToGuiMessage::Bandwidth { .. }));
+        assert!(matches!(off, WorkerToGuiMessage::Bandwidth { status } if !status.metered.on));
     }
 
     #[test]
