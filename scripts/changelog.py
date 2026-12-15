@@ -351,7 +351,13 @@ def main(argv: list[str] | None = None) -> int:
             print(render(fragments, lang, heading(lang), existing), end="")
         return 0
 
-    if not fragments:
+    texts = {}
+    for rel in LANGUAGES.values():
+        with open(args.root / rel, encoding="utf-8", newline="") as f:
+            texts[rel] = f.read()
+    # With no fragments there is still work if an unreleased section needs
+    # its version heading (a release whose entries are all in it already).
+    if not fragments and not all(unreleased_span(t) for t in texts.values()):
         print("No changelog fragments in changelog.d/; nothing to assemble.", file=sys.stderr)
         return 1
     # Compute all three first, so a problem in one file changes nothing.
@@ -359,9 +365,7 @@ def main(argv: list[str] | None = None) -> int:
     for lang, rel in LANGUAGES.items():
         path = args.root / rel
         try:
-            with open(path, encoding="utf-8", newline="") as f:
-                text = f.read()
-            updated[path] = assemble_text(text, fragments, lang, heading(lang), args.version)
+            updated[path] = assemble_text(texts[rel], fragments, lang, heading(lang), args.version)
         except FragmentError as e:
             print(f"{rel}: {e}", file=sys.stderr)
             return 1

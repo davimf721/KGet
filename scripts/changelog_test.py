@@ -228,6 +228,26 @@ class MergeIntoTheRealUnreleasedSection(unittest.TestCase):
             self.assertEqual(list((tmp / "changelog.d").iterdir()), [])
 
 
+class NoFragments(unittest.TestCase):
+    def test_renames_unreleased_sections_when_there_are_no_fragments(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            (tmp / "changelog.d").mkdir()
+            for lang, rel in cl.LANGUAGES.items():
+                (tmp / rel).parent.mkdir(parents=True, exist_ok=True)
+                (tmp / rel).write_text(f"# C\n\n## [{cl.UNRELEASED[lang]}]\n\n### {cl.SECTIONS['Fixed'][lang]}\n- a\n\n## [1.0.0] - 2026-01-01\n", encoding="utf-8")
+            code, _, err = run("--dir", str(tmp / "changelog.d"), "--root", str(tmp), "assemble", "1.0.1", "--date", "2026-02-01")
+            self.assertEqual(code, 0, err)
+            for lang, rel in cl.LANGUAGES.items():
+                self.assertEqual(
+                    (tmp / rel).read_text(encoding="utf-8"),
+                    f"# C\n\n## [1.0.1] - 2026-02-01\n\n### {cl.SECTIONS['Fixed'][lang]}\n- a\n\n## [1.0.0] - 2026-01-01\n",
+                )
+            # Without fragments and without an unreleased section there is nothing to do.
+            code, _, _ = run("--dir", str(tmp / "changelog.d"), "--root", str(tmp), "assemble", "1.0.2")
+            self.assertEqual(code, 1)
+
+
 class RepositoryFragments(unittest.TestCase):
     def test_changelog_d_is_valid(self):
         code, _, err = run("check")
