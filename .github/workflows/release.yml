@@ -135,11 +135,15 @@ jobs:
           VERSION="${TAG#v}"
           # "Latest" (and the Homebrew tap) only when no published release has
           # a higher version: a maintenance release never moves them back.
-          HIGHEST=$({
-            gh release list -R "$GITHUB_REPOSITORY" --limit 1000 --exclude-drafts --exclude-pre-releases \
-              --json tagName --jq '.[].tagName' | sed -n 's/^v\([0-9]*\.[0-9]*\.[0-9]*\)$/\1/p'
-            echo "$VERSION"
-          } | sort -V | tail -n 1)
+          # Read the list on its own: inside the pipeline below, a gh failure
+          # would be masked and every version would look like the highest.
+          TAGS=$(gh release list -R "$GITHUB_REPOSITORY" --limit 1000 --exclude-drafts --exclude-pre-releases \
+            --json tagName --jq '.[].tagName') || { echo "::error::Could not list the releases to decide Latest"; exit 1; }
+          if ! grep -q '^v[0-9]' <<< "$TAGS"; then
+            echo "::error::No published release found; refusing to decide Latest from an empty list"
+            exit 1
+          fi
+          HIGHEST=$({ sed -n 's/^v\([0-9]*\.[0-9]*\.[0-9]*\)$/\1/p' <<< "$TAGS"; echo "$VERSION"; } | sort -V | tail -n 1)
           if [ "$HIGHEST" = "$VERSION" ]; then LATEST=true; else LATEST=false; fi
           echo "Highest published version: $HIGHEST; $VERSION will be Latest: $LATEST"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
