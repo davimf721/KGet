@@ -811,16 +811,14 @@ impl JobManager {
     ) -> Result<(), JobError> {
         let mut st = self.inner.lock();
         let entry = st.jobs.get_mut(&id).ok_or(JobError::NotFound(id))?;
-        if by_metered {
-            if !entry.info.state.is_active() || entry.stop.is_some() {
-                return Ok(());
-            }
-            entry.info.metered_pause = true;
-        } else {
-            entry.info.metered_pause = false;
+        if by_metered && (!entry.info.state.is_active() || entry.stop.is_some()) {
+            return Ok(());
         }
+        // The mark changes only when the stop happens: a refused pause or
+        // cancel leaves the job as it was.
         match entry.info.state {
             DownloadState::Queued => {
+                entry.info.metered_pause = false;
                 entry.info.state = target;
                 entry.info.finished_at = Some(unix_now());
                 st.dequeue(id);
@@ -830,6 +828,7 @@ impl JobManager {
             }
             DownloadState::Running | DownloadState::Verifying => {
                 // The worker reports the final state when it returns.
+                entry.info.metered_pause = by_metered;
                 entry.stop = Some(target);
                 entry.cancel.store(true, Ordering::SeqCst);
             }
@@ -1637,6 +1636,9 @@ mod tests {
             assert_eq!(paused.state, DownloadState::Paused);
             assert!(paused.metered_pause);
             assert!(m2.bandwidth_status().paused);
+            // A refused client pause changes nothing: the job stays metered mode's.
+            assert!(m2.pause(running).is_err());
+            assert!(m2.get(running).unwrap().metered_pause);
 
             // Off after the slow range ended: only the job it paused resumes.
             clock.store(local(18, 0, 0), Ordering::SeqCst);
