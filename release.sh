@@ -11,6 +11,9 @@
 #   ./release.sh                 # validate, ask for confirmation, start the Release workflow
 #   ./release.sh --dry-run       # validate only; changes nothing, locally or on GitHub
 #   ./release.sh --local-build   # build the macOS CLI and DMG on this Mac; publishes nothing
+#   ./release.sh --rehearse      # run the whole Release workflow on the current branch with
+#                                # dry_run: builds and checks every file, publishes nothing,
+#                                # creates no tag (the branch must be pushed)
 #   ./release.sh --help
 #
 # Requires: git, curl, python3 and an authenticated gh. --local-build needs macOS, cargo and Xcode.
@@ -35,10 +38,12 @@ usage() { sed -n '/^# Usage:/,/^# Requires/p' "$0" | sed 's/^# \{0,1\}//'; }
 
 DRY_RUN=false
 LOCAL_BUILD=false
+REHEARSE=false
 for arg in "$@"; do
     case "$arg" in
         --dry-run)     DRY_RUN=true ;;
         --local-build) LOCAL_BUILD=true ;;
+        --rehearse)    REHEARSE=true ;;
         --help|-h)     usage; exit 0 ;;
         *)             die "Unknown argument: $arg. Use --help." ;;
     esac
@@ -239,6 +244,26 @@ check_crates_io() {
 
 if $LOCAL_BUILD; then
     local_build
+    exit 0
+fi
+
+# Rehearsal: the Release workflow with dry_run on the current branch, as it is
+# on GitHub. It passes no tag; the workflow then publishes nothing (see the
+# dry_run guards in release.yml) and keeps the files as the run's artifacts.
+if $REHEARSE; then
+    command -v gh >/dev/null 2>&1 || die "gh not found"
+    REF=$(git rev-parse --abbrev-ref HEAD)
+    [ "$REF" != HEAD ] || die "Detached HEAD: check out the branch to rehearse"
+    git fetch --quiet "$REMOTE" "$REF" 2>/dev/null || die "Branch $REF is not on $REMOTE; push it first"
+    [ "$(git rev-parse HEAD)" = "$(git rev-parse FETCH_HEAD)" ] ||
+        die "$REF differs from $REMOTE/$REF; push (or pull) first so the rehearsal runs what you have"
+    REHEARSAL=(gh workflow run "$WORKFLOW" -R "$REPO" --ref "$REF" -f dry_run=true)
+    if $DRY_RUN; then
+        echo "DRY RUN: would run: ${REHEARSAL[*]}"
+        exit 0
+    fi
+    "${REHEARSAL[@]}"
+    ok "Rehearsal of $REF started (nothing is published): https://github.com/${REPO}/actions/workflows/${WORKFLOW}"
     exit 0
 fi
 

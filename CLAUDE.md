@@ -23,11 +23,14 @@ cargo build --release --features torrent-native
 
 # Check that main is ready to release; changes nothing
 ./release.sh --dry-run
+
+# Rehearse the whole Release workflow on the current (pushed) branch; publishes nothing
+./release.sh --rehearse
 ```
 
 Changelog entries go in `changelog.d/<card>.md` (English, Portuguese and Spanish; format in `changelog.d/README.md`), never directly in the CHANGELOG files; `python3 scripts/changelog.py check` validates them and `assemble X.Y.Z` writes them into the three CHANGELOGs in the version-bump PR.
 
-Releases (including Linux/Windows binaries, the `kget-gui` desktop app for both, the Linux `.deb`/AppImage from `packaging/linux/` via `scripts/build-linux-packages.sh` and the Windows `.msi` from `packaging/windows/kget.wxs` via `scripts/build-windows-installer.ps1`) are built only by GitHub Actions: `./release.sh` validates `main` and starts `release.yml`, which creates the tag. Never push a release tag by hand. The Homebrew formula lives only in the `davimf721/homebrew-kget` tap. Manifests for winget, Scoop and the AUR are templates in `packaging/` (see `packaging/README.md`); `release.yml` fills them and attaches them to the release, and submitting them is a manual step.
+Releases (including Linux/Windows binaries, the `kget-gui` desktop app for both, the Linux `.deb`/AppImage from `packaging/linux/` via `scripts/build-linux-packages.sh` and the Windows `.msi` from `packaging/windows/kget.wxs` via `scripts/build-windows-installer.ps1`) are built only by GitHub Actions: `./release.sh` validates `main` and starts `release.yml`, which creates the tag. Never push a release tag by hand. `./release.sh --rehearse` runs `release.yml` with `dry_run` on the current pushed branch: every build, package and test job runs with the Cargo.toml version, and the `rehearsal-check` job compares the files with `scripts/release-files.sh` (update that list when the release gains or loses a file); no tag, release, crates.io or Homebrew step runs, and the files stay as the run's `release-rehearsal` artifact. The Homebrew formula lives only in the `davimf721/homebrew-kget` tap. Manifests for winget, Scoop and the AUR are templates in `packaging/` (see `packaging/README.md`); `release.yml` fills them and attaches them to the release, and submitting them is a manual step.
 
 The Rust binary is `target/release/kget`. The macOS `.app` bundle and `.dmg` go to `release/`.
 
