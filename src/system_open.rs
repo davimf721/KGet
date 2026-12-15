@@ -113,11 +113,36 @@ fn apply(mode: Mode, action: Action, target: &OsStr) -> io::Result<bool> {
 /// waited for. `Ok(true)`: the system opener was started; `Ok(false)`:
 /// `KGET_OPEN_COMMAND` handled it instead.
 pub fn open(action: Action, target: &OsStr) -> io::Result<bool> {
-    if !allow(action, target)? {
+    let target = absolute_target(target)?;
+    if !allow(action, &target)? {
         return Ok(false);
     }
-    platform_open(action, target)?;
+    platform_open(action, &target)?;
     Ok(true)
+}
+
+/// Whether `target` is a link (`magnet:`, `http:`, ...) rather than a path.
+/// A one-letter scheme is a Windows drive (`C:`), so it is a path.
+fn is_link(target: &OsStr) -> bool {
+    let Some((scheme, _)) = target.to_str().and_then(|t| t.split_once(':')) else {
+        return false;
+    };
+    scheme.len() >= 2
+        && scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+        && scheme
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c))
+}
+
+/// A path made absolute, so that no opener looks a bare name up in a search
+/// path (`ShellExecuteW`) or reads a leading `-` as an option (macOS
+/// `open`). Links are returned as they are.
+fn absolute_target(target: &OsStr) -> io::Result<std::borrow::Cow<'_, OsStr>> {
+    use std::borrow::Cow;
+    if is_link(target) {
+        return Ok(Cow::Borrowed(target));
+    }
+    Ok(Cow::Owned(std::path::absolute(target)?.into_os_string()))
 }
 
 /// Start `cmd` detached from our stdio and reap it in the background.
@@ -164,9 +189,12 @@ fn platform_open(action: Action, target: &OsStr) -> io::Result<()> {
             use std::os::windows::process::CommandExt;
             use std::process::Stdio;
             // explorer parses its own command line (not cmd syntax); Windows
-            // paths cannot contain `"`, so quoting the path is enough.
+            // paths cannot contain `"`, so quoting the path is enough. A
+            // trailing `\` (a drive root) would escape the closing quote.
+            let path = target.to_string_lossy();
+            let path = path.trim_end_matches('\\');
             let mut child = std::process::Command::new("explorer")
-                .raw_arg(format!("/select,\"{}\"", target.to_string_lossy()))
+                .raw_arg(format!("/select,\"{path}\""))
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -374,6 +402,29 @@ mod tests {
             }
         }
         assert!(found.is_empty(), "cmd.exe started in: {found:#?}");
+    }
+
+    /// Paths reach the opener absolute (no search-path lookup, no leading
+    /// `-` read as an option); links and absolute paths are unchanged.
+    #[test]
+    fn paths_are_made_absolute_and_links_are_not() {
+        let cwd = std::env::current_dir().unwrap();
+        for rel in ["-aCalculator", "calc", "sub/report&calc ^x %PATH%.txt"] {
+            let abs = absolute_target(OsStr::new(rel)).unwrap();
+            assert!(std::path::Path::new(&*abs).is_absolute(), "{rel}");
+            assert_eq!(std::path::Path::new(&*abs), cwd.join(rel), "{rel}");
+        }
+        for link in [
+            "magnet:?xt=urn:btih:a&dn=-x",
+            "http://127.0.0.1:9091/transmission/web/",
+            "https://e.com/a b",
+        ] {
+            assert_eq!(absolute_target(OsStr::new(link)).unwrap(), OsStr::new(link));
+        }
+        let abs = cwd.join("x.iso");
+        assert_eq!(absolute_target(abs.as_os_str()).unwrap(), abs.as_os_str());
+        assert!(!is_link(OsStr::new("C:\\d\\x.iso")));
+        assert!(!is_link(OsStr::new("-a:b")));
     }
 
     /// On Windows the target reaches ShellExecuteW unchanged, with no

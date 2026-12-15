@@ -381,6 +381,39 @@ fn repl_open_passes_a_special_file_name_intact() {
     );
 }
 
+/// A relative name reaches the opener as an absolute path, so a name that
+/// starts with `-` is never read as an option and a bare name is never
+/// looked up in a search path.
+#[test]
+fn repl_open_makes_a_relative_name_absolute() {
+    let dir = test_config_dir().join("open-relative");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("-aCalculator");
+    std::fs::write(&file, b"x").unwrap();
+    let record = dir.join("opened.txt");
+    let _ = std::fs::remove_file(&record);
+    kget_in(&dir)
+        .env("KGET_OPEN_COMMAND", format!("record:{}", record.display()))
+        .current_dir(&dir)
+        .arg("--interactive")
+        .write_stdin("open -aCalculator\nexit\n")
+        .timeout(std::time::Duration::from_secs(20))
+        .assert()
+        .success();
+    let line = std::fs::read_to_string(&record).unwrap();
+    let opened = line
+        .strip_prefix("open\t")
+        .and_then(|l| l.strip_suffix('\n'))
+        .unwrap_or_else(|| panic!("{line:?}"));
+    let opened = std::path::Path::new(opened);
+    assert!(opened.is_absolute(), "{line:?}");
+    assert_eq!(
+        opened.canonicalize().unwrap(),
+        file.canonicalize().unwrap(),
+        "{line:?}"
+    );
+}
+
 /// The guard: in a test run (KGET_TEST, set by .cargo/config.toml) kget
 /// refuses to start the system opener unless KGET_OPEN_COMMAND allows it.
 #[cfg(not(feature = "torrent-native"))]
