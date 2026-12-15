@@ -31,6 +31,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `kget-gui <url>` opens with the URL already filled in, which also covers dropping a file on the app. Startup errors,
   including a bad argument, appear in a dialog.
 - Building with `--features gui` now also produces `kget-gui`; `kget --gui` keeps working.
+- **Tray icon for the desktop app on Linux and Windows:** its menu shows how many downloads are active and offers
+  Open KGet, Pause All and Quit KGet; a left click opens the window. Paused downloads show a Resume button that
+  continues from the partial file.
+- Closing the window keeps KGet running in the tray, and downloads continue. On Linux this needs a tray host
+  (KDE, Xfce, Cinnamon, MATE and Ubuntu's GNOME have one); on GNOME without the AppIndicator extension, closing the
+  window quits KGet as before. The Linux tray needs no GTK or libappindicator. macOS is unchanged.
+- **Notifications** when a download finishes or fails, also while the window is closed.
+- **One app per user:** opening KGet again (menu, desktop file, a link) shows the running app's window instead of
+  starting a second one, and passes along the URL it was opened with.
 
 ### Changed
 - The daemon's queue database (`jobs.db`) moves to schema version 2 with a `scheduled_at` column. The upgrade happens
@@ -38,6 +47,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Developer
 - CI builds `kget-gui` on Linux and Windows and checks that it reports its version.
+- CI runs the desktop app's unit tests on Linux and Windows.
 
 ## [1.8.1] - 2026-12-14
 

@@ -100,7 +100,11 @@ pub fn run(config: kget::config::Config, initial_url: Option<String>) -> Result<
         )
     });
     let _instance_server = match claim {
-        Ok(Claim::Forwarded) => return Ok(()),
+        Ok(Claim::Forwarded) => {
+            // Otherwise `kget --gui` in a terminal looks like it did nothing.
+            eprintln!("KGet is already open; showed its window.");
+            return Ok(());
+        }
         Ok(Claim::Primary(primary)) => {
             let actions = actions.clone();
             primary

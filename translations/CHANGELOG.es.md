@@ -31,6 +31,15 @@ y este proyecto se adhiere al [Versionado Semántico](https://semver.org/spec/v2
 - `kget-gui <url>` se abre con la URL ya escrita, lo que también sirve al soltar un archivo sobre la app. Los errores
   al abrir, incluido un argumento inválido, aparecen en un cuadro de diálogo.
 - Compilar con `--features gui` ahora también genera `kget-gui`; `kget --gui` sigue funcionando.
+- **Icono en la bandeja para la app de escritorio en Linux y Windows:** su menú muestra cuántas descargas están
+  activas y ofrece Open KGet, Pause All y Quit KGet; un clic izquierdo abre la ventana. Las descargas en pausa muestran
+  un botón Resume que continúa desde el archivo parcial.
+- Cerrar la ventana deja KGet funcionando en la bandeja, y las descargas siguen. En Linux esto necesita un host de
+  bandeja (KDE, Xfce, Cinnamon, MATE y el GNOME de Ubuntu lo tienen); en GNOME sin la extensión AppIndicator, cerrar la
+  ventana cierra KGet como antes. La bandeja de Linux no necesita GTK ni libappindicator. macOS no cambia.
+- **Notificaciones** cuando una descarga termina o falla, también con la ventana cerrada.
+- **Una sola app por usuario:** abrir KGet otra vez (menú, archivo .desktop, un enlace) muestra la ventana de la app
+  que ya está abierta en lugar de iniciar otra, y le pasa la URL con la que se abrió.
 
 ### Cambiado
 - La base de datos de la cola del daemon (`jobs.db`) pasa a la versión 2 del esquema, con la columna `scheduled_at`.
@@ -38,6 +47,7 @@ y este proyecto se adhiere al [Versionado Semántico](https://semver.org/spec/v2
 
 ### Desarrollo
 - El CI compila `kget-gui` en Linux y Windows y comprueba que informa su versión.
+- El CI ejecuta las pruebas unitarias de la app de escritorio en Linux y Windows.
 
 ## [1.8.1] - 2026-12-14
 
