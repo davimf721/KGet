@@ -1,9 +1,10 @@
 name: Release
 
 # Builds KGet for Linux, macOS and Windows (plus the `kget-gui` desktop app for
-# Linux and Windows, and Linux .deb and AppImage packages), creates the GitHub
-# release with all binaries + SHA256SUMS, publishes the crate to crates.io and
-# updates the Homebrew tap (davimf721/homebrew-kget).
+# Linux and Windows, Linux .deb and AppImage packages and a Windows .msi
+# installer), creates the GitHub release with all binaries + SHA256SUMS,
+# publishes the crate to crates.io and updates the Homebrew tap
+# (davimf721/homebrew-kget).
 #
 # Start it with ./release.sh, which validates main first, or from the Actions tab
 # ("Run workflow" on main). There is deliberately no tag trigger: this workflow
@@ -304,6 +305,37 @@ jobs:
       - name: Install and run
         run: bash scripts/test-linux-packages.sh "${{ needs.prepare.outputs.version }}" packages
 
+  # Windows installer (.msi) around the two Windows executables built above.
+  # It is installed and uninstalled once here before it can be published.
+  windows-installer:
+    name: Windows installer (MSI)
+    needs: [prepare, build]
+    runs-on: windows-latest
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dist-windows-x64*
+          path: bins
+          merge-multiple: true
+      - name: Build the installer
+        shell: pwsh
+        run: |
+          ./scripts/build-windows-installer.ps1 -Version $env:VERSION `
+            -Kget "bins/kget-$env:VERSION-windows-x64.exe" `
+            -KgetGui "bins/kget-$env:VERSION-windows-x64-gui.exe" `
+            -Out "dist/KGet-$env:VERSION-windows-x64.msi"
+      - name: Install, check and uninstall
+        shell: pwsh
+        run: ./scripts/test-windows-installer.ps1 -Version $env:VERSION -Msi "dist/KGet-$env:VERSION-windows-x64.msi"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-windows-installer
+          path: dist/*.msi
+          if-no-files-found: error
+
   macos-dmg:
     name: macOS app (DMG)
     needs: prepare
@@ -325,7 +357,7 @@ jobs:
 
   github-release:
     name: GitHub release
-    needs: [prepare, build, linux-packages-test, macos-dmg]
+    needs: [prepare, build, linux-packages-test, windows-installer, macos-dmg]
     runs-on: ubuntu-latest
     env:
       TAG: ${{ needs.prepare.outputs.tag }}
@@ -371,6 +403,7 @@ jobs:
             echo '- Windows CLI: `kget-'"${VERSION}"'-windows-x64.exe` / `.zip`'
             echo '- Linux packages: `KGet-'"${VERSION}"'-x86_64.AppImage` (any distro: `chmod +x` and run) and `kget_'"${VERSION}"'_amd64.deb` (Debian, Ubuntu: `sudo apt install ./kget_'"${VERSION}"'_amd64.deb`; adds `kget`, the app menu entry and `kget://` links); both need glibc 2.35 or newer'
             echo '- Linux desktop app: `kget-'"${VERSION}"'-linux-x64-gui` / `.tar.gz` (x86_64; Ubuntu 22.04, Debian 12 or newer; X11 or Wayland with OpenGL and libxkbcommon; the folder picker uses xdg-desktop-portal or `zenity`, error dialogs need `zenity`)'
+            echo '- Windows installer: `KGet-'"${VERSION}"'-windows-x64.msi` (desktop app, Start menu shortcut, optional `kget` in PATH, `kget://` links; unsigned, so SmartScreen may ask for confirmation)'
             echo '- Windows desktop app: `kget-'"${VERSION}"'-windows-x64-gui.exe` / `.zip`'
           } >> notes.md
       - name: Create release

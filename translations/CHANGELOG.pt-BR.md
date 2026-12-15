@@ -29,6 +29,11 @@ e este projeto adere ao [Versionamento Semântico](https://semver.org/spec/v2.0.
   continuam do mesmo tamanho. No Windows ele abre sem janela de console. A versão de Linux roda no Ubuntu 22.04,
   Debian 12 ou mais novos (x86_64, X11 ou Wayland); o seletor de pastas usa o xdg-desktop-portal (ou o `zenity`), e as
   caixas de erro precisam do `zenity`.
+- **Instalador para Windows:** `KGet-<versão>-windows-x64.msi` instala o KGet em Arquivos de Programas com atalho no
+  menu Iniciar, adiciona o `kget` ao PATH (opcional, ligado por padrão), registra os links `kget://` e se desinstala
+  por Aplicativos instalados. Ainda não tem assinatura digital, então o SmartScreen pode pedir confirmação.
+- O `kget-gui` aceita links `kget://download?url=<URL codificada>` e `kget://host/caminho`, os mesmos que o app do
+  macOS lê, e preenche a URL para a qual eles apontam.
 - `kget-gui <url>` abre com a URL já preenchida, o que também vale para soltar um arquivo sobre o app. Erros na
   abertura, inclusive um argumento inválido, aparecem numa caixa de diálogo.
 - Compilar com `--features gui` agora também gera o `kget-gui`; `kget --gui` continua funcionando.
@@ -48,6 +53,8 @@ e este projeto adere ao [Versionamento Semântico](https://semver.org/spec/v2.0.
 - O CI gera o `.deb` e o AppImage, instala o `.deb` num Ubuntu 22.04 limpo (arquivos, `desktop-file-validate`, o
   tratador de `kget://`, o `--version` dos dois programas, remoção) e roda o AppImage extraído. A release faz a mesma
   checagem antes de publicar.
+- O CI gera o instalador do Windows, instala em modo silencioso, confere os arquivos, o atalho do menu Iniciar, o PATH
+  e o registro do `kget://`, depois desinstala e confere que tudo saiu. A release faz a mesma checagem.
 
 ## [1.8.1] - 2026-12-14
 
