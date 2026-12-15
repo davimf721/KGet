@@ -1147,50 +1147,10 @@ fn launch_tui(_config: Config, _t: &TuiArgs) -> Result<i32, BoxError> {
 
 #[cfg(feature = "gui")]
 fn launch_gui(_args: &Args, config: Config) -> Result<i32, BoxError> {
-    use kget::app::{DownloadCommand, WorkerToGuiMessage, spawn_download_worker};
-    use std::sync::mpsc::{self, Receiver as MpscReceiver, Sender as MpscSender};
-
     #[cfg(windows)]
     detach_owned_console();
 
-    let (download_tx, download_rx_worker): (
-        MpscSender<DownloadCommand>,
-        MpscReceiver<DownloadCommand>,
-    ) = mpsc::channel();
-    let (status_tx_worker, status_rx_gui): (
-        MpscSender<WorkerToGuiMessage>,
-        MpscReceiver<WorkerToGuiMessage>,
-    ) = mpsc::channel();
-
-    spawn_download_worker(config, download_rx_worker, status_tx_worker);
-
-    let mut native_options = eframe::NativeOptions::default();
-    native_options.viewport.inner_size = Some(egui::Vec2::new(980.0, 680.0));
-    native_options.viewport.min_inner_size = Some(egui::Vec2::new(820.0, 560.0));
-    native_options.viewport.resizable = Some(true);
-
-    // Embed logo in binary so it works in .app bundle
-    let logo_bytes = include_bytes!("../logo.png");
-    if let Ok(img) = image::load_from_memory(logo_bytes) {
-        let rgba_img = img.into_rgba8();
-        let (width, height) = rgba_img.dimensions();
-        let rgba = rgba_img.into_raw();
-        let icon = egui::IconData {
-            rgba,
-            width,
-            height,
-        };
-        native_options.viewport.icon = Some(std::sync::Arc::new(icon));
-    }
-
-    if let Err(e) = eframe::run_native(
-        "KGet Downloader",
-        native_options,
-        Box::new(move |cc| {
-            egui_extras::install_image_loaders(&cc.egui_ctx);
-            Ok(Box::new(gui::KGetGui::new(cc, download_tx, status_rx_gui)))
-        }),
-    ) {
+    if let Err(e) = gui::run(config, None) {
         eprintln!("Failed to launch GUI: {e}");
         return Err("Failed to launch GUI".into());
     }

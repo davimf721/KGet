@@ -56,12 +56,61 @@ jobs:
       - name: Transmission feature
         if: runner.os == 'Linux'
         run: cargo check --features torrent-transmission
-      - name: GUI build (Linux deps)
+      - name: GUI system libraries
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y libxkbcommon-dev libgtk-3-dev libdbus-1-dev
-          cargo check --features gui
+      - name: GUI build
+        if: runner.os != 'macOS'
+        run: cargo check --features gui
+      # Linux and Windows releases ship the desktop app as `kget-gui`; build it
+      # here too so a break shows up before release day. Linux is covered by
+      # the gui-linux job, in the same container the release uses.
+      - name: Desktop app (kget-gui) builds and starts
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          cargo build --locked --features gui --bin kget-gui
+          BIN=target/debug/kget-gui
+          REPORTED=$("$BIN" --version | tr -d '\r')
+          echo "$REPORTED"
+          EXPECTED=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          if [ "$REPORTED" != "kget-gui $EXPECTED" ]; then
+            echo "::error::kget-gui --version printed '$REPORTED', expected 'kget-gui $EXPECTED'"
+            exit 1
+          fi
+
+  gui-linux:
+    name: Desktop app (Linux, Ubuntu 22.04 container)
+    runs-on: ubuntu-latest
+    # Same container and packages as the linux-x64-gui release job.
+    container: ubuntu:22.04
+    steps:
+      - name: Install system packages
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends build-essential pkg-config perl curl git \
+            ca-certificates libxkbcommon-dev libwayland-dev libx11-dev
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build kget-gui and check its version
+        shell: bash
+        run: |
+          cargo build --locked --features gui --bin kget-gui
+          BIN=target/debug/kget-gui
+          REPORTED=$("$BIN" --version)
+          echo "$REPORTED"
+          EXPECTED=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          if [ "$REPORTED" != "kget-gui $EXPECTED" ]; then
+            echo "::error::kget-gui --version printed '$REPORTED', expected 'kget-gui $EXPECTED'"
+            exit 1
+          fi
+          echo "Newest glibc symbol needed:"
+          objdump -T "$BIN" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1
 
   fuzz:
     name: Fuzz (smoke)

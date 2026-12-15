@@ -23,6 +23,14 @@ y este proyecto se adhiere al [Versionado Semántico](https://semver.org/spec/v2
 - **MCP:** la herramienta `download` acepta `start_at` (`HH:MM`, `YYYY-MM-DD HH:MM` o RFC 3339) y los resultados de
   trabajo incluyen `scheduled_at`. La programación necesita el daemon: sin él, `start_at` se rechaza, porque la
   programación se perdería al terminar la sesión.
+- **App de escritorio para Linux y Windows en cada versión:** `kget-<versión>-linux-x64-gui` (con un `.tar.gz`) y
+  `kget-<versión>-windows-x64-gui.exe` (con un `.zip`). Es un ejecutable aparte, `kget-gui`, así que las descargas de
+  la CLI mantienen su tamaño. En Windows se abre sin ventana de consola. La versión de Linux funciona en Ubuntu 22.04,
+  Debian 12 o más recientes (x86_64, X11 o Wayland); el selector de carpetas usa xdg-desktop-portal (o `zenity`), y los
+  cuadros de error necesitan `zenity`.
+- `kget-gui <url>` se abre con la URL ya escrita, lo que también sirve al soltar un archivo sobre la app. Los errores
+  al abrir, incluido un argumento inválido, aparecen en un cuadro de diálogo.
+- Compilar con `--features gui` ahora también genera `kget-gui`; `kget --gui` sigue funcionando.
 
 - **Perfiles de ancho de banda por horario:** `bandwidth.profiles` en `config.json` define un límite global para toda
   la cola por franja de hora local, por ejemplo 2 MiB/s de 08:00 a 18:00 y sin límite el resto del día. Una franja
@@ -41,6 +49,9 @@ y este proyecto se adhiere al [Versionado Semántico](https://semver.org/spec/v2
 ### Cambiado
 - La base de datos de la cola del daemon (`jobs.db`) pasa a la versión 3 del esquema, con la columna `scheduled_at` y
   la tabla `settings`. La actualización ocurre sola en el primer arranque y conserva los trabajos de la cola.
+
+### Desarrollo
+- El CI compila `kget-gui` en Linux y Windows y comprueba que informa su versión.
 
 ## [1.8.1] - 2026-12-14
 

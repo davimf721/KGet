@@ -59,6 +59,7 @@ commands and events instead of reimplementing download behavior.
 
 **egui GUI** (`src/gui.rs`):
 - Feature-gated behind `gui`
+- `gui::run` opens the window; both `kget --gui` and the standalone `kget-gui` binary (`src/bin/kget-gui.rs`) call it. Linux and Windows releases ship `kget-gui`, which on Windows uses the GUI subsystem (no console window)
 - Apple-inspired system-adaptive design: `Colors` struct with `light()`/`dark()` palettes
 - Left `SidePanel` (180px): Library nav + per-category count badges + dark/light toggle
 - Download cards: 10px radius, status dot, type badges, 3px shimmer progress bar
@@ -181,8 +182,8 @@ the UniFFI bindings in `crates/kget-ffi`. Keep background downloads in mind earl
 careful use of background sessions, app groups, file providers, and share sheet
 handoff.
 
-For Windows and Linux, the desktop app is the egui GUI (`src/gui.rs`), planned
-with installers for 1.9; see the [roadmap](ROADMAP.md).
+For Windows and Linux, the desktop app is the egui GUI (`src/gui.rs`), released as
+the `kget-gui` executable; installers are planned for 1.9 (see the [roadmap](ROADMAP.md)).
 
 ## Near-Term Refactor Order
 
