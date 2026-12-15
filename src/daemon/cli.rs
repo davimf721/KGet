@@ -141,17 +141,39 @@ pub fn add(
         }
     }
     match events {
-        Some(rx) => follow(&c, id, rx, json_out, None),
+        Some(rx) => follow(
+            &c,
+            id,
+            rx,
+            if json_out {
+                Shown::DaemonJson
+            } else {
+                Shown::Text
+            },
+            None,
+        ),
         None => Ok(0),
     }
 }
 
 /// Print events of job `id` until it finishes; exit code 0 when completed.
+/// How [`follow`] prints a job's events.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Shown {
+    /// A progress line, then the final job line
+    Text,
+    /// The daemon's own events and the final job, as JSON (`queue ... --json`)
+    DaemonJson,
+    /// The `--jsonl` protocol: each download event exactly as a local
+    /// download prints it
+    Jsonl,
+}
+
 fn follow(
     c: &DaemonClient,
     id: u64,
     rx: std::sync::mpsc::Receiver<Value>,
-    json_out: bool,
+    shown: Shown,
     detach: Option<&AtomicBool>,
 ) -> Result<i32, BoxError> {
     // Wake often enough to notice a detach at once; ask the daemon at most
@@ -164,7 +186,7 @@ fn follow(
     let mut last_get = Instant::now();
     loop {
         if detach.is_some_and(|d| d.load(Ordering::SeqCst)) {
-            if !json_out {
+            if shown == Shown::Text {
                 eprintln!();
             }
             return Ok(DETACHED);
@@ -179,7 +201,7 @@ fn follow(
                 // Missed the final event (e.g. reconnect): ask directly.
                 let job = c.get(id)?;
                 if is_finished(&job["state"]) {
-                    return Ok(finish(&job, json_out));
+                    return Ok(finish(&job, shown));
                 }
                 continue;
             }
@@ -188,16 +210,19 @@ fn follow(
         if ev["id"].as_u64() != Some(id) {
             continue;
         }
-        if json_out {
-            println!("{ev}");
-        } else if ev["type"] == "download" && ev["event"]["event"] == "progress" {
-            print_progress(&ev["event"]);
+        match shown {
+            Shown::DaemonJson => println!("{ev}"),
+            Shown::Jsonl if ev["type"] == "download" => print_jsonl(&ev["event"]),
+            Shown::Text if ev["type"] == "download" && ev["event"]["event"] == "progress" => {
+                print_progress(&ev["event"])
+            }
+            _ => {}
         }
         if ev["type"] == "state" && is_finished(&ev["state"]) {
-            if !json_out {
+            if shown == Shown::Text {
                 eprintln!();
             }
-            return Ok(finish(&c.get(id)?, json_out));
+            return Ok(finish(&c.get(id)?, shown));
         }
         if ev["type"] == "removed" {
             return Ok(1);
@@ -205,16 +230,36 @@ fn follow(
     }
 }
 
-fn finish(job: &Value, json_out: bool) -> i32 {
-    if json_out {
-        println!("{job}");
-    } else {
-        print_job_line(job);
-        if let Some(err) = job["error"].as_str() {
-            eprintln!("Error: {err}");
+fn finish(job: &Value, shown: Shown) -> i32 {
+    match shown {
+        Shown::DaemonJson => println!("{job}"),
+        Shown::Text => {
+            print_job_line(job);
+            if let Some(err) = job["error"].as_str() {
+                eprintln!("Error: {err}");
+            }
         }
+        // The download events already ended with `completed` or `error`.
+        Shown::Jsonl => {}
     }
     if job["state"] == "completed" { 0 } else { 1 }
+}
+
+/// Print a daemon download event as a `--jsonl` line, in the same shape as a
+/// local download.
+fn print_jsonl(event: &Value) {
+    match serde_json::from_value::<crate::events::JsonEvent>(event.clone()) {
+        Ok(ev) => ev.emit(),
+        // A newer daemon's event: pass it on; consumers ignore what they
+        // do not know.
+        Err(_) => {
+            let mut line = event.clone();
+            if let Some(obj) = line.as_object_mut() {
+                obj.insert("v".into(), crate::events::JSONL_VERSION.into());
+                println!("{line}");
+            }
+        }
+    }
 }
 
 fn is_finished(state: &Value) -> bool {
@@ -518,38 +563,70 @@ pub fn watch(ids: &[u64], json_out: bool) -> Result<i32, BoxError> {
     Err(RpcError::internal("The daemon closed the connection").into())
 }
 
-/// `kget <url> --via-daemon`: submit, show progress, exit like a normal
-/// download (0 on success).
+/// Output of [`download_via_daemon`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ViaDaemonOutput {
+    /// Progress and messages for a person
+    Text,
+    /// Nothing on stdout (`--quiet`)
+    Quiet,
+    /// The `--jsonl` protocol, with [`DaemonJobEvent`](crate::events::DaemonJobEvent)s
+    Jsonl,
+}
+
 /// `kget --via-daemon` (with `--at`, `params.scheduled_at` is set and the
 /// daemon keeps the schedule): submit the job and follow it to the end; 0 if
 /// it completed, else 1. When `detach` is set (the first Ctrl+C), it stops
 /// following, leaves the job in the daemon and returns 130.
 pub fn download_via_daemon(
     params: &SubmitParams,
-    quiet: bool,
+    output: ViaDaemonOutput,
     detach: &AtomicBool,
 ) -> Result<i32, BoxError> {
+    use crate::events::DaemonJobEvent;
+
     let c = client(true)?;
     let rx = c.events(&SubscribeParams::default())?;
     let job = c
         .submit(params)
         .map_err(super::protocol::explain_old_daemon)?;
     let id = job["id"].as_u64().unwrap_or(0);
-    if !quiet && let Some(at) = job["scheduled_at"].as_u64() {
-        let output = job["job"]["output"].as_str().unwrap_or_default();
-        println!(
-            "Scheduled job {id} for {}: {output}",
-            crate::runner::format_local_time(at)
-        );
+    match output {
+        ViaDaemonOutput::Text => {
+            if let Some(at) = job["scheduled_at"].as_u64() {
+                let output = job["job"]["output"].as_str().unwrap_or_default();
+                println!(
+                    "Scheduled job {id} for {}: {output}",
+                    crate::runner::format_local_time(at)
+                );
+            }
+        }
+        ViaDaemonOutput::Jsonl => DaemonJobEvent::Queued {
+            job_id: id,
+            scheduled_at: job["scheduled_at"].as_u64(),
+        }
+        .emit(),
+        ViaDaemonOutput::Quiet => {}
     }
-    let code = if quiet {
-        drop(rx);
-        wait_quietly(&c, id, Some(detach))?
-    } else {
-        follow(&c, id, rx, false, Some(detach))?
+    let code = match output {
+        ViaDaemonOutput::Quiet => {
+            drop(rx);
+            wait_quietly(&c, id, Some(detach))?
+        }
+        ViaDaemonOutput::Text => follow(&c, id, rx, Shown::Text, Some(detach))?,
+        ViaDaemonOutput::Jsonl => follow(&c, id, rx, Shown::Jsonl, Some(detach))?,
     };
     if code == DETACHED {
         let job = c.get(id)?;
+        if output == ViaDaemonOutput::Jsonl {
+            DaemonJobEvent::Detached {
+                job_id: id,
+                state: job["state"].as_str().unwrap_or("unknown").to_string(),
+                scheduled_at: scheduled_start(&job),
+            }
+            .emit();
+            return Ok(code);
+        }
         let where_ = match (scheduled_start(&job), job["state"].as_str()) {
             (Some(at), _) => format!(
                 "stays scheduled for {}",

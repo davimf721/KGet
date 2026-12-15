@@ -284,14 +284,74 @@ pub enum JsonEvent {
     },
 }
 
+/// One JSON line with `"v":1` added.
+fn versioned_line(event: &impl serde::Serialize) -> String {
+    let mut v = serde_json::to_value(event).unwrap_or_default();
+    if let Some(obj) = v.as_object_mut() {
+        obj.insert("v".into(), JSONL_VERSION.into());
+    }
+    v.to_string()
+}
+
+/// Print one line to stdout and flush it.
+fn print_line(line: &str) {
+    use std::io::Write;
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(out, "{line}");
+    let _ = out.flush();
+}
+
+/// Events about the daemon job that `kget --via-daemon --jsonl` adds to the
+/// [`JsonEvent`] stream (same `"v": 1` protocol).
+///
+/// ```text
+/// {"v":1,"event":"queued","job_id":7,"scheduled_at":1797631200}
+/// {"v":1,"event":"detached","job_id":7,"state":"queued","scheduled_at":1797631200}
+/// ```
+///
+/// `queued` comes first, once the daemon accepted the job. `job_id` is the
+/// id that `kget queue status|cancel <id>` and the daemon protocol use;
+/// `scheduled_at` is the start time in Unix seconds, or `null` when the job
+/// starts as soon as a slot is free. The download events that follow
+/// (`started`, `progress`, `saved`, `completed`, `error`, ...) have the same
+/// shape as for a local download.
+///
+/// `detached` is the last line when Ctrl+C stops following the job (exit
+/// code 130): the job stays in the daemon. `state` is its state at that
+/// moment (`queued`, `running`, `paused`, ... as in `kget queue list --json`);
+/// `scheduled_at` is set while it still waits for its start time.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum DaemonJobEvent {
+    /// The daemon accepted the job.
+    Queued {
+        job_id: u64,
+        scheduled_at: Option<u64>,
+    },
+    /// This process stopped following the job; it stays in the daemon.
+    Detached {
+        job_id: u64,
+        state: String,
+        scheduled_at: Option<u64>,
+    },
+}
+
+impl DaemonJobEvent {
+    /// Serialize to a single JSON line (including `"v":1`).
+    pub fn to_line(&self) -> String {
+        versioned_line(self)
+    }
+
+    /// Print the event to stdout as one line.
+    pub fn emit(&self) {
+        print_line(&self.to_line());
+    }
+}
+
 impl JsonEvent {
     /// Serialize to a single JSON line (including `"v":1`).
     pub fn to_line(&self) -> String {
-        let mut v = serde_json::to_value(self).unwrap_or_default();
-        if let Some(obj) = v.as_object_mut() {
-            obj.insert("v".into(), JSONL_VERSION.into());
-        }
-        v.to_string()
+        versioned_line(self)
     }
 
     /// The `phase` event announced by an engine status message, if any.
@@ -311,11 +371,7 @@ impl JsonEvent {
 
     /// Print the event to stdout as one line.
     pub fn emit(&self) {
-        use std::io::Write;
-        let line = self.to_line();
-        let mut out = std::io::stdout().lock();
-        let _ = writeln!(out, "{line}");
-        let _ = out.flush();
+        print_line(&self.to_line());
     }
 }
 

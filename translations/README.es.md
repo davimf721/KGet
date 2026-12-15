@@ -394,7 +394,10 @@ Cada línea es un objeto JSON con `"v": 1` y un campo `event` (`rule`, `started`
 `files`, `file_progress`, `torrent_stats`, `phase`, `verified`, `duplicate`, `saved`, `completed`, `error`). El evento `phase` indica
 verificación (`{"event":"phase","phase":"verifying","algorithm":"sha256"}`) o extracción
 (`{"event":"phase","phase":"extracting"}`). Use los campos estructurados, nunca el texto de `status`.
-Los nuevos eventos y campos no cambian `"v"`; ignore los que no conozca. Vea el formato completo en el
+Los nuevos eventos y campos no cambian `"v"`; ignore los que no conozca. Con `--via-daemon`, los eventos de la
+descarga vienen del daemon con el mismo formato, y dos más identifican el job: `queued` (primera línea, con `job_id`
+y `scheduled_at`) y `detached` (última línea cuando Ctrl+C suelta el job, con `job_id`, `state` y `scheduled_at`).
+Vea el formato completo en el
 [README en inglés](../README.md#jsonl-events-for-scripts-and-agents).
 
 ### Todas las flags CLI

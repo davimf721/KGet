@@ -152,6 +152,15 @@ event also has the `url` it belongs to.
 | `completed` | — | Job succeeded |
 | `error` | `code`, `message`, `retryable` | Job failed |
 
+`kget --via-daemon --jsonl` relays the daemon job's download events in the
+same shape (each daemon `download` event goes through `JsonEvent::to_line`),
+and adds two `DaemonJobEvent`s about the job itself:
+
+| Event | Fields | Meaning |
+|-------|--------|---------|
+| `queued` | `job_id`, `scheduled_at` (Unix seconds or `null`) | First line: the daemon accepted the job |
+| `detached` | `job_id`, `state`, `scheduled_at` (while still waiting) | Last line on Ctrl+C (exit 130); the job stays in the daemon |
+
 Versioning: new event types and new fields are additive and keep `"v": 1`;
 consumers must ignore events and fields they do not know. `"v"` is bumped only
 for breaking changes (an event or field removed, renamed, or given a different
