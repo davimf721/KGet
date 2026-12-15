@@ -14,7 +14,8 @@ use std::time::Instant;
 ///
 /// Shared by `kget --gui` and the standalone `kget-gui` binary
 /// (`src/bin/kget-gui.rs`), so window options and startup live in one place.
-pub fn run(config: kget::config::Config) -> Result<(), eframe::Error> {
+/// `initial_url` only fills the URL field; nothing starts until the user does.
+pub fn run(config: kget::config::Config, initial_url: Option<String>) -> Result<(), eframe::Error> {
     use kget::app::spawn_download_worker;
 
     let (download_tx, download_rx_worker) = mpsc::channel::<DownloadCommand>();
@@ -46,7 +47,11 @@ pub fn run(config: kget::config::Config) -> Result<(), eframe::Error> {
         native_options,
         Box::new(move |cc| {
             egui_extras::install_image_loaders(&cc.egui_ctx);
-            Ok(Box::new(KGetGui::new(cc, download_tx, status_rx_gui)))
+            let mut app = KGetGui::new(cc, download_tx, status_rx_gui);
+            if let Some(url) = initial_url {
+                app.url = url;
+            }
+            Ok(Box::new(app))
         }),
     )
 }

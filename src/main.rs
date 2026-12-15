@@ -1120,7 +1120,7 @@ fn launch_gui(_args: &Args, config: Config) -> Result<i32, BoxError> {
     #[cfg(windows)]
     detach_owned_console();
 
-    if let Err(e) = gui::run(config) {
+    if let Err(e) = gui::run(config, None) {
         eprintln!("Failed to launch GUI: {e}");
         return Err("Failed to launch GUI".into());
     }

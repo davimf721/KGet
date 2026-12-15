@@ -29,22 +29,38 @@ mod gui;
 /// CLI for scripts, the daemon and the terminal UI.
 #[derive(Parser)]
 #[command(name = "kget-gui", version)]
-struct Args {}
+struct Args {
+    /// URL or file to put in the URL field (also what a file manager passes
+    /// when a file is dropped on the app or opened with it)
+    url: Option<String>,
+}
 
 fn main() {
-    let _args = Args::parse();
+    let args = match Args::try_parse() {
+        Ok(args) => args,
+        // --help and --version print to the terminal and exit 0.
+        Err(e) if !e.use_stderr() => e.exit(),
+        Err(e) => fail(&e.render().to_string(), e.exit_code()),
+    };
     let result = Config::load()
         .map_err(|e| format!("Could not load the configuration: {e}"))
-        .and_then(|config| gui::run(config).map_err(|e| format!("Could not open the window: {e}")));
+        .and_then(|config| {
+            gui::run(config, args.url).map_err(|e| format!("Could not open the window: {e}"))
+        });
     if let Err(msg) = result {
-        eprintln!("Error: {msg}");
-        // With no console (double-click on Windows, a desktop launcher on
-        // Linux), stderr is invisible, so also show the error in a dialog.
-        rfd::MessageDialog::new()
-            .set_level(rfd::MessageLevel::Error)
-            .set_title("KGet")
-            .set_description(&msg)
-            .show();
-        std::process::exit(1);
+        fail(&format!("Error: {msg}"), 1);
     }
+}
+
+/// Prints `msg` and also shows it in a dialog: with no console (double-click
+/// on Windows, a desktop launcher on Linux) stderr is invisible. On Linux the
+/// dialog needs `zenity`; without it only stderr gets the message.
+fn fail(msg: &str, code: i32) -> ! {
+    eprintln!("{msg}");
+    rfd::MessageDialog::new()
+        .set_level(rfd::MessageLevel::Error)
+        .set_title("KGet")
+        .set_description(msg.trim_end())
+        .show();
+    std::process::exit(code);
 }
