@@ -791,6 +791,7 @@ impl ClientRun {
     }
 
     /// Exit code, waiting at most `max`.
+    #[cfg(unix)]
     fn exit_code(&mut self, max: Duration) -> i32 {
         let deadline = Instant::now() + max;
         loop {
@@ -827,6 +828,7 @@ impl Drop for ClientRun {
 }
 
 /// Wait until the daemon has `count` jobs.
+#[cfg(unix)]
 fn wait_jobs(c: &DaemonClient, count: usize) -> Vec<Value> {
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
