@@ -224,6 +224,8 @@ impl SftpDownloader {
         let mut sess =
             ssh2::Session::new().map_err(|e| format!("SSH session init failed: {}", e))?;
         sess.set_timeout(60_000);
+        // Kept to cut the connection on cancel (see below).
+        let socket = tcp.try_clone()?;
         sess.set_tcp_stream(tcp);
         sess.handshake()
             .map_err(|e| format!("SSH handshake with {}:{} failed: {}", host, port, e))?;
@@ -340,6 +342,11 @@ impl SftpDownloader {
                 // Keep what arrived for a later resume.
                 dest.flush()?;
                 progress.abandon();
+                // Closing the file, the channel and the session each wait
+                // for a reply queued behind the data already in flight: on
+                // a slow link that took seconds. Cut the connection so they
+                // fail at once; the server drops the transfer.
+                let _ = socket.shutdown(std::net::Shutdown::Both);
                 return Err(Box::new(crate::KgetError::Cancelled));
             }
             let n = remote_file

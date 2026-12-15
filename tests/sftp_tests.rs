@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
-const SIZE: usize = 2 * 1024 * 1024;
+const SIZE: usize = 1024 * 1024;
 
 const SSHD_PATHS: &[&str] = &["/usr/sbin/sshd", "/usr/local/sbin/sshd", "/sbin/sshd"];
 
@@ -103,8 +103,9 @@ fn start_sshd(dir: &Path) -> Result<Sshd, String> {
     Ok(server)
 }
 
-/// A TCP proxy to `port` that sends the server's bytes at about 512 KiB/s
-/// and counts them per connection.
+/// A TCP proxy to `port` that sends the server's bytes at about 128 KiB/s
+/// and counts them per connection. A link this slow is where a stop used to
+/// wait seconds for the close replies queued behind data in flight.
 struct SlowProxy {
     port: u16,
     sent: Arc<Mutex<Vec<Arc<AtomicU64>>>>,
@@ -155,8 +156,8 @@ fn pump(mut from: TcpStream, mut to: TcpStream, slow: Option<Arc<AtomicU64>>) {
         }
         if let Some(count) = &slow {
             count.fetch_add(n as u64, Ordering::SeqCst);
-            // 8 KiB every 16 ms.
-            std::thread::sleep(Duration::from_millis(16 * n as u64 / buf.len() as u64));
+            // 8 KiB every 64 ms.
+            std::thread::sleep(Duration::from_millis(64 * n as u64 / buf.len() as u64));
         }
     }
     let _ = to.shutdown(Shutdown::Both);
@@ -250,8 +251,8 @@ fn sftp_pause_cancel_and_resume_against_a_local_sshd() {
     // Pause mid-file, then resume from the partial file.
     let (j, out) = job("paused.bin");
     let id = m.submit(j);
-    wait_for("256 KiB", Duration::from_secs(30), || {
-        part_len(&out) >= 256 * 1024
+    wait_for("128 KiB", Duration::from_secs(30), || {
+        part_len(&out) >= 128 * 1024
     });
     let took = stop_and_time(&m, id, true);
     assert!(took < Duration::from_secs(1), "pause took {took:?}");
@@ -281,8 +282,8 @@ fn sftp_pause_cancel_and_resume_against_a_local_sshd() {
     // Cancel mid-file keeps the partial file.
     let (j, out) = job("cancelled.bin");
     let id = m.submit(j);
-    wait_for("256 KiB", Duration::from_secs(30), || {
-        part_len(&out) >= 256 * 1024
+    wait_for("128 KiB", Duration::from_secs(30), || {
+        part_len(&out) >= 128 * 1024
     });
     let took = stop_and_time(&m, id, false);
     assert!(took < Duration::from_secs(1), "cancel took {took:?}");
