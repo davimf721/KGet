@@ -27,6 +27,8 @@ cargo build --release --features torrent-native
 
 Releases (including Linux/Windows binaries) are built only by GitHub Actions: `./release.sh` validates `main` and starts `release.yml`, which creates the tag. Never push a release tag by hand. The Homebrew formula lives only in the `davimf721/homebrew-kget` tap.
 
+This is the `release-1.8.x` maintenance branch: it only gets fixes for 1.8.x releases. Run `./release.sh` with this branch checked out and it validates and dispatches from it; `release.yml` marks the release Latest and updates the tap only when no published release has a higher version. `./release.sh --rehearse` runs the workflow with `dry_run` (builds everything, checks the files against `scripts/release-files.sh`, runs `cargo publish --dry-run`, publishes nothing).
+
 The Rust binary is `target/release/kget`. The macOS `.app` bundle and `.dmg` go to `release/`.
 
 ## Running

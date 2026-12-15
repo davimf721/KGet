@@ -288,6 +288,10 @@ fn test_cli_native_torrent_backend_available() {
 // ============================================================================
 
 #[test]
+// Hands the link to the system's magnet handler (KGet.app on a Mac), so it
+// opens a window on every run. Main fixes this with KGET_OPEN_COMMAND
+// (KGE-94), which the 1.8.x line does not have.
+#[ignore = "opens the system's magnet handler; run only with --ignored, on purpose"]
 fn test_cli_magnet_link_detection() {
     // Test that magnet links are recognized (will fail to download but shouldn't crash)
     let result = kget()

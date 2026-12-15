@@ -4,8 +4,9 @@ name: Release
 # all binaries + SHA256SUMS, publishes the crate to crates.io and updates the
 # Homebrew tap (davimf721/homebrew-kget).
 #
-# Start it with ./release.sh, which validates main first, or from the Actions tab
-# ("Run workflow" on main). There is deliberately no tag trigger: this workflow
+# Start it with ./release.sh, which validates the branch first, or from the
+# Actions tab ("Run workflow" on main or on a release-X.Y.x maintenance branch,
+# which releases X.Y.* versions). There is deliberately no tag trigger: this workflow
 # creates the tag itself, only after every build has passed, so a failed build
 # leaves no tag behind and the same version can never be released twice.
 # crates.io and Homebrew come last, after the GitHub release exists.
@@ -19,23 +20,43 @@ name: Release
 #   HOMEBREW_TAP_TOKEN    fine-grained PAT with "Contents: read & write" on
 #                         davimf721/homebrew-kget
 # Jobs whose secret is missing are skipped with a warning.
+#
+# Maintenance releases (release-X.Y.x): the release is marked "Latest" and the
+# Homebrew tap updated only when no published release has a higher version, so
+# a 1.8.x released after 1.9.0 never moves either back.
+#
+# Rehearsal (dry_run: true, or ./release.sh --rehearse): every build job runs
+# with the Cargo.toml version, and the files the release would publish (plus
+# the notes) stay as the workflow artifact "release-rehearsal". Nothing leaves
+# the run: no tag, no GitHub release, no crates.io, no Homebrew push. Each step
+# that would publish has `if: ${{ !inputs.dry_run }}` (search for "dry_run" to
+# see them all), and only the github-release job has write permission. The
+# rehearsal-check job compares the files with scripts/release-files.sh, and
+# crates-io-check runs `cargo publish --dry-run` without any secret.
 
 on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Tag to release (e.g. v1.8.0); created on the selected commit if missing"
-        required: true
+        description: "Tag to release (e.g. v1.8.0); created on the selected commit if missing. Not used in a rehearsal"
+        required: false
       commit:
         description: "Commit that was validated; the run stops if the branch has moved (optional)"
         required: false
+      dry_run:
+        description: "Rehearsal: build and check everything, publish nothing (no tag, release, crates.io or Homebrew)"
+        type: boolean
+        default: false
 
+# Read-only by default; only the job that creates the release (and the tag
+# with it) gets contents: write.
 permissions:
-  contents: write
+  contents: read
 
 # One release at a time; a second run waits and then stops in `prepare`.
+# Rehearsals queue separately, so they never hold up or join a release.
 concurrency:
-  group: release
+  group: ${{ inputs.dry_run && 'release-rehearsal' || 'release' }}
   cancel-in-progress: false
 
 env:
@@ -48,6 +69,7 @@ jobs:
     outputs:
       tag: ${{ steps.v.outputs.tag }}
       version: ${{ steps.v.outputs.version }}
+      latest: ${{ steps.v.outputs.latest }}
     steps:
       - uses: actions/checkout@v4
       - id: v
@@ -56,47 +78,77 @@ jobs:
           TAG: ${{ inputs.tag }}
           EXPECTED_COMMIT: ${{ inputs.commit }}
           GH_TOKEN: ${{ github.token }}
+          DRY_RUN: ${{ inputs.dry_run }}
         run: |
-          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::Tag must look like vX.Y.Z"
+          CRATE_VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          # main releases any version; release-X.Y.x releases only X.Y.*.
+          if [[ "$GITHUB_REF" =~ ^refs/heads/release-([0-9]+\.[0-9]+)\.x$ ]]; then
+            LINE="${BASH_REMATCH[1]}"
+            if [[ "$CRATE_VERSION" != "$LINE".* ]]; then
+              echo "::error::${GITHUB_REF#refs/heads/} releases ${LINE}.* only, but Cargo.toml has $CRATE_VERSION"
+              exit 1
+            fi
+          elif [ "$GITHUB_REF" != "refs/heads/main" ] && [ "$DRY_RUN" != true ]; then
+            echo "::error::Releases are only made from main or a release-X.Y.x branch, not $GITHUB_REF"
             exit 1
           fi
-          if [ -n "$EXPECTED_COMMIT" ] && [ "$EXPECTED_COMMIT" != "$GITHUB_SHA" ]; then
-            echo "::error::Validated commit $EXPECTED_COMMIT, but this run is on $GITHUB_SHA; validate again"
-            exit 1
+          if [ "$DRY_RUN" = true ]; then
+            echo "Rehearsal of $CRATE_VERSION on $GITHUB_REF ($GITHUB_SHA); nothing will be published"
+            TAG="v$CRATE_VERSION"
           fi
-          if [ "$GITHUB_REF" != "refs/heads/main" ]; then
-            echo "::error::Releases are only made from main, not $GITHUB_REF"
-            exit 1
+          # A real release: the tag, release and crates.io must all be new.
+          if [ "$DRY_RUN" != true ]; then
+            if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "::error::Tag must look like vX.Y.Z"
+              exit 1
+            fi
+            if [ -n "$EXPECTED_COMMIT" ] && [ "$EXPECTED_COMMIT" != "$GITHUB_SHA" ]; then
+              echo "::error::Validated commit $EXPECTED_COMMIT, but this run is on $GITHUB_SHA; validate again"
+              exit 1
+            fi
+            VERSION="${TAG#v}"
+            if [ "$VERSION" != "$CRATE_VERSION" ]; then
+              echo "::error::Tag $TAG does not match Cargo.toml version $CRATE_VERSION"
+              exit 1
+            fi
+            # An existing tag is only acceptable on this very commit (^{} is the
+            # commit behind an annotated tag and sorts after the tag itself).
+            TAG_COMMIT=$(git ls-remote origin "refs/tags/$TAG" "refs/tags/$TAG^{}" | tail -n 1 | cut -f1)
+            if [ -n "$TAG_COMMIT" ] && [ "$TAG_COMMIT" != "$GITHUB_SHA" ]; then
+              echo "::error::Tag $TAG already exists on another commit ($TAG_COMMIT)"
+              exit 1
+            fi
+            RELEASES=$(gh release list -R "$GITHUB_REPOSITORY" --limit 1000 --json tagName --jq '.[].tagName')
+            if grep -qxF "$TAG" <<< "$RELEASES"; then
+              echo "::error::Release $TAG already exists (maybe as a draft); use 'Re-run failed jobs' on its original run"
+              exit 1
+            fi
+            # Publishing a crate version is irreversible, so anything but a clear
+            # "not found" stops the release.
+            STATUS=$(curl -sS --retry 3 -o /dev/null -w '%{http_code}' -A "release-check/1.0" \
+              "https://crates.io/api/v1/crates/Kget/${VERSION}") || true
+            if [ "$STATUS" != 404 ]; then
+              echo "::error::Kget $VERSION is already on crates.io, or crates.io could not be checked (HTTP $STATUS)"
+              exit 1
+            fi
           fi
           VERSION="${TAG#v}"
-          CRATE_VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-          if [ "$VERSION" != "$CRATE_VERSION" ]; then
-            echo "::error::Tag $TAG does not match Cargo.toml version $CRATE_VERSION"
+          # "Latest" (and the Homebrew tap) only when no published release has
+          # a higher version: a maintenance release never moves them back.
+          # Read the list on its own: inside the pipeline below, a gh failure
+          # would be masked and every version would look like the highest.
+          TAGS=$(gh release list -R "$GITHUB_REPOSITORY" --limit 1000 --exclude-drafts --exclude-pre-releases \
+            --json tagName --jq '.[].tagName') || { echo "::error::Could not list the releases to decide Latest"; exit 1; }
+          if ! grep -q '^v[0-9]' <<< "$TAGS"; then
+            echo "::error::No published release found; refusing to decide Latest from an empty list"
             exit 1
           fi
-          # An existing tag is only acceptable on this very commit (^{} is the
-          # commit behind an annotated tag and sorts after the tag itself).
-          TAG_COMMIT=$(git ls-remote origin "refs/tags/$TAG" "refs/tags/$TAG^{}" | tail -n 1 | cut -f1)
-          if [ -n "$TAG_COMMIT" ] && [ "$TAG_COMMIT" != "$GITHUB_SHA" ]; then
-            echo "::error::Tag $TAG already exists on another commit ($TAG_COMMIT)"
-            exit 1
-          fi
-          RELEASES=$(gh release list -R "$GITHUB_REPOSITORY" --limit 1000 --json tagName --jq '.[].tagName')
-          if grep -qxF "$TAG" <<< "$RELEASES"; then
-            echo "::error::Release $TAG already exists (maybe as a draft); use 'Re-run failed jobs' on its original run"
-            exit 1
-          fi
-          # Publishing a crate version is irreversible, so anything but a clear
-          # "not found" stops the release.
-          STATUS=$(curl -sS --retry 3 -o /dev/null -w '%{http_code}' -A "release-check/1.0" \
-            "https://crates.io/api/v1/crates/Kget/${VERSION}") || true
-          if [ "$STATUS" != 404 ]; then
-            echo "::error::Kget $VERSION is already on crates.io, or crates.io could not be checked (HTTP $STATUS)"
-            exit 1
-          fi
+          HIGHEST=$({ sed -n 's/^v\([0-9]*\.[0-9]*\.[0-9]*\)$/\1/p' <<< "$TAGS"; echo "$VERSION"; } | sort -V | tail -n 1)
+          if [ "$HIGHEST" = "$VERSION" ]; then LATEST=true; else LATEST=false; fi
+          echo "Highest published version: $HIGHEST; $VERSION will be Latest: $LATEST"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "latest=$LATEST" >> "$GITHUB_OUTPUT"
 
   build:
     name: Build ${{ matrix.name }}
@@ -225,14 +277,21 @@ jobs:
           if-no-files-found: error
 
   github-release:
-    name: GitHub release
+    name: ${{ inputs.dry_run && 'Release files (rehearsal, nothing published)' || 'GitHub release' }}
     needs: [prepare, build, macos-dmg]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     env:
       TAG: ${{ needs.prepare.outputs.tag }}
       VERSION: ${{ needs.prepare.outputs.version }}
     steps:
+      # No GITHUB_TOKEN left in .git/config: this job has contents: write and
+      # runs the branch's scripts, so nothing here may push or tag with git.
+      # Only the guarded "Create release" step writes, with its own token.
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
           pattern: dist-*
@@ -271,9 +330,23 @@ jobs:
             echo '- Linux CLI: `kget-'"${VERSION}"'-linux-x64`, `-linux-x64-static` (musl), `-linux-arm64`'
             echo '- Windows CLI: `kget-'"${VERSION}"'-windows-x64.exe` / `.zip`'
           } >> notes.md
+      # Rehearsal: the files and notes stay in the run, for rehearsal-check.
+      - name: Keep the release files (rehearsal)
+        if: ${{ inputs.dry_run }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-rehearsal
+          path: |
+            dist/
+            notes.md
+          if-no-files-found: error
+          retention-days: 7
+      # PUBLISHES: creates the tag and the GitHub release.
       - name: Create release
+        if: ${{ !inputs.dry_run }}
         uses: softprops/action-gh-release@v2
         with:
+          make_latest: ${{ needs.prepare.outputs.latest }}
           tag_name: ${{ env.TAG }}
           target_commitish: ${{ github.sha }}
           name: KGet ${{ env.VERSION }}
@@ -281,8 +354,41 @@ jobs:
           files: dist/*
           fail_on_unmatched_files: true
 
+  # Rehearsal: lists the files the release would publish and checks them
+  # against scripts/release-files.sh.
+  rehearsal-check:
+    name: Rehearsal check (files the release would publish)
+    if: ${{ inputs.dry_run }}
+    needs: [prepare, github-release]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-rehearsal
+          path: rehearsal
+      - name: Compare with the expected files
+        shell: bash
+        run: bash scripts/check-release-files.sh "${{ needs.prepare.outputs.version }}" rehearsal
+
+  # Rehearsal: packages and verifies the crate as crates.io would, with no
+  # token (cargo publish --dry-run uploads nothing).
+  crates-io-check:
+    name: crates.io package check (rehearsal)
+    if: ${{ inputs.dry_run }}
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: cargo publish --dry-run
+        run: cargo publish --dry-run --locked
+
+  # PUBLISHES: crates.io. Never in a rehearsal.
   crates-io:
     name: Publish to crates.io
+    if: ${{ !inputs.dry_run }}
     needs: [prepare, github-release]
     runs-on: ubuntu-latest
     env:
@@ -305,8 +411,11 @@ jobs:
           fi
           cargo publish --locked
 
+  # PUBLISHES: pushes to davimf721/homebrew-kget. Never in a rehearsal, and
+  # only for the highest version (a maintenance release does not move it back).
   homebrew:
     name: Update Homebrew tap
+    if: ${{ !inputs.dry_run && needs.prepare.outputs.latest == 'true' }}
     needs: [prepare, github-release]
     runs-on: ubuntu-latest
     env:
