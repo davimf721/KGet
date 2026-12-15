@@ -223,6 +223,37 @@ jobs:
   # Package-manager manifests (packaging/, scripts/package-manifests.py), filled
   # from fake release files the way release.yml fills them from the real ones.
   # Nothing is submitted anywhere.
+  # winget-validate and aur-package depend on things outside this repository
+  # (PSGallery, the rolling Arch image and namcap rules), so on pull requests
+  # they run only when the packaging changes. On main and manual runs they
+  # always run. A skipped job is not a failure.
+  packaging-changes:
+    name: Packaging changed?
+    runs-on: ubuntu-latest
+    outputs:
+      changed: ${{ steps.diff.outputs.changed }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: diff
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [ "$EVENT" != "pull_request" ]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # HEAD is the merge of the pull request into its base.
+          git diff --name-only "$BASE" HEAD > changed.txt
+          cat changed.txt
+          if grep -E '^(packaging/|\.github/workflows/|scripts/(package-manifests\.py|check-package-manifests\.py|msi-product-code\.ps1|fake-release-manifests\.sh|build-linux-packages\.sh)$)' changed.txt > /dev/null; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          fi
+
   package-manifests:
     name: Package manifests (winget and Scoop schemas)
     runs-on: ubuntu-latest
@@ -260,7 +291,8 @@ jobs:
 
   winget-validate:
     name: Package manifests (winget validate)
-    needs: package-manifests
+    needs: [packaging-changes, package-manifests]
+    if: needs.packaging-changes.outputs.changed == 'true'
     runs-on: windows-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -287,7 +319,8 @@ jobs:
   # Builds kget-bin from the CI .deb in Arch Linux, the way an AUR user would.
   aur-package:
     name: Package manifests (AUR, Arch Linux)
-    needs: gui-linux
+    needs: [packaging-changes, gui-linux]
+    if: needs.packaging-changes.outputs.changed == 'true'
     runs-on: ubuntu-latest
     container: archlinux:latest
     steps:
@@ -321,7 +354,7 @@ jobs:
           kget --version
           kget-gui --version
           test -f /usr/share/applications/kget.desktop
-          test -f /usr/share/licenses/kget-bin/LICENSE
+          cmp /usr/share/licenses/kget-bin/LICENSE "$GITHUB_WORKSPACE/LICENSE"
 
   fuzz:
     name: Fuzz (smoke)

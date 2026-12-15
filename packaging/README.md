@@ -12,9 +12,10 @@ aur/PKGBUILD, aur/.SRCINFO                     AUR package kget-bin
 ```
 
 Nothing is published automatically. Each submission below is a manual step, done by the maintainer
-with their own accounts. CI checks the same manifests on every pull request: winget and Scoop
-against their official schemas, `winget validate` on Windows, and in Arch Linux `makepkg
---printsrcinfo`, a real `makepkg` build from the CI `.deb`, `namcap`, and an install with `pacman -U`.
+with their own accounts. CI checks the same manifests: on every pull request, winget and Scoop
+against their official schemas; when the packaging changes (and always on `main`), also
+`winget validate` on Windows and, in Arch Linux, `makepkg --printsrcinfo`, a real `makepkg` build
+from the CI `.deb`, `namcap`, and an install with `pacman -U`.
 
 Start each time by downloading and unpacking the archive of the release:
 
@@ -62,7 +63,8 @@ Scoop installs from buckets (git repositories of manifests). Two options:
 Test locally first: `scoop install .\manifests\scoop\kget.json`.
 
 The manifest installs `kget.exe` (on PATH through a Scoop shim) and `kget-gui.exe` (Start menu
-shortcut "KGet" under Scoop Apps). It uses the loose `.exe` files of the release rather than the
+shortcut "KGet" under Scoop Apps). Unlike the MSI (and so winget), it does not register `kget://`
+links, which the browser extension uses; the manifest's notes say so. It uses the loose `.exe` files of the release rather than the
 `.zip` files: each zip has a folder named after the version, and the CLI and app zips both carry
 the same README and LICENSE, which would collide in one app folder.
 

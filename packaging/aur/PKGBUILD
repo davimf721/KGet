@@ -12,19 +12,25 @@ url='https://github.com/davimf721/KGet'
 license=('MIT')
 # The desktop app loads the X11/Wayland, xkbcommon and OpenGL libraries at run
 # time (dlopen), so they are listed by hand, as in the .deb.
-depends=('glibc' 'gcc-libs' 'hicolor-icon-theme' 'libx11' 'libxcb' 'libxcursor' 'libxrandr' 'libxi'
+depends=('glibc' 'libgcc' 'hicolor-icon-theme' 'libx11' 'libxcb' 'libxcursor' 'libxrandr' 'libxi'
          'libxkbcommon' 'libxkbcommon-x11' 'wayland' 'libglvnd')
 optdepends=('zenity: error dialogs and the folder picker without a portal'
             'xdg-desktop-portal: native folder picker'
             'xdg-utils: open downloaded files and folders'
-            'yt-dlp: video site downloads')
+            'yt-dlp: video site downloads'
+            'ffmpeg: lets yt-dlp merge separate video and audio streams')
 provides=('kget')
 conflicts=('kget')
+# The binaries come stripped from the release; there are no symbols to split
+# into a -debug package.
+options=('!debug' '!strip')
 source=("kget_${pkgver}_amd64.deb::https://github.com/davimf721/KGet/releases/download/v${pkgver}/kget_${pkgver}_amd64.deb")
 sha256sums=('@DEB_SHA256@')
 
 package() {
     bsdtar -xf data.tar.* -C "$pkgdir"
+    # The .deb's copyright file is the project's LICENSE (MIT), copied as is by
+    # scripts/build-linux-packages.sh; CI compares the two.
     install -Dm644 "$pkgdir/usr/share/doc/kget/copyright" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
     rm -r "$pkgdir/usr/share/doc"
 }
