@@ -330,3 +330,30 @@ fn cli_ctrl_c_cancels_ftp_cleanly_and_the_next_run_resumes() {
     assert_eq!(std::fs::read(&out).unwrap(), *data);
     assert_eq!(server.offsets(), resumed_at, "each run resumes the .part");
 }
+
+/// A pause also ends the wait for the queue's shared speed limit: at
+/// 16 KiB/s one 64 KiB block alone is a 4 s wait.
+#[test]
+fn ftp_pause_interrupts_the_bandwidth_limit_wait() {
+    let server = FtpServer::start(payload(), None);
+    let dir = TempDir::new().unwrap();
+    let (job, out) = job(&server, &dir, "limited.bin");
+    let mut config = kget::Config::default();
+    config.bandwidth.profiles = vec![kget::bandwidth::BandwidthProfile {
+        name: Some("all day".into()),
+        start: "00:00".into(),
+        end: "00:00".into(),
+        limit: Some(16 * 1024),
+    }];
+    let m = JobManager::with_concurrency(config, 1);
+    m.set_record_history(false);
+    let id = m.submit(job);
+
+    wait_for("the first blocks", Duration::from_secs(20), || {
+        part_len(&out) >= 64 * 1024
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    let took = stop_and_time(&m, id, |m, id| m.pause(id).unwrap(), DownloadState::Paused);
+    assert!(took < Duration::from_secs(1), "pause took {took:?}");
+    assert!(part_len(&out) < SIZE as u64);
+}
