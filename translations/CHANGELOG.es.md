@@ -63,15 +63,6 @@ y este proyecto se adhiere al [Versionado Semántico](https://semver.org/spec/v2
   `kget --history` (texto, estado, orden, tipo o extensiones, dominio, protocolo, etiquetas, desde y hasta, p. ej.
   `7d`), y cada entrada se puede abrir, mostrar en su carpeta, descargar de nuevo o quitar del historial (el archivo
   se queda).
-- **La app de escritorio usa la cola del daemon:** cuando `kget daemon` está en marcha, la app de escritorio envía sus
-  descargas allí, así que siguen después de cerrar la ventana y la app, y vuelven a la lista al abrir la app otra vez
-  (también las añadidas con `kget queue add`). Sin daemon, la app ejecuta las descargas ella misma, como antes. La
-  barra lateral dice cuál se usa.
-- **Descargas programadas en la app de escritorio:** el campo "Start" acepta `03:00` (la próxima vez que el reloj
-  marque esa hora) o una fecha y hora; la tarjeta muestra cuándo empieza la descarga. Con daemon, la hora sobrevive a
-  un reinicio.
-- **Ancho de banda en la app de escritorio:** la barra lateral muestra el límite vigente, su perfil horario y cuándo
-  cambia, y un interruptor "Metered network" (lo guarda el daemon; sin daemon dura mientras la app esté abierta).
 
 - **Perfiles de ancho de banda por horario:** `bandwidth.profiles` en `config.json` define un límite global para toda
   la cola por franja de hora local, por ejemplo 2 MiB/s de 08:00 a 18:00 y sin límite el resto del día. Una franja
@@ -102,15 +93,6 @@ y este proyecto se adhiere al [Versionado Semántico](https://semver.org/spec/v2
 - El CI genera el instalador de Windows, lo instala en modo silencioso, comprueba los archivos, el acceso directo del
   menú Inicio, el PATH y el registro de `kget://`, luego lo desinstala y comprueba que todo se eliminó. La release
   hace la misma comprobación.
-- Nuevo módulo `kget::source`: el trait `JobSource` con `LocalSource` (un `JobManager` en este proceso) y
-  `DaemonSource` (la cola del daemon), movido desde la interfaz de terminal para que la app de escritorio y futuros
-  frontends lo compartan. Añade `submit_at`, `get`, `bandwidth`, `set_metered`, `is_daemon`, `is_connected` y
-  `connect_or_local`.
-- `kget::app`: `DownloadCommand::Start` tiene el campo `scheduled_at`, y hay comandos nuevos (`Resume`, `Remove`,
-  `SetMetered`) y mensajes nuevos (`Queued`, `Started`, `Attached`, `Removed`, `Backend`, `Bandwidth`, `Notice`).
-  `WorkerToGuiMessage::job_id()` devuelve `None` para los mensajes sobre la app; `id()` devuelve 0 para ellos. El
-  código que construye `Start` o cubre todos los mensajes necesita el campo y las variantes nuevas. Un trabajo
-  terminado sigue en la cola hasta que el frontend envía `Remove`.
 
 ## [1.8.1] - 2026-12-14
 
