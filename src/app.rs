@@ -42,6 +42,10 @@ pub enum DownloadCommand {
     },
     /// Cancel one running job (its partial data is kept for resume).
     Cancel { id: JobId },
+    /// Pause every queued and running job. Each one answers with
+    /// [`WorkerToGuiMessage::Paused`]; starting it again continues its
+    /// partial data.
+    PauseAll,
 }
 
 /// Message sent from the download worker back to a frontend.
@@ -70,6 +74,9 @@ pub enum WorkerToGuiMessage {
     Error { id: JobId, message: String },
     /// The job was cancelled.
     Cancelled { id: JobId },
+    /// The job was paused (see [`DownloadCommand::PauseAll`]). The worker
+    /// forgets it, like a cancelled job; its partial data is kept.
+    Paused { id: JobId },
 }
 
 impl WorkerToGuiMessage {
@@ -81,7 +88,8 @@ impl WorkerToGuiMessage {
             | WorkerToGuiMessage::TorrentStats { id, .. }
             | WorkerToGuiMessage::Completed { id, .. }
             | WorkerToGuiMessage::Error { id, .. }
-            | WorkerToGuiMessage::Cancelled { id } => *id,
+            | WorkerToGuiMessage::Cancelled { id }
+            | WorkerToGuiMessage::Paused { id } => *id,
         }
     }
 }
@@ -101,6 +109,7 @@ impl fmt::Display for WorkerToGuiMessage {
             WorkerToGuiMessage::Completed { id, path } => write!(f, "[{id}] Completed: {path}"),
             WorkerToGuiMessage::Error { id, message } => write!(f, "[{id}] Error: {message}"),
             WorkerToGuiMessage::Cancelled { id } => write!(f, "[{id}] Cancelled"),
+            WorkerToGuiMessage::Paused { id } => write!(f, "[{id}] Paused"),
         }
     }
 }
@@ -207,6 +216,12 @@ fn download_worker(
                     });
                 }
             }
+            Ok(DownloadCommand::PauseAll) => {
+                for job_id in jobs.keys() {
+                    // Jobs that already finished refuse; they report their own end.
+                    let _ = manager.pause(*job_id);
+                }
+            }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => {
                 for job_id in jobs.keys() {
@@ -303,9 +318,8 @@ fn translate(
                 }),
                 true,
             ),
-            DownloadState::Paused | DownloadState::Cancelled => {
-                (Some(WorkerToGuiMessage::Cancelled { id }), true)
-            }
+            DownloadState::Paused => (Some(WorkerToGuiMessage::Paused { id }), true),
+            DownloadState::Cancelled => (Some(WorkerToGuiMessage::Cancelled { id }), true),
         },
         JobEvent::Removed { .. } => (None, true),
     }
@@ -314,6 +328,37 @@ fn translate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn tracked() -> Tracked {
+        Tracked {
+            gui_id: 7,
+            output_path: "/tmp/a.iso".into(),
+            saved: None,
+        }
+    }
+
+    fn state(state: DownloadState) -> JobEvent {
+        JobEvent::State {
+            id: 1,
+            state,
+            error: None,
+        }
+    }
+
+    #[test]
+    fn paused_and_cancelled_jobs_end_with_their_own_message() {
+        let manager = JobManager::with_concurrency(Config::default(), 1);
+        let (paused, done) = translate(&manager, &mut tracked(), state(DownloadState::Paused));
+        assert!(done);
+        assert!(matches!(paused, Some(WorkerToGuiMessage::Paused { id: 7 })));
+        let (cancelled, done) =
+            translate(&manager, &mut tracked(), state(DownloadState::Cancelled));
+        assert!(done);
+        assert!(matches!(
+            cancelled,
+            Some(WorkerToGuiMessage::Cancelled { id: 7 })
+        ));
+    }
 
     #[test]
     fn gui_jobs_resume_and_use_folders_for_video() {

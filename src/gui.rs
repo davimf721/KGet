@@ -10,23 +10,154 @@ use std::time::Instant;
 // Entry point
 // ============================================================================
 
-/// Opens the main window and runs it until it is closed.
+/// Tray icon on Linux and Windows; elsewhere a stand-in that is never created.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[path = "gui_tray.rs"]
+mod tray;
+
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+mod tray {
+    // Never built here: no tray exists, so no action is ever sent.
+    #[allow(dead_code)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum TrayAction {
+        Open,
+        PauseAll,
+        Quit,
+    }
+
+    pub struct Tray {
+        pub actions: std::sync::mpsc::Receiver<TrayAction>,
+    }
+
+    impl Tray {
+        pub fn can_hold_app(&self) -> bool {
+            false
+        }
+    }
+}
+
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use tray::{Tray, TrayAction};
+
+/// Opens the main window and runs until the user quits.
 ///
 /// Shared by `kget --gui` and the standalone `kget-gui` binary
 /// (`src/bin/kget-gui.rs`), so window options and startup live in one place.
+///
+/// On Linux and Windows a tray icon keeps KGet running when the window is
+/// closed: the window really closes (eframe returns) and opens again from
+/// the tray with the same downloads, while transfers and notifications go on.
+///
 /// `initial_url` only fills the URL field; nothing starts until the user does.
 pub fn run(config: kget::config::Config, initial_url: Option<String>) -> Result<(), eframe::Error> {
     use kget::app::spawn_download_worker;
 
     let (download_tx, download_rx_worker) = mpsc::channel::<DownloadCommand>();
-    let (status_tx_worker, status_rx_gui) = mpsc::channel::<WorkerToGuiMessage>();
+    let (status_tx_worker, status_rx_hub) = mpsc::channel::<WorkerToGuiMessage>();
+    let (status_tx_gui, status_rx_gui) = mpsc::channel::<WorkerToGuiMessage>();
 
     spawn_download_worker(config, download_rx_worker, status_tx_worker);
 
+    let window_open = Arc::new(AtomicBool::new(true));
+    let active = Arc::new(AtomicUsize::new(0));
+    spawn_status_hub(
+        status_rx_hub,
+        status_tx_gui,
+        window_open.clone(),
+        active.clone(),
+    );
+
+    let repaint: Arc<Mutex<Option<egui::Context>>> = Arc::default();
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    let tray: Option<Rc<Tray>> = Tray::spawn(active, repaint.clone()).map(Rc::new);
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    let tray: Option<Rc<Tray>> = {
+        let _ = active;
+        None
+    };
+
+    let gui: Rc<RefCell<Option<KGetGui>>> = Rc::default();
+    let mut status_rx_gui = Some(status_rx_gui);
+    let mut initial_url = initial_url;
+    let quit = Rc::new(Cell::new(false));
+    let mut told_about_tray = false;
+
+    loop {
+        window_open.store(true, Ordering::Relaxed);
+        let result = eframe::run_native("KGet Downloader", native_options(), {
+            let gui = gui.clone();
+            let tray = tray.clone();
+            let quit = quit.clone();
+            let repaint = repaint.clone();
+            let download_tx = download_tx.clone();
+            let status_rx = status_rx_gui.take();
+            let url = initial_url.take();
+            Box::new(move |cc| {
+                egui_extras::install_image_loaders(&cc.egui_ctx);
+                if let Ok(mut slot) = repaint.lock() {
+                    *slot = Some(cc.egui_ctx.clone());
+                }
+                {
+                    let mut slot = gui.borrow_mut();
+                    match (slot.as_mut(), status_rx) {
+                        (Some(existing), _) => existing.attach(cc),
+                        (None, Some(status_rx)) => {
+                            let mut app = KGetGui::new(cc, download_tx, status_rx);
+                            if let Some(url) = url {
+                                app.url = url;
+                            }
+                            *slot = Some(app);
+                        }
+                        (None, None) => {}
+                    }
+                }
+                Ok(Box::new(Window { gui, tray, quit }))
+            })
+        });
+        window_open.store(false, Ordering::Relaxed);
+        if let Ok(mut slot) = repaint.lock() {
+            *slot = None;
+        }
+        result?;
+
+        let Some(tray) = tray.as_deref().filter(|t| !quit.get() && t.can_hold_app()) else {
+            break;
+        };
+        if !told_about_tray {
+            told_about_tray = true;
+            send_native_notification(
+                "KGet is still running",
+                "Downloads continue in the background. Use the tray icon to open KGet or quit.",
+            );
+        }
+        // The window is closed: wait for the tray.
+        let reopen = loop {
+            match tray.actions.recv() {
+                Ok(TrayAction::Open) => break true,
+                Ok(TrayAction::PauseAll) => {
+                    let _ = download_tx.send(DownloadCommand::PauseAll);
+                }
+                Ok(TrayAction::Quit) | Err(_) => break false,
+            }
+        };
+        if !reopen {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn native_options() -> eframe::NativeOptions {
     let mut native_options = eframe::NativeOptions::default();
     native_options.viewport.inner_size = Some(egui::Vec2::new(980.0, 680.0));
     native_options.viewport.min_inner_size = Some(egui::Vec2::new(820.0, 560.0));
     native_options.viewport.resizable = Some(true);
+    // run_native must return when the window closes, so it can open again.
+    native_options.run_and_return = true;
 
     // Embed the logo in the binary so the window icon needs no files on disk.
     let logo_bytes = include_bytes!("../logo.png");
@@ -41,20 +172,111 @@ pub fn run(config: kget::config::Config, initial_url: Option<String>) -> Result<
         };
         native_options.viewport.icon = Some(std::sync::Arc::new(icon));
     }
-
-    eframe::run_native(
-        "KGet Downloader",
-        native_options,
-        Box::new(move |cc| {
-            egui_extras::install_image_loaders(&cc.egui_ctx);
-            let mut app = KGetGui::new(cc, download_tx, status_rx_gui);
-            if let Some(url) = initial_url {
-                app.url = url;
-            }
-            Ok(Box::new(app))
-        }),
-    )
+    native_options
 }
+
+/// The open window: the app state outlives it, so it is shared, and tray
+/// actions are handled here while the window exists.
+struct Window {
+    gui: Rc<RefCell<Option<KGetGui>>>,
+    tray: Option<Rc<Tray>>,
+    quit: Rc<Cell<bool>>,
+}
+
+impl eframe::App for Window {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        let mut gui = self.gui.borrow_mut();
+        let Some(gui) = gui.as_mut() else {
+            return;
+        };
+        if let Some(tray) = &self.tray {
+            while let Ok(action) = tray.actions.try_recv() {
+                match action {
+                    TrayAction::Open => {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    }
+                    TrayAction::PauseAll => gui.pause_all(),
+                    TrayAction::Quit => {
+                        self.quit.set(true);
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                }
+            }
+        }
+        eframe::App::update(gui, ctx, frame);
+    }
+}
+
+/// Sits between the download worker and the window. Sends the end-of-download
+/// notifications and counts active downloads for the tray, whether or not a
+/// window is open. Progress is dropped while no window is open (the next one
+/// shows fresh numbers); every other message waits for the window.
+fn spawn_status_hub(
+    from_worker: mpsc::Receiver<WorkerToGuiMessage>,
+    to_window: mpsc::Sender<WorkerToGuiMessage>,
+    window_open: Arc<AtomicBool>,
+    active: Arc<AtomicUsize>,
+) {
+    let hub = move || {
+        let mut running = std::collections::HashSet::new();
+        for message in from_worker {
+            let id = message.id();
+            match &message {
+                WorkerToGuiMessage::Completed { path, .. } => {
+                    running.remove(&id);
+                    let name = std::path::Path::new(path)
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| path.clone());
+                    send_native_notification("Download complete", &name);
+                }
+                WorkerToGuiMessage::Error { message: text, .. } => {
+                    running.remove(&id);
+                    send_native_notification("Download failed", text);
+                }
+                WorkerToGuiMessage::Cancelled { .. } | WorkerToGuiMessage::Paused { .. } => {
+                    running.remove(&id);
+                }
+                WorkerToGuiMessage::Progress { .. }
+                | WorkerToGuiMessage::StatusUpdate { .. }
+                | WorkerToGuiMessage::TorrentStats { .. } => {
+                    running.insert(id);
+                }
+            }
+            active.store(running.len(), Ordering::Relaxed);
+            let progress = matches!(message, WorkerToGuiMessage::Progress { .. });
+            if progress && !window_open.load(Ordering::Relaxed) {
+                continue;
+            }
+            let _ = to_window.send(message);
+        }
+    };
+    if let Err(e) = std::thread::Builder::new()
+        .name("kget-gui-status".into())
+        .spawn(hub)
+    {
+        eprintln!("KGet: could not start the status thread: {e}");
+    }
+}
+
+#[cfg(all(
+    feature = "notify-rust",
+    any(target_os = "linux", target_os = "windows")
+))]
+fn send_native_notification(summary: &str, body: &str) {
+    let _ = notify_rust::Notification::new()
+        .summary(summary)
+        .body(body)
+        .appname("KGet")
+        .show();
+}
+
+#[cfg(not(all(
+    feature = "notify-rust",
+    any(target_os = "linux", target_os = "windows")
+)))]
+fn send_native_notification(_summary: &str, _body: &str) {}
 
 // ============================================================================
 // Apple-Inspired Color System
@@ -140,7 +362,7 @@ impl Colors {
             DownloadStatus::Verifying => self.purple,
             DownloadStatus::Completed => self.success,
             DownloadStatus::Failed => self.error,
-            DownloadStatus::Cancelled => self.warning,
+            DownloadStatus::Cancelled | DownloadStatus::Paused => self.warning,
         }
     }
 }
@@ -157,6 +379,8 @@ pub enum DownloadStatus {
     Completed,
     Failed,
     Cancelled,
+    /// Stopped by "Pause all"; Resume starts it again from its partial data.
+    Paused,
 }
 
 impl DownloadStatus {
@@ -168,11 +392,18 @@ impl DownloadStatus {
             Self::Completed => "Completed",
             Self::Failed => "Failed",
             Self::Cancelled => "Cancelled",
+            Self::Paused => "Paused",
         }
     }
 
+    /// A transfer is running or about to run.
     fn is_active(&self) -> bool {
         matches!(self, Self::Downloading | Self::Verifying | Self::Pending)
+    }
+
+    /// Not finished yet: active, or paused and waiting to be resumed.
+    fn is_unfinished(&self) -> bool {
+        self.is_active() || *self == Self::Paused
     }
 }
 
@@ -331,32 +562,7 @@ impl KGetGui {
     ) -> Self {
         let ctx = &cc.egui_ctx;
         let dark_mode = ctx.style().visuals.dark_mode;
-
-        let mut style = (*ctx.style()).clone();
-        style.text_styles = [
-            (egui::TextStyle::Heading, egui::FontId::proportional(20.0)),
-            (egui::TextStyle::Body, egui::FontId::proportional(14.0)),
-            (egui::TextStyle::Button, egui::FontId::proportional(13.0)),
-            (egui::TextStyle::Monospace, egui::FontId::monospace(12.0)),
-            (egui::TextStyle::Small, egui::FontId::proportional(11.0)),
-        ]
-        .into();
-        style.spacing.item_spacing = egui::vec2(8.0, 6.0);
-        style.spacing.button_padding = egui::vec2(10.0, 5.0);
-        ctx.set_style(style);
-
-        let logo_texture = {
-            let logo_bytes = include_bytes!("../logo.png");
-            if let Ok(img) = image::load_from_memory(logo_bytes) {
-                let rgba = img.to_rgba8();
-                let size = [rgba.width() as usize, rgba.height() as usize];
-                let pixels = rgba.into_raw();
-                let color_image = egui::ColorImage::from_rgba_unmultiplied(size, &pixels);
-                Some(ctx.load_texture("logo", color_image, egui::TextureOptions::LINEAR))
-            } else {
-                None
-            }
-        };
+        let logo_texture = Self::configure_context(ctx);
 
         let default_download_dir = dirs::download_dir()
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_default())
@@ -387,6 +593,41 @@ impl KGetGui {
             download_tx,
             status_rx,
         }
+    }
+
+    /// Binds the app to a new window after the previous one was closed to
+    /// the tray: its downloads and settings stay, textures are per window.
+    pub fn attach(&mut self, cc: &eframe::CreationContext<'_>) {
+        self.logo_texture = Self::configure_context(&cc.egui_ctx);
+    }
+
+    /// Pauses every active download (tray menu "Pause All").
+    pub fn pause_all(&mut self) {
+        self.download_tx.send(DownloadCommand::PauseAll).ok();
+    }
+
+    /// Text styles and spacing of a new window; returns its logo texture.
+    fn configure_context(ctx: &egui::Context) -> Option<egui::TextureHandle> {
+        let mut style = (*ctx.style()).clone();
+        style.text_styles = [
+            (egui::TextStyle::Heading, egui::FontId::proportional(20.0)),
+            (egui::TextStyle::Body, egui::FontId::proportional(14.0)),
+            (egui::TextStyle::Button, egui::FontId::proportional(13.0)),
+            (egui::TextStyle::Monospace, egui::FontId::monospace(12.0)),
+            (egui::TextStyle::Small, egui::FontId::proportional(11.0)),
+        ]
+        .into();
+        style.spacing.item_spacing = egui::vec2(8.0, 6.0);
+        style.spacing.button_padding = egui::vec2(10.0, 5.0);
+        ctx.set_style(style);
+
+        let logo_bytes = include_bytes!("../logo.png");
+        let img = image::load_from_memory(logo_bytes).ok()?;
+        let rgba = img.to_rgba8();
+        let size = [rgba.width() as usize, rgba.height() as usize];
+        let pixels = rgba.into_raw();
+        let color_image = egui::ColorImage::from_rgba_unmultiplied(size, &pixels);
+        Some(ctx.load_texture("logo", color_image, egui::TextureOptions::LINEAR))
     }
 
     // ========================================================================
@@ -479,14 +720,12 @@ impl KGetGui {
                         download.output_path = path;
                     }
                     self.status_text = "Download completed!".into();
-                    Self::send_native_notification("KGet", &download.filename);
                     self.history_loaded = false;
                 }
                 WorkerToGuiMessage::Error { message, .. } => {
                     download.status = DownloadStatus::Failed;
                     download.error = Some(message.clone());
                     self.status_text = format!("Error: {message}");
-                    Self::send_native_notification("KGet — Download Failed", &message);
                     self.history_loaded = false;
                 }
                 WorkerToGuiMessage::Cancelled { .. } => {
@@ -494,27 +733,15 @@ impl KGetGui {
                     self.status_text = "Download cancelled".into();
                     self.history_loaded = false;
                 }
+                WorkerToGuiMessage::Paused { .. } => {
+                    download.status = DownloadStatus::Paused;
+                    download.speed.clear();
+                    download.eta.clear();
+                    self.status_text = "Download paused".into();
+                }
             }
         }
     }
-
-    #[cfg(all(
-        feature = "notify-rust",
-        any(target_os = "linux", target_os = "windows")
-    ))]
-    fn send_native_notification(summary: &str, body: &str) {
-        let _ = notify_rust::Notification::new()
-            .summary(summary)
-            .body(body)
-            .appname("KGet")
-            .show();
-    }
-
-    #[cfg(not(all(
-        feature = "notify-rust",
-        any(target_os = "linux", target_os = "windows")
-    )))]
-    fn send_native_notification(_summary: &str, _body: &str) {}
 
     fn extract_speed(s: &str) -> Option<String> {
         let patterns = ["MB/s", "KB/s", "B/s", "MiB/s", "KiB/s"];
@@ -769,12 +996,7 @@ impl KGetGui {
     }
 
     fn clear_completed(&mut self) {
-        self.downloads.retain(|d| {
-            matches!(
-                d.status,
-                DownloadStatus::Downloading | DownloadStatus::Pending | DownloadStatus::Verifying
-            )
-        });
+        self.downloads.retain(|d| d.status.is_unfinished());
     }
 
     fn retry_download(&mut self, id: u64) {
@@ -811,7 +1033,7 @@ impl KGetGui {
             .iter()
             .filter(|d| match self.filter {
                 DownloadFilter::All => true,
-                DownloadFilter::Active => d.status.is_active(),
+                DownloadFilter::Active => d.status.is_unfinished(),
                 DownloadFilter::Completed => d.status == DownloadStatus::Completed,
                 DownloadFilter::Failed => {
                     matches!(d.status, DownloadStatus::Failed | DownloadStatus::Cancelled)
@@ -826,7 +1048,7 @@ impl KGetGui {
             .iter()
             .filter(|d| match filter {
                 DownloadFilter::All => true,
-                DownloadFilter::Active => d.status.is_active(),
+                DownloadFilter::Active => d.status.is_unfinished(),
                 DownloadFilter::Completed => d.status == DownloadStatus::Completed,
                 DownloadFilter::Failed => {
                     matches!(d.status, DownloadStatus::Failed | DownloadStatus::Cancelled)
@@ -1494,6 +1716,15 @@ impl KGetGui {
                                     action = Some((download.id, "remove"));
                                 }
                                 if ui.small_button("Retry").clicked() {
+                                    action = Some((download.id, "retry"));
+                                }
+                            }
+                            DownloadStatus::Paused => {
+                                if ui.small_button("Remove").clicked() {
+                                    action = Some((download.id, "remove"));
+                                }
+                                // Starts the job again; it continues the partial file.
+                                if ui.small_button("Resume").clicked() {
                                     action = Some((download.id, "retry"));
                                 }
                             }
@@ -2185,5 +2416,56 @@ impl eframe::App for KGetGui {
         }
         // Slower repaint for clipboard polling even when idle
         ctx.request_repaint_after(std::time::Duration::from_millis(1500));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn progress(id: u64) -> WorkerToGuiMessage {
+        WorkerToGuiMessage::Progress {
+            id,
+            fraction: 0.5,
+            bytes: 1,
+            total: None,
+            speed_bps: 0,
+            eta_secs: None,
+        }
+    }
+
+    /// Waits for the hub thread to catch up with what was sent.
+    fn settle() {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    #[test]
+    fn status_hub_counts_active_downloads_and_holds_progress_while_closed() {
+        let (to_hub, from_worker) = mpsc::channel();
+        let (to_window, window) = mpsc::channel();
+        let open = Arc::new(AtomicBool::new(true));
+        let active = Arc::new(AtomicUsize::new(0));
+        spawn_status_hub(from_worker, to_window, open.clone(), active.clone());
+
+        to_hub.send(progress(1)).unwrap();
+        to_hub.send(progress(2)).unwrap();
+        settle();
+        assert_eq!(active.load(Ordering::Relaxed), 2);
+        assert_eq!(window.try_iter().count(), 2);
+
+        // Window closed: progress is dropped, the end of a download is kept.
+        open.store(false, Ordering::Relaxed);
+        to_hub.send(progress(1)).unwrap();
+        to_hub.send(WorkerToGuiMessage::Paused { id: 1 }).unwrap();
+        to_hub
+            .send(WorkerToGuiMessage::Cancelled { id: 2 })
+            .unwrap();
+        settle();
+        assert_eq!(active.load(Ordering::Relaxed), 0);
+        let kept: Vec<_> = window.try_iter().collect();
+        assert_eq!(kept.len(), 2);
+        assert!(matches!(kept[0], WorkerToGuiMessage::Paused { id: 1 }));
+        assert!(matches!(kept[1], WorkerToGuiMessage::Cancelled { id: 2 }));
     }
 }
