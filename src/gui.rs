@@ -453,10 +453,10 @@ fn is_downloadable_url(s: &str) -> bool {
 fn link_in_text(text: &str) -> Option<String> {
     text.lines().find_map(|line| {
         let line = line.trim();
-        let line = line
-            .strip_prefix("URL=")
-            .or_else(|| line.strip_prefix("url="))
-            .unwrap_or(line);
+        let line = match line.get(..4) {
+            Some(key) if key.eq_ignore_ascii_case("url=") => &line[4..],
+            _ => line,
+        };
         let line = line
             .strip_prefix("<string>")
             .and_then(|l| l.strip_suffix("</string>"))
@@ -479,11 +479,15 @@ fn dropped_input(path: Option<&std::path::Path>, bytes: Option<&[u8]>) -> Option
         if matches!(ext.as_str(), "torrent" | "meta4" | "metalink") {
             return Some(path.to_string_lossy().into_owned());
         }
-        let small = std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() <= MAX_LINK_FILE);
-        if small && let Ok(text) = std::fs::read_to_string(path) {
-            return link_in_text(&text);
+        // Read one byte past the limit to tell a small file from a large one.
+        let mut bytes = Vec::new();
+        let read = std::fs::File::open(path).and_then(|f| {
+            std::io::Read::read_to_end(&mut std::io::Read::take(f, MAX_LINK_FILE + 1), &mut bytes)
+        });
+        if read.is_err() || bytes.len() as u64 > MAX_LINK_FILE {
+            return None;
         }
-        return None;
+        return std::str::from_utf8(&bytes).ok().and_then(link_in_text);
     }
     bytes
         .and_then(|b| std::str::from_utf8(b).ok())
@@ -1070,10 +1074,8 @@ impl KGetGui {
         } else {
             String::new()
         };
-        let saved = kget::config::Config::load().and_then(|mut config| {
-            config.gui.clipboard_monitor = on;
-            config.save()
-        });
+        // Only this key changes: the rest of config.json is kept as written.
+        let saved = kget::config::Config::set_value(&["gui", "clipboard_monitor"], on.into());
         if let Err(e) = saved {
             self.status_text = format!("Could not save the setting: {e}");
         }
@@ -2766,6 +2768,10 @@ mod tests {
         assert_eq!(
             link("[Desktop Entry]\nType=Link\nURL=ftp://h/f.bin\n"),
             Some("ftp://h/f.bin".into())
+        );
+        assert_eq!(
+            link("Url=https://a.example/c"),
+            Some("https://a.example/c".into())
         );
         // macOS .webloc
         assert_eq!(
