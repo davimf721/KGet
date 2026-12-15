@@ -7,9 +7,23 @@ Todas as mudanças notáveis neste projeto serão documentadas neste arquivo.
 O formato é baseado em [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 e este projeto adere ao [Versionamento Semântico](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [Não lançado]
 
 ### Adicionado
+- **Downloads agendados na fila do daemon:** `kget queue add <url> --at "HH:MM"` (a próxima vez que o relógio marcar
+  esse horário) ou `--at "2026-12-20 03:00"` (horário local). O daemon guarda o job e o inicia nesse horário, mesmo
+  com o terminal fechado. O horário sobrevive a um reinício do daemon e o job nunca começa antes da hora. Se você
+  cancelar o job antes do horário, ele nunca começa. `kget queue list` mostra os jobs agendados como `scheduled`, com
+  o horário de início.
+- Uma data completa no passado é recusada. Quando o horário agendado passa com o daemon parado, o job começa assim que
+  o daemon volta.
+- **Protocolo do daemon:** `submit` aceita `scheduled_at` (segundos Unix) e todo snapshot de job tem o campo
+  `scheduled_at` (`null` quando não agendado). Um job à espera continua no estado `queued`, então os clientes
+  existentes continuam funcionando. `submit` recusa um horário mais de 60 segundos no passado ou mais de um ano à
+  frente.
+- **MCP:** a ferramenta `download` aceita `start_at` (`HH:MM`, `YYYY-MM-DD HH:MM` ou RFC 3339) e os resultados de job
+  incluem `scheduled_at`. O agendamento precisa do daemon: sem ele, `start_at` é recusado, porque o agendamento se
+  perderia quando a sessão terminasse.
 - **App de desktop para Linux e Windows em todo release:** `kget-<versão>-linux-x64-gui` (com um `.tar.gz`) e
   `kget-<versão>-windows-x64-gui.exe` (com um `.zip`). É um executável separado, `kget-gui`, então os downloads da CLI
   continuam do mesmo tamanho. No Windows ele abre sem janela de console. A versão de Linux roda no Ubuntu 22.04,
@@ -23,6 +37,10 @@ e este projeto adere ao [Versionamento Semântico](https://semver.org/spec/v2.0.
 - `kget-gui <url>` abre com a URL já preenchida, o que também vale para soltar um arquivo sobre o app. Erros na
   abertura, inclusive um argumento inválido, aparecem numa caixa de diálogo.
 - Compilar com `--features gui` agora também gera o `kget-gui`; `kget --gui` continua funcionando.
+
+### Alterado
+- O banco da fila do daemon (`jobs.db`) passa para a versão 2 do esquema, com a coluna `scheduled_at`. A atualização
+  acontece sozinha no primeiro início e mantém os jobs da fila.
 
 ### Desenvolvimento
 - O CI compila o `kget-gui` no Linux e no Windows e confere se ele informa a versão.

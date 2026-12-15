@@ -270,8 +270,11 @@ specific binary.
 kget --batch urls.txt -O ~/Downloads/ -j 8
 cat urls.txt | kget --batch - -O ~/Downloads/
 
-# Schedule for tonight at 11pm
+# Schedule for tonight at 11pm (this terminal waits until then)
 kget --at "23:00" -a https://example.com/large-file.iso
+
+# Same, kept by the daemon even if the terminal is closed
+kget queue add --at "23:00" -a https://example.com/large-file.iso
 ```
 
 ### Checksums & verification
@@ -360,6 +363,7 @@ clear message. Metalink downloads fetch chunks from every mirror at once and dro
 ```bash
 kget daemon                          # start the background daemon (detaches; --foreground to stay attached)
 kget queue add -a https://example.com/big.iso --wait   # queue a download and follow it
+kget queue add https://example.com/big.iso --at "03:00"   # start at 03:00, even with the terminal closed
 kget queue list                      # also: status <id>, pause, resume, cancel, rm, watch [ids]
 kget https://example.com/file.zip --via-daemon         # any download through the daemon
 kget daemon status                   # exit code 3 if not running
@@ -370,6 +374,12 @@ The daemon keeps a persistent queue (`jobs.db`), runs `daemon.max_concurrent` jo
 `daemon.download_dir` (default `~/Downloads`); clients cannot write outside it unless
 `daemon.allow_outside_download_dir` is set. It listens on a `0600` Unix socket (loopback TCP with a token on Windows).
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#daemon-and-mcp) for the protocol and security model.
+
+`kget queue add --at` takes `HH:MM` (the next time the clock shows it) or a local date and time
+(`"2026-12-20 03:00"`). The job waits in the daemon's queue: `kget queue list` shows it as `scheduled` with its start
+time, it survives a daemon restart, and `kget queue cancel <id>` before the time means it never starts. A date in the
+past is rejected; a time that passes while the daemon is stopped starts the job when the daemon starts again.
+`kget --at` without the queue still waits in the foreground.
 
 ### Use from AI agents (MCP)
 

@@ -724,6 +724,7 @@ pub(crate) mod tests {
             path: None,
             error: None,
             handed_off: false,
+            scheduled_at: None,
         }
     }
 
