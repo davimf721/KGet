@@ -97,6 +97,24 @@ jobs:
           # Same files with a higher version, to test upgrades and downgrades.
           ./scripts/build-windows-installer.ps1 -Version 9.9.9 -Kget target/debug/kget.exe -KgetGui target/debug/kget-gui.exe -Out installer/KGet-ci-9.9.9.msi
           ./scripts/test-windows-installer.ps1 -Msi installer/KGet-ci.msi -UpgradeMsi installer/KGet-ci-9.9.9.msi -UpgradeVersion 9.9.9
+      # The runner has no GPU and only OpenGL 1.1, so the test copies Mesa's
+      # software OpenGL (pinned, checksum from the GitHub release) next to a
+      # temporary copy of kget-gui.
+      - name: Desktop app opens (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          MESA_URL: https://github.com/pal1000/mesa-dist-win/releases/download/26.3.1/mesa3d-26.3.1-release-msvc.7z
+          MESA_SHA256: 64e84cf13d67dd354640bf443ed0445e6a83afd06a5729f0750b3744d633b3f1
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP 'mesa.7z'
+          Invoke-WebRequest $env:MESA_URL -OutFile $archive
+          $hash = (Get-FileHash $archive -Algorithm SHA256).Hash.ToLower()
+          if ($hash -ne $env:MESA_SHA256) { throw "Mesa checksum mismatch: $hash" }
+          $mesa = Join-Path $env:RUNNER_TEMP 'mesa'
+          7z x $archive "-o$mesa" -y | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw '7z could not extract Mesa' }
+          ./scripts/gui-smoke-test.ps1 -Bin target/debug/kget-gui.exe -MesaDir (Join-Path $mesa 'x64')
 
   gui-linux:
     name: Desktop app (Linux, Ubuntu 22.04 container)
@@ -130,6 +148,19 @@ jobs:
           objdump -T "$BIN" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1
       - name: GUI tests
         run: cargo test --locked --features gui --bin kget-gui
+      # What a desktop provides at run time: X (Xvfb), software OpenGL (Mesa),
+      # the libraries winit opens with dlopen, and a D-Bus session for the tray
+      # and notifications.
+      - name: Desktop app runtime for the open test
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get install -y --no-install-recommends xvfb xauth x11-utils dbus libgl1 libegl1 \
+            libgl1-mesa-dri libegl-mesa0 libx11-xcb1 libxcursor1 libxrandr2 libxi6 libxkbcommon-x11-0
+      - name: Desktop app opens (Xvfb)
+        env:
+          LIBGL_ALWAYS_SOFTWARE: "1"
+        run: dbus-run-session -- xvfb-run -a -s "-screen 0 1280x1024x24" bash scripts/gui-smoke-test.sh target/debug/kget-gui
       # The release builds the same packages from release binaries; debug ones
       # are enough to check how they install.
       - name: Linux packages (.deb, AppImage)
