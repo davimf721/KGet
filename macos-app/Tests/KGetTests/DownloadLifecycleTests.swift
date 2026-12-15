@@ -170,6 +170,21 @@ final class DownloadLifecycleTests: XCTestCase {
         XCTAssertTrue(waitUntil { self.status(id) == .completed })
     }
 
+    func testCancelBeforeAResumeLaunchesKeepsItCancelled() {
+        let id = start("a")
+        manager.pauseDownload(download(id))
+        XCTAssertTrue(waitUntil { self.status(id) == .paused })
+        spin(1.0) // the old process has exited: the resume launches at once
+        // Main-queue order: resume block (status .pending, queues the launch),
+        // then this cancel, then the launch, which must see .cancelled.
+        manager.resumeDownload(download(id))
+        manager.cancelDownload(download(id))
+
+        spin(0.5)
+        XCTAssertEqual(status(id), .cancelled)
+        XCTAssertEqual(resumedStarts(), 0, logLines().joined(separator: "\n"))
+    }
+
     func testPauseAllSkipsDownloadsThatCannotPause() {
         let a = start("a")
         manager.pauseDownload(download(a))

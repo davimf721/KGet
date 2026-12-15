@@ -24,19 +24,28 @@ final class DownloadControlsTests: XCTestCase {
         XCTAssertTrue(dl.canCancel)
     }
 
+    func testPendingCanBeCancelled() {
+        let dl = download(.pending)
+        XCTAssertFalse(dl.canPause)
+        XCTAssertFalse(dl.canResume)
+        XCTAssertTrue(dl.canCancel)
+    }
+
     func testTorrentCannotPause() {
         let dl = download(.downloading, torrent: true)
         XCTAssertFalse(dl.canPause)
         XCTAssertTrue(dl.canCancel)
     }
 
-    func testFinishedDownloadsHaveNoControls() {
-        for status in [DownloadStatus.completed, .failed, .cancelled] {
+    func testFinishedAndPostProcessingDownloadsHaveNoControls() {
+        for status in [DownloadStatus.completed, .failed, .cancelled, .verifying, .extracting] {
             let dl = download(status)
             XCTAssertFalse(dl.canPause, "\(status)")
             XCTAssertFalse(dl.canResume, "\(status)")
             XCTAssertFalse(dl.canCancel, "\(status)")
-            XCTAssertFalse(dl.isInFlight, "\(status)")
+            if [.completed, .failed, .cancelled].contains(status) {
+                XCTAssertFalse(dl.isInFlight, "\(status)")
+            }
         }
     }
 

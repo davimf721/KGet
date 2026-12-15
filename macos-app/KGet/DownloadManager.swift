@@ -398,7 +398,7 @@ class DownloadManager: ObservableObject {
     func cancelSelectedDownload() {
         guard let selectedDownloadId,
               let download = downloads.first(where: { $0.id == selectedDownloadId }),
-              download.status == .downloading || download.status == .paused else { return }
+              download.canCancel else { return }
         cancelDownload(download)
     }
 
@@ -1009,6 +1009,8 @@ class DownloadManager: ObservableObject {
 
     private func runProcess(_ process: Process, for download: Download) {
         DispatchQueue.main.async {
+            // Cancelled while it waited to start (canCancel covers .pending).
+            if self.downloads.first(where: { $0.id == download.id })?.status == .cancelled { return }
             do {
                 try process.run()
                 self.processes[download.id] = process
@@ -1129,7 +1131,8 @@ struct Download: Identifiable {
     // Torrents cannot pause: SIGINT keeps resume state only for HTTP transfers.
     var canPause: Bool { status == .downloading && !isTorrent }
     var canResume: Bool { status == .paused }
-    var canCancel: Bool { status == .downloading || status == .paused }
+    /// Includes .pending, so a resume waiting on a slow-to-exit process can be cancelled.
+    var canCancel: Bool { [.pending, .downloading, .paused].contains(status) }
     /// Shown in the window's Active list and in the menu bar panel.
     var isInFlight: Bool { [.pending, .downloading, .paused, .verifying, .extracting].contains(status) }
     var fileSize: String? {
