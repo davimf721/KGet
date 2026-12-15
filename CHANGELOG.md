@@ -15,12 +15,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   stay the same size. On Windows it opens without a console window. The Linux build runs on Ubuntu 22.04, Debian 12
   or newer (x86_64, X11 or Wayland); its folder picker uses xdg-desktop-portal (or `zenity`), and its error dialogs need
   `zenity`.
+- **Windows installer:** `KGet-<version>-windows-x64.msi` installs KGet into Program Files with a Start menu
+  shortcut, adds `kget` to PATH (optional, on by default), registers `kget://` links and uninstalls from Apps and
+  features. It is not code-signed yet, so SmartScreen may ask for confirmation.
+- `kget-gui` accepts `kget://download?url=<percent-encoded URL>` and `kget://host/path` links, the same ones the macOS
+  app reads, and fills in the URL they point to.
 - `kget-gui <url>` opens with the URL already filled in, which also covers dropping a file on the app. Startup errors,
   including a bad argument, appear in a dialog.
 - Building with `--features gui` now also produces `kget-gui`; `kget --gui` keeps working.
 
 ### Developer
 - CI builds `kget-gui` on Linux and Windows and checks that it reports its version.
+- CI builds the Windows installer, installs it silently, checks the files, the Start menu shortcut, PATH and the
+  `kget://` registration, then uninstalls it and checks that they are gone. The release runs the same check.
 
 ## [1.8.1] - 2026-12-14
 

@@ -25,7 +25,7 @@ cargo build --release --features torrent-native
 ./release.sh --dry-run
 ```
 
-Releases (including Linux/Windows binaries and the `kget-gui` desktop app for both) are built only by GitHub Actions: `./release.sh` validates `main` and starts `release.yml`, which creates the tag. Never push a release tag by hand. The Homebrew formula lives only in the `davimf721/homebrew-kget` tap.
+Releases (including Linux/Windows binaries, the `kget-gui` desktop app for both and the Windows `.msi` from `packaging/windows/kget.wxs` via `scripts/build-windows-installer.ps1`) are built only by GitHub Actions: `./release.sh` validates `main` and starts `release.yml`, which creates the tag. Never push a release tag by hand. The Homebrew formula lives only in the `davimf721/homebrew-kget` tap.
 
 The Rust binary is `target/release/kget`. The macOS `.app` bundle and `.dmg` go to `release/`.
 

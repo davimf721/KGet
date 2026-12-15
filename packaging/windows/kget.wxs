@@ -1,0 +1,88 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  KGet Windows installer (WiX Toolset 5). Build it with
+  scripts/build-windows-installer.ps1, which passes the preprocessor variables:
+    Version     product version, X.Y.Z (from Cargo.toml)
+    BinDir      folder with kget.exe, kget-gui.exe, kget.ico and LICENSE.txt
+    LicenseRtf  LICENSE converted to RTF for the license page
+  Per-machine install into Program Files\KGet: Start menu shortcut to
+  kget-gui, optional PATH entry for kget, the kget:// URL scheme, and an entry
+  in Apps and features for uninstalling.
+  Never change the UpgradeCode: upgrades find the installed version by it.
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
+  <Package Name="KGet"
+           Manufacturer="KGet"
+           Version="$(var.Version)"
+           UpgradeCode="8A06B35A-6871-4EB9-B4C6-5064A0321755"
+           Scope="perMachine"
+           Language="1033">
+    <MajorUpgrade DowngradeErrorMessage="A newer version of KGet is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <Icon Id="KGetIcon" SourceFile="$(var.BinDir)\kget.ico" />
+    <Property Id="ARPPRODUCTICON" Value="KGetIcon" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/davimf721/KGet" />
+    <Property Id="ARPHELPLINK" Value="https://github.com/davimf721/KGet/issues" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="KGet" />
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder" />
+
+    <Feature Id="Main" Title="KGet" Description="The KGet desktop app and the kget command-line tool."
+             Level="1" AllowAbsent="no" Display="expand" ConfigurableDirectory="INSTALLFOLDER">
+      <ComponentGroupRef Id="AppFiles" />
+      <Feature Id="AddToPath" Title="Add kget to PATH"
+               Description="Lets you run kget from any new terminal window." Level="1">
+        <ComponentRef Id="PathEntry" />
+      </Feature>
+    </Feature>
+
+    <ui:WixUI Id="WixUI_FeatureTree" />
+    <WixVariable Id="WixUILicenseRtf" Value="$(var.LicenseRtf)" />
+  </Package>
+
+  <Fragment>
+    <ComponentGroup Id="AppFiles" Directory="INSTALLFOLDER">
+      <Component Id="KGetGui">
+        <File Id="KGetGuiExe" Source="$(var.BinDir)\kget-gui.exe" KeyPath="yes">
+          <Shortcut Id="StartMenuShortcut" Directory="ProgramMenuFolder" Name="KGet"
+                    Description="KGet download manager" WorkingDirectory="INSTALLFOLDER"
+                    Icon="KGetIcon" Advertise="yes" />
+        </File>
+      </Component>
+      <Component Id="KGetCli">
+        <File Id="KGetCliExe" Source="$(var.BinDir)\kget.exe" KeyPath="yes" />
+      </Component>
+      <Component Id="IconFile">
+        <File Id="KGetIco" Source="$(var.BinDir)\kget.ico" KeyPath="yes" />
+      </Component>
+      <Component Id="LicenseFile">
+        <File Id="LicenseTxt" Source="$(var.BinDir)\LICENSE.txt" KeyPath="yes" />
+      </Component>
+      <!-- kget://download?url=<percent-encoded URL>, the same links the macOS
+           app handles. The double dash before %1 ends option parsing, so a
+           crafted link cannot be read as an option. -->
+      <Component Id="UrlScheme">
+        <RegistryKey Root="HKLM" Key="Software\Classes\kget">
+          <RegistryValue Type="string" Value="URL:KGet download link" KeyPath="yes" />
+          <RegistryValue Name="URL Protocol" Type="string" Value="" />
+          <RegistryValue Key="DefaultIcon" Type="string" Value="&quot;[INSTALLFOLDER]kget.ico&quot;" />
+          <RegistryValue Key="shell\open\command" Type="string"
+                         Value="&quot;[INSTALLFOLDER]kget-gui.exe&quot; -- &quot;%1&quot;" />
+        </RegistryKey>
+      </Component>
+    </ComponentGroup>
+
+    <!-- System PATH entry, removed on uninstall. The registry value is only
+         the component's key path. -->
+    <Component Id="PathEntry" Directory="INSTALLFOLDER">
+      <Environment Id="PathEnv" Name="PATH" Value="[INSTALLFOLDER]" Part="last"
+                   Action="set" System="yes" Permanent="no" />
+      <RegistryValue Root="HKLM" Key="Software\KGet" Name="PathEntry" Type="integer" Value="1"
+                     KeyPath="yes" />
+    </Component>
+  </Fragment>
+</Wix>

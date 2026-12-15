@@ -647,7 +647,7 @@ delete it; see [CONTRIBUTING.md](CONTRIBUTING.md#disk-space-and-target).
 Releases are built by GitHub Actions (`.github/workflows/release.yml`), never on a
 developer machine. `./release.sh` validates `main` and starts the workflow, which
 builds Linux, macOS and Windows binaries, the Linux and Windows desktop app
-(`kget-gui`) and the macOS DMG, creates the `vX.Y.Z`
+(`kget-gui`), the Windows installer (`.msi`, from `packaging/windows/`) and the macOS DMG, creates the `vX.Y.Z`
 tag and the GitHub release with `SHA256SUMS`, publishes the crate to crates.io and
 updates the Homebrew tap. See [CONTRIBUTING.md](CONTRIBUTING.md#releasing-maintainers).
 
