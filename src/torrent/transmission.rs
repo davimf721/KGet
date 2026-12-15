@@ -125,6 +125,10 @@ impl TorrentDownloader {
     }
 
     fn open_url_system(url: &str) -> Result<(), Box<dyn Error + Send + Sync>> {
+        use crate::system_open::{Action, allow};
+        if !allow(Action::Open, url.as_ref())? {
+            return Ok(());
+        }
         #[cfg(windows)]
         {
             Command::new("cmd").args(["/C", "start", "", url]).spawn()?;
