@@ -124,6 +124,30 @@ fn test_cli_torrent_flag() {
         .stdout(predicate::str::contains("--torrent"));
 }
 
+/// Windows gives the main thread 1 MiB of stack; building the clap command
+/// in a debug build needs about that much, so it runs on its own thread.
+/// The same limit on Unix reproduces the overflow without that thread.
+#[cfg(unix)]
+#[test]
+fn test_cli_runs_with_a_one_mib_main_stack() {
+    let bin = assert_cmd::cargo::cargo_bin!("kget");
+    for args in ["-h", "queue throttle -h", "--version"] {
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!("ulimit -s 1024 && exec \"$0\" {args}"))
+            .arg(bin)
+            .env("KGET_CONFIG_DIR", tempfile::tempdir().unwrap().path())
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "kget {args} with a 1 MiB stack: {:?}\n{}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
 #[test]
 fn test_cli_ftp_flag() {
     kget()
