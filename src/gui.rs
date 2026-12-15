@@ -11,6 +11,13 @@ use std::time::Instant;
 
 #[path = "gui_history.rs"]
 mod history;
+
+/// `set_config_dir_override` is process-wide: tests that use it (history,
+/// rules) hold this lock so they never see each other's files.
+#[cfg(test)]
+static TEST_CONFIG_DIR: std::sync::Mutex<()> = std::sync::Mutex::new(());
+#[path = "gui_rules.rs"]
+mod rules_tab;
 #[path = "gui_torrent.rs"]
 mod torrents;
 
@@ -718,6 +725,7 @@ impl DownloadFilter {
 enum SidebarTab {
     Downloads,
     History,
+    Rules,
 }
 
 #[derive(Debug, Clone)]
@@ -926,6 +934,9 @@ pub struct KGetGui {
     // History tab
     history: history::HistoryView,
 
+    // Rules tab
+    rules: rules_tab::RulesView,
+
     // Resources
     logo_texture: Option<egui::TextureHandle>,
 
@@ -983,6 +994,7 @@ impl KGetGui {
             clipboard_banner: None,
             sidebar_tab: SidebarTab::Downloads,
             history: history::HistoryView::new(),
+            rules: rules_tab::RulesView::new(),
             logo_texture,
             download_tx,
             status_rx,
@@ -1398,6 +1410,20 @@ impl KGetGui {
             options.torrent.select.indices = chosen.indices.clone();
         }
         Ok(options)
+    }
+
+    /// `config.json` changed: downloads started from now on use it.
+    fn config_changed(&mut self) {
+        match kget::Config::load() {
+            Ok(config) => {
+                self.download_tx
+                    .send(DownloadCommand::ConfigChanged {
+                        config: Box::new(config),
+                    })
+                    .ok();
+            }
+            Err(e) => self.status_text = format!("Cannot read config.json: {e}"),
+        }
     }
 
     /// Open the "Choose files" window for the torrent in the URL field.
@@ -1842,6 +1868,25 @@ impl KGetGui {
             self.sidebar_tab = SidebarTab::History;
             // Pick up downloads other KGet processes recorded meanwhile.
             self.history.invalidate();
+        }
+
+        ui.add_space(12.0);
+        ui.horizontal(|ui| {
+            ui.add_space(16.0);
+            ui.label(
+                egui::RichText::new("ORGANIZE")
+                    .size(10.0)
+                    .color(c.text_muted)
+                    .strong(),
+            );
+        });
+        ui.add_space(4.0);
+        let rules_count = self.rules.count();
+        let rules_selected = self.sidebar_tab == SidebarTab::Rules;
+        if Self::render_sidebar_item(ui, "Rules & Tags", rules_count, rules_selected, c) {
+            self.sidebar_tab = SidebarTab::Rules;
+            // `kget --rules` may have changed them meanwhile.
+            self.rules.invalidate();
         }
 
         // Bottom: theme toggle + version
@@ -2997,6 +3042,11 @@ impl eframe::App for KGetGui {
                     // Drag-and-drop overlay (drawn on top)
                     if self.drag_over {
                         Self::render_drag_overlay(ui, &c);
+                    }
+                } else if self.sidebar_tab == SidebarTab::Rules {
+                    let daemon = self.daemon.is_some();
+                    if self.rules.show(ui, &c, daemon) {
+                        self.config_changed();
                     }
                 } else {
                     // History tab
