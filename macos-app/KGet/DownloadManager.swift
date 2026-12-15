@@ -375,6 +375,12 @@ class DownloadManager: ObservableObject {
             return
         }
         pendingRelaunch.remove(id)
+        // The old process may have exited without its termination handler having
+        // run yet; that handler then sees a non-current process and leaves these
+        // alone, so clear them here or they leak into the new run.
+        stdoutBuffers.removeValue(forKey: id)
+        stderrBuffers.removeValue(forKey: id)
+        lastStderrError.removeValue(forKey: id)
         guard let current = downloads.first(where: { $0.id == id }) else { return }
         executeDownload(current, advanced: current.isAdvanced, extraArgs: ["-c"])
     }
