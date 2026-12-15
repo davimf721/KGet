@@ -337,6 +337,16 @@ class DownloadManager: ObservableObject {
         }
     }
 
+    /// Pauses every download that can be paused (same rule as the per-row button).
+    func pauseAll() {
+        downloads.filter(\.canPause).forEach(pauseDownload)
+    }
+
+    /// Resumes every paused download.
+    func resumeAll() {
+        downloads.filter(\.canResume).forEach(resumeDownload)
+    }
+
     func retryDownload(_ download: Download) {
         updateDownload(download.id) { dl in
             dl.status = .pending
@@ -1071,6 +1081,14 @@ struct Download: Identifiable {
         return name.isEmpty ? (URL(string: url)?.lastPathComponent ?? "download") : name
     }
     var fileExists: Bool { FileManager.default.fileExists(atPath: fullFilePath) }
+
+    // Which controls apply, shared by the main window and the menu bar panel.
+    // Torrents cannot pause: SIGINT keeps resume state only for HTTP transfers.
+    var canPause: Bool { status == .downloading && !isTorrent }
+    var canResume: Bool { status == .paused }
+    var canCancel: Bool { status == .downloading || status == .paused }
+    /// Shown in the window's Active list and in the menu bar panel.
+    var isInFlight: Bool { [.pending, .downloading, .paused, .verifying, .extracting].contains(status) }
     var fileSize: String? {
         guard let size = try? FileManager.default.attributesOfItem(atPath: fullFilePath)[.size] as? UInt64 else { return nil }
         return ByteCountFormatter.string(fromByteCount: Int64(size), countStyle: .file)
