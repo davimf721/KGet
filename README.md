@@ -381,6 +381,32 @@ time, it survives a daemon restart, and `kget queue cancel <id>` before the time
 past is rejected; a time that passes while the daemon is stopped starts the job when the daemon starts again.
 `kget --at` without the queue still waits in the foreground.
 
+#### Bandwidth by time of day and metered networks
+
+The daemon's queue shares one global speed limit. Set it per local time range in `config.json`:
+
+```json
+"bandwidth": {
+  "profiles": [{"name": "work", "start": "08:00", "end": "18:00", "limit": 2097152}],
+  "metered": {"mode": "limit", "limit": 262144}
+}
+```
+
+`limit` is in bytes per second (`null` or `0` = unlimited). A range can cross midnight (`"23:00"` to `"06:00"`); where
+ranges overlap the lowest limit wins, and outside every range there is no global limit. The daemon switches ranges on
+time and running downloads follow the new speed without restarting. Edit the file, then restart the daemon.
+
+```bash
+kget queue throttle on               # metered network: limit the queue (bandwidth.metered.limit, default 256 KiB/s)
+kget queue throttle on --limit 500K  # ... at another rate
+kget queue throttle on --pause       # ... or pause it
+kget queue throttle off              # back to the profiles; resumes the jobs it paused
+kget queue throttle                  # show the limit in force (also in `kget queue list` and `kget --doctor`)
+```
+
+HTTP(S), FTP and SFTP transfers are limited; torrents and yt-dlp use their own engines and are not. FTP and SFTP
+cannot stop mid-file, so with `--pause` they finish the current file at the metered limit.
+
 ### Use from AI agents (MCP)
 
 ```bash

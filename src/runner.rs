@@ -214,6 +214,9 @@ pub struct RunContext {
     /// stdin/stderr are not terminals, so background jobs never block on a
     /// prompt.
     pub credential_prompts: bool,
+    /// Global limit shared with other jobs (set by the job queue; `None` =
+    /// only the configured per-download limit)
+    pub limiter: Option<crate::bandwidth::RateLimiter>,
 }
 
 impl RunContext {
@@ -225,6 +228,7 @@ impl RunContext {
             cancel_aware: None,
             record_history: true,
             credential_prompts: false,
+            limiter: None,
         }
     }
 
@@ -713,7 +717,8 @@ fn dispatch(
     creds: &Arc<CredentialResolver>,
 ) -> Result<Outcome, BoxError> {
     let config = &ctx.config;
-    let optimizer = Optimizer::from_config(config.optimization.clone());
+    let optimizer =
+        Optimizer::from_config(config.optimization.clone()).with_limiter(ctx.limiter.clone());
     let jsonl = reporter.jsonl();
     let quiet = reporter.quiet || jsonl;
     let status = event_status(reporter);
@@ -1073,7 +1078,8 @@ fn transfer_options(
 ) -> crate::fetch::TransferOptions {
     crate::fetch::TransferOptions {
         proxy: ctx.config.proxy.clone(),
-        optimizer: Optimizer::from_config(ctx.config.optimization.clone()),
+        optimizer: Optimizer::from_config(ctx.config.optimization.clone())
+            .with_limiter(ctx.limiter.clone()),
         cancel: ctx.cancel.clone(),
         retries: job.retries,
         timeout: job.timeout,

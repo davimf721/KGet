@@ -7,11 +7,12 @@
 
 use super::paths::PathPolicy;
 use super::protocol::{
-    self, HistoryParams, IdParams, ListParams, RpcError, SubmitParams, SubscribeParams, WaitParams,
-    codes, parse_params, redact_info,
+    self, HistoryParams, IdParams, ListParams, RpcError, SubmitParams, SubscribeParams,
+    ThrottleParams, WaitParams, codes, parse_params, redact_info,
 };
 use super::store::JobStore;
 use super::{Logger, PROTOCOL_VERSION};
+use crate::bandwidth::MeteredState;
 use crate::jobs::{DownloadState, JobEvent, JobId, JobManager};
 use crate::protocol::Protocol;
 use crate::queue::{DownloadHistory, redact_url};
@@ -138,17 +139,28 @@ impl Service {
         &self.inner.logger
     }
 
-    /// Restore the jobs saved in the store into the manager. Returns how
-    /// many were restored.
+    /// Restore metered mode and the jobs saved in the store into the
+    /// manager. Returns how many jobs were restored.
     pub fn restore_saved(&self) -> usize {
         let Some(store) = &self.inner.store else {
             return 0;
         };
-        let saved = {
+        let (saved, metered) = {
             let store = store.lock().unwrap_or_else(|e| e.into_inner());
             let _ = store.prune_finished(super::store::MAX_FINISHED);
-            store.load_all().unwrap_or_default()
+            let metered = store
+                .setting(super::store::METERED_SETTING)
+                .ok()
+                .flatten()
+                .and_then(|v| serde_json::from_str::<MeteredState>(&v).ok());
+            (store.load_all().unwrap_or_default(), metered)
         };
+        // Before the jobs, so none starts unthrottled in between.
+        if let Some(state) = metered.filter(|m| m.on) {
+            self.inner.manager.set_metered(state);
+            self.logger()
+                .info(&format!("metered mode is on ({})", state.mode.as_str()));
+        }
         let mut n = 0;
         for info in saved {
             let id = info.id;
@@ -304,6 +316,12 @@ impl Service {
                 Ok(json!({ "entries": entries, "total": total }))
             }
             "config.get" => Ok(self.config_json()),
+            "throttle.get" => Ok(self.throttle_json()),
+            "throttle.set" => {
+                let p: ThrottleParams = parse_params_required(params)?;
+                self.set_throttle(p)?;
+                Ok(self.throttle_json())
+            }
             "shutdown" => {
                 self.logger().info("shutdown requested by a client");
                 self.inner.shutdown.store(true, Ordering::SeqCst);
@@ -336,6 +354,44 @@ impl Service {
             "allow_outside_download_dir": self.inner.policy.allows_outside(),
             "methods": protocol::METHODS,
         })
+    }
+
+    fn throttle_json(&self) -> Value {
+        serde_json::to_value(self.inner.manager.bandwidth_status()).unwrap_or(Value::Null)
+    }
+
+    /// Switch metered mode and save it for the next start.
+    fn set_throttle(&self, p: ThrottleParams) -> Result<(), RpcError> {
+        let config = self.inner.manager.config().bandwidth.metered;
+        let state = if p.on {
+            let mut s = MeteredState::on(&config);
+            if let Some(mode) = p.mode {
+                s.mode = mode;
+            }
+            if let Some(limit) = p.limit {
+                if limit == 0 {
+                    return Err(RpcError::invalid_params(
+                        "limit must be greater than 0; use mode 'pause' to stop the queue",
+                    ));
+                }
+                s.limit = limit;
+            }
+            s
+        } else {
+            MeteredState::default()
+        };
+        self.inner.manager.set_metered(state);
+        self.logger().info(&format!(
+            "metered mode {}",
+            if state.on { state.mode.as_str() } else { "off" }
+        ));
+        if let Some(store) = &self.inner.store {
+            let json = serde_json::to_string(&state).map_err(RpcError::internal)?;
+            crate::guard::lock(store)
+                .set_setting(super::store::METERED_SETTING, &json)
+                .map_err(RpcError::internal)?;
+        }
+        Ok(())
     }
 
     fn config_json(&self) -> Value {
@@ -979,6 +1035,74 @@ mod tests {
         clock.store(NOW + 1000, Ordering::SeqCst);
         m.poll_schedule();
         assert!(m.get(dropped).unwrap().started_at.is_none());
+    }
+
+    #[test]
+    fn throttle_switches_metered_mode_and_survives_a_restart() {
+        let config = tempfile::tempdir().unwrap();
+        let downloads = tempfile::tempdir().unwrap();
+        let db = config.path().join("jobs.db");
+        let open = || {
+            let m = JobManager::new(crate::Config::default());
+            m.set_record_history(false);
+            Service::with_store(
+                m,
+                PathPolicy::new(downloads.path(), false).unwrap(),
+                JobStore::open(&db).unwrap(),
+                Arc::new(Logger::disabled()),
+            )
+        };
+
+        let s = open();
+        let st = s.handle("throttle.get", Value::Null).unwrap();
+        assert_eq!(st["metered"]["on"], false);
+        assert!(st["limit"].is_null() && st["profile"].is_null());
+
+        // Defaults come from the config (256 KiB/s in limit mode).
+        let st = s.handle("throttle.set", json!({"on": true})).unwrap();
+        assert_eq!(st["metered"]["mode"], "limit");
+        assert_eq!(st["limit"], crate::bandwidth::DEFAULT_METERED_LIMIT);
+        let st = s
+            .handle("throttle.set", json!({"on": true, "mode": "pause"}))
+            .unwrap();
+        assert_eq!(st["paused"], true);
+        for bad in [
+            json!({}),
+            json!({"on": true, "limit": 0}),
+            json!({"on": true, "mode": "slow"}),
+            json!({"on": true, "x": 1}),
+        ] {
+            assert_eq!(
+                s.handle("throttle.set", bad.clone()).unwrap_err().code,
+                codes::INVALID_PARAMS,
+                "{bad}"
+            );
+        }
+        drop(s);
+
+        // Next start: still paused, so a restored job does not start.
+        let s = open();
+        s.restore_saved();
+        assert!(s.manager().metered().pauses());
+        let id = s.handle("submit", json!({"url": DEAD_URL})).unwrap()["id"]
+            .as_u64()
+            .unwrap();
+        s.manager().poll_schedule();
+        assert!(s.manager().get(id).unwrap().started_at.is_none());
+
+        let st = s.handle("throttle.set", json!({"on": false})).unwrap();
+        assert_eq!(st["metered"]["on"], false);
+        assert!(
+            s.manager()
+                .wait(id, Some(Duration::from_secs(30)))
+                .unwrap()
+                .started_at
+                .is_some()
+        );
+        drop(s);
+        let s = open();
+        s.restore_saved();
+        assert!(!s.manager().metered().on);
     }
 
     #[test]

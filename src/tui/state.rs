@@ -725,6 +725,7 @@ pub(crate) mod tests {
             error: None,
             handed_off: false,
             scheduled_at: None,
+            metered_pause: false,
         }
     }
 

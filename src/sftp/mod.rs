@@ -324,6 +324,7 @@ impl SftpDownloader {
             }
             dest.write_all(&buffer[..n])
                 .map_err(|e| format!("Write error to '{}': {}", part.display(), e))?;
+            self.optimizer.pace(n as u64, || false);
             downloaded += n as u64;
             progress.set_position(downloaded);
             if let Some(cb) = &self.progress_callback {

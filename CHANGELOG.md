@@ -23,6 +23,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **MCP:** the `download` tool accepts `start_at` (`HH:MM`, `YYYY-MM-DD HH:MM` or RFC 3339) and job results include
   `scheduled_at`. Scheduling needs the daemon: without one, `start_at` is refused, because the schedule would be lost
   when the session ends.
+- **Bandwidth profiles by time of day:** `bandwidth.profiles` in `config.json` sets a global limit for the whole queue
+  per local time range, for example 2 MiB/s from 08:00 to 18:00 and no limit otherwise. A range can cross midnight
+  (`23:00` to `06:00`). When ranges overlap, the lowest limit wins. The daemon switches ranges on time, and running
+  downloads change speed without restarting. Applies to HTTP(S) (also `-a`, `hf://` and `ollama://`), FTP and SFTP;
+  torrents and yt-dlp are not limited.
+- **Metered network mode:** `kget queue throttle on` limits the whole queue (256 KiB/s by default, or
+  `--limit 500K`), `kget queue throttle on --pause` pauses it, and `kget queue throttle off` resumes the jobs that it
+  paused. The mode overrides the profiles and survives a daemon restart. FTP and SFTP cannot stop mid-file, so in pause
+  mode they finish the current file at the metered limit.
+- `kget queue list` and `kget --doctor` show the profile in force and the metered mode. `--doctor` also reports invalid
+  profile times.
+- **Daemon protocol:** new methods `throttle.get` and `throttle.set`. A job paused by metered mode has
+  `metered_pause: true` in its snapshot. Existing methods and fields are unchanged.
 - **Desktop app for Linux and Windows in every release:** `kget-<version>-linux-x64-gui` (with a `.tar.gz`) and
   `kget-<version>-windows-x64-gui.exe` (with a `.zip`). It is a separate `kget-gui` executable, so the CLI downloads
   stay the same size. On Windows it opens without a console window. The Linux build runs on Ubuntu 22.04, Debian 12
@@ -61,8 +74,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   be opened, shown in its folder, downloaded again or removed from the history (the file stays).
 
 ### Changed
-- The daemon's queue database (`jobs.db`) moves to schema version 2 with a `scheduled_at` column. The upgrade happens
-  automatically on the first start and keeps the queued jobs.
+- The daemon's queue database (`jobs.db`) moves to schema version 3, with a `scheduled_at` column and a `settings`
+  table. The upgrade happens automatically on the first start and keeps the queued jobs.
 - The `kget-<version>-linux-x64` CLI is now built on Ubuntu 22.04 (glibc 2.35), like the desktop app, so it also runs
   on Ubuntu 22.04 and Debian 12.
 

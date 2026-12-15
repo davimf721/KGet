@@ -10,6 +10,9 @@
 //! including URL credentials and HTTP headers needed to resume it. The schema
 //! is versioned with `PRAGMA user_version` like `history.db`.
 //!
+//! Daemon settings that must survive a restart (metered mode) live in the
+//! `settings` table (schema v3, KGet 1.9) as JSON values.
+//!
 //! The snapshot (`info`) is the source of truth. `state` and `scheduled_at`
 //! (schema v2, KGet 1.9) mirror it so other tools can query the queue, e.g.
 //! the upcoming scheduled jobs, without parsing JSON.
@@ -40,7 +43,15 @@ const MIGRATIONS: &[&str] = &[
     "ALTER TABLE jobs ADD COLUMN scheduled_at INTEGER;
     CREATE INDEX IF NOT EXISTS jobs_scheduled ON jobs(scheduled_at)
         WHERE scheduled_at IS NOT NULL;",
+    // v3: daemon settings kept across restarts (KGet 1.9), JSON values.
+    "CREATE TABLE IF NOT EXISTS settings (
+        key    TEXT PRIMARY KEY,
+        value  TEXT NOT NULL
+    );",
 ];
+
+/// `settings` key of the metered-mode state.
+pub const METERED_SETTING: &str = "metered";
 
 /// Handle on `jobs.db`.
 pub struct JobStore {
@@ -144,6 +155,28 @@ impl JobStore {
         Ok(out)
     }
 
+    /// A saved setting (JSON text).
+    pub fn setting(&self, key: &str) -> Result<Option<String>, BoxError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                params![key],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Save a setting (JSON text).
+    pub fn set_setting(&self, key: &str, value: &str) -> Result<(), BoxError> {
+        self.conn.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = ?2",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
     /// Schema version of the open database.
     pub fn schema_version(&self) -> Result<i32, BoxError> {
         Ok(self
@@ -184,6 +217,7 @@ mod tests {
             error: None,
             handed_off: false,
             scheduled_at: None,
+            metered_pause: false,
         }
     }
 
@@ -230,6 +264,16 @@ mod tests {
         // Opening again does not run the migration twice.
         let s = JobStore::open(&path).unwrap();
         assert_eq!(s.load_all().unwrap().len(), 2);
+        // v3: settings.
+        assert_eq!(s.setting(METERED_SETTING).unwrap(), None);
+        s.set_setting(METERED_SETTING, r#"{"on":true}"#).unwrap();
+        s.set_setting(METERED_SETTING, r#"{"on":false}"#).unwrap();
+        drop(s);
+        let s = JobStore::open(&path).unwrap();
+        assert_eq!(
+            s.setting(METERED_SETTING).unwrap().as_deref(),
+            Some(r#"{"on":false}"#)
+        );
     }
 
     #[test]

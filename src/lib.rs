@@ -93,6 +93,7 @@
 // Core modules
 pub mod advanced_download;
 pub mod app;
+pub mod bandwidth;
 pub mod builder;
 pub mod checksum;
 pub mod cli;

@@ -871,6 +871,48 @@ mod turbo {
         dl.download().map_err(|e| e.to_string())
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn turbo_follows_a_shared_limit_that_changes_mid_download() {
+        let server = MockServer::start().await;
+        let body = pattern(512 * 1024);
+        let ranges = Ranges::new(&body);
+        ranges.mount(&server, "/lim.bin").await;
+
+        let dir = TempDir::new().unwrap();
+        let out = dir.path().join("lim.bin");
+        // 128 KiB/s for both connections together: about 4 s for the file.
+        let limiter = kget::bandwidth::RateLimiter::new(Some(128 * 1024));
+        let dl = AdvancedDownloader::new(
+            format!("{}/lim.bin", server.uri()),
+            out.to_string_lossy().into_owned(),
+            true,
+            ProxyConfig::default(),
+            optimizer(2).with_limiter(Some(limiter.clone())),
+        )
+        .unwrap();
+        let lift = limiter.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(1));
+            lift.set_limit(None);
+        });
+        let start = std::time::Instant::now();
+        tokio::task::spawn_blocking(move || run(dl))
+            .await
+            .unwrap()
+            .unwrap();
+        let took = start.elapsed();
+        // Limited at first, and fast as soon as the limit went away.
+        assert!(
+            took >= Duration::from_millis(900),
+            "the limit was ignored: {took:?}"
+        );
+        assert!(
+            took < Duration::from_secs(3),
+            "the new limit was not followed: {took:?}"
+        );
+        assert_eq!(fs::read(&out).unwrap(), body);
+    }
+
     #[tokio::test]
     async fn slow_range_is_split_by_idle_connections() {
         let server = MockServer::start().await;

@@ -19,7 +19,6 @@ Candidates, not commitments:
 
 Not planned for a version yet:
 
-- Global bandwidth profiles and a metered-network mode.
 - File priorities for torrents.
 - Queue controls (pause, resume, cancel) in the macOS menu bar panel.
 - Safari version of the browser extension.

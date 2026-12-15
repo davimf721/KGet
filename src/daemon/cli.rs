@@ -216,12 +216,111 @@ fn print_progress(p: &Value) {
     let _ = std::io::stderr().flush();
 }
 
+/// `kget queue throttle [on|off] [--pause | --limit RATE]`.
+pub fn throttle(
+    state: Option<&str>,
+    pause: bool,
+    limit: Option<&str>,
+    json_out: bool,
+) -> Result<i32, BoxError> {
+    let c = client(false)?;
+    let status = match state {
+        None => {
+            if pause || limit.is_some() {
+                return Err("--pause and --limit need `on`".into());
+            }
+            c.call("throttle.get", Value::Null)
+        }
+        Some(on_off) => {
+            let on = on_off == "on";
+            if !on && (pause || limit.is_some()) {
+                return Err("--pause and --limit only go with `on`".into());
+            }
+            let mut params = json!({ "on": on });
+            if pause {
+                params["mode"] = json!("pause");
+            }
+            if let Some(rate) = limit {
+                params["mode"] = json!("limit");
+                params["limit"] = json!(parse_rate(rate)?);
+            }
+            c.call("throttle.set", params)
+        }
+    }
+    .map_err(|e| {
+        if e.code == super::protocol::codes::METHOD_NOT_FOUND {
+            "The running KGet daemon is older than this kget and has no bandwidth control. Restart it (`kget daemon stop`, then `kget daemon`).".into()
+        } else {
+            BoxError::from(e)
+        }
+    })?;
+    if json_out {
+        println!("{status}");
+    } else {
+        println!("{}", bandwidth_line(&status));
+    }
+    Ok(0)
+}
+
+/// `500K`, `2M`, `1.5MiB/s` (binary units) as bytes per second, above 0.
+fn parse_rate(rate: &str) -> Result<u64, BoxError> {
+    let t = rate.trim();
+    let t = t.strip_suffix("/s").unwrap_or(t);
+    match crate::rules::parse_size(t)? {
+        0 => Err("the rate must be above 0; use --pause to stop the queue".into()),
+        n => Ok(n),
+    }
+}
+
+/// One line describing a `throttle.get` result.
+pub fn bandwidth_line(s: &Value) -> String {
+    let rate = |v: &Value| crate::bandwidth::format_rate(v.as_u64());
+    let m = &s["metered"];
+    if m["on"] == true {
+        return if s["paused"] == true {
+            "Bandwidth: metered mode, queue paused (`kget queue throttle off` resumes it)".into()
+        } else {
+            format!(
+                "Bandwidth: metered mode, {} for the whole queue",
+                rate(&s["limit"])
+            )
+        };
+    }
+    let until = s["next_change_at"]
+        .as_u64()
+        .map(|t| format!(" until {}", crate::runner::format_local_time(t)))
+        .unwrap_or_default();
+    match s["profile"].as_object() {
+        Some(p) => {
+            let name = p.get("name").and_then(Value::as_str);
+            let range = format!(
+                "{}-{}",
+                p.get("start").and_then(Value::as_str).unwrap_or("?"),
+                p.get("end").and_then(Value::as_str).unwrap_or("?")
+            );
+            let label = match name {
+                Some(n) if !n.trim().is_empty() => format!("'{n}' ({range})"),
+                _ => range,
+            };
+            format!("Bandwidth: profile {label}, {}{until}", rate(&s["limit"]))
+        }
+        None => format!("Bandwidth: no global limit{until}"),
+    }
+}
+
 /// `kget queue list`.
 pub fn list(json_out: bool) -> Result<i32, BoxError> {
-    let jobs = client(false)?.list()?;
+    let c = client(false)?;
+    let jobs = c.list()?;
     if json_out {
         println!("{}", Value::Array(jobs));
-    } else if jobs.is_empty() {
+        return Ok(0);
+    }
+    // Older daemons have no throttle.get: just leave the line out.
+    if let Ok(status) = c.call("throttle.get", Value::Null) {
+        println!("{}", bandwidth_line(&status));
+    }
+    if jobs.is_empty() {
         println!("The queue is empty.");
     } else {
         println!(

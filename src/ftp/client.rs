@@ -251,6 +251,7 @@ impl FtpDownloader {
                         Ok(n) => {
                             file.write_all(&buffer[..n])
                                 .map_err(suppaftp::FtpError::ConnectionError)?;
+                            self.optimizer.pace(n as u64, || false);
                             downloaded += n as u64;
                             progress.set_position(downloaded);
                             if let Some(cb) = &cb {

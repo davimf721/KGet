@@ -661,3 +661,62 @@ async fn scheduled_jobs_survive_a_restart_and_start_on_time() {
         .count();
     assert_eq!(night_hits, 0);
 }
+
+#[test]
+fn bandwidth_profiles_and_metered_mode_through_the_cli() {
+    let dirs = Dirs::new();
+    std::fs::write(
+        dirs.config.join("config.json"),
+        json!({"bandwidth": {"profiles": [
+            {"name": "always", "start": "00:00", "end": "00:00", "limit": 1048576},
+            {"name": "broken", "start": "8am", "end": "18:00", "limit": 1}
+        ]}})
+        .to_string(),
+    )
+    .unwrap();
+    let daemon = Daemon::start(&dirs, &[], &[]);
+
+    let (ok, out, err) = queue_cli(&dirs, &["list"]);
+    assert!(ok, "{out}{err}");
+    assert!(
+        out.contains("Bandwidth: profile 'always' (00:00-00:00), 1 MiB/s"),
+        "{out}"
+    );
+    let st = client(&dirs).call("throttle.get", Value::Null).unwrap();
+    assert_eq!(st["limit"], 1048576);
+    assert_eq!(st["profile"]["name"], "always");
+
+    // Metered mode wins over the profile.
+    let (ok, out, err) = queue_cli(&dirs, &["throttle", "on", "--limit", "100K"]);
+    assert!(ok, "{out}{err}");
+    assert!(out.contains("metered mode, 100 KiB/s"), "{out}");
+    let (ok, _, err) = queue_cli(&dirs, &["throttle", "on", "--limit", "0"]);
+    assert!(!ok && err.contains("above 0"), "{err}");
+    let (ok, _, err) = queue_cli(&dirs, &["throttle", "off", "--pause"]);
+    assert!(!ok && err.contains("only go with `on`"), "{err}");
+
+    let doctor = dirs.command().arg("--doctor").output().unwrap();
+    let text = String::from_utf8_lossy(&doctor.stdout);
+    assert!(
+        text.contains("always") && text.contains("(in force now)"),
+        "{text}"
+    );
+    assert!(text.contains("problem: profile 'broken'"), "{text}");
+    assert!(
+        text.contains("Daemon:   Bandwidth: metered mode, 100 KiB/s"),
+        "{text}"
+    );
+
+    // Metered mode survives a restart; off returns to the profile.
+    daemon.shutdown(&dirs);
+    let daemon = Daemon::start(&dirs, &[], &[]);
+    let (ok, out, _) = queue_cli(&dirs, &["throttle"]);
+    assert!(ok && out.contains("metered mode, 100 KiB/s"), "{out}");
+    let (ok, out, _) = queue_cli(&dirs, &["throttle", "off"]);
+    assert!(ok && out.contains("profile 'always'"), "{out}");
+    let (ok, out, _) = queue_cli(&dirs, &["throttle", "on", "--pause", "--json"]);
+    assert!(ok, "{out}");
+    let st: Value = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!(st["paused"], true);
+    daemon.shutdown(&dirs);
+}

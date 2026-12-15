@@ -35,6 +35,9 @@ pub struct Optimizer {
     config: OptimizationConfig,
     /// Speed limit in bytes per second (None = unlimited)
     pub speed_limit: Option<u64>,
+    /// Shared limit across downloads (the job queue's global limit, see
+    /// [`crate::bandwidth`]); applies on top of `speed_limit`
+    pub limiter: Option<crate::bandwidth::RateLimiter>,
 }
 
 impl Optimizer {
@@ -44,6 +47,22 @@ impl Optimizer {
         Self {
             config,
             speed_limit,
+            limiter: None,
+        }
+    }
+
+    /// Also respect `limiter`, shared with other downloads.
+    pub fn with_limiter(mut self, limiter: Option<crate::bandwidth::RateLimiter>) -> Self {
+        self.limiter = limiter;
+        self
+    }
+
+    /// Account for `n` received bytes in the shared limiter and wait until
+    /// it allows more (or `stop` returns `true`). No-op without a limiter.
+    pub(crate) fn pace(&self, n: u64, stop: impl Fn() -> bool) {
+        if let Some(l) = &self.limiter {
+            l.take(n);
+            l.wait(stop);
         }
     }
 

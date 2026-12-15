@@ -64,9 +64,23 @@ y este proyecto se adhiere al [Versionado Semántico](https://semver.org/spec/v2
   `7d`), y cada entrada se puede abrir, mostrar en su carpeta, descargar de nuevo o quitar del historial (el archivo
   se queda).
 
+- **Perfiles de ancho de banda por horario:** `bandwidth.profiles` en `config.json` define un límite global para toda
+  la cola por franja de hora local, por ejemplo 2 MiB/s de 08:00 a 18:00 y sin límite el resto del día. Una franja
+  puede pasar la medianoche (`23:00` a `06:00`). Cuando las franjas se superponen, gana el límite más bajo. El daemon
+  cambia de franja a la hora, y las descargas en curso cambian de velocidad sin reiniciarse. Se aplica a HTTP(S)
+  (también `-a`, `hf://` y `ollama://`), FTP y SFTP; los torrents y yt-dlp no se limitan.
+- **Modo red medida:** `kget queue throttle on` limita toda la cola (256 KiB/s por defecto, o `--limit 500K`),
+  `kget queue throttle on --pause` pausa la cola, y `kget queue throttle off` reanuda los trabajos que pausó. El modo
+  tiene prioridad sobre los perfiles y sobrevive a un reinicio del daemon. FTP y SFTP no se detienen en mitad de un
+  archivo, así que en el modo pausa terminan el archivo actual al límite de la red medida.
+- `kget queue list` y `kget --doctor` muestran el perfil vigente y el modo red medida. `--doctor` también señala horas
+  inválidas en los perfiles.
+- **Protocolo del daemon:** nuevos métodos `throttle.get` y `throttle.set`. Un trabajo pausado por el modo red medida
+  tiene `metered_pause: true` en su snapshot. Los métodos y campos existentes no cambian.
+
 ### Cambiado
-- La base de datos de la cola del daemon (`jobs.db`) pasa a la versión 2 del esquema, con la columna `scheduled_at`.
-  La actualización ocurre sola en el primer arranque y conserva los trabajos de la cola.
+- La base de datos de la cola del daemon (`jobs.db`) pasa a la versión 3 del esquema, con la columna `scheduled_at` y
+  la tabla `settings`. La actualización ocurre sola en el primer arranque y conserva los trabajos de la cola.
 - La CLI `kget-<versión>-linux-x64` ahora se compila en Ubuntu 22.04 (glibc 2.35), como la app de escritorio, así que
   también funciona en Ubuntu 22.04 y Debian 12.
 
