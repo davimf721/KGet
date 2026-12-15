@@ -123,15 +123,21 @@ pub fn add(
     } else {
         None
     };
-    let job = c.submit(params)?;
+    let job = c
+        .submit(params)
+        .map_err(super::protocol::explain_old_daemon)?;
     let id = job["id"].as_u64().unwrap_or(0);
     if json_out && !wait {
         println!("{job}");
     } else if !json_out {
-        println!(
-            "Queued job {id}: {}",
-            job["job"]["output"].as_str().unwrap_or_default()
-        );
+        let output = job["job"]["output"].as_str().unwrap_or_default();
+        match job["scheduled_at"].as_u64() {
+            Some(at) => println!(
+                "Scheduled job {id} for {}: {output}",
+                crate::runner::format_local_time(at)
+            ),
+            None => println!("Queued job {id}: {output}"),
+        }
     }
     match events {
         Some(rx) => follow(&c, id, rx, json_out),
@@ -230,6 +236,22 @@ pub fn list(json_out: bool) -> Result<i32, BoxError> {
     Ok(0)
 }
 
+/// `scheduled` for a queued job whose start time is still ahead (by the
+/// client's clock, on the same machine as the daemon), else the state.
+fn state_label(j: &Value) -> &str {
+    let state = j["state"].as_str().unwrap_or("?");
+    match scheduled_start(j) {
+        Some(_) => "scheduled",
+        None => state,
+    }
+}
+
+/// Start time of a job still waiting for it.
+fn scheduled_start(j: &Value) -> Option<u64> {
+    let at = j["scheduled_at"].as_u64()?;
+    (j["state"] == "queued" && at > super::unix_now()).then_some(at)
+}
+
 fn print_job_line(j: &Value) {
     let pct = j["progress"]["percent"]
         .as_f64()
@@ -246,10 +268,13 @@ fn print_job_line(j: &Value) {
         .filter(|s| !s.is_empty())
         .or(j["job"]["url"].as_str())
         .unwrap_or_default();
+    let when = scheduled_start(j)
+        .map(|at| format!("at {}  ", crate::runner::format_local_time(at)))
+        .unwrap_or_default();
     println!(
-        "{:>5}  {:<10} {:>7} {:>10}  {}",
+        "{:>5}  {:<10} {:>7} {:>10}  {when}{}",
         j["id"],
-        j["state"].as_str().unwrap_or("?"),
+        state_label(j),
         pct,
         size,
         target
@@ -263,7 +288,14 @@ pub fn job_status(id: u64, json_out: bool) -> Result<i32, BoxError> {
         println!("{j}");
     } else {
         println!("Job {id}");
-        println!("  State:    {}", j["state"].as_str().unwrap_or("?"));
+        println!("  State:    {}", state_label(&j));
+        match (scheduled_start(&j), j["scheduled_at"].as_u64()) {
+            (Some(at), _) => println!("  Starts:   {}", crate::runner::format_local_time(at)),
+            (None, Some(at)) => {
+                println!("  Scheduled: {}", crate::runner::format_local_time(at))
+            }
+            (None, None) => {}
+        }
         println!("  URL:      {}", j["job"]["url"].as_str().unwrap_or(""));
         println!(
             "  Output:   {}",

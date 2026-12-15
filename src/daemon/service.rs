@@ -237,10 +237,17 @@ impl Service {
             "version" => Ok(self.version()),
             "submit" => {
                 let params: SubmitParams = parse_params(params)?;
+                let at = params.scheduled_at;
+                self.check_schedule(at)?;
                 let job = self.build_job(params)?;
                 let url = redact_url(&job.url);
-                let id = m.submit(job);
-                self.logger().info(&format!("submit job {id}: {url}"));
+                let id = m.submit_scheduled(job, at);
+                match at {
+                    Some(at) => self
+                        .logger()
+                        .info(&format!("submit job {id} scheduled at {at}: {url}")),
+                    None => self.logger().info(&format!("submit job {id}: {url}")),
+                }
                 self.snapshot(id)
             }
             "list" => {
@@ -507,6 +514,26 @@ impl Service {
             }
         }
         Ok(job)
+    }
+
+    /// Reject a `scheduled_at` in the past (beyond the grace) or too far
+    /// ahead, measured on the manager's clock.
+    fn check_schedule(&self, at: Option<u64>) -> Result<(), RpcError> {
+        let Some(at) = at else {
+            return Ok(());
+        };
+        let now = self.inner.manager.now();
+        if at.saturating_add(protocol::SCHEDULE_PAST_GRACE_SECS) < now {
+            return Err(RpcError::invalid_params(format!(
+                "scheduled_at {at} is in the past (now {now}); omit it to start now"
+            )));
+        }
+        if at > now.saturating_add(protocol::SCHEDULE_MAX_AHEAD_SECS) {
+            return Err(RpcError::invalid_params(format!(
+                "scheduled_at {at} is more than a year ahead; it is in Unix seconds, not milliseconds"
+            )));
+        }
+        Ok(())
     }
 
     /// Output files of jobs that are not finished.
@@ -831,6 +858,127 @@ mod tests {
             bad(&|p| p.sha256 = Some("zz".into())),
             codes::INVALID_PARAMS
         );
+    }
+
+    /// A manager on a fake clock (Unix seconds) shared with the test.
+    fn clocked_manager(t0: u64) -> (JobManager, Arc<std::sync::atomic::AtomicU64>) {
+        let m = JobManager::new(crate::Config::default());
+        m.set_record_history(false);
+        let clock = Arc::new(std::sync::atomic::AtomicU64::new(t0));
+        let c = clock.clone();
+        m.set_clock(move || c.load(Ordering::SeqCst));
+        (m, clock)
+    }
+
+    const NOW: u64 = 1_800_000_000;
+    /// Refused connection: a job that starts fails at once, offline.
+    const DEAD_URL: &str = "http://127.0.0.1:9/f.bin";
+
+    #[test]
+    fn submit_validates_scheduled_at() {
+        let dir = tempfile::tempdir().unwrap();
+        let (m, _clock) = clocked_manager(NOW);
+        let s = Service::new(m, PathPolicy::new(dir.path(), false).unwrap());
+        let submit = |at: u64| s.handle("submit", json!({"url": DEAD_URL, "scheduled_at": at}));
+
+        // In the past beyond the grace, or absurdly far ahead (milliseconds).
+        let past = submit(NOW - protocol::SCHEDULE_PAST_GRACE_SECS - 1).unwrap_err();
+        assert_eq!(past.code, codes::INVALID_PARAMS);
+        assert!(past.message.contains("in the past"), "{}", past.message);
+        let ms = submit(NOW * 1000).unwrap_err();
+        assert_eq!(ms.code, codes::INVALID_PARAMS);
+        assert!(s.manager().list().is_empty(), "a rejected job was queued");
+
+        // Within the grace: accepted and started now.
+        let job = submit(NOW - 5).unwrap();
+        assert_eq!(job["scheduled_at"], NOW - 5);
+        let id = job["id"].as_u64().unwrap();
+        let done = s.manager().wait(id, Some(Duration::from_secs(30))).unwrap();
+        assert!(done.started_at.is_some());
+
+        // In the future: queued, waiting, visible in the snapshot and list.
+        let job = submit(NOW + 3600).unwrap();
+        assert_eq!(job["state"], "queued");
+        assert_eq!(job["scheduled_at"], NOW + 3600);
+        assert!(job["started_at"].is_null());
+        let listed = s.handle("list", json!({"states": ["queued"]})).unwrap();
+        assert_eq!(listed["jobs"][0]["scheduled_at"], NOW + 3600);
+
+        // Cancel before the time: it never starts.
+        let id = job["id"].as_u64().unwrap();
+        let cancelled = s.handle("cancel", json!({"id": id})).unwrap();
+        assert_eq!(cancelled["state"], "cancelled");
+        assert!(cancelled["started_at"].is_null());
+    }
+
+    #[test]
+    fn schedules_survive_a_restart_without_firing_early() {
+        let config = tempfile::tempdir().unwrap();
+        let downloads = tempfile::tempdir().unwrap();
+        let db = config.path().join("jobs.db");
+        let policy = || PathPolicy::new(downloads.path(), false).unwrap();
+        let logger = || Arc::new(Logger::disabled());
+
+        // First daemon: two scheduled jobs; one will be cancelled.
+        let (m, _clock) = clocked_manager(NOW);
+        let s = Service::with_store(m, policy(), JobStore::open(&db).unwrap(), logger());
+        let persist = s.start_persistence().unwrap();
+        let submit = |at: u64| -> u64 {
+            s.handle("submit", json!({"url": DEAD_URL, "scheduled_at": at}))
+                .unwrap()["id"]
+                .as_u64()
+                .unwrap()
+        };
+        let soon = submit(NOW + 600);
+        let later = submit(NOW + 7200);
+        let dropped = submit(NOW + 900);
+        s.handle("cancel", json!({"id": dropped})).unwrap();
+        // What `kget daemon stop` does: pause the active jobs, then save.
+        persist.stop();
+        let active: HashSet<JobId> = s
+            .manager()
+            .list()
+            .into_iter()
+            .filter(|j| !j.state.is_finished())
+            .map(|j| j.id)
+            .collect();
+        assert_eq!(active.len(), 2);
+        for id in &active {
+            s.manager().pause(*id).unwrap();
+        }
+        s.save_for_restart(&active);
+        drop(s);
+
+        // Second daemon, 5 minutes later: nothing is due yet.
+        let (m, clock) = clocked_manager(NOW + 300);
+        let s = Service::with_store(m, policy(), JobStore::open(&db).unwrap(), logger());
+        assert_eq!(s.restore_saved(), 3);
+        let m = s.manager();
+        for (id, at) in [(soon, NOW + 600), (later, NOW + 7200)] {
+            let info = m.get(id).unwrap();
+            assert_eq!(info.state, DownloadState::Queued, "job {id}");
+            assert_eq!(info.scheduled_at, Some(at));
+            assert!(info.started_at.is_none(), "job {id} started early");
+        }
+        assert_eq!(m.get(dropped).unwrap().state, DownloadState::Cancelled);
+        assert_eq!(m.running(), 0);
+
+        // At the first job's time only that one starts.
+        clock.store(NOW + 600, Ordering::SeqCst);
+        m.poll_schedule();
+        assert!(
+            m.wait(soon, Some(Duration::from_secs(30)))
+                .unwrap()
+                .started_at
+                .is_some()
+        );
+        let later_info = m.get(later).unwrap();
+        assert!(later_info.started_at.is_none());
+        assert!(later_info.is_waiting_for_schedule(m.now()));
+        // The cancelled job stays cancelled even after its time.
+        clock.store(NOW + 1000, Ordering::SeqCst);
+        m.poll_schedule();
+        assert!(m.get(dropped).unwrap().started_at.is_none());
     }
 
     #[test]

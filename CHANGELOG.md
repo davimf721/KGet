@@ -10,6 +10,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Scheduled downloads in the daemon queue:** `kget queue add <url> --at "HH:MM"` (the next time the clock shows it)
+  or `--at "2026-12-20 03:00"` (local time). The daemon keeps the job and starts it at that time, even after the
+  terminal is closed. The time survives a daemon restart and the job never starts early. Cancel the job before its time
+  and it never starts. `kget queue list` shows scheduled jobs as `scheduled` with their start time.
+- A full date in the past is rejected. When a scheduled time passes while the daemon is stopped, the job starts as soon
+  as the daemon starts again.
+- **Daemon protocol:** `submit` accepts `scheduled_at` (Unix seconds) and every job snapshot has a `scheduled_at`
+  field (`null` when not scheduled). A waiting job is still in the `queued` state, so existing clients keep working.
+  `submit` rejects a time more than 60 seconds in the past or more than a year ahead. A daemon from an older KGet that
+  is still running after an upgrade cannot schedule; `kget queue add --at` then says to restart it.
+- **MCP:** the `download` tool accepts `start_at` (`HH:MM`, `YYYY-MM-DD HH:MM` or RFC 3339) and job results include
+  `scheduled_at`. Scheduling needs the daemon: without one, `start_at` is refused, because the schedule would be lost
+  when the session ends.
 - **Desktop app for Linux and Windows in every release:** `kget-<version>-linux-x64-gui` (with a `.tar.gz`) and
   `kget-<version>-windows-x64-gui.exe` (with a `.zip`). It is a separate `kget-gui` executable, so the CLI downloads
   stay the same size. On Windows it opens without a console window. The Linux build runs on Ubuntu 22.04, Debian 12
@@ -18,6 +31,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `kget-gui <url>` opens with the URL already filled in, which also covers dropping a file on the app. Startup errors,
   including a bad argument, appear in a dialog.
 - Building with `--features gui` now also produces `kget-gui`; `kget --gui` keeps working.
+
+### Changed
+- The daemon's queue database (`jobs.db`) moves to schema version 2 with a `scheduled_at` column. The upgrade happens
+  automatically on the first start and keeps the queued jobs.
 
 ### Developer
 - CI builds `kget-gui` on Linux and Windows and checks that it reports its version.
