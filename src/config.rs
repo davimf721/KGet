@@ -374,6 +374,9 @@ pub struct Config {
     pub rules: Vec<crate::rules::Rule>,
     /// Daemon and MCP server settings
     pub daemon: DaemonConfig,
+    /// Time-of-day bandwidth profiles and metered mode, applied by the job
+    /// queue (daemon, GUI, TUI, MCP); see [`crate::bandwidth`]
+    pub bandwidth: crate::bandwidth::BandwidthConfig,
 }
 
 impl Default for Config {
@@ -390,6 +393,7 @@ impl Default for Config {
             organize_dir: None,
             rules: Vec::new(),
             daemon: DaemonConfig::default(),
+            bandwidth: Default::default(),
         }
     }
 }

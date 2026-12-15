@@ -303,6 +303,7 @@ mensagem clara. Downloads Metalink buscam chunks de todos os mirrors ao mesmo te
 kget daemon                          # inicia o daemon em segundo plano (--foreground para ficar em primeiro plano)
 kget queue add -a https://example.com/grande.iso --wait   # enfileira um download e acompanha
 kget queue add https://example.com/grande.iso --at "03:00"   # começa às 03:00, mesmo com o terminal fechado
+kget queue throttle on --limit 500K   # rede limitada: limita a fila inteira (--pause pausa; off volta aos perfis)
 kget queue list                      # também: status <id>, pause, resume, cancel, rm, watch [ids]
 kget https://example.com/arquivo.zip --via-daemon         # qualquer download pelo daemon
 kget daemon status                   # código de saída 3 se não estiver rodando

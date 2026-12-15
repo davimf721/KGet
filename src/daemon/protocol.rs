@@ -19,6 +19,8 @@
 //! | `unsubscribe` | – | `{subscribed: false}` |
 //! | `history.query` | [`HistoryParams`] | `{entries: [entry], total}` |
 //! | `config.get` | – | `{config, download_dir, allow_outside_download_dir, max_concurrent}` |
+//! | `throttle.get` | – | bandwidth status (below) |
+//! | `throttle.set` | [`ThrottleParams`] | bandwidth status |
 //! | `shutdown` | – | `{ok: true}`; running jobs are saved and resumed on the next start |
 //!
 //! A job snapshot is a [`JobInfo`](crate::jobs::JobInfo) with credentials
@@ -41,6 +43,21 @@
 //! `scheduled_at` more than [`SCHEDULE_PAST_GRACE_SECS`] in the past or more
 //! than [`SCHEDULE_MAX_AHEAD_SECS`] ahead (a timestamp in milliseconds is a
 //! common mistake). `cancel` before the time means the job never starts.
+//!
+//! **Bandwidth** (KGet 1.9): every job shares one global limit, set by the
+//! time-of-day profiles in `config.bandwidth` or by metered mode (see
+//! [`crate::bandwidth`]). `throttle.get` returns a
+//! [`BandwidthStatus`](crate::jobs::BandwidthStatus):
+//!
+//! ```json
+//! {"metered":{"on":false,"mode":"limit","limit":0},"limit":2097152,"paused":false,
+//!  "profile":{"name":"work","start":"08:00","end":"18:00","limit":2097152},
+//!  "next_change_at":1797372000}
+//! ```
+//!
+//! `throttle.set` switches metered mode; it is saved and survives a restart.
+//! A job paused by metered mode in `pause` mode has `metered_pause: true` in
+//! its snapshot, and turning metered mode off resumes it.
 //!
 //! Events are notifications on the subscribed connection; `params` is a
 //! [`JobEvent`](crate::jobs::JobEvent):
@@ -90,6 +107,8 @@ pub const METHODS: &[&str] = &[
     "unsubscribe",
     "history.query",
     "config.get",
+    "throttle.get",
+    "throttle.set",
     "shutdown",
 ];
 
@@ -446,6 +465,25 @@ fn header_list<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<(String, String)>,
     })
 }
 
+/// Parameters of `throttle.set`.
+///
+/// ```json
+/// {"on": true, "mode": "limit", "limit": 524288}
+/// ```
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ThrottleParams {
+    /// Turn metered mode on or off
+    pub on: bool,
+    /// `limit` or `pause` (default: `bandwidth.metered.mode` in the config)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<crate::bandwidth::MeteredMode>,
+    /// Bytes per second in `limit` mode (default: `bandwidth.metered.limit`,
+    /// else 256 KiB/s)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u64>,
+}
+
 /// `{id}` (`get`, `cancel`, `pause`, `resume`, `remove`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct IdParams {
@@ -650,6 +688,7 @@ mod tests {
             error: None,
             handed_off: false,
             scheduled_at: None,
+            metered_pause: false,
         };
         let text = redact_info(&info).to_string();
         assert!(!text.contains("secret"), "{text}");

@@ -510,6 +510,7 @@ pub fn download_to_path(
                     started_at,
                     optimizer.speed_limit,
                 );
+                optimizer.pace(n as u64, cancelled);
             }
         })();
         // Flush even after a read error so `downloaded` matches the file.

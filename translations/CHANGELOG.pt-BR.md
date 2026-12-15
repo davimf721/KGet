@@ -25,9 +25,22 @@ e este projeto adere ao [Versionamento Semântico](https://semver.org/spec/v2.0.
   incluem `scheduled_at`. O agendamento precisa do daemon: sem ele, `start_at` é recusado, porque o agendamento se
   perderia quando a sessão terminasse.
 
+- **Perfis de banda por horário:** `bandwidth.profiles` no `config.json` define um limite global para a fila inteira
+  por faixa de horário local, por exemplo 2 MiB/s das 08:00 às 18:00 e sem limite no resto do dia. Uma faixa pode
+  passar da meia-noite (`23:00` a `06:00`). Quando faixas se sobrepõem, vale o menor limite. O daemon troca de faixa
+  na hora, e os downloads em andamento mudam de velocidade sem reiniciar. Vale para HTTP(S) (também `-a`, `hf://` e
+  `ollama://`), FTP e SFTP; torrents e yt-dlp não são limitados.
+- **Modo rede limitada:** `kget queue throttle on` limita a fila inteira (256 KiB/s por padrão, ou `--limit 500K`),
+  `kget queue throttle on --pause` pausa a fila, e `kget queue throttle off` retoma os jobs que ele pausou. O modo
+  tem prioridade sobre os perfis e sobrevive a um reinício do daemon.
+- `kget queue list` e `kget --doctor` mostram o perfil em vigor e o modo rede limitada. O `--doctor` também aponta
+  horários inválidos nos perfis.
+- **Protocolo do daemon:** novos métodos `throttle.get` e `throttle.set`. Um job pausado pelo modo rede limitada tem
+  `metered_pause: true` no snapshot. Os métodos e campos existentes não mudam.
+
 ### Alterado
-- O banco da fila do daemon (`jobs.db`) passa para a versão 2 do esquema, com a coluna `scheduled_at`. A atualização
-  acontece sozinha no primeiro início e mantém os jobs da fila.
+- O banco da fila do daemon (`jobs.db`) passa para a versão 3 do esquema, com a coluna `scheduled_at` e a tabela
+  `settings`. A atualização acontece sozinha no primeiro início e mantém os jobs da fila.
 
 ## [1.8.1] - 2026-12-14
 

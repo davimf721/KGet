@@ -1645,6 +1645,16 @@ impl Engine {
                     self.sleep(d, rx).await;
                 }
             }
+            // The queue's global limit, which may change while we wait.
+            if let Some(limiter) = &self.dl.optimizer.limiter {
+                limiter.take(taken);
+                while let Some(d) = limiter.wait_hint() {
+                    if *rx.borrow() {
+                        break;
+                    }
+                    self.sleep(d, rx).await;
+                }
+            }
         };
         // Bytes already received are valid: write them whatever happened.
         if let Err(e) = self.flush(slot, &mut buf).await {

@@ -84,6 +84,62 @@ impl ConfigOverrides {
     }
 }
 
+/// The bandwidth part of `--doctor`: profiles, the one in force now, config
+/// problems and the daemon's metered mode.
+fn print_bandwidth_doctor(config: &Config) {
+    use crate::bandwidth;
+    let bw = &config.bandwidth;
+    let now = chrono::Local::now().time();
+    let active = bandwidth::active_profile(&bw.profiles, now).map(|(i, _)| i);
+    if bw.profiles.is_empty() {
+        println!("Profiles: none (no global limit by time of day)");
+    } else {
+        println!("Profiles:");
+        for (i, p) in bw.profiles.iter().enumerate() {
+            println!(
+                "  {:<12} {}-{}  {}{}",
+                p.label(),
+                p.start.trim(),
+                p.end.trim(),
+                bandwidth::format_rate(p.limit_bps()),
+                if active == Some(i) {
+                    "  (in force now)"
+                } else {
+                    ""
+                }
+            );
+        }
+    }
+    for problem in bandwidth::profile_problems(bw) {
+        println!("  problem: {problem}");
+    }
+    let metered = bw
+        .metered
+        .limit
+        .filter(|l| *l > 0)
+        .unwrap_or(bandwidth::DEFAULT_METERED_LIMIT);
+    println!(
+        "Metered:  `kget queue throttle on` would {}",
+        match bw.metered.mode {
+            bandwidth::MeteredMode::Limit => format!(
+                "limit the queue to {}",
+                bandwidth::format_rate(Some(metered))
+            ),
+            bandwidth::MeteredMode::Pause => "pause the queue".into(),
+        }
+    );
+    match crate::daemon::client::DaemonClient::connect_default() {
+        Ok(c) => match c.call("throttle.get", serde_json::Value::Null) {
+            Ok(status) => println!("Daemon:   {}", crate::daemon::cli::bandwidth_line(&status)),
+            Err(e) => println!(
+                "Daemon:   running, bandwidth state unavailable ({})",
+                e.message
+            ),
+        },
+        Err(_) => println!("Daemon:   not running (profiles apply to the daemon's queue)"),
+    }
+}
+
 /// Print diagnostics (`kget --doctor`, interactive `doctor`).
 pub fn print_doctor(config: &Config) {
     println!("KGet {}", env!("CARGO_PKG_VERSION"));
@@ -138,6 +194,7 @@ pub fn print_doctor(config: &Config) {
             .unwrap_or_else(|| "unlimited".into())
     );
     println!("Connections: {}", config.optimization.max_connections);
+    print_bandwidth_doctor(config);
 }
 
 /// Save `config` to `config.json` (`kget --save-config`) and return its path.

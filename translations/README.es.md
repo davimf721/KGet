@@ -304,6 +304,7 @@ descartan los que fallan.
 kget daemon                          # inicia el daemon en segundo plano (--foreground para quedarse en primer plano)
 kget queue add -a https://example.com/grande.iso --wait   # encola una descarga y la sigue
 kget queue add https://example.com/grande.iso --at "03:00"   # empieza a las 03:00, incluso con la terminal cerrada
+kget queue throttle on --limit 500K   # red medida: limita toda la cola (--pause la pausa; off vuelve a los perfiles)
 kget queue list                      # también: status <id>, pause, resume, cancel, rm, watch [ids]
 kget https://example.com/archivo.zip --via-daemon         # cualquier descarga a través del daemon
 kget daemon status                   # código de salida 3 si no está en marcha

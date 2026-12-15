@@ -24,9 +24,22 @@ y este proyecto se adhiere al [Versionado Semántico](https://semver.org/spec/v2
   trabajo incluyen `scheduled_at`. La programación necesita el daemon: sin él, `start_at` se rechaza, porque la
   programación se perdería al terminar la sesión.
 
+- **Perfiles de ancho de banda por horario:** `bandwidth.profiles` en `config.json` define un límite global para toda
+  la cola por franja de hora local, por ejemplo 2 MiB/s de 08:00 a 18:00 y sin límite el resto del día. Una franja
+  puede pasar la medianoche (`23:00` a `06:00`). Cuando las franjas se superponen, gana el límite más bajo. El daemon
+  cambia de franja a la hora, y las descargas en curso cambian de velocidad sin reiniciarse. Se aplica a HTTP(S)
+  (también `-a`, `hf://` y `ollama://`), FTP y SFTP; los torrents y yt-dlp no se limitan.
+- **Modo red medida:** `kget queue throttle on` limita toda la cola (256 KiB/s por defecto, o `--limit 500K`),
+  `kget queue throttle on --pause` pausa la cola, y `kget queue throttle off` reanuda los trabajos que pausó. El modo
+  tiene prioridad sobre los perfiles y sobrevive a un reinicio del daemon.
+- `kget queue list` y `kget --doctor` muestran el perfil vigente y el modo red medida. `--doctor` también señala horas
+  inválidas en los perfiles.
+- **Protocolo del daemon:** nuevos métodos `throttle.get` y `throttle.set`. Un trabajo pausado por el modo red medida
+  tiene `metered_pause: true` en su snapshot. Los métodos y campos existentes no cambian.
+
 ### Cambiado
-- La base de datos de la cola del daemon (`jobs.db`) pasa a la versión 2 del esquema, con la columna `scheduled_at`.
-  La actualización ocurre sola en el primer arranque y conserva los trabajos de la cola.
+- La base de datos de la cola del daemon (`jobs.db`) pasa a la versión 3 del esquema, con la columna `scheduled_at` y
+  la tabla `settings`. La actualización ocurre sola en el primer arranque y conserva los trabajos de la cola.
 
 ## [1.8.1] - 2026-12-14
 

@@ -453,6 +453,21 @@ enum QueueAction {
         /// Job id
         id: u64,
     },
+    /// Metered-network mode: show it, or turn it on or off
+    Throttle {
+        /// on or off (omit to show the bandwidth state)
+        #[arg(value_parser = ["on", "off"])]
+        state: Option<String>,
+        /// Pause the queue instead of limiting it
+        #[arg(long = "pause", conflicts_with = "limit")]
+        pause: bool,
+        /// Limit the whole queue to this rate per second (500K, 2M)
+        #[arg(long = "limit", value_name = "RATE")]
+        limit: Option<String>,
+        /// Print JSON
+        #[arg(long = "json")]
+        json: bool,
+    },
     /// Print job events as they happen (until the given jobs finish)
     Watch {
         /// Job ids (none = every job, until Ctrl+C)
@@ -734,6 +749,12 @@ fn run_command(cmd: &Command) -> Result<i32, BoxError> {
             QueueAction::Resume { id } => daemon_cli::job_action("resume", *id, false),
             QueueAction::Rm { id } => daemon_cli::job_action("remove", *id, false),
             QueueAction::Watch { ids, json } => daemon_cli::watch(ids, *json),
+            QueueAction::Throttle {
+                state,
+                pause,
+                limit,
+                json,
+            } => daemon_cli::throttle(state.as_deref(), *pause, limit.as_deref(), *json),
         },
         // Handled in `real_main` (needs the global flags).
         Command::Tui(t) => launch_tui(Config::load()?, t),

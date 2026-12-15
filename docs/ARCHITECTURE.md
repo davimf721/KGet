@@ -84,6 +84,11 @@ the browser extension's native host.
   a time-ordered set and a timer thread starts them. The time is part of the
   saved snapshot (and a `scheduled_at` column, schema v2), so a restart keeps
   it; a time that passed while the daemon was stopped starts the job at once.
+- **Bandwidth:** every job of a `JobManager` shares one `RateLimiter`
+  (`src/bandwidth.rs`), a token bucket whose limit can change mid-transfer.
+  The same timer thread applies the time-of-day profile in force
+  (`config.bandwidth.profiles`); metered mode (`throttle.set`, saved in the
+  `settings` table of `jobs.db`) overrides it or pauses the queue.
 - **Limits:** outputs stay inside `daemon.download_dir` unless
   `daemon.allow_outside_download_dir` is set. Secrets are redacted from
   responses and from `daemon.log`.
