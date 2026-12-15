@@ -187,11 +187,7 @@ fn listed_files(resp: &librqbit::ListOnlyResponse) -> Result<FileInfoList, BoxEr
     let files = resp
         .info
         .iter_file_details()
-        .enumerate()
-        .map(|(_, fd)| {
-            let name = fd.filename.to_string();
-            (name, fd.len)
-        })
+        .map(|fd| (fd.filename.to_string(), fd.len))
         .collect();
     Ok(files)
 }
