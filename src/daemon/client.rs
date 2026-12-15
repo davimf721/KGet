@@ -135,12 +135,9 @@ impl DaemonClient {
                 format!("Cannot reach the KGet daemon: {e}"),
             )
         })?;
-        stream
-            .set_read_timeout(Some(timeout))
-            .and_then(|_| stream.set_write_timeout(Some(timeout)))
-            .map_err(RpcError::internal)?;
         let writer = stream.try_clone().map_err(RpcError::internal)?;
         let mut conn = (BufReader::new(stream), writer);
+        set_timeouts(&conn, Some(timeout))?;
         if let Some(token) = self.endpoint.token() {
             let token = token.to_string();
             self.exchange(&mut conn, "auth", json!({ "token": token }))?;
@@ -244,10 +241,7 @@ impl DaemonClient {
             serde_json::to_value(params).map_err(RpcError::internal)?,
         )?;
         // Events come whenever something happens: no timeout from here on.
-        conn.1
-            .set_read_timeout(None)
-            .and_then(|_| conn.1.set_write_timeout(None))
-            .map_err(RpcError::internal)?;
+        set_timeouts(&conn, None)?;
         let (tx, rx) = mpsc::channel();
         let (mut reader, writer) = conn;
         std::thread::Builder::new()
@@ -289,6 +283,23 @@ impl Backend for DaemonClient {
 }
 
 /// The error for a failed read or write of `method`'s exchange.
+/// Set the timeouts on both handles of a connection. On Windows a cloned
+/// socket is a separate handle (WSADuplicateSocket) with its own options,
+/// so setting them on one does not change the other; on Unix both share
+/// the socket, and setting them twice does no harm.
+fn set_timeouts(
+    conn: &(BufReader<Stream>, Stream),
+    timeout: Option<Duration>,
+) -> Result<(), RpcError> {
+    for stream in [conn.0.get_ref(), &conn.1] {
+        stream
+            .set_read_timeout(timeout)
+            .and_then(|_| stream.set_write_timeout(timeout))
+            .map_err(RpcError::internal)?;
+    }
+    Ok(())
+}
+
 fn io_error(e: std::io::Error, method: &str) -> RpcError {
     use std::io::ErrorKind;
     match e.kind() {
