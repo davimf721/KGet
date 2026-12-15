@@ -240,6 +240,7 @@ fn native_options() -> eframe::NativeOptions {
     native_options.viewport.resizable = Some(true);
     // run_native must return when the window closes, so it can open again.
     native_options.run_and_return = true;
+    native_options.viewport.app_id = Some("kget".into()); // matches kget.desktop (StartupWMClass)
 
     // Embed the logo in the binary so the window icon needs no files on disk.
     let logo_bytes = include_bytes!("../logo.png");

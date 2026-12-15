@@ -1,9 +1,10 @@
 name: Release
 
 # Builds KGet for Linux, macOS and Windows (plus the `kget-gui` desktop app for
-# Linux and Windows, and a Windows .msi installer), creates the GitHub release
-# with all binaries + SHA256SUMS, publishes the crate to crates.io and updates
-# the Homebrew tap (davimf721/homebrew-kget).
+# Linux and Windows, Linux .deb and AppImage packages and a Windows .msi
+# installer), creates the GitHub release with all binaries + SHA256SUMS,
+# publishes the crate to crates.io and updates the Homebrew tap
+# (davimf721/homebrew-kget).
 #
 # Start it with ./release.sh, which validates main first, or from the Actions tab
 # ("Run workflow" on main). There is deliberately no tag trigger: this workflow
@@ -106,11 +107,15 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # Ubuntu 22.04 container, like linux-x64-gui: glibc 2.35 and newer,
+          # and the .deb ships this kget next to kget-gui.
           - name: linux-x64
             os: ubuntu-latest
+            container: ubuntu:22.04
             target: x86_64-unknown-linux-gnu
             cross: false
             features: torrent-native
+            apt: build-essential pkg-config perl curl git ca-certificates
           - name: linux-x64-static
             os: ubuntu-latest
             target: x86_64-unknown-linux-musl
@@ -249,6 +254,57 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
+  # .deb and AppImage from the two Linux x64 executables built above, in the
+  # same Ubuntu 22.04 container.
+  linux-packages:
+    name: Linux packages (.deb, AppImage)
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    container: ubuntu:22.04
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - name: Install packaging tools
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends dpkg-dev curl ca-certificates git file desktop-file-utils
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist-linux-x64
+          path: bins
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist-linux-x64-gui
+          path: bins
+      - name: Build the packages
+        run: |
+          bash scripts/build-linux-packages.sh "$VERSION" "bins/kget-$VERSION-linux-x64" \
+            "bins/kget-$VERSION-linux-x64-gui" dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-linux-packages
+          path: dist/*
+          if-no-files-found: error
+
+  # Installs the .deb and runs the AppImage on a clean Ubuntu 22.04 before
+  # anything is published.
+  linux-packages-test:
+    name: Linux packages (install test)
+    needs: [prepare, linux-packages]
+    runs-on: ubuntu-latest
+    container: ubuntu:22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist-linux-packages
+          path: packages
+      - name: Install and run
+        run: bash scripts/test-linux-packages.sh "${{ needs.prepare.outputs.version }}" packages
+
   # Windows installer (.msi) around the two Windows executables built above.
   # It is installed and uninstalled once here before it can be published.
   windows-installer:
@@ -301,7 +357,7 @@ jobs:
 
   github-release:
     name: GitHub release
-    needs: [prepare, build, windows-installer, macos-dmg]
+    needs: [prepare, build, linux-packages-test, windows-installer, macos-dmg]
     runs-on: ubuntu-latest
     env:
       TAG: ${{ needs.prepare.outputs.tag }}
@@ -345,6 +401,7 @@ jobs:
             echo '- macOS CLI: `kget-'"${VERSION}"'-macos-arm64` (Apple Silicon), `kget-'"${VERSION}"'-macos-x64` (Intel)'
             echo '- Linux CLI: `kget-'"${VERSION}"'-linux-x64`, `-linux-x64-static` (musl), `-linux-arm64`'
             echo '- Windows CLI: `kget-'"${VERSION}"'-windows-x64.exe` / `.zip`'
+            echo '- Linux packages: `KGet-'"${VERSION}"'-x86_64.AppImage` (any distro: `chmod +x` and run) and `kget_'"${VERSION}"'_amd64.deb` (Debian, Ubuntu: `sudo apt install ./kget_'"${VERSION}"'_amd64.deb`; adds `kget`, the app menu entry and `kget://` links); both need glibc 2.35 or newer'
             echo '- Linux desktop app: `kget-'"${VERSION}"'-linux-x64-gui` / `.tar.gz` (x86_64; Ubuntu 22.04, Debian 12 or newer; X11 or Wayland with OpenGL and libxkbcommon; the folder picker uses xdg-desktop-portal or `zenity`, error dialogs need `zenity`)'
             echo '- Windows installer: `KGet-'"${VERSION}"'-windows-x64.msi` (desktop app, Start menu shortcut, optional `kget` in PATH, `kget://` links; unsigned, so SmartScreen may ask for confirmation)'
             echo '- Windows desktop app: `kget-'"${VERSION}"'-windows-x64-gui.exe` / `.zip`'

@@ -53,6 +53,10 @@ e este projeto adere ao [Versionamento Semântico](https://semver.org/spec/v2.0.
   chega ao app (um limite da biblioteca de janelas); nesses casos use Ctrl+V ou o monitor da área de transferência.
 - **Monitor da área de transferência no app de desktop:** "Suggest copied links" na barra lateral oferece baixar os
   links copiados enquanto o KGet está aberto. Vem desligado e é salvo como `gui.clipboard_monitor` na configuração.
+- **Pacotes de Linux em todo release:** `KGet-<versão>-x86_64.AppImage` roda em qualquer distribuição x86_64 com glibc
+  2.35 ou mais nova (basta `chmod +x` e abrir), e `kget_<versão>_amd64.deb` instala o `kget` e o `kget-gui` no
+  Debian 12, Ubuntu 22.04 e mais novos, com entrada no menu de apps, o ícone do KGet e os links `kget://`. O `.deb`
+  declara as bibliotecas que o app carrega (X11, Wayland, xkbcommon, OpenGL) e recomenda o `zenity`.
 - **Aba de histórico no app de desktop:** busca e filtra o `history.db` com os mesmos filtros de `kget --history`
   (texto, status, ordem, tipo ou extensões, domínio, protocolo, tags, desde e até, ex.: `7d`), e cada entrada pode
   ser aberta, mostrada na pasta, baixada de novo ou removida do histórico (o arquivo fica).
@@ -60,10 +64,15 @@ e este projeto adere ao [Versionamento Semântico](https://semver.org/spec/v2.0.
 ### Alterado
 - O banco da fila do daemon (`jobs.db`) passa para a versão 2 do esquema, com a coluna `scheduled_at`. A atualização
   acontece sozinha no primeiro início e mantém os jobs da fila.
+- A CLI `kget-<versão>-linux-x64` agora é compilada no Ubuntu 22.04 (glibc 2.35), como o app de desktop, e por isso
+  também roda no Ubuntu 22.04 e no Debian 12.
 
 ### Desenvolvimento
 - O CI compila o `kget-gui` no Linux e no Windows e confere se ele informa a versão.
 - O CI roda os testes unitários do app de desktop no Linux e no Windows.
+- O CI gera o `.deb` e o AppImage, instala o `.deb` num Ubuntu 22.04 limpo (arquivos, `desktop-file-validate`, o
+  tratador de `kget://`, o `--version` dos dois programas, remoção) e roda o AppImage extraído. A release faz a mesma
+  checagem antes de publicar.
 - O CI gera o instalador do Windows, instala em modo silencioso, confere os arquivos, o atalho do menu Iniciar, o PATH
   e o registro do `kget://`, depois desinstala e confere que tudo saiu. A release faz a mesma checagem.
 
