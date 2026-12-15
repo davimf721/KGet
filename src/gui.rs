@@ -122,6 +122,7 @@ pub fn run(config: kget::config::Config, initial_url: Option<String>) -> Result<
     let (status_tx_worker, status_rx_hub) = mpsc::channel::<WorkerToGuiMessage>();
     let (status_tx_gui, status_rx_gui) = mpsc::channel::<WorkerToGuiMessage>();
 
+    let clipboard_monitor = config.gui.clipboard_monitor;
     spawn_download_worker(config, download_rx_worker, status_tx_worker);
 
     let window_open = Arc::new(AtomicBool::new(true));
@@ -177,7 +178,8 @@ pub fn run(config: kget::config::Config, initial_url: Option<String>) -> Result<
                     match (slot.as_mut(), status_rx) {
                         (Some(existing), _) => existing.attach(cc),
                         (None, Some(status_rx)) => {
-                            *slot = Some(KGetGui::new(cc, download_tx, status_rx));
+                            *slot =
+                                Some(KGetGui::new(cc, download_tx, status_rx, clipboard_monitor));
                         }
                         (None, None) => {}
                     }
@@ -425,6 +427,68 @@ fn send_native_notification(summary: &str, body: &str) {
     any(target_os = "linux", target_os = "windows")
 )))]
 fn send_native_notification(_summary: &str, _body: &str) {}
+
+// ============================================================================
+// Dropped files and pasted text
+// ============================================================================
+
+/// Largest file read when looking for a link in a dropped file.
+const MAX_LINK_FILE: u64 = 64 * 1024;
+
+/// Whether `s` is a link the app can download.
+fn is_downloadable_url(s: &str) -> bool {
+    let l = s.to_lowercase();
+    l.starts_with("http://")
+        || l.starts_with("https://")
+        || l.starts_with("ftp://")
+        || l.starts_with("sftp://")
+        || l.starts_with("webdav://")
+        || l.starts_with("webdavs://")
+        || l.starts_with("magnet:?")
+}
+
+/// The first downloadable link in `text`: a bare line, a `URL=` line (Windows
+/// `.url` and Linux `.desktop` shortcuts) or a `<string>` element (macOS
+/// `.webloc`).
+fn link_in_text(text: &str) -> Option<String> {
+    text.lines().find_map(|line| {
+        let line = line.trim();
+        let line = line
+            .strip_prefix("URL=")
+            .or_else(|| line.strip_prefix("url="))
+            .unwrap_or(line);
+        let line = line
+            .strip_prefix("<string>")
+            .and_then(|l| l.strip_suffix("</string>"))
+            .unwrap_or(line)
+            .trim();
+        is_downloadable_url(line).then(|| line.to_string())
+    })
+}
+
+/// What a file dropped on the window puts in the URL field: the path of a
+/// `.torrent` or Metalink file (KGet opens those directly), or the link inside
+/// a small text file such as a shortcut. `bytes` is what a platform hands over
+/// instead of a path.
+fn dropped_input(path: Option<&std::path::Path>, bytes: Option<&[u8]>) -> Option<String> {
+    if let Some(path) = path {
+        let ext = path
+            .extension()
+            .map(|e| e.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        if matches!(ext.as_str(), "torrent" | "meta4" | "metalink") {
+            return Some(path.to_string_lossy().into_owned());
+        }
+        let small = std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() <= MAX_LINK_FILE);
+        if small && let Ok(text) = std::fs::read_to_string(path) {
+            return link_in_text(&text);
+        }
+        return None;
+    }
+    bytes
+        .and_then(|b| std::str::from_utf8(b).ok())
+        .and_then(link_in_text)
+}
 
 // ============================================================================
 // Apple-Inspired Color System
@@ -683,6 +747,8 @@ pub struct KGetGui {
     drag_over: bool,
 
     // Clipboard monitor
+    /// Suggest links copied while the app runs (`gui.clipboard_monitor`)
+    clipboard_monitor: bool,
     last_clipboard_text: String,
     last_clipboard_check: Instant,
     clipboard_banner: Option<String>,
@@ -707,6 +773,7 @@ impl KGetGui {
         cc: &eframe::CreationContext<'_>,
         download_tx: mpsc::Sender<DownloadCommand>,
         status_rx: mpsc::Receiver<WorkerToGuiMessage>,
+        clipboard_monitor: bool,
     ) -> Self {
         let ctx = &cc.egui_ctx;
         let dark_mode = ctx.style().visuals.dark_mode;
@@ -731,7 +798,13 @@ impl KGetGui {
             animation_phase: 0.0,
             dark_mode,
             drag_over: false,
-            last_clipboard_text: String::new(),
+            clipboard_monitor,
+            // Only links copied from now on are suggested.
+            last_clipboard_text: if clipboard_monitor {
+                Self::clipboard_text().unwrap_or_default()
+            } else {
+                String::new()
+            },
             last_clipboard_check: Instant::now(),
             clipboard_banner: None,
             sidebar_tab: SidebarTab::Downloads,
@@ -954,24 +1027,30 @@ impl KGetGui {
     // Clipboard Monitor
     // ========================================================================
 
+    fn clipboard_text() -> Option<String> {
+        let text = arboard::Clipboard::new().ok()?.get_text().ok()?;
+        Some(text.trim().to_string())
+    }
+
+    /// Opt-in: only reads the clipboard while `clipboard_monitor` is on.
     fn check_clipboard(&mut self) {
+        if !self.clipboard_monitor {
+            return;
+        }
         // Rate-limit to once per 1.5 seconds.
         if self.last_clipboard_check.elapsed().as_millis() < 1500 {
             return;
         }
         self.last_clipboard_check = Instant::now();
 
-        if let Ok(mut cb) = arboard::Clipboard::new()
-            && let Ok(text) = cb.get_text()
-        {
-            let text = text.trim().to_string();
+        if let Some(text) = Self::clipboard_text() {
             if text == self.last_clipboard_text {
                 return;
             }
             self.last_clipboard_text = text.clone();
 
             // Check if it looks like a downloadable URL.
-            if Self::is_downloadable_url(&text) {
+            if is_downloadable_url(&text) {
                 // Don't show banner if URL is already in the list.
                 let already_queued = self.downloads.iter().any(|d| d.url == text);
                 if !already_queued {
@@ -981,15 +1060,31 @@ impl KGetGui {
         }
     }
 
-    fn is_downloadable_url(s: &str) -> bool {
-        let l = s.to_lowercase();
-        l.starts_with("http://")
-            || l.starts_with("https://")
-            || l.starts_with("ftp://")
-            || l.starts_with("sftp://")
-            || l.starts_with("webdav://")
-            || l.starts_with("webdavs://")
-            || l.starts_with("magnet:?")
+    /// Turns the clipboard monitor on or off and saves the choice.
+    fn set_clipboard_monitor(&mut self, on: bool) {
+        self.clipboard_monitor = on;
+        self.clipboard_banner = None;
+        // What is on the clipboard now is not a new copy.
+        self.last_clipboard_text = if on {
+            Self::clipboard_text().unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let saved = kget::config::Config::load().and_then(|mut config| {
+            config.gui.clipboard_monitor = on;
+            config.save()
+        });
+        if let Err(e) = saved {
+            self.status_text = format!("Could not save the setting: {e}");
+        }
+    }
+
+    /// Puts a dropped or pasted link in the URL field, without starting it.
+    fn take_link(&mut self, link: String) {
+        self.url = link;
+        self.validation_error = None;
+        self.sidebar_tab = SidebarTab::Downloads;
+        self.status_text = "Link added: check the folder and press Download".into();
     }
 
     // ========================================================================
@@ -1008,9 +1103,13 @@ impl KGetGui {
             || url_lower.starts_with("webdav://")
             || url_lower.starts_with("webdavs://")
             || url_lower.starts_with("magnet:?")
-            || url_lower.ends_with(".torrent");
+            || url_lower.ends_with(".torrent")
+            || kget::metalink::is_metalink(&url_lower);
         if !supported {
-            return Err("Supported: http://, https://, ftp://, sftp://, webdav://, magnet:".into());
+            return Err(
+                "Supported: http://, https://, ftp://, sftp://, webdav://, magnet:, .torrent, .meta4"
+                    .into(),
+            );
         }
         if self.output_path.is_empty() {
             return Err("Select a destination folder".into());
@@ -1427,6 +1526,24 @@ impl KGetGui {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.add_space(14.0);
+                let mut on = self.clipboard_monitor;
+                let toggle = ui
+                    .checkbox(
+                        &mut on,
+                        egui::RichText::new("Suggest copied links")
+                            .size(11.0)
+                            .color(c.text_muted),
+                    )
+                    .on_hover_text(
+                        "Watch the clipboard while KGet is open and offer to download links you copy",
+                    );
+                if toggle.changed() {
+                    self.set_clipboard_monitor(on);
+                }
+            });
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.add_space(14.0);
                 let icon = if self.dark_mode {
                     "☀ Light"
                 } else {
@@ -1477,10 +1594,8 @@ impl KGetGui {
             })
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("🔗").size(13.0));
-                    ui.add_space(4.0);
                     ui.label(
-                        egui::RichText::new("URL detected in clipboard")
+                        egui::RichText::new("Link copied to the clipboard")
                             .size(12.0)
                             .strong()
                             .color(c.text_primary),
@@ -2311,7 +2426,7 @@ impl KGetGui {
         painter.text(
             rect.center(),
             egui::Align2::CENTER_CENTER,
-            "Drop URL to download",
+            "Drop a .torrent, .meta4 or link file",
             egui::FontId::proportional(18.0),
             c.accent,
         );
@@ -2396,33 +2511,31 @@ impl eframe::App for KGetGui {
         let hovered = ctx.input(|i| !i.raw.hovered_files.is_empty());
         self.drag_over = hovered;
 
-        // Drag-and-drop: handle dropped content
-        ctx.input(|i| {
-            for file in &i.raw.dropped_files {
-                // Try bytes (URL dragged from browser)
-                if let Some(ref bytes) = file.bytes
-                    && let Ok(text) = std::str::from_utf8(bytes)
-                {
-                    let text = text.trim().to_string();
-                    if Self::is_downloadable_url(&text) {
-                        self.url = text;
-                    }
-                }
-                // Try file path (e.g. .webloc / .url shortcut files)
-                if self.url.is_empty()
-                    && let Some(ref path) = file.path
-                    && let Ok(content) = std::fs::read_to_string(path)
-                {
-                    for line in content.lines() {
-                        let line = line.trim();
-                        if Self::is_downloadable_url(line) {
-                            self.url = line.to_string();
-                            break;
-                        }
-                    }
-                }
-            }
+        // Drag-and-drop: the first usable file fills the URL field. Winit only
+        // delivers files (Windows, X11); links dragged from a browser and any
+        // drop on Wayland never reach the app.
+        let dropped = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .find_map(|f| dropped_input(f.path.as_deref(), f.bytes.as_deref()))
         });
+        if let Some(link) = dropped {
+            self.take_link(link);
+        }
+
+        // Ctrl+V (Cmd+V) with no text field focused takes a copied link.
+        if !ctx.wants_keyboard_input() {
+            let pasted = ctx.input(|i| {
+                i.events.iter().find_map(|e| match e {
+                    egui::Event::Paste(text) => link_in_text(text),
+                    _ => None,
+                })
+            });
+            if let Some(link) = pasted {
+                self.take_link(link);
+            }
+        }
 
         // Bottom status bar
         egui::TopBottomPanel::bottom("status_bar")
@@ -2635,6 +2748,79 @@ mod tests {
             WorkerToGuiMessage::StatusUpdate { text, .. } => text,
             other => panic!("expected a status line, got {other}"),
         }
+    }
+
+    #[test]
+    fn links_are_found_in_plain_text_and_shortcut_files() {
+        let link = |t: &str| link_in_text(t);
+        assert_eq!(
+            link("  https://a.example/x.iso  "),
+            Some("https://a.example/x.iso".into())
+        );
+        // Windows .url
+        assert_eq!(
+            link("[InternetShortcut]\r\nURL=https://a.example/b.zip\r\n"),
+            Some("https://a.example/b.zip".into())
+        );
+        // Linux .desktop link
+        assert_eq!(
+            link("[Desktop Entry]\nType=Link\nURL=ftp://h/f.bin\n"),
+            Some("ftp://h/f.bin".into())
+        );
+        // macOS .webloc
+        assert_eq!(
+            link("<dict>\n\t<key>URL</key>\n\t<string>magnet:?xt=urn:btih:abc</string>\n</dict>"),
+            Some("magnet:?xt=urn:btih:abc".into())
+        );
+        assert_eq!(link("file:///home/me/a.iso"), None);
+        assert_eq!(link("just some words"), None);
+    }
+
+    #[test]
+    fn dropped_files_fill_the_field_with_a_path_or_the_link_inside() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str, body: &[u8]| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, body).unwrap();
+            path
+        };
+        // Torrent and Metalink files are opened by path, whatever they hold.
+        for name in ["a.torrent", "B.META4", "c.metalink"] {
+            let path = file(name, b"d8:announce\x00\xff");
+            assert_eq!(
+                dropped_input(Some(&path), None),
+                Some(path.to_string_lossy().into_owned()),
+                "{name}"
+            );
+        }
+        let shortcut = file(
+            "site.url",
+            b"[InternetShortcut]\nURL=https://a.example/f.iso\n",
+        );
+        assert_eq!(
+            dropped_input(Some(&shortcut), None),
+            Some("https://a.example/f.iso".into())
+        );
+        // Binary, large or link-free files are ignored.
+        assert_eq!(
+            dropped_input(Some(&file("x.bin", &[0xff, 0xfe, 0x00])), None),
+            None
+        );
+        let big = format!("https://a.example/f.iso\n{}", "x".repeat(70_000));
+        assert_eq!(
+            dropped_input(Some(&file("big.txt", big.as_bytes())), None),
+            None
+        );
+        assert_eq!(
+            dropped_input(Some(&file("notes.txt", b"hello")), None),
+            None
+        );
+        assert_eq!(dropped_input(Some(dir.path()), None), None);
+        // Some platforms hand over bytes instead of a path.
+        assert_eq!(
+            dropped_input(None, Some(b"https://a.example/web.iso")),
+            Some("https://a.example/web.iso".into())
+        );
     }
 
     #[test]

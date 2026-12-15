@@ -45,6 +45,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Notifications** when a download finishes or fails, also while the window is closed.
 - **One app per user:** opening KGet again (menu, desktop file, a link) shows the running app's window instead of
   starting a second one, and passes along the URL it was opened with.
+- **Desktop app, drops and paste:** dropping a `.torrent`, `.meta4` or `.metalink` file on the window, or a link
+  file (`.url`, `.desktop`, `.webloc`, or a text file with a link), fills the URL field. Ctrl+V anywhere outside a text
+  field does the same with a copied link. Drops work on Windows and on Linux under X11. Links dragged straight from a
+  browser are not received on Linux or Windows, and on Wayland no drop reaches the app (a limit of the window library);
+  use Ctrl+V or the clipboard monitor there.
+- **Clipboard monitor in the desktop app:** "Suggest copied links" in the sidebar offers to download links copied
+  while KGet is open. It is off by default and saved as `gui.clipboard_monitor` in the config.
 
 ### Changed
 - The daemon's queue database (`jobs.db`) moves to schema version 2 with a `scheduled_at` column. The upgrade happens

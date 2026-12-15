@@ -374,6 +374,8 @@ pub struct Config {
     pub rules: Vec<crate::rules::Rule>,
     /// Daemon and MCP server settings
     pub daemon: DaemonConfig,
+    /// Desktop app (egui) settings
+    pub gui: GuiConfig,
 }
 
 impl Default for Config {
@@ -390,8 +392,18 @@ impl Default for Config {
             organize_dir: None,
             rules: Vec::new(),
             daemon: DaemonConfig::default(),
+            gui: GuiConfig::default(),
         }
     }
+}
+
+/// Settings of the desktop app (`kget-gui`, `kget --gui`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GuiConfig {
+    /// Watch the clipboard and offer to download links copied while the app
+    /// runs. Off by default: reading the clipboard is opt-in.
+    pub clipboard_monitor: bool,
 }
 
 /// Directory set by [`set_config_dir_override`].
@@ -501,5 +513,24 @@ impl Config {
     /// Full path of `config.json` (see [`config_dir`]).
     pub fn path() -> Result<PathBuf, io::Error> {
         Ok(config_dir()?.join("config.json"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_clipboard_monitor_is_off_unless_the_user_turned_it_on() {
+        // A config written before the `gui` section existed.
+        let old: Config = serde_json::from_str(r#"{"rules_enabled": true}"#).unwrap();
+        assert!(!old.gui.clipboard_monitor);
+        assert!(!Config::default().gui.clipboard_monitor);
+
+        let mut on = Config::default();
+        on.gui.clipboard_monitor = true;
+        let text = serde_json::to_string(&on).unwrap();
+        let back: Config = serde_json::from_str(&text).unwrap();
+        assert!(back.gui.clipboard_monitor);
     }
 }
