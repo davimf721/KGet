@@ -1074,7 +1074,8 @@ fn run_cli(args: &Args, config: Config) -> Result<i32, BoxError> {
         let _ = ctrlc::set_handler(move || {
             // Second Ctrl+C, or a protocol that cannot stop cleanly: exit now.
             if c.swap(true, Ordering::SeqCst) || !aware.load(Ordering::SeqCst) {
-                std::process::exit(130);
+                // Let a resume-state save in progress finish first.
+                kget::config::exit_after_pending_writes(130, std::time::Duration::from_secs(2));
             }
         });
     }
