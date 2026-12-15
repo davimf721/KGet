@@ -69,7 +69,7 @@ La mayoría de las herramientas de descarga son demasiado simples (clones de wge
 
 ### GUIs
 - **App macOS nativa** — SwiftUI, sidebar `NavigationSplitView`, monitor de portapapeles, drag-and-drop de URLs, sparkline de velocidad, pestaña de historial, Share Extension, menú bar
-- **GUI multiplataforma egui** (`--gui`) — diseño inspirado en Apple, modo oscuro/claro adaptativo, navegación en sidebar, barra de progreso con shimmer
+- **GUI multiplataforma egui** (`kget-gui`, o `kget --gui`) — diseño inspirado en Apple, modo oscuro/claro adaptativo, navegación en sidebar, barra de progreso con shimmer
 - **Interfaz de terminal** (`kget tui`) — cola, detalles e historial a pantalla completa en cualquier terminal
 - **Extensión de navegador** — Chrome, Edge, Brave, Firefox: envía enlaces (o todas las descargas) a KGet
 
@@ -119,7 +119,7 @@ sudo apt install -y libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
 git clone https://github.com/davimf721/KGet.git
 cd KGet
 cargo build --release --features gui
-./target/release/kget --gui
+./target/release/kget-gui        # o ./target/release/kget --gui
 ```
 
 ---

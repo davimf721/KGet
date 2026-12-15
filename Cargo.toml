@@ -29,6 +29,13 @@ path = "src/lib.rs"
 name = "kget"
 path = "src/main.rs"
 
+# Standalone desktop app, shipped in Linux and Windows releases. Built only
+# with `--features gui`, so `cargo build`/`cargo install` skip it by default.
+[[bin]]
+name = "kget-gui"
+path = "src/bin/kget-gui.rs"
+required-features = ["gui"]
+
 [dependencies]
 clap = { version = "4.5.60", features = ["derive"] }
 fs2 = "0.4.3"
