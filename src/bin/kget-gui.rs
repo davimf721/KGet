@@ -35,6 +35,11 @@ struct Args {
     /// system passes when a file is dropped on the app or a kget:// link is
     /// opened)
     url: Option<String>,
+
+    /// Print diagnostics (version, OS, config folder, helper tools) and exit,
+    /// like `kget --doctor`
+    #[arg(long)]
+    doctor: bool,
 }
 
 fn main() {
@@ -44,6 +49,13 @@ fn main() {
         Err(e) if !e.use_stderr() => e.exit(),
         Err(e) => fail(&e.render().to_string(), e.exit_code()),
     };
+    if args.doctor {
+        match Config::load() {
+            Ok(config) => kget::cli::print_doctor(&config),
+            Err(e) => fail(&format!("Error: could not load the configuration: {e}"), 1),
+        }
+        return;
+    }
     let url = match args.url.as_deref().map(kget::protocol::resolve_kget_link) {
         None => None,
         Some(Ok(url)) => Some(url),
