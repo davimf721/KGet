@@ -45,7 +45,9 @@ PID=$!
 found=false
 for _ in $(seq "$WAIT_WINDOW"); do
     kill -0 "$PID" 2> /dev/null || { wait "$PID" && code=0 || code=$?; fail "kget-gui exited with code $code before its window appeared"; }
-    if xwininfo -root -tree | grep -qF "\"$TITLE\""; then
+    # grep -q would close the pipe early; under pipefail xwininfo could then
+    # fail with SIGPIPE (141).
+    if xwininfo -root -tree | grep -F "\"$TITLE\"" > /dev/null; then
         found=true
         break
     fi
