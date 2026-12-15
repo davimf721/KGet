@@ -56,6 +56,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   2.35 or newer (`chmod +x` and open it), and `kget_<version>_amd64.deb` installs `kget` and `kget-gui` on Debian 12,
   Ubuntu 22.04 and newer, with an app menu entry, the KGet icon and `kget://` links. The `.deb` declares the libraries
   the app loads (X11, Wayland, xkbcommon, OpenGL) and recommends `zenity`.
+- **History tab in the desktop app:** searches and filters `history.db` with the same filters as `kget --history`
+  (text, status, order, type or extensions, domain, protocol, tags, since and until, e.g. `7d`), and each entry can
+  be opened, shown in its folder, downloaded again or removed from the history (the file stays).
 
 ### Changed
 - The daemon's queue database (`jobs.db`) moves to schema version 2 with a `scheduled_at` column. The upgrade happens

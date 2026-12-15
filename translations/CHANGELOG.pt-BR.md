@@ -57,6 +57,9 @@ e este projeto adere ao [Versionamento Semântico](https://semver.org/spec/v2.0.
   2.35 ou mais nova (basta `chmod +x` e abrir), e `kget_<versão>_amd64.deb` instala o `kget` e o `kget-gui` no
   Debian 12, Ubuntu 22.04 e mais novos, com entrada no menu de apps, o ícone do KGet e os links `kget://`. O `.deb`
   declara as bibliotecas que o app carrega (X11, Wayland, xkbcommon, OpenGL) e recomenda o `zenity`.
+- **Aba de histórico no app de desktop:** busca e filtra o `history.db` com os mesmos filtros de `kget --history`
+  (texto, status, ordem, tipo ou extensões, domínio, protocolo, tags, desde e até, ex.: `7d`), e cada entrada pode
+  ser aberta, mostrada na pasta, baixada de novo ou removida do histórico (o arquivo fica).
 
 ### Alterado
 - O banco da fila do daemon (`jobs.db`) passa para a versão 2 do esquema, com a coluna `scheduled_at`. A atualização
