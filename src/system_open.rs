@@ -184,7 +184,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Every file that starts a system opener must go through `allow`.
+    /// Every call that starts a system opener must go through `allow` first,
+    /// in the same function.
     #[test]
     fn every_system_opener_is_gated() {
         let openers = [
@@ -203,11 +204,17 @@ mod tests {
                 } else if path.extension().is_some_and(|e| e == "rs")
                     && !path.ends_with("system_open.rs")
                 {
+                    // Each call must have allow( earlier in its own
+                    // function, between the last `fn ` and the call.
                     let text = std::fs::read_to_string(&path).unwrap();
-                    if openers.iter().any(|o| text.contains(o))
-                        && !(text.contains("system_open::") && text.contains("allow("))
-                    {
-                        ungated.push(path.display().to_string());
+                    for opener in openers {
+                        for (at, _) in text.match_indices(opener) {
+                            let start = text[..at].rfind("fn ").unwrap_or(0);
+                            if !text[start..at].contains("allow(") {
+                                let line = text[..at].lines().count();
+                                ungated.push(format!("{}:{line}", path.display()));
+                            }
+                        }
                     }
                 }
             }
