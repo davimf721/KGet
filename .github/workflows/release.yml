@@ -405,7 +405,12 @@ jobs:
       TAG: ${{ needs.prepare.outputs.tag }}
       VERSION: ${{ needs.prepare.outputs.version }}
     steps:
+      # No GITHUB_TOKEN left in .git/config: this job has contents: write and
+      # runs the branch's scripts, so nothing here may push or tag with git.
+      # Only the guarded "Create release" step writes, with its own token.
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
           pattern: dist-*
