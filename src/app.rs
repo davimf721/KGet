@@ -22,7 +22,7 @@ use crate::events::JsonEvent;
 use crate::jobs::{BandwidthStatus, DownloadState, JobEvent, JobInfo, JobManager};
 use crate::protocol::{self, Protocol};
 use crate::runner::DownloadJob;
-use crate::source::{JobSource, LocalSource};
+use crate::source::{DaemonSource, JobSource, LocalSource};
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::mpsc::{Receiver as MpscReceiver, RecvTimeoutError, Sender as MpscSender};
@@ -247,6 +247,17 @@ pub fn spawn_download_worker_with_source(
     })
 }
 
+/// A fresh connection to the daemon, if it answers (does not start one).
+type Reconnect = Box<dyn FnMut() -> Option<Box<dyn JobSource>> + Send>;
+
+fn reconnect_to_daemon() -> Reconnect {
+    Box::new(|| {
+        DaemonSource::connect(false)
+            .ok()
+            .map(|s| Box::new(s) as Box<dyn JobSource>)
+    })
+}
+
 /// The [`DownloadJob`] for a GUI [`DownloadCommand::Start`].
 pub fn gui_job(
     url: &str,
@@ -293,6 +304,11 @@ struct Worker {
     by_gui: HashMap<JobId, JobId>,
     bandwidth: Option<BandwidthStatus>,
     bandwidth_at: Instant,
+    /// Jobs of a daemon that stopped answering, by frontend id. They may
+    /// still run there, so they are never started again in this process
+    /// while that daemon could still be writing their files.
+    lost: HashMap<JobId, (JobId, Tracked)>,
+    reconnect: Reconnect,
 }
 
 impl Worker {
@@ -309,6 +325,8 @@ impl Worker {
             by_gui: HashMap::new(),
             bandwidth: None,
             bandwidth_at: Instant::now(),
+            lost: HashMap::new(),
+            reconnect: reconnect_to_daemon(),
         }
     }
 
@@ -441,7 +459,11 @@ impl Worker {
             }
             DownloadCommand::Resume { id } => {
                 let Some(job_id) = self.by_gui.get(&id).copied() else {
-                    self.send(WorkerToGuiMessage::Forgotten { id });
+                    if self.lost.contains_key(&id) {
+                        self.resume_lost(id);
+                    } else {
+                        self.send(WorkerToGuiMessage::Forgotten { id });
+                    }
                     return;
                 };
                 if let Err(message) = self.source.resume(job_id) {
@@ -537,8 +559,10 @@ impl Worker {
                     .into(),
             });
         }
-        self.jobs.clear();
         self.by_gui.clear();
+        for (job_id, tracked) in self.jobs.drain() {
+            self.lost.insert(tracked.gui_id, (job_id, tracked));
+        }
         let manager = JobManager::with_concurrency(self.fallback.clone(), usize::MAX);
         self.source = Box::new(LocalSource::new(manager));
         self.send(WorkerToGuiMessage::Notice {
@@ -551,6 +575,84 @@ impl Worker {
             download_dir: None,
         });
         self.refresh_bandwidth(true);
+    }
+
+    /// Resume or Retry of a job from a daemon that stopped answering. Asks
+    /// that daemon again; never starts the job in this process while the
+    /// daemon may still be writing its file.
+    fn resume_lost(&mut self, id: JobId) {
+        let Some(job_id) = self.lost.get(&id).map(|(job_id, _)| *job_id) else {
+            return;
+        };
+        let Some(daemon) = (self.reconnect)() else {
+            self.send(WorkerToGuiMessage::Error {
+                id,
+                message: "The KGet daemon still does not answer. This download may still be \
+                          running there, so it is not started again here (two copies would \
+                          write the same file). Start the daemon or reopen KGet to see it."
+                    .into(),
+            });
+            return;
+        };
+        if daemon.get(job_id).is_none() {
+            // The daemon no longer has it, so nothing else writes the file.
+            self.lost.remove(&id);
+            self.send(WorkerToGuiMessage::Forgotten { id });
+            return;
+        }
+        let busy = self
+            .source
+            .snapshot()
+            .iter()
+            .any(|info| !info.state.is_finished());
+        if busy {
+            self.send(WorkerToGuiMessage::Error {
+                id,
+                message: "The KGet daemon is back and still has this download. Downloads \
+                          started since then run in this app, so it keeps them; reopen KGet \
+                          to see this one in the daemon."
+                    .into(),
+            });
+            return;
+        }
+        self.use_daemon_again(daemon);
+        if let Some(job_id) = self.by_gui.get(&id).copied()
+            && let Some(info) = self.source.get(job_id)
+            && matches!(
+                info.state,
+                DownloadState::Paused | DownloadState::Failed | DownloadState::Cancelled
+            )
+            && let Err(message) = self.source.resume(job_id)
+        {
+            self.send(WorkerToGuiMessage::Error { id, message });
+        }
+    }
+
+    /// Go back to a daemon that answers again: its jobs get their cards
+    /// back with their current state, and new downloads go there.
+    fn use_daemon_again(&mut self, daemon: Box<dyn JobSource>) {
+        let mut local = std::mem::replace(&mut self.source, daemon);
+        local.shutdown();
+        // Jobs of this process are all finished; their cards stay as they are.
+        self.jobs.clear();
+        self.by_gui.clear();
+        let lost: Vec<_> = self.lost.drain().collect();
+        for (gui_id, (job_id, tracked)) in lost {
+            let Some(info) = self.source.get(job_id) else {
+                continue;
+            };
+            self.jobs.insert(job_id, tracked);
+            self.by_gui.insert(gui_id, job_id);
+            // Refreshes the card in place.
+            self.send(WorkerToGuiMessage::Attached {
+                id: gui_id,
+                info: Box::new(info),
+            });
+        }
+        self.send(WorkerToGuiMessage::Notice {
+            text: "The KGet daemon answers again; downloads run there.".into(),
+        });
+        self.announce();
     }
 }
 
@@ -818,6 +920,201 @@ mod tests {
         tx.send(DownloadCommand::Resume { id: 99 }).unwrap();
         wait_for(&rx, |m| {
             matches!(m, WorkerToGuiMessage::Forgotten { id: 99 })
+        });
+    }
+
+    /// A daemon that can stop answering and come back: a local queue that
+    /// says it is the daemon's, and that outlives the worker's connection.
+    struct FlakyDaemon {
+        inner: LocalSource,
+        alive: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl JobSource for FlakyDaemon {
+        fn label(&self) -> String {
+            "daemon".into()
+        }
+        fn submit(&self, job: DownloadJob) -> Result<JobId, String> {
+            self.inner.submit(job)
+        }
+        fn submit_at(&self, job: DownloadJob, at: Option<u64>) -> Result<JobId, String> {
+            self.inner.submit_at(job, at)
+        }
+        fn pause(&self, id: JobId) -> Result<(), String> {
+            self.inner.pause(id)
+        }
+        fn resume(&self, id: JobId) -> Result<(), String> {
+            self.inner.resume(id)
+        }
+        fn cancel(&self, id: JobId) -> Result<(), String> {
+            self.inner.cancel(id)
+        }
+        fn remove(&self, id: JobId) -> Result<(), String> {
+            self.inner.remove(id)
+        }
+        fn snapshot(&self) -> Vec<JobInfo> {
+            self.inner.snapshot()
+        }
+        fn get(&self, id: JobId) -> Option<JobInfo> {
+            self.inner.get(id)
+        }
+        fn poll_events(&mut self) -> Vec<JobEvent> {
+            self.inner.poll_events()
+        }
+        fn history(
+            &self,
+            query: &crate::queue::HistoryQuery,
+        ) -> Result<Vec<crate::queue::HistoryEntry>, String> {
+            self.inner.history(query)
+        }
+        fn shutdown(&mut self) {}
+        fn is_daemon(&self) -> bool {
+            true
+        }
+        fn is_connected(&self) -> bool {
+            self.alive.load(std::sync::atomic::Ordering::Relaxed)
+        }
+    }
+
+    type Flaky = (
+        JobManager,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        std::sync::mpsc::Sender<DownloadCommand>,
+        std::sync::mpsc::Receiver<WorkerToGuiMessage>,
+    );
+
+    /// A worker on a [`FlakyDaemon`] whose reconnect works while it is alive.
+    fn flaky_worker() -> Flaky {
+        use std::sync::atomic::Ordering::Relaxed;
+        let daemon = JobManager::with_concurrency(Config::default(), 1);
+        daemon.set_record_history(false);
+        let alive = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let connect = {
+            let (daemon, alive) = (daemon.clone(), alive.clone());
+            move || FlakyDaemon {
+                inner: LocalSource::new(daemon.clone()),
+                alive: alive.clone(),
+            }
+        };
+        let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
+        let (msg_tx, rx) = std::sync::mpsc::channel();
+        let mut worker = Worker::new(Box::new(connect()), Config::default(), msg_tx);
+        worker.reconnect = {
+            let alive = alive.clone();
+            Box::new(move || {
+                alive
+                    .load(Relaxed)
+                    .then(|| Box::new(connect()) as Box<dyn JobSource>)
+            })
+        };
+        let _worker = thread::spawn(move || worker.run(cmd_rx));
+        (daemon, alive, cmd_tx, rx)
+    }
+
+    #[test]
+    fn retry_after_the_daemon_is_lost_never_starts_a_second_copy() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let dir = tempfile::tempdir().unwrap();
+        let (daemon, alive, cmd_tx, rx) = flaky_worker();
+        let later = daemon.now() + 3600;
+        cmd_tx.send(start(4, dir.path(), Some(later))).unwrap();
+        wait_for(&rx, |m| {
+            matches!(m, WorkerToGuiMessage::Queued { id: 4, .. })
+        });
+        let job_id = daemon.list()[0].id;
+
+        // The daemon stops answering: the card fails, new downloads run here.
+        alive.store(false, Relaxed);
+        wait_for(&rx, |m| {
+            matches!(m, WorkerToGuiMessage::Error { id: 4, .. })
+        });
+        wait_for(&rx, |m| {
+            matches!(m, WorkerToGuiMessage::Backend { daemon: false, .. })
+        });
+
+        // Retry while it is still silent: an error, never a fresh start.
+        cmd_tx.send(DownloadCommand::Resume { id: 4 }).unwrap();
+        let answer = wait_for(&rx, |m| {
+            matches!(
+                m,
+                WorkerToGuiMessage::Error { id: 4, .. } | WorkerToGuiMessage::Forgotten { id: 4 }
+            )
+        });
+        assert!(
+            matches!(&answer, WorkerToGuiMessage::Error { message, .. } if message.contains("not started again")),
+            "{answer}"
+        );
+
+        // It answers again: the same job, back on its card, still waiting.
+        alive.store(true, Relaxed);
+        cmd_tx.send(DownloadCommand::Resume { id: 4 }).unwrap();
+        let back = wait_for(&rx, |m| {
+            matches!(
+                m,
+                WorkerToGuiMessage::Attached { id: 4, .. }
+                    | WorkerToGuiMessage::Forgotten { id: 4 }
+            )
+        });
+        assert!(
+            matches!(&back, WorkerToGuiMessage::Attached { info, .. }
+                if info.id == job_id && info.scheduled_at == Some(later)),
+            "{back}"
+        );
+        wait_for(&rx, |m| {
+            matches!(m, WorkerToGuiMessage::Backend { daemon: true, .. })
+        });
+        assert_eq!(daemon.list().len(), 1, "no second job");
+
+        // And it is followed there again: pausing it reaches the daemon.
+        cmd_tx.send(DownloadCommand::PauseAll).unwrap();
+        wait_for(&rx, |m| matches!(m, WorkerToGuiMessage::Paused { id: 4 }));
+        assert_eq!(daemon.get(job_id).unwrap().state, DownloadState::Paused);
+    }
+
+    #[test]
+    fn a_daemon_back_while_this_app_downloads_or_without_the_job() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let dir = tempfile::tempdir().unwrap();
+        let (daemon, alive, cmd_tx, rx) = flaky_worker();
+        let later = daemon.now() + 3600;
+        cmd_tx.send(start(4, dir.path(), Some(later))).unwrap();
+        wait_for(&rx, |m| {
+            matches!(m, WorkerToGuiMessage::Queued { id: 4, .. })
+        });
+        let job_id = daemon.list()[0].id;
+        alive.store(false, Relaxed);
+        wait_for(&rx, |m| {
+            matches!(m, WorkerToGuiMessage::Backend { daemon: false, .. })
+        });
+
+        // A download of this app waits for its time: the app keeps its
+        // queue, and the daemon's job is left to the daemon.
+        cmd_tx.send(start(5, dir.path(), Some(later))).unwrap();
+        wait_for(&rx, |m| {
+            matches!(m, WorkerToGuiMessage::Queued { id: 5, .. })
+        });
+        alive.store(true, Relaxed);
+        cmd_tx.send(DownloadCommand::Resume { id: 4 }).unwrap();
+        let answer = wait_for(&rx, |m| {
+            matches!(
+                m,
+                WorkerToGuiMessage::Error { id: 4, .. }
+                    | WorkerToGuiMessage::Forgotten { id: 4 }
+                    | WorkerToGuiMessage::Attached { id: 4, .. }
+            )
+        });
+        assert!(
+            matches!(&answer, WorkerToGuiMessage::Error { message, .. } if message.contains("is back")),
+            "{answer}"
+        );
+
+        // The daemon no longer has it: nothing writes its file, so the app
+        // may start it again.
+        daemon.cancel(job_id).unwrap();
+        daemon.remove(job_id).unwrap();
+        cmd_tx.send(DownloadCommand::Resume { id: 4 }).unwrap();
+        wait_for(&rx, |m| {
+            matches!(m, WorkerToGuiMessage::Forgotten { id: 4 })
         });
     }
 

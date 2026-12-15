@@ -1028,9 +1028,11 @@ impl KGetGui {
                     continue;
                 }
                 WorkerToGuiMessage::Attached { id, info } => {
-                    if !self.downloads.iter().any(|d| d.id == id) {
+                    match self.downloads.iter_mut().find(|d| d.id == id) {
+                        // A daemon that answers again: its current state.
+                        Some(card) => *card = DownloadItem::attached(id, &info),
                         // Newest first, like downloads started here.
-                        self.downloads.insert(0, DownloadItem::attached(id, &info));
+                        None => self.downloads.insert(0, DownloadItem::attached(id, &info)),
                     }
                     continue;
                 }
