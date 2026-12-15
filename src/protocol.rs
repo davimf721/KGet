@@ -97,3 +97,71 @@ pub fn detect(url: &str) -> Protocol {
     }
     Protocol::Http
 }
+
+/// Turns a `kget://` link into the URL it asks KGet to download.
+///
+/// The desktop apps register the `kget` scheme (macOS app, Windows installer),
+/// so the system hands them links in the same two forms the macOS app reads:
+///
+/// - `kget://download?url=<percent-encoded URL>`: that URL (Share Extension,
+///   links on web pages);
+/// - `kget://host/path?query`: the legacy form, `https://host/path?query`.
+///
+/// Anything that is not a `kget://` link is returned unchanged. A link is only
+/// ever a suggestion: callers show it to the user, they do not start it.
+pub fn resolve_kget_link(input: &str) -> Result<String, String> {
+    const SCHEME: &str = "kget://";
+    let is_kget = input
+        .get(..SCHEME.len())
+        .is_some_and(|s| s.eq_ignore_ascii_case(SCHEME));
+    if !is_kget {
+        return Ok(input.to_string());
+    }
+    let parsed = url::Url::parse(input).map_err(|e| format!("Invalid kget:// link: {e}"))?;
+    if parsed.host_str() == Some("download") {
+        return match parsed.query_pairs().find(|(k, _)| k == "url") {
+            Some((_, v)) if !v.trim().is_empty() => Ok(v.trim().to_string()),
+            _ => Err("This kget://download link has no url parameter".to_string()),
+        };
+    }
+    let rest = &input[SCHEME.len()..];
+    if parsed.host_str().is_none_or(str::is_empty) {
+        return Err(format!("Invalid kget:// link: {input}"));
+    }
+    Ok(format!("https://{rest}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_kget_link;
+
+    #[test]
+    fn kget_links_resolve_like_the_macos_app() {
+        assert_eq!(
+            resolve_kget_link(
+                "kget://download?url=https%3A%2F%2Fexample.com%2Fa%20b.iso%3Fx%3D1%26y%3D2"
+            ),
+            Ok("https://example.com/a b.iso?x=1&y=2".to_string())
+        );
+        assert_eq!(
+            resolve_kget_link("KGET://download?url=magnet%3A%3Fxt%3Durn%3Abtih%3Aabc"),
+            Ok("magnet:?xt=urn:btih:abc".to_string())
+        );
+        assert_eq!(
+            resolve_kget_link("kget://example.com/file.zip?x=1"),
+            Ok("https://example.com/file.zip?x=1".to_string())
+        );
+        // Not a kget link: passed through, including local paths.
+        assert_eq!(
+            resolve_kget_link(r"C:\Downloads\a.torrent"),
+            Ok(r"C:\Downloads\a.torrent".to_string())
+        );
+        assert_eq!(
+            resolve_kget_link("https://example.com/kget://x"),
+            Ok("https://example.com/kget://x".to_string())
+        );
+        assert!(resolve_kget_link("kget://download").is_err());
+        assert!(resolve_kget_link("kget://download?url=").is_err());
+        assert!(resolve_kget_link("kget://").is_err());
+    }
+}
