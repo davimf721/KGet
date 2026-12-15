@@ -31,7 +31,11 @@
 //! - Metered mode (`kget queue throttle on`, JSON-RPC `throttle.set`)
 //!   overrides the profiles: `limit` caps the queue at `metered.limit`,
 //!   `pause` pauses running jobs and starts no new ones until it is turned
-//!   off.
+//!   off; a transfer that cannot stop at once (FTP and SFTP finish the
+//!   current file) stays at the metered limit meanwhile.
+//! - The budget is shared: one transfer's wait also covers the bytes the
+//!   others just took, so at a low limit each read waits longer the more
+//!   transfers run (the combined rate stays at the limit).
 //!
 //! Covered transfers: HTTP(S) (single and turbo, also `hf://` and
 //! `ollama://`), FTP and SFTP. BitTorrent and yt-dlp use their own engines

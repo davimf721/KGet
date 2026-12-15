@@ -476,9 +476,8 @@ impl JobManager {
             let pauses = state.pauses();
             let mut to_pause = Vec::new();
             let mut to_resume = Vec::new();
-            for e in st.jobs.values_mut() {
+            for e in st.jobs.values() {
                 if pauses && e.info.state.is_active() && e.stop.is_none() {
-                    e.info.metered_pause = true;
                     to_pause.push(e.info.id);
                 } else if !pauses && e.info.metered_pause && e.info.state == DownloadState::Paused {
                     to_resume.push(e.info.id);
@@ -486,8 +485,10 @@ impl JobManager {
             }
             (to_pause, to_resume)
         };
+        // `stop` re-checks under the lock: a client that paused the job in
+        // between keeps it.
         for id in to_pause {
-            let _ = self.pause(id);
+            let _ = self.stop(id, DownloadState::Paused, "pause", true);
         }
         for id in to_resume {
             let _ = self.resume(id);
@@ -639,13 +640,13 @@ impl JobManager {
     /// Cancel a queued or running job. Partial data is kept, so the job can
     /// be [resumed](Self::resume) later.
     pub fn cancel(&self, id: JobId) -> Result<(), JobError> {
-        self.stop(id, DownloadState::Cancelled, "cancel")
+        self.stop(id, DownloadState::Cancelled, "cancel", false)
     }
 
     /// Pause a queued or running job (the transfer stops and its partial
     /// data is kept). [`resume`](Self::resume) continues it.
     pub fn pause(&self, id: JobId) -> Result<(), JobError> {
-        self.stop(id, DownloadState::Paused, "pause")
+        self.stop(id, DownloadState::Paused, "pause", false)
     }
 
     /// Queue a paused, cancelled or failed job again; it continues from its
@@ -797,9 +798,27 @@ impl JobManager {
         }
     }
 
-    fn stop(&self, id: JobId, target: DownloadState, action: &'static str) -> Result<(), JobError> {
+    /// Stop a queued or running job. `by_metered`: metered mode pauses it,
+    /// and resumes it when turned off; it claims a job only when nobody else
+    /// is stopping it already. Any other stop (a client's pause or cancel)
+    /// takes the job over: metered mode will not resume it.
+    fn stop(
+        &self,
+        id: JobId,
+        target: DownloadState,
+        action: &'static str,
+        by_metered: bool,
+    ) -> Result<(), JobError> {
         let mut st = self.inner.lock();
         let entry = st.jobs.get_mut(&id).ok_or(JobError::NotFound(id))?;
+        if by_metered {
+            if !entry.info.state.is_active() || entry.stop.is_some() {
+                return Ok(());
+            }
+            entry.info.metered_pause = true;
+        } else {
+            entry.info.metered_pause = false;
+        }
         match entry.info.state {
             DownloadState::Queued => {
                 entry.info.state = target;
@@ -842,11 +861,12 @@ impl Inner {
     /// force at the clock's local time.
     fn apply_bandwidth(&self, st: &mut State) {
         let limit = if st.metered.on {
-            match st.metered.mode {
-                bandwidth::MeteredMode::Limit => Some(st.metered.limit).filter(|l| *l > 0),
-                // Nothing runs; a later switch to `limit` or off sets it.
-                bandwidth::MeteredMode::Pause => None,
-            }
+            // Also in `pause` mode: a transfer that cannot stop at once (FTP
+            // and SFTP do not check the cancel flag mid-file) must not run
+            // faster on a metered network than with the mode off.
+            Some(st.metered.limit)
+                .filter(|l| *l > 0)
+                .or(Some(bandwidth::DEFAULT_METERED_LIMIT))
         } else {
             let tod = bandwidth::local_time_of_day((st.clock)());
             bandwidth::active_profile(&st.config.bandwidth.profiles, tod)
@@ -1555,6 +1575,10 @@ mod tests {
             limit: 1,
         };
         m.set_metered(pause);
+        // Whatever cannot stop at once stays at the metered limit.
+        assert_eq!(m.limiter().limit(), Some(1));
+        m.set_metered(MeteredState { limit: 0, ..pause });
+        assert_eq!(m.limiter().limit(), Some(bandwidth::DEFAULT_METERED_LIMIT));
         let id = m.submit(DownloadJob::new(PANIC_URL));
         m.poll_schedule();
         let held = m.get(id).unwrap();
@@ -1629,6 +1653,52 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(std::fs::read(&out).unwrap(), body);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_client_pause_wins_over_metered_mode_either_way() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        // Headers arrive after 60 s and the request is not cancel-aware, so
+        // both jobs stay Running with their stop request pending: the order
+        // of the two stops is under the test's control.
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/hang.bin"))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(60)))
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let (m, _) = fake_clock_manager(1_000);
+        let job = |name: &str| {
+            let mut j = DownloadJob::new(format!("{}/hang.bin", server.uri()));
+            j.output = Some(dir.path().join(name).to_string_lossy().into_owned());
+            j.retries = 1;
+            j
+        };
+        let (a, b) = (m.submit(job("a")), m.submit(job("b")));
+        let m2 = m.clone();
+        tokio::task::spawn_blocking(move || {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            for id in [a, b] {
+                while m2.get(id).unwrap().state != DownloadState::Running {
+                    assert!(Instant::now() < deadline);
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+            // Client first: metered mode must not claim the job.
+            m2.pause(a).unwrap();
+            m2.stop(a, DownloadState::Paused, "pause", true).unwrap();
+            assert!(!m2.get(a).unwrap().metered_pause);
+            // Metered first: the client's pause takes the job over.
+            m2.stop(b, DownloadState::Paused, "pause", true).unwrap();
+            assert!(m2.get(b).unwrap().metered_pause);
+            m2.pause(b).unwrap();
+            assert!(!m2.get(b).unwrap().metered_pause);
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

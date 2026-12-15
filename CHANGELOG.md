@@ -30,7 +30,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   torrents and yt-dlp are not limited.
 - **Metered network mode:** `kget queue throttle on` limits the whole queue (256 KiB/s by default, or
   `--limit 500K`), `kget queue throttle on --pause` pauses it, and `kget queue throttle off` resumes the jobs that it
-  paused. The mode overrides the profiles and survives a daemon restart.
+  paused. The mode overrides the profiles and survives a daemon restart. FTP and SFTP cannot stop mid-file, so in pause
+  mode they finish the current file at the metered limit.
 - `kget queue list` and `kget --doctor` show the profile in force and the metered mode. `--doctor` also reports invalid
   profile times.
 - **Daemon protocol:** new methods `throttle.get` and `throttle.set`. A job paused by metered mode has

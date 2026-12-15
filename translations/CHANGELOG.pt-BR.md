@@ -32,7 +32,8 @@ e este projeto adere ao [Versionamento Semântico](https://semver.org/spec/v2.0.
   `ollama://`), FTP e SFTP; torrents e yt-dlp não são limitados.
 - **Modo rede limitada:** `kget queue throttle on` limita a fila inteira (256 KiB/s por padrão, ou `--limit 500K`),
   `kget queue throttle on --pause` pausa a fila, e `kget queue throttle off` retoma os jobs que ele pausou. O modo
-  tem prioridade sobre os perfis e sobrevive a um reinício do daemon.
+  tem prioridade sobre os perfis e sobrevive a um reinício do daemon. FTP e SFTP não param no meio de um arquivo,
+  então no modo pausa terminam o arquivo atual no limite da rede limitada.
 - `kget queue list` e `kget --doctor` mostram o perfil em vigor e o modo rede limitada. O `--doctor` também aponta
   horários inválidos nos perfis.
 - **Protocolo do daemon:** novos métodos `throttle.get` e `throttle.set`. Um job pausado pelo modo rede limitada tem

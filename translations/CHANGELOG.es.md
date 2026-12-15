@@ -31,7 +31,8 @@ y este proyecto se adhiere al [Versionado Semántico](https://semver.org/spec/v2
   (también `-a`, `hf://` y `ollama://`), FTP y SFTP; los torrents y yt-dlp no se limitan.
 - **Modo red medida:** `kget queue throttle on` limita toda la cola (256 KiB/s por defecto, o `--limit 500K`),
   `kget queue throttle on --pause` pausa la cola, y `kget queue throttle off` reanuda los trabajos que pausó. El modo
-  tiene prioridad sobre los perfiles y sobrevive a un reinicio del daemon.
+  tiene prioridad sobre los perfiles y sobrevive a un reinicio del daemon. FTP y SFTP no se detienen en mitad de un
+  archivo, así que en el modo pausa terminan el archivo actual al límite de la red medida.
 - `kget queue list` y `kget --doctor` muestran el perfil vigente y el modo red medida. `--doctor` también señala horas
   inválidas en los perfiles.
 - **Protocolo del daemon:** nuevos métodos `throttle.get` y `throttle.set`. Un trabajo pausado por el modo red medida
