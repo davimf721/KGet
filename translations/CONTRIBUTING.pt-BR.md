@@ -126,6 +126,16 @@ em outro sistema de arquivos nativo. Evite exFAT: o macOS cria arquivos `._*` ne
 que pode quebrar builds. O `build-native-macos.sh` lê `target/release` diretamente,
 então não funciona com `CARGO_TARGET_DIR` apontando para outro lugar.
 
+## Entradas do changelog
+
+Não edite o `CHANGELOG.md` nem os CHANGELOGs traduzidos num pull request. Em vez disso,
+adicione um fragmento: um arquivo em `changelog.d/` com o nome do card ou da branch (por
+exemplo `changelog.d/kge-75.md`), com a entrada em inglês, português e espanhol. Cada PR
+escreve o próprio arquivo, então as entradas do changelog nunca entram em conflito. O
+formato está em [changelog.d/README.md](../changelog.d/README.md); confira com
+`python3 scripts/changelog.py check` e veja o resultado com
+`python3 scripts/changelog.py preview`. O CI roda a mesma checagem.
+
 ## Publicar uma versão (mantenedores)
 
 O GitHub Actions compila e publica todas as versões. Nada é compilado na sua
@@ -134,7 +144,11 @@ máquina, e o Docker não é necessário.
 1. Abra um PR que coloque a nova versão em `Cargo.toml`, `crates/kget-ffi/Cargo.toml`, `Cargo.lock`,
    `macos-app/KGet/Info.plist`, `macos-app/ShareExtension/Info.plist`,
    `browser-extension/manifest.json`,
-   e adicione uma seção `## [X.Y.Z]` ao `CHANGELOG.md` (ela vira as notas da release).
+   e rode `python3 scripts/changelog.py assemble X.Y.Z` (com `--date AAAA-MM-DD` para outro
+   dia). Ele escreve os fragmentos nos três CHANGELOGs como a seção `## [X.Y.Z]`, que vira
+   as notas da release, e apaga os fragmentos. Para um parágrafo de introdução sob o título,
+   adicione antes um fragmento com a seção `Intro`. O `./release.sh --dry-run` recusa a
+   release enquanto houver fragmentos esperando e mostra o que o `assemble` escreveria.
 2. Mescle o PR e espere o CI passar na `main`.
 3. Com a `main` atualizada, rode `./release.sh --dry-run` para conferir tudo e depois
    `./release.sh`. Ele pede confirmação e inicia o workflow Release.
