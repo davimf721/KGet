@@ -192,14 +192,19 @@ fn render_queue(f: &mut Frame, app: &App, area: Rect) {
         return;
     }
     let header = Row::new(["#", "State", "Progress", "Speed", "ETA", "Name"]).style(bold());
+    let now = unix_now();
     let rows: Vec<Row> = app
         .jobs
         .iter()
         .map(|j| {
             Row::new(vec![
                 Cell::from(j.id.to_string()),
-                Cell::from(Span::styled(j.state.as_str(), state_style(j.state))),
-                Cell::from(progress_cell(j)),
+                Cell::from(Span::styled(j.state_label(now), state_style(j.state))),
+                // A scheduled job shows its start time where progress will be.
+                Cell::from(match j.starts_at(now) {
+                    Some(at) => kget::runner::format_local_time(at),
+                    None => progress_cell(j),
+                }),
                 Cell::from(if j.state.is_active() {
                     format!("{}/s", size(j.speed_bps))
                 } else {
@@ -271,7 +276,7 @@ fn render_detail(f: &mut Frame, app: &App, area: Rect) {
                 j.protocol.clone()
             }),
             Span::styled("  State ", bold()),
-            Span::styled(j.state.as_str(), state_style(j.state)),
+            Span::styled(j.state_label(unix_now()), state_style(j.state)),
             Span::raw(match (j.bytes, j.total) {
                 (b, Some(t)) => format!("  {} / {}", size(b), size(t)),
                 (b, None) if b > 0 => format!("  {}", size(b)),
@@ -279,6 +284,9 @@ fn render_detail(f: &mut Frame, app: &App, area: Rect) {
             }),
         ]),
     ];
+    if let Some(at) = j.starts_at(unix_now()) {
+        lines.push(kv("Starts", &kget::runner::format_local_time(at)));
+    }
     if let Some(s) = &j.status {
         lines.push(kv("Status", s));
     }
@@ -579,6 +587,13 @@ fn kv(key: &str, value: &str) -> Line<'static> {
     ])
 }
 
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
 fn bold() -> Style {
     Style::new().add_modifier(Modifier::BOLD)
 }
@@ -685,6 +700,32 @@ mod tests {
         assert!(all.contains("State running  512 KiB / 1 MiB"), "{all}");
         assert!(all.contains(" Speed ↓ 2 KiB/s"), "{all}");
         assert!(lines[23].contains("a add"), "{}", lines[23]);
+    }
+
+    #[test]
+    fn a_scheduled_job_shows_its_start_time() {
+        let at = 4_000_000_000; // year 2096: always in the future
+        let when = kget::runner::format_local_time(at);
+        let mut app = App::new("daemon");
+        let mut job = info(7, "https://example.com/night.iso", DownloadState::Queued);
+        job.scheduled_at = Some(at);
+        app.sync(&[job]);
+        let lines = screen(&app, 80, 24);
+        let all = lines.join("\n");
+        let row = format!("│7    scheduled  {when}");
+        assert!(lines[3].starts_with(&row), "{all}");
+        assert!(all.contains("State scheduled"), "{all}");
+        assert!(all.contains(&format!("Starts {when}")), "{all}");
+
+        // Once it runs, the job is no longer shown as scheduled.
+        let mut job = info(7, "https://example.com/night.iso", DownloadState::Running);
+        job.scheduled_at = Some(at);
+        app.sync(&[job]);
+        let all = screen(&app, 80, 24).join("\n");
+        assert!(
+            !all.contains("scheduled") && !all.contains("Starts"),
+            "{all}"
+        );
     }
 
     #[test]

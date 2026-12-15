@@ -258,3 +258,23 @@ fn sha256_hex(data: &[u8]) -> String {
     std::fs::write(file.path(), data).unwrap();
     kget::checksum::compute_checksum(file.path(), &kget::ChecksumAlgorithm::Sha256).unwrap()
 }
+
+/// A job scheduled in the daemon's queue shows its start time to native
+/// apps; it stays `Queued` until then.
+#[test]
+fn snapshot_carries_the_scheduled_time() {
+    let m = kget::jobs::JobManager::with_concurrency(kget::Config::default(), 1);
+    m.set_record_history(false);
+    let at = 4_000_000_000; // year 2096: never due during the test
+    let scheduled = m.submit_scheduled(
+        kget::runner::DownloadJob::new("http://127.0.0.1:9/x"),
+        Some(at),
+    );
+    let snap = kget_ffi::JobSnapshot::from(m.get(scheduled).unwrap());
+    assert_eq!(snap.scheduled_at, Some(at));
+    assert_eq!(snap.state, kget_ffi::JobState::Queued);
+
+    m.cancel(scheduled).unwrap();
+    let now = kget_ffi::JobSnapshot::from(m.get(scheduled).unwrap());
+    assert_eq!(now.state, kget_ffi::JobState::Cancelled);
+}

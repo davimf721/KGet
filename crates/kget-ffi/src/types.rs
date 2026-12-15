@@ -521,6 +521,10 @@ pub struct JobSnapshot {
     pub error: Option<String>,
     /// The data was handed to an external application (system torrent client)
     pub handed_off: bool,
+    /// When a queued job is due to start (Unix seconds); `None` for a job
+    /// that starts as soon as a slot is free. A scheduled job stays `Queued`
+    /// until then.
+    pub scheduled_at: Option<u64>,
 }
 
 impl From<JobInfo> for JobSnapshot {
@@ -538,6 +542,7 @@ impl From<JobInfo> for JobSnapshot {
             path: info.path,
             error: info.error,
             handed_off: info.handed_off,
+            scheduled_at: info.scheduled_at,
         }
     }
 }
