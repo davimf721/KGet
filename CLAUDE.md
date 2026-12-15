@@ -25,6 +25,8 @@ cargo build --release --features torrent-native
 ./release.sh --dry-run
 ```
 
+Changelog entries go in `changelog.d/<card>.md` (English, Portuguese and Spanish; format in `changelog.d/README.md`), never directly in the CHANGELOG files; `python3 scripts/changelog.py check` validates them and `assemble X.Y.Z` writes them into the three CHANGELOGs in the version-bump PR.
+
 Releases (including Linux/Windows binaries, the `kget-gui` desktop app for both, the Linux `.deb`/AppImage from `packaging/linux/` via `scripts/build-linux-packages.sh` and the Windows `.msi` from `packaging/windows/kget.wxs` via `scripts/build-windows-installer.ps1`) are built only by GitHub Actions: `./release.sh` validates `main` and starts `release.yml`, which creates the tag. Never push a release tag by hand. The Homebrew formula lives only in the `davimf721/homebrew-kget` tap.
 
 The Rust binary is `target/release/kget`. The macOS `.app` bundle and `.dmg` go to `release/`.

@@ -13,7 +13,7 @@
 #   ./release.sh --local-build   # build the macOS CLI and DMG on this Mac; publishes nothing
 #   ./release.sh --help
 #
-# Requires: git, curl and an authenticated gh. --local-build needs macOS, cargo and Xcode.
+# Requires: git, curl, python3 and an authenticated gh. --local-build needs macOS, cargo and Xcode.
 
 set -euo pipefail
 
@@ -92,6 +92,33 @@ check_version() { # file, found version
     fi
 }
 
+# Entries wait in changelog.d/ until the version-bump PR runs
+# `scripts/changelog.py assemble X.Y.Z`; a fragment left there would be missing
+# from the release notes. --dry-run also shows what assemble would write.
+check_changelog_fragments() {
+    local out pending
+    if ! command -v python3 > /dev/null; then
+        problem "python3 is needed to check changelog.d/"
+        return
+    fi
+    if ! out=$(python3 scripts/changelog.py check 2>&1); then
+        problem "changelog.d/ has malformed fragments:"
+        echo "$out" | sed 's/^/         /' >&2
+        return
+    fi
+    # The script decides what counts (README.md, .DS_Store and backups do not).
+    pending=$(python3 scripts/changelog.py list | wc -l | tr -d ' ')
+    if [ "$pending" = 0 ]; then
+        ok "No changelog fragments waiting in changelog.d/"
+        return
+    fi
+    problem "$pending changelog fragment(s) in changelog.d/ are not in the CHANGELOGs; run 'scripts/changelog.py assemble ${VERSION}' in the version-bump PR"
+    if $DRY_RUN; then
+        info "Preview: what 'scripts/changelog.py assemble ${VERSION}' would write"
+        python3 scripts/changelog.py preview --version "$VERSION" | sed 's/^/    /'
+    fi
+}
+
 check_version_files() {
     local plist key file stale
     check_version crates/kget-ffi/Cargo.toml "$(cargo_version crates/kget-ffi/Cargo.toml)"
@@ -115,6 +142,7 @@ check_version_files() {
     else
         problem "CHANGELOG.md has no notes under '## [${VERSION}]'"
     fi
+    check_changelog_fragments
 
     # Visible version in the docs: worth fixing, but it does not break a release.
     for file in README.md translations/README.*.md; do

@@ -161,6 +161,17 @@ jobs:
           VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           bash scripts/test-linux-packages.sh "$VERSION" packages
 
+  changelog:
+    name: Changelog fragments
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test the tool and check changelog.d/
+        run: |
+          python3 -B scripts/changelog_test.py
+          python3 -B scripts/changelog.py check
+          python3 -B scripts/changelog.py preview
+
   fuzz:
     name: Fuzz (smoke)
     runs-on: ubuntu-latest
