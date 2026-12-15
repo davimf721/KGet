@@ -128,3 +128,5 @@ jobs:
       - uses: actions/checkout@v4
       - name: Build SwiftUI app
         run: cd macos-app && swift build -c release
+      - name: Test SwiftUI app
+        run: cd macos-app && swift test
