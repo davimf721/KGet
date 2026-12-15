@@ -425,13 +425,14 @@ jobs:
             $0 ~ "^## \\[" v "\\]" { on=1; next }
             on && /^## \[/ { exit }
             on { print }
-          ' CHANGELOG.md > notes.md
+          ' CHANGELOG.md > section.md
           # A rehearsal usually runs before `changelog.py assemble`: show the
           # English section the fragments in changelog.d/ would give.
-          if [ "$DRY_RUN" = true ] && ! grep -q '[^[:space:]]' notes.md; then
+          if [ "$DRY_RUN" = true ] && ! grep -q '[^[:space:]]' section.md; then
             python3 -B scripts/changelog.py preview --version "$VERSION" |
-              awk '/^===== CHANGELOG.md$/ { on=1; getline; next } /^===== / { on=0 } on' > notes.md
+              awk '/^===== CHANGELOG.md$/ { on=1; getline; next } /^===== / { on=0 } on' > section.md
           fi
+          cat section.md > notes.md
           {
             echo
             echo "## Install"
