@@ -11,6 +11,8 @@ use std::time::Instant;
 
 #[path = "gui_history.rs"]
 mod history;
+#[path = "gui_torrent.rs"]
+mod torrents;
 
 /// Tray icon on Linux and Windows; elsewhere a stand-in that is never created.
 #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -742,8 +744,14 @@ pub struct DownloadItem {
     pub start_time: Option<Instant>,
     /// Torrent swarm summary ("12 peers · ↑ 40 KiB/s · ratio 0.40")
     pub torrent_info: String,
+    /// Latest swarm statistics of a torrent
+    pub torrent_stats: Option<kget::events::TorrentStats>,
+    /// The swarm panel is open
+    pub show_swarm: bool,
     /// Does not start before this time (Unix seconds)
     pub scheduled_at: Option<u64>,
+    /// Tags and torrent files, kept to start it again
+    pub options: kget::app::StartOptions,
 }
 
 impl DownloadItem {
@@ -755,7 +763,7 @@ impl DownloadItem {
         verify_iso: bool,
         expected_sha256: Option<String>,
     ) -> Self {
-        let is_torrent = url.starts_with("magnet:");
+        let is_torrent = kget::torrent::is_supported_torrent_source(&url);
         let filename = if is_torrent {
             url.split("dn=")
                 .nth(1)
@@ -794,7 +802,10 @@ impl DownloadItem {
             connections: if is_advanced { 4 } else { 1 },
             start_time: None,
             torrent_info: String::new(),
+            torrent_stats: None,
+            show_swarm: false,
             scheduled_at: None,
+            options: kget::app::StartOptions::default(),
         }
     }
 
@@ -846,6 +857,8 @@ impl DownloadItem {
         }
         item.error = info.error.clone();
         item.scheduled_at = info.scheduled_at;
+        item.options = kget::app::StartOptions::of(&info.job);
+        item.torrent_stats = p.torrent.clone();
         if item.status.is_active() {
             item.start_time = Some(Instant::now());
         }
@@ -872,6 +885,12 @@ pub struct KGetGui {
     expected_sha256: String,
     /// "Start at" field: empty = now, else `HH:MM` or a date and time
     start_at: String,
+    /// "Tags" field: comma-separated, recorded in the history
+    tags: String,
+    /// Files chosen for the torrent in the URL field
+    chosen_files: Option<torrents::Chosen>,
+    /// The "Choose files" window, while open
+    file_picker: Option<torrents::FilePicker>,
     filter: DownloadFilter,
     /// Where downloads run: `Some(label)` with the daemon, `None` here
     daemon: Option<String>,
@@ -938,6 +957,9 @@ impl KGetGui {
             verify_iso: true,
             expected_sha256: String::new(),
             start_at: String::new(),
+            tags: String::new(),
+            chosen_files: None,
+            file_picker: None,
             filter: DownloadFilter::All,
             daemon: None,
             daemon_dir: None,
@@ -1122,6 +1144,7 @@ impl KGetGui {
                         info.push_str(" · seeding");
                     }
                     download.torrent_info = info;
+                    download.torrent_stats = Some(stats);
                 }
                 WorkerToGuiMessage::Completed { path, .. } => {
                     download.status = DownloadStatus::Completed;
@@ -1365,6 +1388,29 @@ impl KGetGui {
         }
     }
 
+    /// Tags and torrent files for the download in the URL field.
+    fn start_options(&self) -> Result<kget::app::StartOptions, String> {
+        let mut options = kget::app::StartOptions::default();
+        options.tags = parse_tags(&self.tags)?;
+        if let Some(chosen) = &self.chosen_files
+            && chosen.source == self.url.trim()
+        {
+            options.torrent.select.indices = chosen.indices.clone();
+        }
+        Ok(options)
+    }
+
+    /// Open the "Choose files" window for the torrent in the URL field.
+    fn choose_torrent_files(&mut self) {
+        let source = self.url.trim().to_string();
+        let config = kget::Config::load().unwrap_or_default().torrent;
+        self.file_picker = Some(torrents::FilePicker::open(
+            &source,
+            config,
+            self.chosen_files.as_ref(),
+        ));
+    }
+
     fn start_download(&mut self) {
         let scheduled_at = match self.start_at.trim() {
             "" => None,
@@ -1375,6 +1421,13 @@ impl KGetGui {
                     return;
                 }
             },
+        };
+        let options = match self.start_options() {
+            Ok(options) => options,
+            Err(e) => {
+                self.validation_error = Some(e);
+                return;
+            }
         };
         match self.validate_input() {
             Ok(()) => {
@@ -1412,6 +1465,7 @@ impl KGetGui {
                 );
                 let id = download.id;
                 self.downloads.insert(0, download);
+                self.downloads[0].options = options.clone();
                 if let Some(at) = scheduled_at {
                     self.downloads[0].scheduled_at = Some(at);
                     self.status_text = format!("Scheduled for {}", local_clock(at, unix_now()));
@@ -1430,11 +1484,14 @@ impl KGetGui {
                         verify_iso: self.verify_iso || expected_sha256.is_some(),
                         expected_sha256,
                         scheduled_at,
+                        options,
                     })
                     .ok();
                 self.url.clear();
                 self.expected_sha256.clear();
                 self.start_at.clear();
+                self.tags.clear();
+                self.chosen_files = None;
                 // Switch to Downloads tab when a download starts.
                 self.sidebar_tab = SidebarTab::Downloads;
             }
@@ -1533,6 +1590,7 @@ impl KGetGui {
             download.expected_sha256.clone(),
         );
         new_download.scheduled_at = scheduled_at;
+        new_download.options = download.options.clone();
         if scheduled_at.is_none() {
             new_download.status = DownloadStatus::Downloading;
             new_download.start_time = Some(Instant::now());
@@ -1550,6 +1608,7 @@ impl KGetGui {
                 verify_iso: download.verify_integrity,
                 expected_sha256: download.expected_sha256,
                 scheduled_at,
+                options: download.options,
             })
             .ok();
     }
@@ -2082,7 +2141,40 @@ impl KGetGui {
                         "Leave empty to start now. 03:00 starts at the next 03:00; \
                          2026-12-20 03:00 on that day.",
                     );
+
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+                    ui.label(egui::RichText::new("Tags").size(12.0).color(c.text_muted));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.tags)
+                            .hint_text("work, linux")
+                            .desired_width(110.0),
+                    )
+                    .on_hover_text(
+                        "Recorded in the history with the download, like --tag; \
+                         a matching smart rule adds its own.",
+                    );
                 });
+
+                // Torrent files row
+                if kget::torrent::is_supported_torrent_source(self.url.trim()) {
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .button("Choose files...")
+                            .on_hover_text("Pick the files to download, like --select")
+                            .clicked()
+                        {
+                            self.choose_torrent_files();
+                        }
+                        let summary = match &self.chosen_files {
+                            Some(ch) if ch.source == self.url.trim() => ch.summary(),
+                            _ => "All files".to_string(),
+                        };
+                        ui.label(egui::RichText::new(summary).size(12.0).color(c.text_muted));
+                    });
+                }
 
                 // SHA256 row
                 if self.verify_iso || !self.expected_sha256.is_empty() {
@@ -2421,6 +2513,14 @@ impl KGetGui {
                                             .size(11.0)
                                             .color(c.success),
                                     );
+                                    let label = if download.show_swarm {
+                                        "Hide swarm"
+                                    } else {
+                                        "Swarm"
+                                    };
+                                    if ui.small_button(label).clicked() {
+                                        action = Some((download.id, "swarm"));
+                                    }
                                     ui.add_space(10.0);
                                 }
                                 if !download.eta.is_empty() {
@@ -2471,6 +2571,23 @@ impl KGetGui {
                             );
                         }
                     });
+                }
+
+                // Swarm statistics
+                if download.show_swarm
+                    && let Some(stats) = &download.torrent_stats
+                {
+                    ui.add_space(6.0);
+                    egui::Grid::new(("swarm", download.id))
+                        .num_columns(2)
+                        .spacing([12.0, 2.0])
+                        .show(ui, |ui| {
+                            for (key, value) in torrents::swarm_rows(stats) {
+                                ui.label(egui::RichText::new(key).size(11.0).color(c.text_muted));
+                                ui.label(egui::RichText::new(value).size(11.0));
+                                ui.end_row();
+                            }
+                        });
                 }
 
                 // Error
@@ -2664,6 +2781,13 @@ impl KGetGui {
 // Small formatting helper
 // ============================================================================
 
+/// The "Tags" field: comma-separated, as `--tag` takes them; blank entries
+/// are skipped, so an empty field means no tags.
+fn parse_tags(text: &str) -> Result<Vec<String>, String> {
+    kget::rules::normalise_tags(text.split(',').filter(|t| !t.trim().is_empty()))
+        .map_err(|e| format!("Tags: {e}"))
+}
+
 fn format_bytes(bytes: u64) -> String {
     if bytes >= 1_073_741_824 {
         format!("{:.1} GB", bytes as f64 / 1_073_741_824.0)
@@ -2723,6 +2847,18 @@ impl eframe::App for KGetGui {
             });
             if let Some(link) = pasted {
                 self.take_link(link);
+            }
+        }
+
+        // "Choose files" window of a torrent
+        if let Some(picker) = &mut self.file_picker {
+            match picker.show(ctx, &c) {
+                Some(torrents::PickerOutcome::Chosen(chosen)) => {
+                    self.chosen_files = Some(chosen);
+                    self.file_picker = None;
+                }
+                Some(torrents::PickerOutcome::Closed) => self.file_picker = None,
+                None => {}
             }
         }
 
@@ -2814,6 +2950,13 @@ impl eframe::App for KGetGui {
                                 for (id, action) in actions {
                                     match action {
                                         "cancel" => self.cancel_download(id),
+                                        "swarm" => {
+                                            if let Some(d) =
+                                                self.downloads.iter_mut().find(|d| d.id == id)
+                                            {
+                                                d.show_swarm = !d.show_swarm;
+                                            }
+                                        }
                                         "remove" => self.remove_download(id),
                                         "open" => {
                                             if let Some(d) =
@@ -3121,6 +3264,18 @@ mod tests {
             None,
         );
         assert_eq!(job.output.as_deref(), Some("/data/videos"));
+    }
+
+    #[test]
+    fn the_tags_field_is_read_like_the_tag_flag() {
+        assert_eq!(parse_tags("").unwrap(), Vec::<String>::new());
+        assert_eq!(parse_tags("  ").unwrap(), Vec::<String>::new());
+        assert_eq!(
+            parse_tags("Work, linux,,work").unwrap(),
+            vec!["work", "linux"]
+        );
+        let long = "x".repeat(65);
+        assert!(parse_tags(&long).unwrap_err().starts_with("Tags: "));
     }
 
     #[test]
