@@ -89,6 +89,12 @@ pub trait JobSource: Send {
         false
     }
 
+    /// The only folder this queue saves into, when it has one (a daemon
+    /// started without `--allow-outside-download-dir`).
+    fn download_dir(&self) -> Option<std::path::PathBuf> {
+        None
+    }
+
     /// False once the source can no longer be used: the daemon stopped (its
     /// event stream ended) or did not answer a request in time.
     fn is_connected(&self) -> bool {
@@ -206,6 +212,8 @@ pub struct DaemonSource {
     client: DaemonClient,
     events: Receiver<serde_json::Value>,
     label: String,
+    /// Where the daemon saves, if it refuses other folders
+    download_dir: Option<std::path::PathBuf>,
     /// Cleared when the event stream ends or a request times out
     connected: AtomicBool,
 }
@@ -231,14 +239,21 @@ impl DaemonSource {
         let version = client
             .call("version", serde_json::Value::Null)
             .map_err(|e| e.to_string())?;
-        let label = match version.get("download_dir").and_then(|d| d.as_str()) {
+        let dir = version.get("download_dir").and_then(|d| d.as_str());
+        let label = match dir {
             Some(dir) => format!("daemon, {dir}"),
             None => "daemon".to_string(),
         };
+        let outside = version
+            .get("allow_outside_download_dir")
+            .and_then(|a| a.as_bool())
+            .unwrap_or(false);
+        let download_dir = dir.filter(|_| !outside).map(std::path::PathBuf::from);
         Ok(Self {
             client,
             events,
             label,
+            download_dir,
             connected: AtomicBool::new(true),
         })
     }
@@ -247,6 +262,12 @@ impl DaemonSource {
     fn failed(&self, e: RpcError) -> String {
         if e.code == codes::TIMEOUT {
             self.connected.store(false, Ordering::Relaxed);
+        }
+        if e.code == codes::PATH_NOT_ALLOWED
+            && !e.message.contains("--allow-outside-download-dir")
+            && let Some(dir) = &self.download_dir
+        {
+            return folder_refused(dir, &e.message);
         }
         crate::daemon::protocol::explain_old_daemon(e).to_string()
     }
@@ -265,6 +286,54 @@ impl DaemonSource {
         serde_json::from_value(status)
             .map_err(|e| format!("Unexpected answer from the daemon: {e}"))
     }
+}
+
+/// Why the daemon refused a folder, and what to do about it.
+pub fn folder_refused(dir: &std::path::Path, detail: &str) -> String {
+    let mut text = format!(
+        "KGet's daemon only saves inside {}; pick a folder there or start the daemon with \
+         --allow-outside-download-dir",
+        dir.display()
+    );
+    if !detail.is_empty() {
+        text.push_str(&format!(" ({detail})"));
+    }
+    text
+}
+
+/// Whether `folder` is outside `dir`, after resolving `.` and `..` and
+/// following links in the part of each path that exists (the folder may
+/// not have been created yet).
+pub fn is_outside(folder: &std::path::Path, dir: &std::path::Path) -> bool {
+    !resolve_path(folder).starts_with(resolve_path(dir))
+}
+
+fn resolve_path(path: &std::path::Path) -> std::path::PathBuf {
+    use std::path::{Component, PathBuf};
+    let mut lexical = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                lexical.pop();
+            }
+            other => lexical.push(other),
+        }
+    }
+    let mut existing = lexical.clone();
+    let mut missing = Vec::new();
+    while !existing.exists() {
+        match existing.file_name() {
+            Some(name) => {
+                missing.push(name.to_owned());
+                existing.pop();
+            }
+            None => break,
+        }
+    }
+    let mut resolved = existing.canonicalize().unwrap_or(existing);
+    resolved.extend(missing.iter().rev());
+    resolved
 }
 
 impl JobSource for DaemonSource {
@@ -352,6 +421,10 @@ impl JobSource for DaemonSource {
 
     fn is_daemon(&self) -> bool {
         true
+    }
+
+    fn download_dir(&self) -> Option<std::path::PathBuf> {
+        self.download_dir.clone()
     }
 
     fn is_connected(&self) -> bool {
@@ -456,6 +529,32 @@ mod tests {
             crate::daemon::client::REQUEST_TIMEOUT,
             Duration::from_secs(10)
         );
+    }
+
+    #[test]
+    fn a_folder_outside_the_daemons_one_is_explained() {
+        let root = tempfile::tempdir().unwrap();
+        let dl = root.path().join("dl");
+        std::fs::create_dir_all(dl.join("isos")).unwrap();
+        assert!(!is_outside(&dl, &dl));
+        assert!(!is_outside(&dl.join("isos"), &dl));
+        assert!(!is_outside(&dl.join("new/sub"), &dl));
+        assert!(is_outside(root.path(), &dl));
+        assert!(is_outside(&dl.join("../elsewhere"), &dl));
+        assert!(!is_outside(&dl.join("isos/../new"), &dl));
+        // A link into the folder counts as inside.
+        #[cfg(unix)]
+        {
+            let link = root.path().join("link");
+            std::os::unix::fs::symlink(&dl, &link).unwrap();
+            assert!(!is_outside(&link.join("isos"), &dl));
+        }
+        let text = folder_refused(&dl, "path not allowed");
+        assert!(
+            text.starts_with("KGet's daemon only saves inside "),
+            "{text}"
+        );
+        assert!(text.contains("--allow-outside-download-dir"));
     }
 
     #[test]

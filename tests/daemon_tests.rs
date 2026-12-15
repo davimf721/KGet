@@ -782,6 +782,35 @@ async fn gui_worker_uses_the_daemon_queue_across_sessions() {
             matches!(&backend, WorkerToGuiMessage::Backend { daemon: true, .. }),
             "{backend}"
         );
+        // The daemon saves only inside its folder, and says so.
+        let WorkerToGuiMessage::Backend {
+            download_dir: Some(daemon_dir),
+            ..
+        } = &backend
+        else {
+            panic!("no download_dir in {backend}");
+        };
+        assert!(dirs.downloads.ends_with(daemon_dir.file_name().unwrap()));
+        let outside = tempfile::tempdir().unwrap();
+        tx.send(DownloadCommand::Start {
+            id: 9,
+            url: url.clone(),
+            output_path: outside.path().join("x.bin").to_string_lossy().into_owned(),
+            is_advanced: false,
+            verify_iso: false,
+            expected_sha256: None,
+            scheduled_at: None,
+        })
+        .unwrap();
+        let refused = next(&rx, &|m| matches!(m, WorkerToGuiMessage::Error { id: 9, .. }));
+        let WorkerToGuiMessage::Error { message, .. } = refused else {
+            unreachable!()
+        };
+        assert!(
+            message.starts_with("KGet's daemon only saves inside ")
+                && message.contains("--allow-outside-download-dir"),
+            "{message}"
+        );
         let later = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()

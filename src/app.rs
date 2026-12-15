@@ -43,7 +43,10 @@ pub const ATTACHED_ID_BASE: JobId = 1 << 40;
 const BANDWIDTH_POLL: Duration = Duration::from_secs(10);
 
 /// Command sent from a frontend to the download worker.
+///
+/// New commands may be added in minor versions (`#[non_exhaustive]`).
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum DownloadCommand {
     /// Start a new job.
     Start {
@@ -76,7 +79,11 @@ pub enum DownloadCommand {
 }
 
 /// Message sent from the download worker back to a frontend.
+///
+/// New messages may be added in minor versions (`#[non_exhaustive]`): match
+/// with a `_` arm and ignore the ones you do not know.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum WorkerToGuiMessage {
     /// Progress update (about five per second).
     Progress {
@@ -121,8 +128,13 @@ pub enum WorkerToGuiMessage {
     /// has (its submit failed, or the daemon was lost): start it again.
     Forgotten { id: JobId },
     /// Where downloads run: the daemon (they outlive the app) or this
-    /// process. Sent first, and again if the daemon stops.
-    Backend { daemon: bool, label: String },
+    /// process. Sent first, and again if the daemon stops. `download_dir`
+    /// is the only folder the queue saves into, when it has one.
+    Backend {
+        daemon: bool,
+        label: String,
+        download_dir: Option<std::path::PathBuf>,
+    },
     /// Bandwidth limit, time-of-day profile and metered mode, sent at start,
     /// when they change and after [`DownloadCommand::SetMetered`].
     Bandwidth { status: BandwidthStatus },
@@ -339,6 +351,7 @@ impl Worker {
         self.send(WorkerToGuiMessage::Backend {
             daemon: self.source.is_daemon(),
             label: self.source.label(),
+            download_dir: self.source.download_dir(),
         });
         self.refresh_bandwidth(true);
         let mut infos = self.source.snapshot();
@@ -535,6 +548,7 @@ impl Worker {
         self.send(WorkerToGuiMessage::Backend {
             daemon: false,
             label: self.source.label(),
+            download_dir: None,
         });
         self.refresh_bandwidth(true);
     }

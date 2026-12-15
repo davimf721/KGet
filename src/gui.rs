@@ -875,6 +875,11 @@ pub struct KGetGui {
     filter: DownloadFilter,
     /// Where downloads run: `Some(label)` with the daemon, `None` here
     daemon: Option<String>,
+    /// The only folder the daemon saves into, when it refuses others
+    daemon_dir: Option<PathBuf>,
+    /// Folder last checked against `daemon_dir` and whether it is outside;
+    /// checked again only when either changes (it touches the disk)
+    folder_check: Option<(String, bool)>,
     /// Bandwidth in force, from the queue
     bandwidth: Option<kget::jobs::BandwidthStatus>,
 
@@ -935,6 +940,8 @@ impl KGetGui {
             start_at: String::new(),
             filter: DownloadFilter::All,
             daemon: None,
+            daemon_dir: None,
+            folder_check: None,
             bandwidth: None,
             downloads: Vec::new(),
             next_download_id: 1,
@@ -1002,8 +1009,14 @@ impl KGetGui {
     fn process_status_updates(&mut self) {
         while let Ok(msg) = self.status_rx.try_recv() {
             let msg = match msg {
-                WorkerToGuiMessage::Backend { daemon, label } => {
+                WorkerToGuiMessage::Backend {
+                    daemon,
+                    label,
+                    download_dir,
+                } => {
                     self.daemon = daemon.then_some(label);
+                    self.daemon_dir = download_dir;
+                    self.folder_check = None;
                     continue;
                 }
                 WorkerToGuiMessage::Bandwidth { status } => {
@@ -1143,13 +1156,8 @@ impl KGetGui {
                     download.scheduled_at = None;
                     download.start_time = Some(Instant::now());
                 }
-                // Handled above.
-                WorkerToGuiMessage::Attached { .. }
-                | WorkerToGuiMessage::Removed { .. }
-                | WorkerToGuiMessage::Forgotten { .. }
-                | WorkerToGuiMessage::Backend { .. }
-                | WorkerToGuiMessage::Bandwidth { .. }
-                | WorkerToGuiMessage::Notice { .. } => {}
+                // Handled above, or added to the contract after this app.
+                _ => {}
             }
         }
     }
@@ -1459,6 +1467,19 @@ impl KGetGui {
             .collect();
         for id in done {
             self.remove_download(id);
+        }
+    }
+
+    /// Whether the chosen folder is outside the daemon's one (cached).
+    fn folder_outside_daemon_dir(&mut self, dir: PathBuf) -> bool {
+        match &self.folder_check {
+            Some((folder, outside)) if *folder == self.output_path => *outside,
+            _ => {
+                let outside =
+                    kget::source::is_outside(std::path::Path::new(&self.output_path), &dir);
+                self.folder_check = Some((self.output_path.clone(), outside));
+                outside
+            }
         }
     }
 
@@ -2075,6 +2096,17 @@ impl KGetGui {
                     });
                 }
             });
+
+        if let Some(dir) = self.daemon_dir.clone()
+            && self.folder_outside_daemon_dir(dir.clone())
+        {
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new(kget::source::folder_refused(&dir, ""))
+                    .size(12.0)
+                    .color(c.warning),
+            );
+        }
 
         if let Some(ref error) = self.validation_error {
             ui.add_space(4.0);
