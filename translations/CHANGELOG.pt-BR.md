@@ -12,7 +12,11 @@ e este projeto adere ao [Versionamento Semântico](https://semver.org/spec/v2.0.
 ### Adicionado
 - **App de desktop para Linux e Windows em todo release:** `kget-<versão>-linux-x64-gui` (com um `.tar.gz`) e
   `kget-<versão>-windows-x64-gui.exe` (com um `.zip`). É um executável separado, `kget-gui`, então os downloads da CLI
-  continuam do mesmo tamanho. No Windows ele abre sem janela de console.
+  continuam do mesmo tamanho. No Windows ele abre sem janela de console. A versão de Linux roda no Ubuntu 22.04,
+  Debian 12 ou mais novos (x86_64, X11 ou Wayland); o seletor de pastas usa o xdg-desktop-portal (ou o `zenity`), e as
+  caixas de erro precisam do `zenity`.
+- `kget-gui <url>` abre com a URL já preenchida, o que também vale para soltar um arquivo sobre o app. Erros na
+  abertura, inclusive um argumento inválido, aparecem numa caixa de diálogo.
 - Compilar com `--features gui` agora também gera o `kget-gui`; `kget --gui` continua funcionando.
 
 ### Desenvolvimento

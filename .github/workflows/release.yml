@@ -138,13 +138,17 @@ jobs:
             features: torrent-native
           # Desktop app (egui), a separate `kget-gui` executable so the CLI
           # downloads above stay small. `gui` already includes torrent-native.
+          # Built in an Ubuntu 22.04 container so it runs on glibc 2.35 and
+          # newer (Ubuntu 22.04, Debian 12) and not only on the runner's.
+          # X11, Wayland, xkbcommon and GL are loaded at run time.
           - name: linux-x64-gui
             os: ubuntu-latest
+            container: ubuntu:22.04
             target: x86_64-unknown-linux-gnu
             cross: false
             features: gui
             bin: kget-gui
-            apt: libxkbcommon-dev libgtk-3-dev libdbus-1-dev
+            apt: build-essential pkg-config perl curl git ca-certificates libxkbcommon-dev libwayland-dev libx11-dev
           - name: windows-x64-gui
             os: windows-latest
             target: x86_64-pc-windows-msvc
@@ -152,10 +156,23 @@ jobs:
             features: gui
             bin: kget-gui
     runs-on: ${{ matrix.os }}
+    # Empty for every entry but linux-x64-gui, which then runs on the host.
+    container: ${{ matrix.container }}
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
       BIN_NAME: ${{ matrix.bin || 'kget' }}
     steps:
+      # Before checkout: a bare container has no git (or compiler).
+      - name: Install system packages
+        if: matrix.apt
+        shell: bash
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          SUDO=""
+          if [ "$(id -u)" != 0 ]; then SUDO=sudo; fi
+          $SUDO apt-get update
+          $SUDO apt-get install -y --no-install-recommends ${{ matrix.apt }}
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -163,11 +180,6 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.name }}
-      - name: Install system libraries
-        if: matrix.apt
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y ${{ matrix.apt }}
       - name: Install cross
         if: matrix.cross
         uses: taiki-e/install-action@v2
@@ -227,6 +239,10 @@ jobs:
           fi
           # The desktop app has no --doctor; it needs a display to go further.
           if [ "$BIN_NAME" = kget ]; then "$BIN" --doctor; fi
+          if [ "${{ runner.os }}" = Linux ]; then
+            echo "Newest glibc symbol needed:"
+            objdump -T "$BIN" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: dist-${{ matrix.name }}
@@ -298,7 +314,7 @@ jobs:
             echo '- macOS CLI: `kget-'"${VERSION}"'-macos-arm64` (Apple Silicon), `kget-'"${VERSION}"'-macos-x64` (Intel)'
             echo '- Linux CLI: `kget-'"${VERSION}"'-linux-x64`, `-linux-x64-static` (musl), `-linux-arm64`'
             echo '- Windows CLI: `kget-'"${VERSION}"'-windows-x64.exe` / `.zip`'
-            echo '- Linux desktop app: `kget-'"${VERSION}"'-linux-x64-gui` / `.tar.gz` (x86_64, X11 or Wayland)'
+            echo '- Linux desktop app: `kget-'"${VERSION}"'-linux-x64-gui` / `.tar.gz` (x86_64; Ubuntu 22.04, Debian 12 or newer; X11 or Wayland with OpenGL and libxkbcommon; the folder picker uses xdg-desktop-portal or `zenity`, error dialogs need `zenity`)'
             echo '- Windows desktop app: `kget-'"${VERSION}"'-windows-x64-gui.exe` / `.zip`'
           } >> notes.md
       - name: Create release

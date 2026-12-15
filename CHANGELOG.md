@@ -12,7 +12,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - **Desktop app for Linux and Windows in every release:** `kget-<version>-linux-x64-gui` (with a `.tar.gz`) and
   `kget-<version>-windows-x64-gui.exe` (with a `.zip`). It is a separate `kget-gui` executable, so the CLI downloads
-  stay the same size. On Windows it opens without a console window.
+  stay the same size. On Windows it opens without a console window. The Linux build runs on Ubuntu 22.04, Debian 12
+  or newer (x86_64, X11 or Wayland); its folder picker uses xdg-desktop-portal (or `zenity`), and its error dialogs need
+  `zenity`.
+- `kget-gui <url>` opens with the URL already filled in, which also covers dropping a file on the app. Startup errors,
+  including a bad argument, appear in a dialog.
 - Building with `--features gui` now also produces `kget-gui`; `kget --gui` keeps working.
 
 ### Developer
