@@ -25,6 +25,12 @@ echo "KGet-${V}-macOS-Native.dmg"
 echo "KGet-${V}-windows-x64.msi"
 echo "KGet-${V}-x86_64.AppImage"
 echo "kget_${V}_amd64.deb"
+# Copies without the version in the name, for the README's
+# releases/latest/download links (KGE-56)
+echo "KGet-macOS.dmg"
+echo "KGet-windows-x64.msi"
+echo "KGet-x86_64.AppImage"
+echo "kget_amd64.deb"
 # Checksums and package-manager manifests
 echo "SHA256SUMS-${V}.txt"
 echo "KGet-${V}-package-manifests.tar.gz"

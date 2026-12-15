@@ -18,6 +18,21 @@ HTTP/HTTPS · FTP/SFTP · WebDAV · BitTorrent · Metalink · yt-dlp · Hugging 
 
 ---
 
+## Download KGet
+
+| System | Download | How to install |
+|--------|----------|----------------|
+| macOS 13+ (Apple Silicon) | [KGet for macOS (.dmg)](https://github.com/davimf721/KGet/releases/latest/download/KGet-macOS.dmg) | Open it and drag KGet to Applications |
+| Windows 10 / 11 (x64) | [KGet installer (.msi)](https://github.com/davimf721/KGet/releases/latest/download/KGet-windows-x64.msi) | Run it; it adds KGet to the Start menu. It is not signed, so SmartScreen may ask: **More info**, **Run anyway** |
+| Linux x86_64, any distro | [KGet AppImage](https://github.com/davimf721/KGet/releases/latest/download/KGet-x86_64.AppImage) | `chmod +x KGet-x86_64.AppImage`, then run it |
+| Debian, Ubuntu (x86_64) | [KGet package (.deb)](https://github.com/davimf721/KGet/releases/latest/download/kget_amd64.deb) | `sudo apt install ./kget_amd64.deb` |
+| Command line only | `brew install davimf721/kget/kget` or `cargo install Kget` | Or a single binary for your system from the [latest release](https://github.com/davimf721/KGet/releases/latest) |
+
+The links always point to the latest release. The Linux packages need glibc 2.35 or newer (Ubuntu 22.04, Debian 12).
+Intel Macs: use the command line (Homebrew). Checksums: `SHA256SUMS-<version>.txt` in the [release](https://github.com/davimf721/KGet/releases/latest).
+
+---
+
 ## Why KGet?
 
 Most download tools are either too simple (single-connection wget-clones) or too bloated (full Electron apps). KGet is a **Rust-native download engine** that gives you:
