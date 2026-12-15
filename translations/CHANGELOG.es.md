@@ -31,13 +31,22 @@ y este proyecto se adhiere al [Versionado Semántico](https://semver.org/spec/v2
 - `kget-gui <url>` se abre con la URL ya escrita, lo que también sirve al soltar un archivo sobre la app. Los errores
   al abrir, incluido un argumento inválido, aparecen en un cuadro de diálogo.
 - Compilar con `--features gui` ahora también genera `kget-gui`; `kget --gui` sigue funcionando.
+- **Paquetes de Linux en cada versión:** `KGet-<versión>-x86_64.AppImage` funciona en cualquier distribución x86_64 con
+  glibc 2.35 o más reciente (basta `chmod +x` y abrirlo), y `kget_<versión>_amd64.deb` instala `kget` y `kget-gui` en
+  Debian 12, Ubuntu 22.04 y más recientes, con entrada en el menú de aplicaciones, el icono de KGet y los enlaces
+  `kget://`. El `.deb` declara las bibliotecas que carga la app (X11, Wayland, xkbcommon, OpenGL) y recomienda `zenity`.
 
 ### Cambiado
 - La base de datos de la cola del daemon (`jobs.db`) pasa a la versión 2 del esquema, con la columna `scheduled_at`.
   La actualización ocurre sola en el primer arranque y conserva los trabajos de la cola.
+- La CLI `kget-<versión>-linux-x64` ahora se compila en Ubuntu 22.04 (glibc 2.35), como la app de escritorio, así que
+  también funciona en Ubuntu 22.04 y Debian 12.
 
 ### Desarrollo
 - El CI compila `kget-gui` en Linux y Windows y comprueba que informa su versión.
+- El CI genera el `.deb` y el AppImage, instala el `.deb` en un Ubuntu 22.04 limpio (archivos, `desktop-file-validate`,
+  el manejador de `kget://`, el `--version` de los dos programas, desinstalación) y ejecuta el AppImage extraído. La
+  release hace la misma comprobación antes de publicar.
 
 ## [1.8.1] - 2026-12-14
 

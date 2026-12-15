@@ -31,13 +31,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `kget-gui <url>` opens with the URL already filled in, which also covers dropping a file on the app. Startup errors,
   including a bad argument, appear in a dialog.
 - Building with `--features gui` now also produces `kget-gui`; `kget --gui` keeps working.
+- **Linux packages in every release:** `KGet-<version>-x86_64.AppImage` runs on any x86_64 distribution with glibc
+  2.35 or newer (`chmod +x` and open it), and `kget_<version>_amd64.deb` installs `kget` and `kget-gui` on Debian 12,
+  Ubuntu 22.04 and newer, with an app menu entry, the KGet icon and `kget://` links. The `.deb` declares the libraries
+  the app loads (X11, Wayland, xkbcommon, OpenGL) and recommends `zenity`.
 
 ### Changed
 - The daemon's queue database (`jobs.db`) moves to schema version 2 with a `scheduled_at` column. The upgrade happens
   automatically on the first start and keeps the queued jobs.
+- The `kget-<version>-linux-x64` CLI is now built on Ubuntu 22.04 (glibc 2.35), like the desktop app, so it also runs
+  on Ubuntu 22.04 and Debian 12.
 
 ### Developer
 - CI builds `kget-gui` on Linux and Windows and checks that it reports its version.
+- CI builds the `.deb` and the AppImage, installs the `.deb` on a clean Ubuntu 22.04 (files, `desktop-file-validate`,
+  the `kget://` handler, both programs' `--version`, removal) and runs the extracted AppImage. The release runs the
+  same check before publishing.
 
 ## [1.8.1] - 2026-12-14
 

@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=KGet
+GenericName=Download Manager
+Comment=Download files, torrents, videos and AI models
+Exec=kget-gui %u
+Icon=kget
+Terminal=false
+Categories=Network;FileTransfer;
+Keywords=download;torrent;ftp;sftp;video;
+MimeType=x-scheme-handler/kget;
