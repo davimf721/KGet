@@ -213,8 +213,11 @@ kget --ytdlp --quality audio https://www.youtube.com/watch?v=dQw4w9WgXcQ
 # Lote — uma URL por linha, # = comentário
 kget --batch urls.txt -O ~/Downloads/
 
-# Agendar para as 23h de hoje
+# Agendar para as 23h de hoje (este terminal espera até lá)
 kget --at "23:00" -a https://example.com/arquivo-grande.iso
+
+# O daemon guarda o agendamento e este terminal acompanha (Ctrl+C para de acompanhar; o job continua agendado)
+kget --via-daemon --at "23:00" -a https://example.com/arquivo-grande.iso
 ```
 
 ### Checksums e verificação

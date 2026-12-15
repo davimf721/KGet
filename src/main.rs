@@ -245,7 +245,10 @@ struct Args {
     #[arg(long = "extract")]
     extract: bool,
 
-    /// Schedule the download to start at a specific local time (HH:MM, 24-hour)
+    /// Schedule the download to start at a specific local time (HH:MM, 24-hour).
+    /// This terminal waits until then; with --via-daemon the daemon keeps the
+    /// schedule, and the first Ctrl+C stops following and leaves the job
+    /// scheduled (manage it with `kget queue list` / `kget queue cancel <id>`)
     #[arg(long = "at")]
     at: Option<String>,
 
@@ -1068,6 +1071,9 @@ fn run_cli(args: &Args, config: Config) -> Result<i32, BoxError> {
     let cancel = Arc::new(AtomicBool::new(false));
     // Whether the current download stops cleanly on Ctrl+C (others exit immediately).
     let cancel_aware = Arc::new(AtomicBool::new(true));
+    // `--via-daemon --at`: the first Ctrl+C only stops following the job,
+    // which stays scheduled in the daemon (see `schedule_via_daemon`).
+    let detaches = args.via_daemon && args.batch.is_none() && args.at.is_some();
     {
         let c = cancel.clone();
         let aware = cancel_aware.clone();
@@ -1078,7 +1084,7 @@ fn run_cli(args: &Args, config: Config) -> Result<i32, BoxError> {
                 std::process::exit(130);
             }
             // Connecting or logging in can take a while to notice the cancel.
-            if !jsonl {
+            if !jsonl && !detaches {
                 eprintln!("\nStopping... partial data is kept (press Ctrl+C again to quit now).");
             }
         });
@@ -1091,17 +1097,27 @@ fn run_cli(args: &Args, config: Config) -> Result<i32, BoxError> {
     let job = args.job()?;
 
     if args.via_daemon && args.batch.is_none() {
-        if let Some(ref at_time) = args.at {
-            runner::wait_until(at_time, args.quiet)?;
-        }
         let mut job = job;
         job.url = absolute_source(&job.url);
-        let params = SubmitParams::from_job(&job, &std::env::current_dir()?);
+        let mut params = SubmitParams::from_job(&job, &std::env::current_dir()?);
+        if let Some(ref at_time) = args.at {
+            // The daemon keeps the schedule, so closing the terminal does not lose it.
+            params.scheduled_at = Some(runner::next_start_time(at_time)?);
+            return daemon_cli::schedule_via_daemon(&params, args.quiet || args.jsonl, &ctx.cancel);
+        }
         return daemon_cli::download_via_daemon(&params, args.quiet || args.jsonl);
     }
 
     // Scheduled start (applies to both batch and single-URL)
     if let Some(ref at_time) = args.at {
+        if args.batch.is_none() && !args.jsonl && !args.quiet {
+            runner::next_start_time(at_time)?;
+            if daemon_cli::daemon_running() {
+                eprintln!(
+                    "A KGet daemon is running; add --via-daemon to keep this schedule if the terminal closes."
+                );
+            }
+        }
         runner::wait_until(at_time, args.quiet || args.jsonl)?;
     }
 

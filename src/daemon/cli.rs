@@ -9,8 +9,9 @@ use super::client::DaemonClient;
 use super::protocol::{RpcError, SubmitParams, SubscribeParams};
 use serde_json::{Value, json};
 use std::io::Write;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -140,7 +141,7 @@ pub fn add(
         }
     }
     match events {
-        Some(rx) => follow(&c, id, rx, json_out),
+        Some(rx) => follow(&c, id, rx, json_out, None),
         None => Ok(0),
     }
 }
@@ -151,11 +152,30 @@ fn follow(
     id: u64,
     rx: std::sync::mpsc::Receiver<Value>,
     json_out: bool,
+    detach: Option<&AtomicBool>,
 ) -> Result<i32, BoxError> {
+    // Wake often enough to notice a detach at once; ask the daemon at most
+    // once a second.
+    let tick = if detach.is_some() {
+        Duration::from_millis(100)
+    } else {
+        Duration::from_secs(1)
+    };
+    let mut last_get = Instant::now();
     loop {
-        let ev = match rx.recv_timeout(Duration::from_secs(1)) {
+        if detach.is_some_and(|d| d.load(Ordering::SeqCst)) {
+            if !json_out {
+                eprintln!();
+            }
+            return Ok(DETACHED);
+        }
+        let ev = match rx.recv_timeout(tick) {
             Ok(ev) => ev,
             Err(RecvTimeoutError::Timeout) => {
+                if last_get.elapsed() < Duration::from_secs(1) {
+                    continue;
+                }
+                last_get = Instant::now();
                 // Missed the final event (e.g. reconnect): ask directly.
                 let job = c.get(id)?;
                 if is_finished(&job["state"]) {
@@ -507,16 +527,81 @@ pub fn download_via_daemon(params: &SubmitParams, quiet: bool) -> Result<i32, Bo
     let id = job["id"].as_u64().unwrap_or(0);
     if quiet {
         drop(rx);
-        loop {
-            let v = c.call("wait", json!({"id": id, "timeout_secs": 3600}))?;
-            if v["finished"] == true {
-                return Ok(if v["job"]["state"] == "completed" {
-                    0
-                } else {
-                    1
-                });
-            }
+        return wait_quietly(&c, id, None);
+    }
+    follow(&c, id, rx, false, None)
+}
+
+/// `kget --via-daemon --at`: the daemon keeps the schedule
+/// (`params.scheduled_at`) and this process follows the job to the end, with
+/// the same exit codes as [`download_via_daemon`]. When `detach` is set (the
+/// first Ctrl+C), it stops following, leaves the job in the daemon and
+/// returns 130.
+pub fn schedule_via_daemon(
+    params: &SubmitParams,
+    quiet: bool,
+    detach: &AtomicBool,
+) -> Result<i32, BoxError> {
+    let c = client(true)?;
+    let rx = c.events(&SubscribeParams::default())?;
+    let job = c
+        .submit(params)
+        .map_err(super::protocol::explain_old_daemon)?;
+    let id = job["id"].as_u64().unwrap_or(0);
+    if !quiet {
+        let output = job["job"]["output"].as_str().unwrap_or_default();
+        let at = job["scheduled_at"].as_u64().unwrap_or_default();
+        println!(
+            "Scheduled job {id} for {}: {output}",
+            crate::runner::format_local_time(at)
+        );
+    }
+    let code = if quiet {
+        drop(rx);
+        wait_quietly(&c, id, Some(detach))?
+    } else {
+        follow(&c, id, rx, false, Some(detach))?
+    };
+    if code == DETACHED {
+        let job = c.get(id)?;
+        let where_ = match scheduled_start(&job) {
+            Some(at) => format!(
+                "stays scheduled for {}",
+                crate::runner::format_local_time(at)
+            ),
+            None => "keeps running".to_string(),
+        };
+        eprintln!(
+            "Detached: job {id} {where_} in the daemon. \
+             See it with `kget queue list`; cancel it with `kget queue cancel {id}`."
+        );
+    }
+    Ok(code)
+}
+
+/// Exit code when the user stops following a daemon job (Ctrl+C).
+const DETACHED: i32 = 130;
+
+/// Wait for the job without printing progress.
+fn wait_quietly(c: &DaemonClient, id: u64, detach: Option<&AtomicBool>) -> Result<i32, BoxError> {
+    // Short waits when the user may detach, so Ctrl+C is noticed at once.
+    let secs = if detach.is_some() { 1 } else { 3600 };
+    loop {
+        if detach.is_some_and(|d| d.load(Ordering::SeqCst)) {
+            return Ok(DETACHED);
+        }
+        let v = c.call("wait", json!({"id": id, "timeout_secs": secs}))?;
+        if v["finished"] == true {
+            return Ok(if v["job"]["state"] == "completed" {
+                0
+            } else {
+                1
+            });
         }
     }
-    follow(&c, id, rx, false)
+}
+
+/// Whether a daemon is already running (never starts one).
+pub fn daemon_running() -> bool {
+    DaemonClient::connect_default().is_ok()
 }

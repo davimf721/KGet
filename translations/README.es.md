@@ -213,8 +213,11 @@ kget --ytdlp --quality audio https://www.youtube.com/watch?v=dQw4w9WgXcQ
 # Lote — una URL por línea, # = comentario
 kget --batch urls.txt -O ~/Downloads/
 
-# Programar para las 23h de hoy
+# Programar para las 23h de hoy (esta terminal espera hasta entonces)
 kget --at "23:00" -a https://example.com/archivo-grande.iso
+
+# El daemon guarda la programación y esta terminal la sigue (Ctrl+C deja de seguirla; el job sigue programado)
+kget --via-daemon --at "23:00" -a https://example.com/archivo-grande.iso
 ```
 
 ### Checksums y verificación

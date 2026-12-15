@@ -720,3 +720,244 @@ fn bandwidth_profiles_and_metered_mode_through_the_cli() {
     assert_eq!(st["paused"], true);
     daemon.shutdown(&dirs);
 }
+
+/// `HH:MM` two minutes ago: `kget --at` reads it as tomorrow, so the job
+/// never starts during the test.
+fn time_spec_tomorrow() -> String {
+    (chrono::Local::now() - chrono::Duration::minutes(2))
+        .format("%H:%M")
+        .to_string()
+}
+
+/// A `kget` client run whose stdout lines arrive on a channel and whose
+/// stderr goes to a file.
+struct ClientRun {
+    child: Child,
+    lines: std::sync::mpsc::Receiver<String>,
+    stderr: PathBuf,
+    _stderr_dir: TempDir,
+}
+
+impl ClientRun {
+    fn spawn(dirs: &Dirs, args: &[&str]) -> Self {
+        let stderr_dir = TempDir::new().unwrap();
+        let stderr = stderr_dir.path().join("stderr");
+        std::fs::create_dir_all(&dirs.downloads).unwrap();
+        let mut child = dirs
+            .command()
+            .args(args)
+            .current_dir(&dirs.downloads)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(std::fs::File::create(&stderr).unwrap())
+            .spawn()
+            .expect("spawn kget");
+        let out = child.stdout.take().unwrap();
+        let (tx, lines) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(out).lines().map_while(Result::ok) {
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            child,
+            lines,
+            stderr,
+            _stderr_dir: stderr_dir,
+        }
+    }
+
+    /// Wait for a stdout line that contains `needle`.
+    fn expect_line(&self, needle: &str) -> String {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut seen = Vec::new();
+        while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+            match self.lines.recv_timeout(left) {
+                Ok(line) if line.contains(needle) => return line,
+                Ok(line) => seen.push(line),
+                Err(_) => break,
+            }
+        }
+        panic!(
+            "no line with {needle:?}; stdout: {seen:?}; stderr: {}",
+            self.stderr()
+        );
+    }
+
+    fn stderr(&self) -> String {
+        std::fs::read_to_string(&self.stderr).unwrap_or_default()
+    }
+
+    /// Exit code, waiting at most `max`.
+    fn exit_code(&mut self, max: Duration) -> i32 {
+        let deadline = Instant::now() + max;
+        loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                return status.code().unwrap_or(-1);
+            }
+            if Instant::now() > deadline {
+                let _ = self.child.kill();
+                panic!(
+                    "kget did not exit within {max:?}; stderr: {}",
+                    self.stderr()
+                );
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[cfg(unix)]
+    fn interrupt(&self) {
+        let ok = Command::new("kill")
+            .args(["-INT", &self.child.id().to_string()])
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "kill -INT failed");
+    }
+}
+
+impl Drop for ClientRun {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Wait until the daemon has `count` jobs.
+fn wait_jobs(c: &DaemonClient, count: usize) -> Vec<Value> {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let jobs = c.list().unwrap();
+        if jobs.len() >= count {
+            return jobs;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the daemon has {} jobs",
+            jobs.len()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// `kget --via-daemon --at` hands the schedule to the daemon instead of
+/// waiting in this terminal. It follows the job to the end (exit 1 when the
+/// job is cancelled); the first Ctrl+C detaches with 130 and the job stays
+/// scheduled.
+#[cfg(unix)]
+#[test]
+fn via_daemon_at_hands_the_schedule_to_the_daemon() {
+    let dirs = Dirs::new();
+    let daemon = Daemon::start(&dirs, &[], &[]);
+    let c = client(&dirs);
+    let spec = time_spec_tomorrow();
+    let expected = kget::runner::next_start_time(&spec).unwrap();
+    let when = kget::runner::format_local_time(expected);
+    let out = dirs.downloads.join("night.iso");
+    let out = out.to_str().unwrap();
+    // Never fetched: the job never starts.
+    let url = "http://127.0.0.1:9/night.iso";
+    let args = ["--via-daemon", "--at", &spec, "-O", out, url];
+
+    // Ctrl+C detaches: exit 130 at once, the job stays scheduled.
+    let mut run = ClientRun::spawn(&dirs, &args);
+    run.expect_line(&format!("Scheduled job 1 for {when}"));
+    let job = c.get(1).unwrap();
+    assert_eq!(job["state"], "queued", "{job}");
+    assert_eq!(job["scheduled_at"].as_u64(), Some(expected), "{job}");
+    let sent = Instant::now();
+    run.interrupt();
+    assert_eq!(run.exit_code(Duration::from_secs(5)), 130);
+    assert!(
+        sent.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        sent.elapsed()
+    );
+    let err = run.stderr();
+    assert!(
+        err.contains(&format!("Detached: job 1 stays scheduled for {when}"))
+            && err.contains("kget queue cancel 1")
+            && err.contains("kget queue list"),
+        "{err}"
+    );
+    assert!(!err.contains("Stopping"), "{err}");
+    let job = c.get(1).unwrap();
+    assert_eq!(job["state"], "queued", "{job}");
+    assert_eq!(job["scheduled_at"].as_u64(), Some(expected), "{job}");
+
+    // It follows the job to the end: cancelling it in the daemon ends the run with 1.
+    let mut run = ClientRun::spawn(&dirs, &args);
+    run.expect_line("Scheduled job 2 for");
+    c.call("cancel", json!({"id": 2})).unwrap();
+    assert_eq!(run.exit_code(Duration::from_secs(10)), 1);
+
+    // --quiet prints nothing, but detaches and follows the same way.
+    let quiet = ["--quiet", "--via-daemon", "--at", &spec, "-O", out, url];
+    let mut run = ClientRun::spawn(&dirs, &quiet);
+    wait_jobs(&c, 3);
+    let sent = Instant::now();
+    run.interrupt();
+    assert_eq!(run.exit_code(Duration::from_secs(5)), 130);
+    assert!(
+        sent.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        sent.elapsed()
+    );
+    assert!(run.stderr().contains("Detached: job 3"), "{}", run.stderr());
+    assert_eq!(c.get(3).unwrap()["state"], "queued");
+
+    let mut run = ClientRun::spawn(&dirs, &quiet);
+    wait_jobs(&c, 4);
+    c.call("cancel", json!({"id": 4})).unwrap();
+    assert_eq!(run.exit_code(Duration::from_secs(10)), 1);
+    assert!(
+        run.lines.try_iter().next().is_none(),
+        "--quiet printed to stdout"
+    );
+
+    daemon.shutdown(&dirs);
+}
+
+/// Without --via-daemon, `kget --at` still waits in this terminal; with a
+/// daemon running it only prints a hint.
+#[test]
+fn plain_at_hints_at_a_running_daemon_and_waits_here() {
+    let dirs = Dirs::new();
+    let spec = time_spec_tomorrow();
+    let out = dirs.downloads.join("x.iso");
+    let args = [
+        "--at",
+        &spec,
+        "-O",
+        out.to_str().unwrap(),
+        "http://127.0.0.1:9/x.iso",
+    ];
+    let hint = "A KGet daemon is running; add --via-daemon";
+
+    // No daemon: no hint.
+    let run = ClientRun::spawn(&dirs, &args);
+    run.expect_line("waiting");
+    assert!(!run.stderr().contains(hint), "{}", run.stderr());
+    drop(run);
+
+    let daemon = Daemon::start(&dirs, &[], &[]);
+    let run = ClientRun::spawn(&dirs, &args);
+    run.expect_line("waiting");
+    assert!(run.stderr().contains(hint), "{}", run.stderr());
+    drop(run);
+    // The job stayed in this process: nothing reached the daemon.
+    assert!(client(&dirs).list().unwrap().is_empty());
+
+    // --jsonl and --quiet runs print no hint.
+    for flag in ["--jsonl", "--quiet"] {
+        let mut flagged = vec![flag];
+        flagged.extend(args);
+        let run = ClientRun::spawn(&dirs, &flagged);
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(!run.stderr().contains(hint), "{flag}: {}", run.stderr());
+    }
+    daemon.shutdown(&dirs);
+}
