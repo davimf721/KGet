@@ -96,7 +96,7 @@ http3 = ["reqwest/http3"]
 # `kget tui`: full-screen terminal UI driven by the job manager. Pure Rust
 # (ratatui + crossterm, no system libraries), so it is on by default.
 tui = ["dep:ratatui"]
-gui = ["eframe", "egui", "rfd", "arboard", "image", "egui_extras", "torrent-native", "notify-rust"]
+gui = ["eframe", "egui", "rfd", "arboard", "image", "egui_extras", "torrent-native", "notify-rust", "tray-icon", "zbus"]
 torrent-transmission = ["transmission-rpc"]
 torrent-native = ["librqbit"]
 
@@ -130,6 +130,28 @@ optional = true
 version = "4.11"
 optional = true
 
+# System tray of the egui app (src/gui_tray.rs). On Linux it uses the KSNI
+# backend: StatusNotifierItem over D-Bus in pure Rust, so neither GTK nor
+# libappindicator is needed to build or run it.
+[target.'cfg(windows)'.dependencies.tray-icon]
+version = "0.28"
+optional = true
+default-features = false
+
+[target.'cfg(target_os = "linux")'.dependencies.tray-icon]
+version = "0.28"
+optional = true
+default-features = false
+features = ["ksni"]
+
+# Asks the session bus whether a tray host is running before the window
+# closes to the tray (stock GNOME has none). Same zbus that ksni uses.
+[target.'cfg(target_os = "linux")'.dependencies.zbus]
+version = "5"
+optional = true
+default-features = false
+features = ["async-io", "blocking-api"]
+
 [dependencies.librqbit]
 version = "9.0.1"
 optional = true
@@ -146,7 +168,7 @@ urlencoding = "2.1"
 serde_json = "1.0"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_System_Console", "Win32_Foundation"] }
+windows-sys = { version = "0.61.2", features = ["Win32_System_Console", "Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
 windows-native-keyring-store = { version = "1.1.0", optional = true, default-features = false }
 
 [target.'cfg(target_os = "macos")'.dependencies]
