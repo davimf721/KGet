@@ -1071,10 +1071,15 @@ fn run_cli(args: &Args, config: Config) -> Result<i32, BoxError> {
     {
         let c = cancel.clone();
         let aware = cancel_aware.clone();
+        let jsonl = args.jsonl;
         let _ = ctrlc::set_handler(move || {
             // Second Ctrl+C, or a protocol that cannot stop cleanly: exit now.
             if c.swap(true, Ordering::SeqCst) || !aware.load(Ordering::SeqCst) {
                 std::process::exit(130);
+            }
+            // Connecting or logging in can take a while to notice the cancel.
+            if !jsonl {
+                eprintln!("\nStopping... partial data is kept (press Ctrl+C again to quit now).");
             }
         });
     }

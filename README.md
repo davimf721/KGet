@@ -404,8 +404,7 @@ kget queue throttle off              # back to the profiles; resumes the jobs it
 kget queue throttle                  # show the limit in force (also in `kget queue list` and `kget --doctor`)
 ```
 
-HTTP(S), FTP and SFTP transfers are limited; torrents and yt-dlp use their own engines and are not. FTP and SFTP
-cannot stop mid-file, so with `--pause` they finish the current file at the metered limit.
+HTTP(S), FTP and SFTP transfers are limited; torrents and yt-dlp use their own engines and are not.
 
 ### Use from AI agents (MCP)
 
