@@ -1,0 +1,30 @@
+# Maintainer: Davi Moreira Fuzatto <64716204+davimf721@users.noreply.github.com>
+#
+# Repackages the release's Debian package: kget (command line), kget-gui (the
+# desktop app), its menu entry, icon and kget:// link handler.
+
+pkgname=kget-bin
+pkgver=@VERSION@
+pkgrel=1
+pkgdesc='Download manager for HTTP, FTP, SFTP, torrents, video sites and AI models'
+arch=('x86_64')
+url='https://github.com/davimf721/KGet'
+license=('MIT')
+# The desktop app loads the X11/Wayland, xkbcommon and OpenGL libraries at run
+# time (dlopen), so they are listed by hand, as in the .deb.
+depends=('glibc' 'gcc-libs' 'hicolor-icon-theme' 'libx11' 'libxcb' 'libxcursor' 'libxrandr' 'libxi'
+         'libxkbcommon' 'libxkbcommon-x11' 'wayland' 'libglvnd')
+optdepends=('zenity: error dialogs and the folder picker without a portal'
+            'xdg-desktop-portal: native folder picker'
+            'xdg-utils: open downloaded files and folders'
+            'yt-dlp: video site downloads')
+provides=('kget')
+conflicts=('kget')
+source=("kget_${pkgver}_amd64.deb::https://github.com/davimf721/KGet/releases/download/v${pkgver}/kget_${pkgver}_amd64.deb")
+sha256sums=('@DEB_SHA256@')
+
+package() {
+    bsdtar -xf data.tar.* -C "$pkgdir"
+    install -Dm644 "$pkgdir/usr/share/doc/kget/copyright" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+    rm -r "$pkgdir/usr/share/doc"
+}

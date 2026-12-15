@@ -103,6 +103,11 @@ jobs:
           # Same files with a higher version, to test upgrades and downgrades.
           ./scripts/build-windows-installer.ps1 -Version 9.9.9 -Kget target/debug/kget.exe -KgetGui target/debug/kget-gui.exe -Out installer/KGet-ci-9.9.9.msi
           ./scripts/test-windows-installer.ps1 -Msi installer/KGet-ci.msi -UpgradeMsi installer/KGet-ci-9.9.9.msi -UpgradeVersion 9.9.9
+      # The release reads the MSI's ProductCode for the winget manifest.
+      - name: MSI ProductCode for winget
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/msi-product-code.ps1 -Msi installer/KGet-ci.msi
       # The runner has no GPU and only OpenGL 1.1, so the test copies Mesa's
       # software OpenGL (pinned, checksum from the GitHub release) next to a
       # temporary copy of kget-gui.
@@ -214,6 +219,109 @@ jobs:
           python3 -B scripts/changelog_test.py
           python3 -B scripts/changelog.py check
           python3 -B scripts/changelog.py preview
+
+  # Package-manager manifests (packaging/, scripts/package-manifests.py), filled
+  # from fake release files the way release.yml fills them from the real ones.
+  # Nothing is submitted anywhere.
+  package-manifests:
+    name: Package manifests (winget and Scoop schemas)
+    runs-on: ubuntu-latest
+    env:
+      # Official schemas at pinned commits, checked by SHA-256.
+      WINGET_SCHEMAS: https://raw.githubusercontent.com/microsoft/winget-cli/dafe5e7795c6b36e2a8cea86aa9fddec898df795/schemas/JSON/manifests/v1.28.0
+      SCOOP_SCHEMA: https://raw.githubusercontent.com/ScoopInstaller/Scoop/79669717fe3e53ba642ec073a45bbe53acb77b8e/schema.json
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fill the manifests from fake release files
+        run: bash scripts/fake-release-manifests.sh fake out
+      - name: Check them against the winget and Scoop schemas
+        run: |
+          mkdir schemas
+          for kind in version installer defaultLocale; do
+            curl -fsSL --retry 3 -o "schemas/manifest.${kind}.1.28.0.json" "${WINGET_SCHEMAS}/manifest.${kind}.1.28.0.json"
+          done
+          curl -fsSL --retry 3 -o schemas/scoop.schema.json "$SCOOP_SCHEMA"
+          (cd schemas && sha256sum -c - <<'SUMS'
+          734c069c82470e3436d274fb381bfbe03e22f8fbfae2d2dd50df7dc055a3e061  manifest.defaultLocale.1.28.0.json
+          2caa4cd3a630c284b5ef750522e2e5861f751f376180b89cd29873eb30504ef4  manifest.installer.1.28.0.json
+          5c9fa37ebe70dd410114157d31e4d9e84451b2bb8890e1c4345b4c690406ee1a  manifest.version.1.28.0.json
+          64ec829c70758d3fba2c8c168a5901a64408a6493efda25f172b0fe4505caac0  scoop.schema.json
+          SUMS
+          )
+          python3 -m venv venv
+          venv/bin/pip install --quiet jsonschema==4.26.0 pyyaml==6.0.5
+          venv/bin/python -B scripts/check-package-manifests.py --out out --schemas schemas
+      - uses: actions/upload-artifact@v4
+        with:
+          name: package-manifests-ci
+          path: out
+          include-hidden-files: true
+          retention-days: 3
+
+  winget-validate:
+    name: Package manifests (winget validate)
+    needs: package-manifests
+    runs-on: windows-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: package-manifests-ci
+          path: out
+      # The runner image has no winget; the Microsoft.WinGet.Client module
+      # installs it.
+      - name: Install winget
+        shell: pwsh
+        run: |
+          Set-PSRepository -Name PSGallery -InstallationPolicy Trusted
+          Install-Module -Name Microsoft.WinGet.Client -Repository PSGallery -Force
+          Repair-WinGetPackageManager -AllUsers -Latest
+          winget --version
+      - name: winget validate
+        shell: pwsh
+        run: |
+          $dir = Get-ChildItem -Directory out/winget/manifests/d/davimf721/KGet | Select-Object -First 1
+          if ($null -eq $dir) { throw 'no winget manifest folder in the artifact' }
+          winget validate --manifest $dir.FullName
+          if ($LASTEXITCODE -ne 0) { throw "winget validate exited with $LASTEXITCODE" }
+
+  # Builds kget-bin from the CI .deb in Arch Linux, the way an AUR user would.
+  aur-package:
+    name: Package manifests (AUR, Arch Linux)
+    needs: gui-linux
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    steps:
+      - name: Install base-devel and namcap
+        run: pacman -Syu --noconfirm --needed base-devel namcap python git
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-packages-ci
+          path: packages
+      - name: Fill the PKGBUILD for the CI .deb
+        run: bash scripts/fake-release-manifests.sh fake out packages
+      - name: makepkg --printsrcinfo matches .SRCINFO
+        run: |
+          useradd -m builder
+          cp packages/kget_*_amd64.deb out/aur/
+          chown -R builder out/aur
+          su builder -c 'cd out/aur && makepkg --printsrcinfo' > srcinfo
+          diff -u out/aur/.SRCINFO srcinfo
+      - name: Build, check with namcap, install and run
+        run: |
+          su builder -c 'cd out/aur && makepkg --nodeps --noconfirm'
+          cd out/aur
+          namcap PKGBUILD | tee namcap.txt
+          namcap kget-bin-*.pkg.tar.zst | tee -a namcap.txt
+          if grep -q ' E: ' namcap.txt; then
+            echo "::error::namcap reported errors"
+            exit 1
+          fi
+          pacman -U --noconfirm kget-bin-*.pkg.tar.zst
+          kget --version
+          kget-gui --version
+          test -f /usr/share/applications/kget.desktop
+          test -f /usr/share/licenses/kget-bin/LICENSE
 
   fuzz:
     name: Fuzz (smoke)
