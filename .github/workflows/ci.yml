@@ -67,6 +67,11 @@ jobs:
       # Linux and Windows releases ship the desktop app as `kget-gui`; build it
       # here too so a break shows up before release day. Linux is covered by
       # the gui-linux job, in the same container the release uses.
+      # Unit tests of the desktop app (src/gui.rs, src/gui_tray.rs), whose
+      # tray code only compiles on Linux and Windows.
+      - name: GUI tests
+        if: runner.os == 'Windows'
+        run: cargo test --locked --features gui --bin kget-gui
       - name: Desktop app (kget-gui) builds and starts
         if: runner.os == 'Windows'
         shell: bash
@@ -123,6 +128,8 @@ jobs:
           fi
           echo "Newest glibc symbol needed:"
           objdump -T "$BIN" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1
+      - name: GUI tests
+        run: cargo test --locked --features gui --bin kget-gui
       # The release builds the same packages from release binaries; debug ones
       # are enough to check how they install.
       - name: Linux packages (.deb, AppImage)

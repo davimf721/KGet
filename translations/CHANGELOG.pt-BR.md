@@ -37,6 +37,15 @@ e este projeto adere ao [Versionamento Semântico](https://semver.org/spec/v2.0.
 - `kget-gui <url>` abre com a URL já preenchida, o que também vale para soltar um arquivo sobre o app. Erros na
   abertura, inclusive um argumento inválido, aparecem numa caixa de diálogo.
 - Compilar com `--features gui` agora também gera o `kget-gui`; `kget --gui` continua funcionando.
+- **Ícone na bandeja para o app de desktop no Linux e no Windows:** o menu mostra quantos downloads estão ativos e
+  oferece Open KGet, Pause All e Quit KGet; um clique com o botão esquerdo abre a janela. Downloads pausados mostram
+  um botão Resume que continua do arquivo parcial.
+- Fechar a janela deixa o KGet rodando na bandeja, e os downloads continuam. No Linux isso precisa de um host de
+  bandeja (KDE, Xfce, Cinnamon, MATE e o GNOME do Ubuntu têm um); no GNOME sem a extensão AppIndicator, fechar a
+  janela encerra o KGet como antes. A bandeja do Linux não precisa de GTK nem de libappindicator. O macOS não muda.
+- **Notificações** quando um download termina ou falha, também com a janela fechada.
+- **Um app só por usuário:** abrir o KGet de novo (menu, arquivo .desktop, um link) mostra a janela do app que já está
+  aberto em vez de iniciar outro, e repassa a URL com que foi aberto.
 - **Pacotes de Linux em todo release:** `KGet-<versão>-x86_64.AppImage` roda em qualquer distribuição x86_64 com glibc
   2.35 ou mais nova (basta `chmod +x` e abrir), e `kget_<versão>_amd64.deb` instala o `kget` e o `kget-gui` no
   Debian 12, Ubuntu 22.04 e mais novos, com entrada no menu de apps, o ícone do KGet e os links `kget://`. O `.deb`
@@ -50,6 +59,7 @@ e este projeto adere ao [Versionamento Semântico](https://semver.org/spec/v2.0.
 
 ### Desenvolvimento
 - O CI compila o `kget-gui` no Linux e no Windows e confere se ele informa a versão.
+- O CI roda os testes unitários do app de desktop no Linux e no Windows.
 - O CI gera o `.deb` e o AppImage, instala o `.deb` num Ubuntu 22.04 limpo (arquivos, `desktop-file-validate`, o
   tratador de `kget://`, o `--version` dos dois programas, remoção) e roda o AppImage extraído. A release faz a mesma
   checagem antes de publicar.
