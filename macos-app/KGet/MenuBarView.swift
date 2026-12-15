@@ -393,7 +393,7 @@ struct MenuBarDownloadRow: View {
                 .frame(height: 4)
 
             if download.status != .downloading {
-                Text(download.status.rawValue.capitalized)
+                Text(download.status.displayName)
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             } else if !download.speed.isEmpty || !download.eta.isEmpty {
