@@ -91,6 +91,11 @@ jobs:
             echo "::error::kget-gui --version printed '$REPORTED', expected 'kget-gui $EXPECTED'"
             exit 1
           fi
+      # build.rs embeds packaging/windows/kget.ico in kget-gui.exe.
+      - name: Desktop app (kget-gui) has the embedded icon
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/check-windows-icon.ps1 -Exe target/debug/kget-gui.exe
       # The release builds the same installer from release binaries; here the
       # debug ones are enough to check what it installs and removes.
       - name: Windows installer (build, silent install, uninstall)
