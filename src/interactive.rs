@@ -821,6 +821,11 @@ pub(crate) fn open_with_system(path: &Path, reveal: bool) -> Result<(), BoxError
     if !path.exists() {
         return Err(format!("{} does not exist", path.display()).into());
     }
+    use kget::system_open::{Action, allow};
+    let action = if reveal { Action::Reveal } else { Action::Open };
+    if !allow(action, path.as_os_str())? {
+        return Ok(());
+    }
     #[cfg(target_os = "macos")]
     {
         let mut cmd = std::process::Command::new("open");
