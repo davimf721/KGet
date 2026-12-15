@@ -121,6 +121,7 @@ pub mod queue;
 pub mod rules;
 pub mod runner;
 pub mod single_instance;
+pub mod system_open;
 pub mod utils;
 
 // Protocol modules

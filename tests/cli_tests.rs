@@ -311,17 +311,47 @@ fn test_cli_native_torrent_backend_available() {
 // Magnet Link Detection
 // ============================================================================
 
+/// Without a torrent backend, a magnet link is handed to the system's
+/// handler. KGET_OPEN_COMMAND records that instead of starting it (on a Mac
+/// with KGet.app installed, this test used to open a KGet window per run).
+#[cfg(not(feature = "torrent-native"))]
 #[test]
 fn test_cli_magnet_link_detection() {
-    // Test that magnet links are recognized (will fail to download but shouldn't crash)
-    let result = kget()
-        .args(["-q", "magnet:?xt=urn:btih:invalidhash"])
-        .timeout(std::time::Duration::from_secs(5))
-        .assert();
+    let dir = test_config_dir().join("magnet-handoff");
+    std::fs::create_dir_all(&dir).unwrap();
+    let record = dir.join("opened.txt");
+    let _ = std::fs::remove_file(&record);
+    let magnet = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=test";
+    kget_in(&dir)
+        .env("KGET_OPEN_COMMAND", format!("record:{}", record.display()))
+        .args(["-q", magnet])
+        .timeout(std::time::Duration::from_secs(20))
+        .assert()
+        .success();
+    assert_eq!(
+        std::fs::read_to_string(&record).unwrap(),
+        format!("open\t{magnet}\n")
+    );
+}
 
-    // Should either fail gracefully or timeout - not crash
-    // The important thing is no panic
-    let _ = result;
+/// The guard: in a test run (KGET_TEST, set by .cargo/config.toml) kget
+/// refuses to start the system opener unless KGET_OPEN_COMMAND allows it.
+#[cfg(not(feature = "torrent-native"))]
+#[test]
+fn test_cli_magnet_refuses_the_system_opener_in_tests() {
+    let dir = test_config_dir().join("magnet-guard");
+    std::fs::create_dir_all(&dir).unwrap();
+    kget_in(&dir)
+        .env("KGET_TEST", "1")
+        .env_remove("KGET_OPEN_COMMAND")
+        .args([
+            "-q",
+            "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+        ])
+        .timeout(std::time::Duration::from_secs(20))
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("KGET_OPEN_COMMAND"));
 }
 
 // ============================================================================

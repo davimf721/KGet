@@ -64,6 +64,8 @@ cargo fmt -- --check                           # format check
 ./run-tests.sh                                 # full automated suite (all of the above)
 ```
 
+Tests never open anything with the system. Every `open`/`xdg-open`/`explorer`/`cmd /C start` call goes through `system_open::allow` (`src/system_open.rs`; a unit test fails if a new one does not). `.cargo/config.toml` sets `KGET_TEST=1` for everything cargo runs, and then kget refuses the system opener unless `KGET_OPEN_COMMAND` is `none`, `record:<file>` (write what would be opened, for assertions) or `system` (use that under `cargo run` to try the real opener). Without the guard, a magnet test opened KGet.app, the Mac's magnet handler, on every run.
+
 ## Architecture
 
 The root package is the published `Kget` crate, with both a `lib` and a `bin` target. The workspace also has `crates/kget-ffi` (UniFFI bindings for Swift and Kotlin); plain `cargo build`/`test` skip it, so use `-p kget-ffi`. `fuzz/` is outside the workspace.

@@ -2,6 +2,11 @@ use std::error::Error;
 use std::process::Command;
 
 pub fn open_magnet_in_default_client(magnet: &str) -> Result<(), Box<dyn Error + Send + Sync>> {
+    use crate::system_open::{Action, allow};
+    if !allow(Action::Open, magnet.as_ref())? {
+        return Ok(());
+    }
+
     #[cfg(windows)]
     {
         Command::new("cmd")
