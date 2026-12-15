@@ -69,6 +69,12 @@ jobs:
       # the gui-linux job, in the same container the release uses.
       # Unit tests of the desktop app (src/gui.rs, src/gui_tray.rs), whose
       # tray code only compiles on Linux and Windows.
+      # Without gui above; this lints the Windows-only parts of the desktop app
+      # (tray message loop, windows_subsystem, error dialog). Linux does the
+      # same in the gui-linux job.
+      - name: Clippy (gui)
+        if: runner.os == 'Windows'
+        run: cargo clippy --locked --all-targets --features gui -- -D warnings
       - name: GUI tests
         if: runner.os == 'Windows'
         run: cargo test --locked --features gui --bin kget-gui
@@ -131,6 +137,8 @@ jobs:
             ca-certificates libxkbcommon-dev libwayland-dev libx11-dev dpkg-dev file desktop-file-utils
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - uses: Swatinem/rust-cache@v2
       - name: Build kget-gui and check its version
         shell: bash
@@ -146,6 +154,10 @@ jobs:
           fi
           echo "Newest glibc symbol needed:"
           objdump -T "$BIN" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1
+      # The Rust job lints without gui; this is where the gui code (and its
+      # Linux-only parts: tray, D-Bus) gets linted.
+      - name: Clippy (gui)
+        run: cargo clippy --locked --all-targets --features gui -- -D warnings
       - name: GUI tests
         run: cargo test --locked --features gui --bin kget-gui
       # What a desktop provides at run time: X (Xvfb), software OpenGL (Mesa),
