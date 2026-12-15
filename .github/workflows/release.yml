@@ -268,7 +268,7 @@ jobs:
           DEBIAN_FRONTEND: noninteractive
         run: |
           apt-get update
-          apt-get install -y --no-install-recommends dpkg-dev curl ca-certificates git
+          apt-get install -y --no-install-recommends dpkg-dev curl ca-certificates git file desktop-file-utils
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:

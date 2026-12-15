@@ -3,7 +3,9 @@
 #
 #   scripts/build-linux-packages.sh <version> <kget binary> <kget-gui binary> <out dir>
 #
-# Runs on Debian/Ubuntu x86_64 and needs dpkg-dev, curl and ca-certificates.
+# Runs on Debian/Ubuntu x86_64 and needs dpkg-dev, curl, ca-certificates, file
+# (appimagetool requires it) and desktop-file-utils (appimagetool validates the
+# .desktop entry with it).
 # CI and releases run it in an ubuntu:22.04 container, the same one that builds
 # the binaries, so the packages need glibc 2.35 at most (Ubuntu 22.04, Debian 12).
 # Writes kget_<version>_amd64.deb and KGet-<version>-x86_64.AppImage.
@@ -48,7 +50,9 @@ fetch() { # url sha256 dest
 }
 
 # ---------------------------------------------------------------- .deb
-DEB_ROOT="$WORK/deb"
+# Staged as debian/kget inside a minimal source tree, where dpkg-shlibdeps
+# expects a package's files.
+DEB_ROOT="$WORK/src/debian/kget"
 install -Dm755 "$KGET" "$DEB_ROOT/usr/bin/kget"
 install -Dm755 "$KGET_GUI" "$DEB_ROOT/usr/bin/kget-gui"
 install -Dm644 "$ROOT/packaging/linux/kget.desktop" "$DEB_ROOT/usr/share/applications/kget.desktop"
@@ -56,9 +60,8 @@ install -Dm644 "$ROOT/packaging/linux/kget.png" "$DEB_ROOT/usr/share/icons/hicol
 install -Dm644 "$ROOT/LICENSE" "$DEB_ROOT/usr/share/doc/kget/copyright"
 
 # Linked libraries (libc, libgcc_s, ...) with the minimum versions they need.
-mkdir -p "$WORK/shlibs/debian"
-printf 'Source: kget\n\nPackage: kget\nArchitecture: any\n' > "$WORK/shlibs/debian/control"
-SHLIBS=$(cd "$WORK/shlibs" && dpkg-shlibdeps -O "$DEB_ROOT/usr/bin/kget" "$DEB_ROOT/usr/bin/kget-gui" |
+printf 'Source: kget\n\nPackage: kget\nArchitecture: any\n' > "$WORK/src/debian/control"
+SHLIBS=$(cd "$WORK/src" && dpkg-shlibdeps -O debian/kget/usr/bin/kget debian/kget/usr/bin/kget-gui |
     sed -n 's/^shlibs:Depends=//p')
 [ -n "$SHLIBS" ] || die "dpkg-shlibdeps found no dependencies"
 
