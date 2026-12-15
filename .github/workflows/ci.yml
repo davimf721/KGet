@@ -300,15 +300,42 @@ jobs:
           name: package-manifests-ci
           path: out
       # The runner image has no winget; the Microsoft.WinGet.Client module
-      # installs it.
+      # installs it, pinned to a version known to work here (-Latest once
+      # picked a bundle without an x64 package). Two attempts; if both fail,
+      # this is a runner problem, not a manifest problem: warn and skip the
+      # validation (the schema job still checks the manifests).
       - name: Install winget
+        id: winget
         shell: pwsh
+        env:
+          WINGET_VERSION: 1.30.320
         run: |
-          Set-PSRepository -Name PSGallery -InstallationPolicy Trusted
-          Install-Module -Name Microsoft.WinGet.Client -Repository PSGallery -Force
-          Repair-WinGetPackageManager -AllUsers -Latest
-          winget --version
+          $installed = $false
+          foreach ($attempt in 1, 2) {
+            try {
+              $ErrorActionPreference = 'Stop'
+              Set-PSRepository -Name PSGallery -InstallationPolicy Trusted
+              Install-Module -Name Microsoft.WinGet.Client -Repository PSGallery -Force
+              Repair-WinGetPackageManager -AllUsers -Version $env:WINGET_VERSION
+              $reported = (winget --version) | Out-String
+              if ($LASTEXITCODE -eq 0 -and $reported.Trim() -eq "v$env:WINGET_VERSION") {
+                Write-Host "winget $($reported.Trim()) installed"
+                $installed = $true
+                break
+              }
+              Write-Host "attempt ${attempt}: winget reports '$($reported.Trim())', expected v$env:WINGET_VERSION"
+            } catch {
+              Write-Host "attempt ${attempt} failed: $($_.Exception.Message)"
+            }
+            if ($attempt -eq 1) { Start-Sleep -Seconds 20 }
+          }
+          if (-not $installed) {
+            Write-Host '::warning::winget could not be installed on the runner; validate skipped (the schema job still checks the manifests)'
+          }
+          "installed=$($installed.ToString().ToLower())" >> $env:GITHUB_OUTPUT
+          exit 0
       - name: winget validate
+        if: steps.winget.outputs.installed == 'true'
         shell: pwsh
         run: |
           $dir = Get-ChildItem -Directory out/winget/manifests/d/davimf721/KGet | Select-Object -First 1
