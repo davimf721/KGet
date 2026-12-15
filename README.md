@@ -76,7 +76,7 @@ Most download tools are either too simple (single-connection wget-clones) or too
 
 ### GUIs
 - **Native macOS app** — SwiftUI, `NavigationSplitView` sidebar, clipboard monitor, drag-and-drop URLs, speed sparkline, history tab, Share Extension, menu bar
-- **Cross-platform egui GUI** (`--gui`) — Apple-inspired design, system-adaptive dark/light, sidebar navigation, shimmer progress bar
+- **Cross-platform egui GUI** (`kget-gui`, or `kget --gui`) — Apple-inspired design, system-adaptive dark/light, sidebar navigation, shimmer progress bar
 - **Terminal UI** (`kget tui`) — full-screen queue, details and history in any terminal
 - **Browser extension** — Chrome, Edge, Brave, Firefox: send links (or every download) to KGet
 
@@ -157,7 +157,7 @@ sudo apt install -y libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
 git clone https://github.com/davimf721/KGet.git
 cd KGet
 cargo build --release --features gui
-./target/release/kget --gui
+./target/release/kget-gui        # or ./target/release/kget --gui
 ```
 
 ---
@@ -646,7 +646,8 @@ delete it; see [CONTRIBUTING.md](CONTRIBUTING.md#disk-space-and-target).
 
 Releases are built by GitHub Actions (`.github/workflows/release.yml`), never on a
 developer machine. `./release.sh` validates `main` and starts the workflow, which
-builds Linux, macOS and Windows binaries plus the macOS DMG, creates the `vX.Y.Z`
+builds Linux, macOS and Windows binaries, the Linux and Windows desktop app
+(`kget-gui`) and the macOS DMG, creates the `vX.Y.Z`
 tag and the GitHub release with `SHA256SUMS`, publishes the crate to crates.io and
 updates the Homebrew tap. See [CONTRIBUTING.md](CONTRIBUTING.md#releasing-maintainers).
 

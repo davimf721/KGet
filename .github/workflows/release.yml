@@ -1,8 +1,9 @@
 name: Release
 
-# Builds KGet for Linux, macOS and Windows, creates the GitHub release with
-# all binaries + SHA256SUMS, publishes the crate to crates.io and updates the
-# Homebrew tap (davimf721/homebrew-kget).
+# Builds KGet for Linux, macOS and Windows (plus the `kget-gui` desktop app for
+# Linux and Windows), creates the GitHub release with all binaries + SHA256SUMS,
+# publishes the crate to crates.io and updates the Homebrew tap
+# (davimf721/homebrew-kget).
 #
 # Start it with ./release.sh, which validates main first, or from the Actions tab
 # ("Run workflow" on main). There is deliberately no tag trigger: this workflow
@@ -135,9 +136,25 @@ jobs:
             target: x86_64-pc-windows-msvc
             cross: false
             features: torrent-native
+          # Desktop app (egui), a separate `kget-gui` executable so the CLI
+          # downloads above stay small. `gui` already includes torrent-native.
+          - name: linux-x64-gui
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            cross: false
+            features: gui
+            bin: kget-gui
+            apt: libxkbcommon-dev libgtk-3-dev libdbus-1-dev
+          - name: windows-x64-gui
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            cross: false
+            features: gui
+            bin: kget-gui
     runs-on: ${{ matrix.os }}
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
+      BIN_NAME: ${{ matrix.bin || 'kget' }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -145,7 +162,12 @@ jobs:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.target }}
+          key: ${{ matrix.name }}
+      - name: Install system libraries
+        if: matrix.apt
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ${{ matrix.apt }}
       - name: Install cross
         if: matrix.cross
         uses: taiki-e/install-action@v2
@@ -167,27 +189,27 @@ jobs:
             "$OPENSSL_SRC_PERL" -v | head -2
           fi
           if [ "${{ matrix.cross }}" = "true" ]; then
-            cross build --release --locked --target ${{ matrix.target }} "${FEATURES[@]}"
+            cross build --release --locked --target ${{ matrix.target }} "${FEATURES[@]}" --bin "$BIN_NAME"
           else
-            cargo build --release --locked --target ${{ matrix.target }} "${FEATURES[@]}"
+            cargo build --release --locked --target ${{ matrix.target }} "${FEATURES[@]}" --bin "$BIN_NAME"
           fi
       - name: Package
         shell: bash
         run: |
           mkdir -p dist
           NAME="kget-${VERSION}-${{ matrix.name }}"
-          BIN="target/${{ matrix.target }}/release/kget"
+          BIN="target/${{ matrix.target }}/release/${BIN_NAME}"
           if [ "${{ runner.os }}" = "Windows" ]; then
             cp "${BIN}.exe" "dist/${NAME}.exe"
             mkdir -p "pkg/${NAME}"
-            cp "${BIN}.exe" "pkg/${NAME}/kget.exe"
+            cp "${BIN}.exe" "pkg/${NAME}/${BIN_NAME}.exe"
             cp README.md LICENSE CHANGELOG.md "pkg/${NAME}/"
             (cd pkg && 7z a "../dist/${NAME}.zip" "${NAME}" > /dev/null)
           else
             cp "$BIN" "dist/${NAME}"
             chmod +x "dist/${NAME}"
             mkdir -p "pkg/${NAME}"
-            cp "$BIN" "pkg/${NAME}/kget"
+            cp "$BIN" "pkg/${NAME}/${BIN_NAME}"
             cp README.md LICENSE CHANGELOG.md "pkg/${NAME}/"
             tar -C pkg -czf "dist/${NAME}.tar.gz" "${NAME}"
           fi
@@ -196,9 +218,15 @@ jobs:
         if: ${{ !matrix.cross && matrix.target != 'x86_64-apple-darwin' }}
         shell: bash
         run: |
-          BIN="target/${{ matrix.target }}/release/kget"
-          "$BIN" --version
-          "$BIN" --doctor
+          BIN="target/${{ matrix.target }}/release/${BIN_NAME}"
+          REPORTED=$("$BIN" --version | tr -d '\r')
+          echo "$REPORTED"
+          if [ "${REPORTED##* }" != "$VERSION" ]; then
+            echo "::error::$BIN_NAME --version printed '$REPORTED', expected version $VERSION"
+            exit 1
+          fi
+          # The desktop app has no --doctor; it needs a display to go further.
+          if [ "$BIN_NAME" = kget ]; then "$BIN" --doctor; fi
       - uses: actions/upload-artifact@v4
         with:
           name: dist-${{ matrix.name }}
@@ -270,6 +298,8 @@ jobs:
             echo '- macOS CLI: `kget-'"${VERSION}"'-macos-arm64` (Apple Silicon), `kget-'"${VERSION}"'-macos-x64` (Intel)'
             echo '- Linux CLI: `kget-'"${VERSION}"'-linux-x64`, `-linux-x64-static` (musl), `-linux-arm64`'
             echo '- Windows CLI: `kget-'"${VERSION}"'-windows-x64.exe` / `.zip`'
+            echo '- Linux desktop app: `kget-'"${VERSION}"'-linux-x64-gui` / `.tar.gz` (x86_64, X11 or Wayland)'
+            echo '- Windows desktop app: `kget-'"${VERSION}"'-windows-x64-gui.exe` / `.zip`'
           } >> notes.md
       - name: Create release
         uses: softprops/action-gh-release@v2

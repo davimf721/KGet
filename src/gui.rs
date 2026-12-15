@@ -7,6 +7,51 @@ use std::sync::mpsc;
 use std::time::Instant;
 
 // ============================================================================
+// Entry point
+// ============================================================================
+
+/// Opens the main window and runs it until it is closed.
+///
+/// Shared by `kget --gui` and the standalone `kget-gui` binary
+/// (`src/bin/kget-gui.rs`), so window options and startup live in one place.
+pub fn run(config: kget::config::Config) -> Result<(), eframe::Error> {
+    use kget::app::spawn_download_worker;
+
+    let (download_tx, download_rx_worker) = mpsc::channel::<DownloadCommand>();
+    let (status_tx_worker, status_rx_gui) = mpsc::channel::<WorkerToGuiMessage>();
+
+    spawn_download_worker(config, download_rx_worker, status_tx_worker);
+
+    let mut native_options = eframe::NativeOptions::default();
+    native_options.viewport.inner_size = Some(egui::Vec2::new(980.0, 680.0));
+    native_options.viewport.min_inner_size = Some(egui::Vec2::new(820.0, 560.0));
+    native_options.viewport.resizable = Some(true);
+
+    // Embed the logo in the binary so the window icon needs no files on disk.
+    let logo_bytes = include_bytes!("../logo.png");
+    if let Ok(img) = image::load_from_memory(logo_bytes) {
+        let rgba_img = img.into_rgba8();
+        let (width, height) = rgba_img.dimensions();
+        let rgba = rgba_img.into_raw();
+        let icon = egui::IconData {
+            rgba,
+            width,
+            height,
+        };
+        native_options.viewport.icon = Some(std::sync::Arc::new(icon));
+    }
+
+    eframe::run_native(
+        "KGet Downloader",
+        native_options,
+        Box::new(move |cc| {
+            egui_extras::install_image_loaders(&cc.egui_ctx);
+            Ok(Box::new(KGetGui::new(cc, download_tx, status_rx_gui)))
+        }),
+    )
+}
+
+// ============================================================================
 // Apple-Inspired Color System
 // ============================================================================
 

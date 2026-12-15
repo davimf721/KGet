@@ -7,6 +7,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0.html),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Desktop app for Linux and Windows in every release:** `kget-<version>-linux-x64-gui` (with a `.tar.gz`) and
+  `kget-<version>-windows-x64-gui.exe` (with a `.zip`). It is a separate `kget-gui` executable, so the CLI downloads
+  stay the same size. On Windows it opens without a console window.
+- Building with `--features gui` now also produces `kget-gui`; `kget --gui` keeps working.
+
+### Developer
+- CI builds `kget-gui` on Linux and Windows and checks that it reports its version.
+
 ## [1.8.1] - 2026-12-14
 
 Maintenance release: updated dependencies and a new release process. Download features and behavior are the same as

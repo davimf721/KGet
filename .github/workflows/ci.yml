@@ -56,12 +56,29 @@ jobs:
       - name: Transmission feature
         if: runner.os == 'Linux'
         run: cargo check --features torrent-transmission
-      - name: GUI build (Linux deps)
+      - name: GUI system libraries
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y libxkbcommon-dev libgtk-3-dev libdbus-1-dev
-          cargo check --features gui
+      # Linux and Windows releases ship the desktop app as `kget-gui`; build it
+      # here too so a break shows up before release day.
+      - name: GUI build
+        if: runner.os != 'macOS'
+        run: cargo check --features gui
+      - name: Desktop app (kget-gui) builds and starts
+        if: runner.os != 'macOS'
+        shell: bash
+        run: |
+          cargo build --locked --features gui --bin kget-gui
+          BIN=target/debug/kget-gui
+          REPORTED=$("$BIN" --version | tr -d '\r')
+          echo "$REPORTED"
+          EXPECTED=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          if [ "$REPORTED" != "kget-gui $EXPECTED" ]; then
+            echo "::error::kget-gui --version printed '$REPORTED', expected 'kget-gui $EXPECTED'"
+            exit 1
+          fi
 
   fuzz:
     name: Fuzz (smoke)

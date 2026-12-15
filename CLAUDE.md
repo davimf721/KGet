@@ -25,7 +25,7 @@ cargo build --release --features torrent-native
 ./release.sh --dry-run
 ```
 
-Releases (including Linux/Windows binaries) are built only by GitHub Actions: `./release.sh` validates `main` and starts `release.yml`, which creates the tag. Never push a release tag by hand. The Homebrew formula lives only in the `davimf721/homebrew-kget` tap.
+Releases (including Linux/Windows binaries and the `kget-gui` desktop app for both) are built only by GitHub Actions: `./release.sh` validates `main` and starts `release.yml`, which creates the tag. Never push a release tag by hand. The Homebrew formula lives only in the `davimf721/homebrew-kget` tap.
 
 The Rust binary is `target/release/kget`. The macOS `.app` bundle and `.dmg` go to `release/`.
 
@@ -33,6 +33,7 @@ The Rust binary is `target/release/kget`. The macOS `.app` bundle and `.dmg` go 
 
 ```bash
 ./target/release/kget --gui                    # egui GUI (requires --features gui)
+./target/release/kget-gui                      # same GUI as its own executable (requires --features gui)
 ./target/release/kget <url>                    # basic HTTP download
 ./target/release/kget -a <url>                 # turbo mode (parallel, resumable)
 ./target/release/kget --ftp ftp://...          # FTP
@@ -90,6 +91,10 @@ The root package is the published `Kget` crate, with both a `lib` and a `bin` ta
 - Parses CLI args with clap
 - Routes to: interactive REPL (`src/interactive.rs`), egui GUI (feature-gated, `src/gui.rs`), terminal UI (`src/tui/`, feature-gated), the `daemon`/`queue`/`mcp`/`native-host` subcommands, or CLI mode
 - JSONL event emission for machine-readable output (`--jsonl` flag)
+
+**Desktop app binary** (`src/bin/kget-gui.rs`, `required-features = ["gui"]`):
+- Opens the same egui window as `kget --gui` through `gui::run`; on Windows it uses the GUI subsystem, so no console opens
+- Shipped in Linux and Windows releases so the `kget` CLI does not carry the GUI. New GUI work goes in `src/gui.rs`
 
 **macOS native app** (`macos-app/`):
 - SwiftUI shell that spawns `kget-bin` (the Rust binary renamed)
