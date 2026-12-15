@@ -3,7 +3,9 @@
 //! with throwaway keys) behind a proxy that slows the transfer down.
 //!
 //! Skipped, with a message, where `sshd` or `ssh-keygen` is missing or the
-//! server does not start (Windows, minimal containers).
+//! server does not start (Windows, minimal containers, and Linux without
+//! root, where sshd wants `/run/sshd`). The server only offers SFTP, so an
+//! orphan left by a killed test run gives no shell.
 //!
 //! One test per binary on purpose: it points `HOME` at a temporary
 //! directory (the client records the host key in `~/.ssh/known_hosts`) and
@@ -73,7 +75,8 @@ fn start_sshd(dir: &Path) -> Result<Sshd, String> {
             "Port {port}\nListenAddress 127.0.0.1\nHostKey {d}/host_key\n\
              AuthorizedKeysFile {d}/user_key.pub\nPidFile {d}/sshd.pid\nStrictModes no\n\
              PasswordAuthentication no\nKbdInteractiveAuthentication no\nUsePAM no\n\
-             Subsystem sftp internal-sftp\n",
+             Subsystem sftp internal-sftp\nForceCommand internal-sftp\nPermitTTY no\n\
+             AllowTcpForwarding no\nX11Forwarding no\n",
             d = dir.display()
         ),
     )

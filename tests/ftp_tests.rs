@@ -252,3 +252,81 @@ fn ftp_pause_stops_a_stalled_transfer() {
     assert!(took < Duration::from_secs(1), "pause took {took:?}");
     assert_eq!(part_len(&out), 256 * 1024);
 }
+
+/// The CLI's first Ctrl+C cancels an FTP download cleanly: it says so,
+/// exits with 130 within a second and keeps the `.part`, which the next run
+/// with `-c` resumes (as the macOS app does). In `--jsonl` mode stderr stays
+/// free of the hint.
+#[cfg(unix)]
+#[test]
+fn cli_ctrl_c_cancels_ftp_cleanly_and_the_next_run_resumes() {
+    use std::process::{Command, Stdio};
+
+    let data = payload();
+    let server = FtpServer::start(data.clone(), None);
+    let dir = TempDir::new().unwrap();
+    let out = dir.path().join("cli.bin");
+    // stderr goes to a file: an unread pipe fills up and blocks kget.
+    let stderr_path = dir.path().join("stderr.txt");
+    let run = |jsonl: bool| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_kget"));
+        cmd.env("KGET_CONFIG_DIR", dir.path().join("config"))
+            .env("KGET_KEYCHAIN", "off")
+            .arg(server.url("file.bin"))
+            .arg("-c")
+            .arg("-O")
+            .arg(&out)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(std::fs::File::create(&stderr_path).unwrap());
+        if jsonl {
+            cmd.arg("--jsonl");
+        }
+        cmd.spawn().unwrap()
+    };
+
+    // The first launch of a freshly built binary can take seconds (macOS
+    // checks new executables); keep it out of the timed waits.
+    let warm = Command::new(env!("CARGO_BIN_EXE_kget"))
+        .arg("--version")
+        .output()
+        .unwrap();
+    assert!(warm.status.success());
+
+    let mut resumed_at = Vec::new();
+    for jsonl in [false, true] {
+        let before = part_len(&out);
+        resumed_at.push(before);
+        let mut child = run(jsonl);
+        wait_for("256 KiB more", Duration::from_secs(20), || {
+            if let Ok(Some(status)) = child.try_wait() {
+                let err = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+                panic!("kget exited early ({status}): {err}");
+            }
+            part_len(&out) >= before + 256 * 1024
+        });
+        let t0 = Instant::now();
+        let killed = Command::new("kill")
+            .args(["-INT", &child.id().to_string()])
+            .status()
+            .unwrap();
+        assert!(killed.success());
+        let result = child.wait_with_output().unwrap();
+        let stderr = std::fs::read_to_string(&stderr_path).unwrap();
+        let took = t0.elapsed();
+        assert_eq!(result.status.code(), Some(130), "{stderr}");
+        assert!(took < Duration::from_secs(1), "Ctrl+C took {took:?}");
+        assert_eq!(stderr.contains("press Ctrl+C again"), !jsonl, "{stderr}");
+        assert!(part_len(&out) > before && !out.exists());
+    }
+
+    resumed_at.push(part_len(&out));
+    let done = run(false).wait_with_output().unwrap();
+    assert!(
+        done.status.success(),
+        "{}",
+        std::fs::read_to_string(&stderr_path).unwrap()
+    );
+    assert_eq!(std::fs::read(&out).unwrap(), *data);
+    assert_eq!(server.offsets(), resumed_at, "each run resumes the .part");
+}

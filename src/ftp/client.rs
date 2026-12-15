@@ -304,6 +304,13 @@ impl FtpDownloader {
                     Err(e) if e.kind() == ErrorKind::Interrupted => {}
                     Err(e) => {
                         file.flush()?;
+                        if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) {
+                            return Err(format!(
+                                "FTP server sent nothing for {} s; run again to resume",
+                                IO_TIMEOUT.as_secs()
+                            )
+                            .into());
+                        }
                         return Err(e.into());
                     }
                 }
