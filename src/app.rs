@@ -292,6 +292,14 @@ struct Tracked {
     /// Remove it from the source once it stops ([`DownloadCommand::Remove`]
     /// of a job that was still running).
     remove_when_done: bool,
+    /// URL and output as the source stored them. A daemon that comes back
+    /// may be another one (its queue deleted, another config dir) whose ids
+    /// start again at 1: the same id is then a different download.
+    identity: (String, Option<String>),
+}
+
+fn identity(job: &DownloadJob) -> (String, Option<String>) {
+    (job.url.clone(), job.output.clone())
 }
 
 struct Worker {
@@ -396,6 +404,7 @@ impl Worker {
                 output_path,
                 saved: info.path.clone(),
                 remove_when_done: false,
+                identity: identity(&info.job),
             },
         );
         self.by_gui.insert(gui_id, info.id);
@@ -431,8 +440,15 @@ impl Worker {
                     text: format!("Initializing: {url}"),
                 });
                 let job = gui_job(&url, &output_path, is_advanced, verify_iso, expected_sha256);
+                let submitted = identity(&job);
                 match self.source.submit_at(job, scheduled_at) {
                     Ok(job_id) => {
+                        // The daemon trims the URL and resolves the output.
+                        let identity = self
+                            .source
+                            .get(job_id)
+                            .map(|info| identity(&info.job))
+                            .unwrap_or(submitted);
                         self.jobs.insert(
                             job_id,
                             Tracked {
@@ -440,6 +456,7 @@ impl Worker {
                                 output_path,
                                 saved: None,
                                 remove_when_done: false,
+                                identity,
                             },
                         );
                         self.by_gui.insert(id, job_id);
@@ -581,7 +598,11 @@ impl Worker {
     /// that daemon again; never starts the job in this process while the
     /// daemon may still be writing its file.
     fn resume_lost(&mut self, id: JobId) {
-        let Some(job_id) = self.lost.get(&id).map(|(job_id, _)| *job_id) else {
+        let Some((job_id, known)) = self
+            .lost
+            .get(&id)
+            .map(|(job_id, tracked)| (*job_id, tracked.identity.clone()))
+        else {
             return;
         };
         let Some(daemon) = (self.reconnect)() else {
@@ -594,8 +615,12 @@ impl Worker {
             });
             return;
         };
-        if daemon.get(job_id).is_none() {
-            // The daemon no longer has it, so nothing else writes the file.
+        if daemon
+            .get(job_id)
+            .is_none_or(|info| identity(&info.job) != known)
+        {
+            // The daemon no longer has it (or the id is now another
+            // download): nothing else writes this file.
             self.lost.remove(&id);
             self.send(WorkerToGuiMessage::Forgotten { id });
             return;
@@ -638,7 +663,11 @@ impl Worker {
         self.by_gui.clear();
         let lost: Vec<_> = self.lost.drain().collect();
         for (gui_id, (job_id, tracked)) in lost {
-            let Some(info) = self.source.get(job_id) else {
+            let Some(info) = self
+                .source
+                .get(job_id)
+                .filter(|info| identity(&info.job) == tracked.identity)
+            else {
                 continue;
             };
             self.jobs.insert(job_id, tracked);
@@ -748,6 +777,10 @@ mod tests {
             output_path: "/tmp/a.iso".into(),
             saved: None,
             remove_when_done: false,
+            identity: (
+                "https://example.com/a.iso".into(),
+                Some("/tmp/a.iso".into()),
+            ),
         }
     }
 
@@ -985,12 +1018,22 @@ mod tests {
 
     /// A worker on a [`FlakyDaemon`] whose reconnect works while it is alive.
     fn flaky_worker() -> Flaky {
+        flaky_worker_back_on(None)
+    }
+
+    /// As [`flaky_worker`]; the daemon that answers again is `back`, if
+    /// given (another daemon), instead of the first one.
+    fn flaky_worker_back_on(back: Option<JobManager>) -> Flaky {
         use std::sync::atomic::Ordering::Relaxed;
         let daemon = JobManager::with_concurrency(Config::default(), 1);
         daemon.set_record_history(false);
         let alive = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let first = FlakyDaemon {
+            inner: LocalSource::new(daemon.clone()),
+            alive: alive.clone(),
+        };
         let connect = {
-            let (daemon, alive) = (daemon.clone(), alive.clone());
+            let (daemon, alive) = (back.unwrap_or_else(|| daemon.clone()), alive.clone());
             move || FlakyDaemon {
                 inner: LocalSource::new(daemon.clone()),
                 alive: alive.clone(),
@@ -998,7 +1041,7 @@ mod tests {
         };
         let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
         let (msg_tx, rx) = std::sync::mpsc::channel();
-        let mut worker = Worker::new(Box::new(connect()), Config::default(), msg_tx);
+        let mut worker = Worker::new(Box::new(first), Config::default(), msg_tx);
         worker.reconnect = {
             let alive = alive.clone();
             Box::new(move || {
@@ -1069,6 +1112,50 @@ mod tests {
         cmd_tx.send(DownloadCommand::PauseAll).unwrap();
         wait_for(&rx, |m| matches!(m, WorkerToGuiMessage::Paused { id: 4 }));
         assert_eq!(daemon.get(job_id).unwrap().state, DownloadState::Paused);
+    }
+
+    #[test]
+    fn another_daemon_with_the_same_job_id_is_not_taken_for_the_lost_one() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let dir = tempfile::tempdir().unwrap();
+        // Another daemon (new queue): its first job, a paused download of
+        // someone else, has the same id as the lost one.
+        let other = JobManager::with_concurrency(Config::default(), 1);
+        other.set_record_history(false);
+        let mut theirs = DownloadJob::new("http://127.0.0.1:9/theirs.iso");
+        theirs.output = Some(dir.path().join("theirs.iso").to_string_lossy().into_owned());
+        let their_id = other.submit_scheduled(theirs, Some(other.now() + 3600));
+        other.pause(their_id).unwrap();
+
+        let (daemon, alive, cmd_tx, rx) = flaky_worker_back_on(Some(other.clone()));
+        cmd_tx
+            .send(start(4, dir.path(), Some(daemon.now() + 3600)))
+            .unwrap();
+        wait_for(&rx, |m| {
+            matches!(m, WorkerToGuiMessage::Queued { id: 4, .. })
+        });
+        assert_eq!(daemon.list()[0].id, their_id, "same id in both queues");
+        alive.store(false, Relaxed);
+        wait_for(&rx, |m| {
+            matches!(m, WorkerToGuiMessage::Backend { daemon: false, .. })
+        });
+
+        alive.store(true, Relaxed);
+        cmd_tx.send(DownloadCommand::Resume { id: 4 }).unwrap();
+        let answer = wait_for(&rx, |m| {
+            matches!(
+                m,
+                WorkerToGuiMessage::Error { id: 4, .. }
+                    | WorkerToGuiMessage::Forgotten { id: 4 }
+                    | WorkerToGuiMessage::Attached { id: 4, .. }
+            )
+        });
+        assert!(
+            matches!(answer, WorkerToGuiMessage::Forgotten { id: 4 }),
+            "{answer}"
+        );
+        // Their download is left alone.
+        assert_eq!(other.get(their_id).unwrap().state, DownloadState::Paused);
     }
 
     #[test]

@@ -282,7 +282,6 @@ impl Backend for DaemonClient {
     }
 }
 
-/// The error for a failed read or write of `method`'s exchange.
 /// Set the timeouts on both handles of a connection. On Windows a cloned
 /// socket is a separate handle (WSADuplicateSocket) with its own options,
 /// so setting them on one does not change the other; on Unix both share
@@ -300,6 +299,7 @@ fn set_timeouts(
     Ok(())
 }
 
+/// The error for a failed read or write of `method`'s exchange.
 fn io_error(e: std::io::Error, method: &str) -> RpcError {
     use std::io::ErrorKind;
     match e.kind() {
