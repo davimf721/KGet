@@ -7,10 +7,18 @@
 
 param(
     [Parameter(Mandatory)] [string] $Exe,
-    [string] $Ico = (Join-Path $PSScriptRoot '../packaging/windows/kget.ico')
+    [string] $IcoPath = (Join-Path $PSScriptRoot '../packaging/windows/kget.ico')
 )
 
+Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+
+# Variable names ignore case in PowerShell, and a [string] parameter turns
+# whatever is assigned to it into text: the path is $IcoPath, the bytes
+# $icoBytes. Error messages give sizes and offsets, never byte arrays.
+foreach ($file in $Exe, $IcoPath) {
+    if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw "not found: $file" }
+}
 
 Add-Type -Namespace KGet -Name Res -MemberDefinition @'
 [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
@@ -37,30 +45,35 @@ public static byte[] Read(IntPtr module, int name, int type) {
 }
 '@
 
-$path = (Resolve-Path $Exe).Path
+$path = (Resolve-Path -LiteralPath $Exe).Path
 # LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE: read, do not run.
 $module = [KGet.Res]::LoadLibraryExW($path, [IntPtr]::Zero, 0x22)
 if ($module -eq [IntPtr]::Zero) { throw "could not open $path" }
 try {
     $group = [KGet.Res]::Read($module, 1, 14)
-    if (-not $group) { throw "$path has no icon (RT_GROUP_ICON 1 is missing)" }
-    $ico = [System.IO.File]::ReadAllBytes((Resolve-Path $Ico).Path)
+    if ($null -eq $group) { throw "$path has no icon (RT_GROUP_ICON 1 is missing)" }
+    [byte[]] $icoBytes = [System.IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $IcoPath).Path)
     $count = [BitConverter]::ToUInt16($group, 4)
-    $expected = [BitConverter]::ToUInt16($ico, 4)
+    $expected = [BitConverter]::ToUInt16($icoBytes, 4)
     if ($count -ne $expected) { throw "the icon has $count images, kget.ico has $expected" }
     for ($i = 0; $i -lt $count; $i++) {
         $entry = 6 + 14 * $i
         $id = [BitConverter]::ToUInt16($group, $entry + 12)
         $size = [BitConverter]::ToUInt32($group, $entry + 8)
         $image = [KGet.Res]::Read($module, $id, 3)
-        if (-not $image) { throw "RT_ICON $id is missing" }
+        if ($null -eq $image) { throw "RT_ICON $id is missing" }
         $icoEntry = 6 + 16 * $i
-        $offset = [BitConverter]::ToUInt32($ico, $icoEntry + 12)
-        $icoSize = [BitConverter]::ToUInt32($ico, $icoEntry + 8)
-        $want = $ico[$offset..($offset + $icoSize - 1)]
-        if ($image.Length -ne $icoSize -or $size -ne $icoSize -or
-            [Convert]::ToBase64String($image) -ne [Convert]::ToBase64String([byte[]]$want)) {
-            throw "RT_ICON $id differs from image $i of kget.ico"
+        $offset = [BitConverter]::ToUInt32($icoBytes, $icoEntry + 12)
+        $icoSize = [BitConverter]::ToUInt32($icoBytes, $icoEntry + 8)
+        if ($offset + $icoSize -gt $icoBytes.Length) {
+            throw "kget.ico image $i (offset $offset, $icoSize bytes) runs past the end of the file ($($icoBytes.Length) bytes)"
+        }
+        if ($image.Length -ne $icoSize -or $size -ne $icoSize) {
+            throw "RT_ICON $id is $($image.Length) bytes (group says $size), image $i of kget.ico is $icoSize bytes"
+        }
+        $want = [Convert]::ToBase64String($icoBytes, [int]$offset, [int]$icoSize)
+        if ([Convert]::ToBase64String($image) -ne $want) {
+            throw "RT_ICON $id ($icoSize bytes) differs from image $i of kget.ico (offset $offset)"
         }
         $px = if ($group[$entry] -eq 0) { 256 } else { $group[$entry] }
         Write-Host "ok: ${px}px image, $icoSize bytes"
