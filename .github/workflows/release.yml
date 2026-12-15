@@ -21,23 +21,39 @@ name: Release
 #   HOMEBREW_TAP_TOKEN    fine-grained PAT with "Contents: read & write" on
 #                         davimf721/homebrew-kget
 # Jobs whose secret is missing are skipped with a warning.
+#
+# Rehearsal (dry_run: true, or ./release.sh --rehearse): every build, package
+# and test job runs with the Cargo.toml version, on any branch, and the files
+# the release would publish (plus the notes) stay as the workflow artifact
+# "release-rehearsal". Nothing leaves the run: no tag, no GitHub release, no
+# crates.io, no Homebrew push. Each step that would publish has
+# `if: ${{ !inputs.dry_run }}` (search for "dry_run" to see them all), and only
+# the github-release job has write permission. The rehearsal-check job then
+# compares the files with scripts/release-files.sh.
 
 on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Tag to release (e.g. v1.8.0); created on the selected commit if missing"
-        required: true
+        description: "Tag to release (e.g. v1.8.0); created on the selected commit if missing. Not used in a rehearsal"
+        required: false
+      dry_run:
+        description: "Rehearsal: build and check everything, publish nothing (no tag, release, crates.io or Homebrew)"
+        type: boolean
+        default: false
       commit:
         description: "Commit that was validated; the run stops if the branch has moved (optional)"
         required: false
 
+# Read-only by default; only github-release (which creates the tag and the
+# release) gets contents: write.
 permissions:
-  contents: write
+  contents: read
 
 # One release at a time; a second run waits and then stops in `prepare`.
+# Rehearsals queue separately, so they never hold up or join a release.
 concurrency:
-  group: release
+  group: ${{ inputs.dry_run && 'release-rehearsal' || 'release' }}
   cancel-in-progress: false
 
 env:
@@ -57,8 +73,20 @@ jobs:
         env:
           TAG: ${{ inputs.tag }}
           EXPECTED_COMMIT: ${{ inputs.commit }}
+          DRY_RUN: ${{ inputs.dry_run }}
           GH_TOKEN: ${{ github.token }}
         run: |
+          CRATE_VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          if [ "$DRY_RUN" = true ]; then
+            # The Cargo.toml version, on any branch: MSI versions must be X.Y.Z,
+            # AUR versions cannot contain "-", and every build checks that the
+            # binaries report this version. The tag, release and crates.io
+            # checks below do not apply: nothing is published.
+            echo "Rehearsal of $CRATE_VERSION on $GITHUB_REF ($GITHUB_SHA); nothing will be published"
+            echo "tag=v$CRATE_VERSION" >> "$GITHUB_OUTPUT"
+            echo "version=$CRATE_VERSION" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "::error::Tag must look like vX.Y.Z"
             exit 1
@@ -72,7 +100,6 @@ jobs:
             exit 1
           fi
           VERSION="${TAG#v}"
-          CRATE_VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           if [ "$VERSION" != "$CRATE_VERSION" ]; then
             echo "::error::Tag $TAG does not match Cargo.toml version $CRATE_VERSION"
             exit 1
@@ -369,14 +396,21 @@ jobs:
           if-no-files-found: error
 
   github-release:
-    name: GitHub release
+    name: ${{ inputs.dry_run && 'Release files (rehearsal, nothing published)' || 'GitHub release' }}
     needs: [prepare, build, linux-packages-test, windows-installer, macos-dmg]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     env:
       TAG: ${{ needs.prepare.outputs.tag }}
       VERSION: ${{ needs.prepare.outputs.version }}
     steps:
+      # No GITHUB_TOKEN left in .git/config: this job has contents: write and
+      # runs the branch's scripts, so nothing here may push or tag with git.
+      # Only the guarded "Create release" step writes, with its own token.
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
           pattern: dist-*
@@ -384,6 +418,8 @@ jobs:
           merge-multiple: true
       - name: Checksums and release notes
         shell: bash
+        env:
+          DRY_RUN: ${{ inputs.dry_run }}
         run: |
           cd dist
           sha256sum * > "SHA256SUMS-${VERSION}.txt"
@@ -394,7 +430,16 @@ jobs:
             $0 ~ "^## \\[" v "\\]" { on=1; next }
             on && /^## \[/ { exit }
             on { print }
-          ' CHANGELOG.md > notes.md
+          ' CHANGELOG.md > section.md
+          # A rehearsal usually runs before `changelog.py assemble`: while
+          # fragments wait in changelog.d/ (release.sh refuses a real release
+          # then), show the English section they would give instead of the
+          # current version's old one.
+          if [ "$DRY_RUN" = true ] && [ -n "$(python3 -B scripts/changelog.py list)" ]; then
+            python3 -B scripts/changelog.py preview --version "$VERSION" |
+              awk '/^===== CHANGELOG.md$/ { on=1; getline; next } /^===== / { on=0 } on' > section.md
+          fi
+          cat section.md > notes.md
           {
             echo
             echo "## Install"
@@ -435,7 +480,20 @@ jobs:
           ARCHIVE="KGet-${VERSION}-package-manifests.tar.gz"
           tar -C manifests -czf "dist/${ARCHIVE}" .
           (cd dist && sha256sum "$ARCHIVE" >> "SHA256SUMS-${VERSION}.txt")
+      # Rehearsal: the files and notes stay in the run, for rehearsal-check.
+      - name: Keep the release files (rehearsal)
+        if: ${{ inputs.dry_run }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-rehearsal
+          path: |
+            dist/
+            notes.md
+          if-no-files-found: error
+          retention-days: 7
+      # PUBLISHES: creates the tag and the GitHub release.
       - name: Create release
+        if: ${{ !inputs.dry_run }}
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ env.TAG }}
@@ -445,8 +503,27 @@ jobs:
           files: dist/*
           fail_on_unmatched_files: true
 
+  # Rehearsal: lists the files the release would publish and checks them
+  # against scripts/release-files.sh, their checksums and the notes.
+  rehearsal-check:
+    name: Rehearsal check (files the release would publish)
+    if: ${{ inputs.dry_run }}
+    needs: [prepare, github-release]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-rehearsal
+          path: rehearsal
+      - name: Compare with the expected files
+        shell: bash
+        run: bash scripts/check-release-files.sh "${{ needs.prepare.outputs.version }}" rehearsal
+
+  # PUBLISHES: crates.io. Never in a rehearsal.
   crates-io:
     name: Publish to crates.io
+    if: ${{ !inputs.dry_run }}
     needs: [prepare, github-release]
     runs-on: ubuntu-latest
     env:
@@ -469,8 +546,10 @@ jobs:
           fi
           cargo publish --locked
 
+  # PUBLISHES: pushes to davimf721/homebrew-kget. Never in a rehearsal.
   homebrew:
     name: Update Homebrew tap
+    if: ${{ !inputs.dry_run }}
     needs: [prepare, github-release]
     runs-on: ubuntu-latest
     env:

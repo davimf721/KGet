@@ -1371,6 +1371,10 @@ impl KGetGui {
             .parent()
             .map(|p| p.to_path_buf())
             .unwrap_or_else(|| PathBuf::from(&self.output_path));
+        use kget::system_open::{Action, allow};
+        if !matches!(allow(Action::Open, folder_path.as_os_str()), Ok(true)) {
+            return;
+        }
         #[cfg(target_os = "macos")]
         let _ = std::process::Command::new("open").arg(&folder_path).spawn();
         #[cfg(target_os = "linux")]
@@ -1384,6 +1388,10 @@ impl KGetGui {
     }
 
     fn open_download_file(&self, path: &str) {
+        use kget::system_open::{Action, allow};
+        if !matches!(allow(Action::Open, path.as_ref()), Ok(true)) {
+            return;
+        }
         #[cfg(target_os = "macos")]
         let _ = std::process::Command::new("open").arg(path).spawn();
         #[cfg(target_os = "linux")]

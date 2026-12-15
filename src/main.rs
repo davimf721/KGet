@@ -1106,7 +1106,14 @@ fn run_cli(args: &Args, config: Config) -> Result<i32, BoxError> {
             // The daemon keeps the schedule, so closing the terminal does not lose it.
             params.scheduled_at = Some(runner::next_start_time(at_time)?);
         }
-        return daemon_cli::download_via_daemon(&params, args.quiet || args.jsonl, &ctx.cancel);
+        let output = if args.jsonl {
+            daemon_cli::ViaDaemonOutput::Jsonl
+        } else if args.quiet {
+            daemon_cli::ViaDaemonOutput::Quiet
+        } else {
+            daemon_cli::ViaDaemonOutput::Text
+        };
+        return daemon_cli::download_via_daemon(&params, output, &ctx.cancel);
     }
 
     // Scheduled start (applies to both batch and single-URL)

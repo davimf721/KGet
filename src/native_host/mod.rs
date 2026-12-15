@@ -511,7 +511,12 @@ fn is_connection_error(e: &RpcError) -> bool {
 /// Open `path` with its default application, or select it in the file
 /// manager (`select`). Returns whether a process was started.
 fn launch_file_manager(path: &Path, select: bool) -> bool {
+    use crate::system_open::{Action, allow};
     use std::process::{Command, Stdio};
+    let action = if select { Action::Reveal } else { Action::Open };
+    if !matches!(allow(action, path.as_os_str()), Ok(true)) {
+        return false;
+    }
     let mut cmd;
     if cfg!(target_os = "macos") {
         cmd = Command::new("open");

@@ -505,6 +505,18 @@ are added without changing `"v"`, so ignore the ones you don't know; `"v"` is bu
 existing event or field is removed or changes meaning. In `--batch` mode every event also carries
 the `url` it belongs to.
 
+With `--via-daemon`, the download events above come from the daemon in the same shape, and two more events
+identify the daemon job:
+
+```jsonc
+{"v":1,"event":"queued","job_id":7,"scheduled_at":1797631200}   // first line; scheduled_at is null without --at
+{"v":1,"event":"detached","job_id":7,"state":"queued","scheduled_at":1797631200} // Ctrl+C: last line, exit 130
+```
+
+`job_id` is the id for `kget queue status|cancel <id>`; `scheduled_at` is Unix seconds. After `detached`, the job
+stays in the daemon in the given `state`. Otherwise the stream ends with `completed` or `error`, also when the job is
+cancelled (`code` `cancelled`), paused (`paused`) or removed (`removed`) in the daemon before it starts.
+
 Exit codes: `0` success, `1` error, `130` cancelled (Ctrl+C — partial data is kept for resume).
 
 ### All CLI flags
