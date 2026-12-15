@@ -31,8 +31,9 @@ mod gui;
 #[derive(Parser)]
 #[command(name = "kget-gui", version)]
 struct Args {
-    /// URL or file to put in the URL field (also what a file manager passes
-    /// when a file is dropped on the app or opened with it)
+    /// URL, file or `kget://` link to put in the URL field (also what the
+    /// system passes when a file is dropped on the app or a kget:// link is
+    /// opened)
     url: Option<String>,
 }
 
@@ -43,10 +44,15 @@ fn main() {
         Err(e) if !e.use_stderr() => e.exit(),
         Err(e) => fail(&e.render().to_string(), e.exit_code()),
     };
+    let url = match args.url.as_deref().map(kget::protocol::resolve_kget_link) {
+        None => None,
+        Some(Ok(url)) => Some(url),
+        Some(Err(msg)) => fail(&format!("Error: {msg}"), 2),
+    };
     let result = Config::load()
         .map_err(|e| format!("Could not load the configuration: {e}"))
         .and_then(|config| {
-            gui::run(config, args.url).map_err(|e| format!("Could not open the window: {e}"))
+            gui::run(config, url).map_err(|e| format!("Could not open the window: {e}"))
         });
     if let Err(msg) = result {
         fail(&format!("Error: {msg}"), 1);

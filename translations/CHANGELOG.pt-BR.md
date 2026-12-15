@@ -29,9 +29,23 @@ e este projeto adere ao [Versionamento Semântico](https://semver.org/spec/v2.0.
   continuam do mesmo tamanho. No Windows ele abre sem janela de console. A versão de Linux roda no Ubuntu 22.04,
   Debian 12 ou mais novos (x86_64, X11 ou Wayland); o seletor de pastas usa o xdg-desktop-portal (ou o `zenity`), e as
   caixas de erro precisam do `zenity`.
+- **Instalador para Windows:** `KGet-<versão>-windows-x64.msi` instala o KGet em Arquivos de Programas com atalho no
+  menu Iniciar, adiciona o `kget` ao PATH (opcional, ligado por padrão), registra os links `kget://` e se desinstala
+  por Aplicativos instalados. Ainda não tem assinatura digital, então o SmartScreen pode pedir confirmação.
+- O `kget-gui` aceita links `kget://download?url=<URL codificada>` e `kget://host/caminho`, os mesmos que o app do
+  macOS lê, e preenche a URL para a qual eles apontam.
 - `kget-gui <url>` abre com a URL já preenchida, o que também vale para soltar um arquivo sobre o app. Erros na
   abertura, inclusive um argumento inválido, aparecem numa caixa de diálogo.
 - Compilar com `--features gui` agora também gera o `kget-gui`; `kget --gui` continua funcionando.
+- **Ícone na bandeja para o app de desktop no Linux e no Windows:** o menu mostra quantos downloads estão ativos e
+  oferece Open KGet, Pause All e Quit KGet; um clique com o botão esquerdo abre a janela. Downloads pausados mostram
+  um botão Resume que continua do arquivo parcial.
+- Fechar a janela deixa o KGet rodando na bandeja, e os downloads continuam. No Linux isso precisa de um host de
+  bandeja (KDE, Xfce, Cinnamon, MATE e o GNOME do Ubuntu têm um); no GNOME sem a extensão AppIndicator, fechar a
+  janela encerra o KGet como antes. A bandeja do Linux não precisa de GTK nem de libappindicator. O macOS não muda.
+- **Notificações** quando um download termina ou falha, também com a janela fechada.
+- **Um app só por usuário:** abrir o KGet de novo (menu, arquivo .desktop, um link) mostra a janela do app que já está
+  aberto em vez de iniciar outro, e repassa a URL com que foi aberto.
 
 - **Perfis de banda por horário:** `bandwidth.profiles` no `config.json` define um limite global para a fila inteira
   por faixa de horário local, por exemplo 2 MiB/s das 08:00 às 18:00 e sem limite no resto do dia. Uma faixa pode
@@ -53,6 +67,9 @@ e este projeto adere ao [Versionamento Semântico](https://semver.org/spec/v2.0.
 
 ### Desenvolvimento
 - O CI compila o `kget-gui` no Linux e no Windows e confere se ele informa a versão.
+- O CI roda os testes unitários do app de desktop no Linux e no Windows.
+- O CI gera o instalador do Windows, instala em modo silencioso, confere os arquivos, o atalho do menu Iniciar, o PATH
+  e o registro do `kget://`, depois desinstala e confere que tudo saiu. A release faz a mesma checagem.
 
 ## [1.8.1] - 2026-12-14
 
