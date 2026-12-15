@@ -963,3 +963,62 @@ fn plain_at_hints_at_a_running_daemon_and_waits_here() {
     }
     daemon.shutdown(&dirs);
 }
+
+/// `kget --via-daemon` without --at: the first Ctrl+C stops following, the
+/// download keeps running in the daemon, and the message says so (KGE-91).
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn via_daemon_ctrl_c_detaches_a_running_download() {
+    let server = MockServer::start().await;
+    // The response takes 60 s, so the job is still running when Ctrl+C comes.
+    Mock::given(method("GET"))
+        .and(path("/slow.iso"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_bytes(b"slow".to_vec())
+                .set_delay(Duration::from_secs(60)),
+        )
+        .mount(&server)
+        .await;
+    let url = format!("{}/slow.iso", server.uri());
+
+    tokio::task::spawn_blocking(move || {
+        let dirs = Dirs::new();
+        let daemon = Daemon::start(&dirs, &[], &[]);
+        let c = client(&dirs);
+        let out = dirs.downloads.join("slow.iso");
+        let out = out.to_str().unwrap().to_string();
+
+        for (id, quiet) in [(1, false), (2, true)] {
+            let mut args = vec!["--via-daemon", "-O", out.as_str(), url.as_str()];
+            if quiet {
+                args.insert(0, "--quiet");
+            }
+            let mut run = ClientRun::spawn(&dirs, &args);
+            wait_jobs(&c, id as usize);
+            wait_state(&c, id, &["running"]);
+            let sent = Instant::now();
+            run.interrupt();
+            assert_eq!(run.exit_code(Duration::from_secs(5)), 130, "quiet={quiet}");
+            assert!(
+                sent.elapsed() < Duration::from_secs(2),
+                "quiet={quiet}: {:?}",
+                sent.elapsed()
+            );
+            let err = run.stderr();
+            assert!(
+                err.contains(&format!("Detached: job {id} keeps running in the daemon"))
+                    && err.contains(&format!("kget queue cancel {id}"))
+                    && err.contains("kget queue list"),
+                "quiet={quiet}: {err}"
+            );
+            assert!(!err.contains("Stopping"), "quiet={quiet}: {err}");
+            assert!(!err.contains("Scheduled"), "quiet={quiet}: {err}");
+            assert_eq!(c.get(id).unwrap()["state"], "running", "quiet={quiet}");
+            c.call("cancel", json!({"id": id})).unwrap();
+        }
+        daemon.shutdown(&dirs);
+    })
+    .await
+    .unwrap();
+}

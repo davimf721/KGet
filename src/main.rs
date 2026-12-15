@@ -56,7 +56,8 @@ struct Args {
     #[command(subcommand)]
     command: Option<Command>,
 
-    /// Run the download through the background daemon (started if needed)
+    /// Run the download through the background daemon (started if needed).
+    /// The first Ctrl+C stops following and leaves the job in the daemon
     #[arg(long = "via-daemon")]
     via_daemon: bool,
 
@@ -1071,9 +1072,9 @@ fn run_cli(args: &Args, config: Config) -> Result<i32, BoxError> {
     let cancel = Arc::new(AtomicBool::new(false));
     // Whether the current download stops cleanly on Ctrl+C (others exit immediately).
     let cancel_aware = Arc::new(AtomicBool::new(true));
-    // `--via-daemon --at`: the first Ctrl+C only stops following the job,
-    // which stays scheduled in the daemon (see `schedule_via_daemon`).
-    let detaches = args.via_daemon && args.batch.is_none() && args.at.is_some();
+    // `--via-daemon`: the first Ctrl+C only stops following the job, which
+    // stays in the daemon (see `download_via_daemon`).
+    let detaches = args.via_daemon && args.batch.is_none();
     {
         let c = cancel.clone();
         let aware = cancel_aware.clone();
@@ -1104,9 +1105,8 @@ fn run_cli(args: &Args, config: Config) -> Result<i32, BoxError> {
         if let Some(ref at_time) = args.at {
             // The daemon keeps the schedule, so closing the terminal does not lose it.
             params.scheduled_at = Some(runner::next_start_time(at_time)?);
-            return daemon_cli::schedule_via_daemon(&params, args.quiet || args.jsonl, &ctx.cancel);
         }
-        return daemon_cli::download_via_daemon(&params, args.quiet || args.jsonl);
+        return daemon_cli::download_via_daemon(&params, args.quiet || args.jsonl, &ctx.cancel);
     }
 
     // Scheduled start (applies to both batch and single-URL)
