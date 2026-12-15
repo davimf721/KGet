@@ -4,13 +4,18 @@
 # on a computer you use.
 #
 #   pwsh scripts/test-windows-installer.ps1 -Msi <file.msi> [-Version X.Y.Z]
+#       [-UpgradeMsi <file.msi> -UpgradeVersion X.Y.Z]
 #
-# Two rounds: everything (the default for a silent install), then without the
-# "Add kget to PATH" feature (ADDLOCAL=Main), which must leave PATH alone.
+# Rounds: everything (the default for a silent install); without the "Add kget
+# to PATH" feature (ADDLOCAL=Main), which must leave PATH alone; and, with
+# -UpgradeMsi (the same files built with a higher -Version), an upgrade over
+# -Msi followed by a downgrade attempt that must be refused.
 
 param(
     [Parameter(Mandatory)] [string] $Msi,
-    [string] $Version
+    [string] $Version,
+    [string] $UpgradeMsi,
+    [string] $UpgradeVersion
 )
 
 $ErrorActionPreference = 'Stop'
@@ -31,12 +36,22 @@ function Check([bool] $ok, [string] $what) {
     else { Write-Host "FAILED: $what"; $script:Failures++ }
 }
 
-function Invoke-Msiexec([string[]] $arguments, [string] $log) {
+function Start-Msiexec([string[]] $arguments, [string] $log) {
     $p = Start-Process msiexec.exe -ArgumentList ($arguments + @('/qn', '/norestart', '/l*v', "`"$log`"")) -Wait -PassThru
-    if ($p.ExitCode -ne 0 -and $p.ExitCode -ne 3010) {
+    return $p.ExitCode
+}
+
+function Invoke-Msiexec([string[]] $arguments, [string] $log) {
+    $code = Start-Msiexec $arguments $log
+    if ($code -ne 0 -and $code -ne 3010) {
         Get-Content $log -Tail 60
-        throw "msiexec $($arguments -join ' ') exited with $($p.ExitCode)"
+        throw "msiexec $($arguments -join ' ') exited with $code"
     }
+}
+
+function KGetEntries {
+    @(Get-ChildItem 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall' |
+        Get-ItemProperty | Where-Object { $_.DisplayName -eq 'KGet' })
 }
 
 function MachinePath { (Get-ItemProperty $EnvKey).Path -split ';' | ForEach-Object { $_.TrimEnd('\') } }
@@ -74,9 +89,8 @@ function Test-Installed([bool] $withPath) {
     $protocol = Get-ItemProperty $SchemeKey -Name 'URL Protocol' -ErrorAction SilentlyContinue
     Check ($null -ne $protocol) 'kget:// key has the URL Protocol value'
 
-    $arp = Get-ChildItem 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall' |
-        Get-ItemProperty | Where-Object { $_.DisplayName -eq 'KGet' }
-    Check ($null -ne $arp -and $arp.DisplayVersion -eq $Version) "Apps and features lists KGet $Version"
+    $arp = KGetEntries
+    Check ($arp.Count -eq 1 -and $arp[0].DisplayVersion -eq $Version) "Apps and features lists KGet $Version once"
 }
 
 function Test-Removed {
@@ -103,6 +117,33 @@ Test-Installed $false
 Write-Host '== Uninstall'
 Invoke-Msiexec @('/x', "`"$Msi`"") (Join-Path $Logs 'uninstall-main.log')
 Test-Removed
+
+if ($UpgradeMsi) {
+    if (-not $UpgradeVersion) { throw '-UpgradeMsi needs -UpgradeVersion' }
+    $UpgradeMsi = (Resolve-Path $UpgradeMsi).Path
+    Write-Host "== Upgrade: $Version, then $UpgradeVersion over it"
+    Invoke-Msiexec @('/i', "`"$Msi`"") (Join-Path $Logs 'upgrade-old.log')
+    Invoke-Msiexec @('/i', "`"$UpgradeMsi`"") (Join-Path $Logs 'upgrade-new.log')
+    $arp = KGetEntries
+    Check ($arp.Count -eq 1) "one Apps and features entry after the upgrade (found $($arp.Count))"
+    Check ($arp.Count -ge 1 -and $arp[0].DisplayVersion -eq $UpgradeVersion) "the entry is version $UpgradeVersion"
+    $count = @((MachinePath) | Where-Object { $_ -eq $InstallDir }).Count
+    Check ($count -eq 1) "system PATH has $InstallDir once (found $count)"
+    $cmd = (Get-ItemProperty "$SchemeKey\shell\open\command" -ErrorAction SilentlyContinue).'(default)'
+    Check ($cmd -eq "`"$InstallDir\kget-gui.exe`" -- `"%1`"") "kget:// still opens with: $cmd"
+    Check (Test-Path (Join-Path $InstallDir 'kget-gui.exe')) 'kget-gui.exe still installed'
+    Check (Test-Path $Shortcut) 'Start menu shortcut still there'
+
+    Write-Host "== Downgrade to $Version must be refused"
+    $code = Start-Msiexec @('/i', "`"$Msi`"") (Join-Path $Logs 'downgrade.log')
+    Check ($code -ne 0 -and $code -ne 3010) "downgrade refused (msiexec exit code $code)"
+    $arp = KGetEntries
+    Check ($arp.Count -eq 1 -and $arp[0].DisplayVersion -eq $UpgradeVersion) "KGet $UpgradeVersion still installed"
+
+    Write-Host '== Uninstall'
+    Invoke-Msiexec @('/x', "`"$UpgradeMsi`"") (Join-Path $Logs 'upgrade-uninstall.log')
+    Test-Removed
+}
 
 if ($Failures -gt 0) {
     Write-Host "$Failures check(s) failed; msiexec logs are in $Logs"

@@ -118,7 +118,10 @@ pub fn resolve_kget_link(input: &str) -> Result<String, String> {
         return Ok(input.to_string());
     }
     let parsed = url::Url::parse(input).map_err(|e| format!("Invalid kget:// link: {e}"))?;
-    if parsed.host_str() == Some("download") {
+    if parsed
+        .host_str()
+        .is_some_and(|h| h.eq_ignore_ascii_case("download"))
+    {
         return match parsed.query_pairs().find(|(k, _)| k == "url") {
             Some((_, v)) if !v.trim().is_empty() => Ok(v.trim().to_string()),
             _ => Err("This kget://download link has no url parameter".to_string()),
@@ -146,6 +149,10 @@ mod tests {
         assert_eq!(
             resolve_kget_link("KGET://download?url=magnet%3A%3Fxt%3Durn%3Abtih%3Aabc"),
             Ok("magnet:?xt=urn:btih:abc".to_string())
+        );
+        assert_eq!(
+            resolve_kget_link("kget://DOWNLOAD?url=https%3A%2F%2Fexample.com%2Fa.iso"),
+            Ok("https://example.com/a.iso".to_string())
         );
         assert_eq!(
             resolve_kget_link("kget://example.com/file.zip?x=1"),

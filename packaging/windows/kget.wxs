@@ -21,8 +21,10 @@
     <MajorUpgrade DowngradeErrorMessage="A newer version of KGet is already installed." />
     <MediaTemplate EmbedCab="yes" />
 
-    <Icon Id="KGetIcon" SourceFile="$(var.BinDir)\kget.ico" />
-    <Property Id="ARPPRODUCTICON" Value="KGetIcon" />
+    <!-- Windows Installer saves the icon under its Id: keep the .ico extension
+         or Explorer shows a generic icon. -->
+    <Icon Id="KGet.ico" SourceFile="$(var.BinDir)\kget.ico" />
+    <Property Id="ARPPRODUCTICON" Value="KGet.ico" />
     <Property Id="ARPURLINFOABOUT" Value="https://github.com/davimf721/KGet" />
     <Property Id="ARPHELPLINK" Value="https://github.com/davimf721/KGet/issues" />
 
@@ -50,7 +52,7 @@
         <File Id="KGetGuiExe" Source="$(var.BinDir)\kget-gui.exe" KeyPath="yes">
           <Shortcut Id="StartMenuShortcut" Directory="ProgramMenuFolder" Name="KGet"
                     Description="KGet download manager" WorkingDirectory="INSTALLFOLDER"
-                    Icon="KGetIcon" Advertise="yes" />
+                    Icon="KGet.ico" Advertise="yes" />
         </File>
       </Component>
       <Component Id="KGetCli">
