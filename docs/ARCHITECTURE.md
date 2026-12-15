@@ -79,6 +79,11 @@ the browser extension's native host.
   `127.0.0.1` with a random token kept in an owner-only file (`daemon.tcp`).
 - **Queue:** queued, running and paused jobs are saved in `jobs.db` (SQLite),
   so a restarted daemon resumes them. A lock file keeps a single instance.
+- **Scheduled jobs:** `submit` with `scheduled_at` (Unix seconds) keeps a job
+  `queued` until that time without taking a slot; `JobManager` holds them in
+  a time-ordered set and a timer thread starts them. The time is part of the
+  saved snapshot (and a `scheduled_at` column, schema v2), so a restart keeps
+  it; a time that passed while the daemon was stopped starts the job at once.
 - **Limits:** outputs stay inside `daemon.download_dir` unless
   `daemon.allow_outside_download_dir` is set. Secrets are redacted from
   responses and from `daemon.log`.

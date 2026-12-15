@@ -493,11 +493,15 @@ async fn mcp_uses_a_running_daemon() {
     tokio::task::spawn_blocking(move || {
         let dirs = Dirs::new();
         let _daemon = Daemon::start(&dirs, &[], &[]);
+        let when = (chrono::Local::now() + chrono::Duration::days(2))
+            .format("%Y-%m-%d %H:%M")
+            .to_string();
         let input = [
             json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}),
             json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
             json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"download","arguments":{"url": url, "dir": "agent"}}}),
             json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_config","arguments":{}}}),
+            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"download","arguments":{"url": format!("{url}?later"), "dir": "agent", "start_at": when}}}),
         ]
         .iter()
         .map(|v| format!("{v}\n"))
@@ -516,7 +520,7 @@ async fn mcp_uses_a_running_daemon() {
         stdin.write_all(input.as_bytes()).unwrap();
         let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
         let mut answers = std::collections::HashMap::new();
-        while answers.len() < 3 {
+        while answers.len() < 4 {
             let msg: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
             if let Some(id) = msg["id"].as_u64() {
                 answers.insert(id, msg);
@@ -528,9 +532,132 @@ async fn mcp_uses_a_running_daemon() {
         assert_eq!(dl["isError"], false, "{dl}");
         assert_eq!(dl["structuredContent"]["state"], "completed");
         assert_eq!(answers[&3]["result"]["structuredContent"]["backend"], "daemon");
-        // The job lives in the daemon.
-        assert_eq!(client(&dirs).list().unwrap().len(), 1);
+        let sched = &answers[&4]["result"];
+        assert_eq!(sched["isError"], false, "{sched}");
+        assert_eq!(sched["structuredContent"]["state"], "queued");
+        let sched_id = sched["structuredContent"]["id"].as_u64().unwrap();
+        // The jobs live in the daemon: the schedule outlives the MCP session.
+        let c = client(&dirs);
+        assert_eq!(c.list().unwrap().len(), 2);
+        let kept = c.get(sched_id).unwrap();
+        assert_eq!(kept["state"], "queued");
+        assert!(kept["scheduled_at"].as_u64().is_some(), "{kept}");
+        assert!(kept["started_at"].is_null());
     })
     .await
     .unwrap();
+}
+
+/// Run `kget queue …` against the test daemon; returns (success, stdout, stderr).
+fn queue_cli(dirs: &Dirs, args: &[&str]) -> (bool, String, String) {
+    let out = dirs
+        .command()
+        .arg("queue")
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .expect("run kget queue");
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scheduled_jobs_survive_a_restart_and_start_on_time() {
+    let server = MockServer::start().await;
+    mount(&server, "night.iso", b"night").await;
+    mount(&server, "soon.bin", b"soon").await;
+    let uri = server.uri();
+
+    tokio::task::spawn_blocking(move || {
+        let dirs = Dirs::new();
+        let daemon = Daemon::start(&dirs, &[], &[]);
+        let night_url = format!("{uri}/night.iso");
+
+        // A full date in the past is rejected and nothing is queued.
+        let (ok, _, err) = queue_cli(
+            &dirs,
+            &["add", &night_url, "--at", "2020-01-01 00:00", "--no-start"],
+        );
+        assert!(!ok);
+        assert!(err.contains("in the past"), "{err}");
+        assert!(client(&dirs).list().unwrap().is_empty());
+
+        // Two days ahead (local time), through the CLI.
+        let when = (chrono::Local::now() + chrono::Duration::days(2))
+            .format("%Y-%m-%d %H:%M")
+            .to_string();
+        let (ok, out, err) = queue_cli(&dirs, &["add", &night_url, "--at", &when, "--no-start"]);
+        assert!(ok, "{out}{err}");
+        assert!(
+            out.contains("Scheduled job 1") && out.contains(&when),
+            "{out}"
+        );
+        let (ok, out, _) = queue_cli(&dirs, &["list"]);
+        assert!(ok);
+        assert!(
+            out.contains("scheduled") && out.contains(&format!("at {when}")),
+            "{out}"
+        );
+        let job = client(&dirs).get(1).unwrap();
+        assert_eq!(job["state"], "queued");
+        let at = job["scheduled_at"].as_u64().unwrap();
+
+        // Restart: the schedule is kept and nothing starts early.
+        daemon.shutdown(&dirs);
+        let daemon = Daemon::start(&dirs, &[], &[]);
+        let c = client(&dirs);
+        let job = c.get(1).unwrap();
+        assert_eq!(job["state"], "queued", "{job}");
+        assert_eq!(job["scheduled_at"], at);
+        assert!(job["started_at"].is_null(), "{job}");
+
+        // Cancel before the time.
+        let (ok, out, err) = queue_cli(&dirs, &["cancel", "1"]);
+        assert!(ok, "{out}{err}");
+        let job = c.get(1).unwrap();
+        assert_eq!(job["state"], "cancelled");
+        assert!(job["started_at"].is_null());
+
+        // Two seconds ahead over JSON-RPC: the daemon starts it by itself,
+        // with no client waiting, and not before its time.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let mut p = SubmitParams::new(format!("{uri}/soon.bin"));
+        p.scheduled_at = Some(now + 2);
+        let soon = c.submit(&p).unwrap();
+        assert_eq!(soon["state"], "queued");
+        let id = soon["id"].as_u64().unwrap();
+        drop(c);
+        let c = client(&dirs);
+        let done = wait_state(&c, id, &["completed", "failed"]);
+        assert_eq!(done["state"], "completed", "{done}");
+        assert!(done["started_at"].as_u64().unwrap() >= now + 2, "{done}");
+        assert_eq!(
+            std::fs::read(done["path"].as_str().unwrap()).unwrap(),
+            b"soon"
+        );
+
+        // Past times over JSON-RPC are rejected too.
+        let mut p = SubmitParams::new(format!("{uri}/soon.bin"));
+        p.scheduled_at = Some(now - 3600);
+        assert_eq!(c.submit(&p).unwrap_err().code, codes::INVALID_PARAMS);
+        daemon.shutdown(&dirs);
+    })
+    .await
+    .unwrap();
+
+    // The cancelled night job never reached the server.
+    let night_hits = server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| r.url.path() == "/night.iso")
+        .count();
+    assert_eq!(night_hits, 0);
 }

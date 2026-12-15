@@ -341,3 +341,31 @@ fn parse_errors_keep_the_session_alive() {
     assert_eq!(lines[2]["error"]["code"], -32600);
     assert!(lines[3]["result"]["tools"].is_array());
 }
+
+#[test]
+fn scheduling_without_a_daemon_is_refused() {
+    // `--no-daemon`: the queue lives in this process and would vanish with
+    // the session, so start_at is refused instead of silently lost.
+    let env = Env::new();
+    let mut s = Session::start(&env);
+    let url = "http://127.0.0.1:9/later.iso";
+
+    let past = s.tool(
+        20,
+        "download",
+        json!({"url": url, "start_at": "2020-01-01 00:00"}),
+    );
+    assert_eq!(past["result"]["isError"], true, "{past}");
+    let text = past["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("in the past"), "{text}");
+
+    let when = (chrono::Local::now() + chrono::Duration::days(2))
+        .format("%Y-%m-%d %H:%M")
+        .to_string();
+    let r = s.tool(21, "download", json!({"url": url, "start_at": when}));
+    assert_eq!(r["result"]["isError"], true, "{r}");
+    let text = r["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("needs the KGet daemon"), "{text}");
+    let list = s.tool(22, "list_downloads", json!({}));
+    assert_eq!(list["result"]["structuredContent"]["jobs"], json!([]));
+}

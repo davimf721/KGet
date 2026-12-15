@@ -566,6 +566,10 @@ struct QueueAddArgs {
     /// Torrent: seed for this long (30m, 2h; bare number = minutes)
     #[arg(long = "seed-time", value_name = "DURATION")]
     seed_time: Option<String>,
+    /// Start at this local time: HH:MM (next occurrence) or "YYYY-MM-DD HH:MM";
+    /// the daemon keeps the schedule even after the terminal is closed
+    #[arg(long = "at", value_name = "TIME")]
+    at: Option<String>,
 }
 
 impl QueueAddArgs {
@@ -623,7 +627,12 @@ impl QueueAddArgs {
             self.seed_ratio.as_deref(),
             self.seed_time.as_deref(),
         )?;
-        Ok(SubmitParams::from_job(&job, &std::env::current_dir()?))
+        let mut params = SubmitParams::from_job(&job, &std::env::current_dir()?);
+        params.scheduled_at = match self.at.as_deref() {
+            Some(at) => Some(runner::parse_start_time(at)?),
+            None => None,
+        };
+        Ok(params)
     }
 }
 
