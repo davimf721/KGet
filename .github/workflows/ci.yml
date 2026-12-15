@@ -67,6 +67,11 @@ jobs:
       # Linux and Windows releases ship the desktop app as `kget-gui`; build it
       # here too so a break shows up before release day. Linux is covered by
       # the gui-linux job, in the same container the release uses.
+      # Unit tests of the desktop app (src/gui.rs, src/gui_tray.rs), whose
+      # tray code only compiles on Linux and Windows.
+      - name: GUI tests
+        if: runner.os == 'Windows'
+        run: cargo test --locked --features gui --bin kget-gui
       - name: Desktop app (kget-gui) builds and starts
         if: runner.os == 'Windows'
         shell: bash
@@ -80,6 +85,18 @@ jobs:
             echo "::error::kget-gui --version printed '$REPORTED', expected 'kget-gui $EXPECTED'"
             exit 1
           fi
+      # The release builds the same installer from release binaries; here the
+      # debug ones are enough to check what it installs and removes.
+      - name: Windows installer (build, silent install, uninstall)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          cargo build --locked --bin kget
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          ./scripts/build-windows-installer.ps1 -Kget target/debug/kget.exe -KgetGui target/debug/kget-gui.exe -Out installer/KGet-ci.msi
+          # Same files with a higher version, to test upgrades and downgrades.
+          ./scripts/build-windows-installer.ps1 -Version 9.9.9 -Kget target/debug/kget.exe -KgetGui target/debug/kget-gui.exe -Out installer/KGet-ci-9.9.9.msi
+          ./scripts/test-windows-installer.ps1 -Msi installer/KGet-ci.msi -UpgradeMsi installer/KGet-ci-9.9.9.msi -UpgradeVersion 9.9.9
 
   gui-linux:
     name: Desktop app (Linux, Ubuntu 22.04 container)
@@ -111,6 +128,8 @@ jobs:
           fi
           echo "Newest glibc symbol needed:"
           objdump -T "$BIN" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1
+      - name: GUI tests
+        run: cargo test --locked --features gui --bin kget-gui
 
   fuzz:
     name: Fuzz (smoke)
