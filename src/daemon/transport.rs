@@ -145,6 +145,15 @@ impl Stream {
         }
     }
 
+    /// Timeout of blocking writes (`None` = wait forever).
+    pub fn set_write_timeout(&self, t: Option<Duration>) -> io::Result<()> {
+        match self {
+            #[cfg(unix)]
+            Stream::Unix(s) => s.set_write_timeout(t),
+            Stream::Tcp(s) => s.set_write_timeout(t),
+        }
+    }
+
     /// Close both directions (wakes a thread blocked reading it).
     pub fn shutdown(&self) {
         match self {

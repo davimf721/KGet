@@ -7,29 +7,46 @@
 //! several downloads can run at the same time: messages carry the id of the
 //! job they belong to and [`DownloadCommand::Cancel`] stops only that job.
 //!
-//! The worker is a thin adapter over [`JobManager`]: commands become
-//! [`JobManager::submit`] / [`JobManager::cancel`] calls and [`JobEvent`]s are
-//! translated back into [`WorkerToGuiMessage`]s. New frontends should use the
-//! manager directly.
+//! The worker is a thin adapter over a [`JobSource`]: the queue of a running
+//! `kget daemon` when there is one (downloads then outlive the app), else a
+//! [`JobManager`] in this process. Commands become source calls and
+//! [`JobEvent`]s are translated back into [`WorkerToGuiMessage`]s. New
+//! frontends should use [`crate::source`] directly.
+//!
+//! With a daemon, the jobs already in its queue are announced with
+//! [`WorkerToGuiMessage::Attached`] under ids the worker picks (from
+//! [`ATTACHED_ID_BASE`] up); the frontend keeps its own ids below that.
 
 use crate::config::Config;
 use crate::events::JsonEvent;
-use crate::jobs::{DownloadState, JobEvent, JobManager};
+use crate::jobs::{BandwidthStatus, DownloadState, JobEvent, JobInfo, JobManager};
 use crate::protocol::{self, Protocol};
 use crate::runner::DownloadJob;
+use crate::source::{DaemonSource, JobSource, LocalSource};
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::mpsc::{Receiver as MpscReceiver, RecvTimeoutError, Sender as MpscSender};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Identifier of one download job. In [`DownloadCommand`] and
 /// [`WorkerToGuiMessage`] it is chosen by the frontend; a [`JobManager`]
 /// assigns its own.
 pub use crate::jobs::JobId;
 
+/// First id the worker gives a job it did not start (see
+/// [`WorkerToGuiMessage::Attached`]). Frontend ids must stay below it.
+pub const ATTACHED_ID_BASE: JobId = 1 << 40;
+
+/// How often the worker asks for the bandwidth status (profiles change by
+/// the clock, and another client may switch metered mode).
+const BANDWIDTH_POLL: Duration = Duration::from_secs(10);
+
 /// Command sent from a frontend to the download worker.
+///
+/// New commands may be added in minor versions (`#[non_exhaustive]`).
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum DownloadCommand {
     /// Start a new job.
     Start {
@@ -39,9 +56,22 @@ pub enum DownloadCommand {
         is_advanced: bool,
         verify_iso: bool,
         expected_sha256: Option<String>,
+        /// Start no earlier than this time (Unix seconds); `None` = now
+        scheduled_at: Option<u64>,
     },
     /// Cancel one running job (its partial data is kept for resume).
     Cancel { id: JobId },
+    /// Queue a paused, cancelled or failed job again: the same job, so it
+    /// keeps its start time, its daemon id and its partial data. If the
+    /// queue no longer has it, the worker answers
+    /// [`WorkerToGuiMessage::Forgotten`].
+    Resume { id: JobId },
+    /// Forget a job: a finished one at once, a running one once it stops.
+    /// With a daemon, it leaves the daemon's queue too.
+    Remove { id: JobId },
+    /// Turn metered mode on or off; answered with
+    /// [`WorkerToGuiMessage::Bandwidth`] (or a [`WorkerToGuiMessage::Notice`]).
+    SetMetered { on: bool },
     /// Pause every queued and running job. Each one answers with
     /// [`WorkerToGuiMessage::Paused`]; starting it again continues its
     /// partial data.
@@ -49,7 +79,11 @@ pub enum DownloadCommand {
 }
 
 /// Message sent from the download worker back to a frontend.
+///
+/// New messages may be added in minor versions (`#[non_exhaustive]`): match
+/// with a `_` arm and ignore the ones you do not know.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum WorkerToGuiMessage {
     /// Progress update (about five per second).
     Progress {
@@ -74,14 +108,50 @@ pub enum WorkerToGuiMessage {
     Error { id: JobId, message: String },
     /// The job was cancelled.
     Cancelled { id: JobId },
-    /// The job was paused (see [`DownloadCommand::PauseAll`]). The worker
-    /// forgets it, like a cancelled job; its partial data is kept.
+    /// The job was paused (see [`DownloadCommand::PauseAll`]). Its partial
+    /// data is kept; [`DownloadCommand::Resume`] continues it.
     Paused { id: JobId },
+    /// The job waits in the queue: for a free slot, or until `scheduled_at`
+    /// (Unix seconds) when that is in the future.
+    Queued {
+        id: JobId,
+        scheduled_at: Option<u64>,
+    },
+    /// The job left the queue and is downloading.
+    Started { id: JobId },
+    /// A job of the daemon's queue this frontend did not start (it was
+    /// there when the app opened, or another client added it).
+    Attached { id: JobId, info: Box<JobInfo> },
+    /// The job is gone from the queue (removed here or by another client).
+    Removed { id: JobId },
+    /// Answer to [`DownloadCommand::Resume`] for a job the queue no longer
+    /// has (its submit failed, or the daemon was lost): start it again.
+    Forgotten { id: JobId },
+    /// Where downloads run: the daemon (they outlive the app) or this
+    /// process. Sent first, and again if the daemon stops. `download_dir`
+    /// is the only folder the queue saves into, when it has one.
+    Backend {
+        daemon: bool,
+        label: String,
+        download_dir: Option<std::path::PathBuf>,
+    },
+    /// Bandwidth limit, time-of-day profile and metered mode, sent at start,
+    /// when they change and after [`DownloadCommand::SetMetered`].
+    Bandwidth { status: BandwidthStatus },
+    /// Something the user should read that is not about one download.
+    Notice { text: String },
 }
 
 impl WorkerToGuiMessage {
-    /// The job this message belongs to.
+    /// The job this message belongs to; 0 for messages about the app
+    /// ([`Backend`](Self::Backend), [`Bandwidth`](Self::Bandwidth),
+    /// [`Notice`](Self::Notice)). Prefer [`job_id`](Self::job_id).
     pub fn id(&self) -> JobId {
+        self.job_id().unwrap_or(0)
+    }
+
+    /// The job this message belongs to, if it is about one.
+    pub fn job_id(&self) -> Option<JobId> {
         match self {
             WorkerToGuiMessage::Progress { id, .. }
             | WorkerToGuiMessage::StatusUpdate { id, .. }
@@ -89,7 +159,15 @@ impl WorkerToGuiMessage {
             | WorkerToGuiMessage::Completed { id, .. }
             | WorkerToGuiMessage::Error { id, .. }
             | WorkerToGuiMessage::Cancelled { id }
-            | WorkerToGuiMessage::Paused { id } => *id,
+            | WorkerToGuiMessage::Paused { id }
+            | WorkerToGuiMessage::Queued { id, .. }
+            | WorkerToGuiMessage::Started { id }
+            | WorkerToGuiMessage::Attached { id, .. }
+            | WorkerToGuiMessage::Removed { id }
+            | WorkerToGuiMessage::Forgotten { id } => Some(*id),
+            WorkerToGuiMessage::Backend { .. }
+            | WorkerToGuiMessage::Bandwidth { .. }
+            | WorkerToGuiMessage::Notice { .. } => None,
         }
     }
 }
@@ -110,21 +188,38 @@ impl fmt::Display for WorkerToGuiMessage {
             WorkerToGuiMessage::Error { id, message } => write!(f, "[{id}] Error: {message}"),
             WorkerToGuiMessage::Cancelled { id } => write!(f, "[{id}] Cancelled"),
             WorkerToGuiMessage::Paused { id } => write!(f, "[{id}] Paused"),
+            WorkerToGuiMessage::Queued { id, scheduled_at } => match scheduled_at {
+                Some(at) => write!(f, "[{id}] Queued until {at}"),
+                None => write!(f, "[{id}] Queued"),
+            },
+            WorkerToGuiMessage::Started { id } => write!(f, "[{id}] Started"),
+            WorkerToGuiMessage::Attached { id, info } => {
+                write!(f, "[{id}] Attached: {} ({})", info.job.url, info.state)
+            }
+            WorkerToGuiMessage::Removed { id } => write!(f, "[{id}] Removed"),
+            WorkerToGuiMessage::Forgotten { id } => write!(f, "[{id}] Not in the queue"),
+            WorkerToGuiMessage::Backend { label, .. } => write!(f, "Backend: {label}"),
+            WorkerToGuiMessage::Bandwidth { status } => match status.limit {
+                Some(limit) => write!(f, "Bandwidth: {limit} B/s"),
+                None => write!(f, "Bandwidth: unlimited"),
+            },
+            WorkerToGuiMessage::Notice { text } => write!(f, "Notice: {text}"),
         }
     }
 }
 
 /// Spawn the blocking download worker used by the desktop GUI.
 ///
-/// Every started job runs immediately (no concurrency limit), as before the
-/// job manager existed.
+/// Uses the running daemon's queue if there is one (never starts a
+/// daemon); otherwise every started job runs at once in this process (no
+/// concurrency limit).
 pub fn spawn_download_worker(
     config: Config,
     download_rx: MpscReceiver<DownloadCommand>,
     status_tx: MpscSender<WorkerToGuiMessage>,
 ) -> thread::JoinHandle<()> {
-    let manager = JobManager::with_concurrency(config, usize::MAX);
-    spawn_download_worker_with_manager(manager, download_rx, status_tx)
+    let source = crate::source::connect_or_local(config.clone(), usize::MAX);
+    spawn_download_worker_with_source(source, config, download_rx, status_tx)
 }
 
 /// Like [`spawn_download_worker`], but runs the jobs on an existing
@@ -134,7 +229,33 @@ pub fn spawn_download_worker_with_manager(
     download_rx: MpscReceiver<DownloadCommand>,
     status_tx: MpscSender<WorkerToGuiMessage>,
 ) -> thread::JoinHandle<()> {
-    thread::spawn(move || download_worker(manager, download_rx, status_tx))
+    let config = manager.config();
+    let source = Box::new(LocalSource::new(manager));
+    spawn_download_worker_with_source(source, config, download_rx, status_tx)
+}
+
+/// Like [`spawn_download_worker`], with any [`JobSource`]. If a daemon
+/// source loses its daemon, new jobs run in this process with `fallback`.
+pub fn spawn_download_worker_with_source(
+    source: Box<dyn JobSource>,
+    fallback: Config,
+    download_rx: MpscReceiver<DownloadCommand>,
+    status_tx: MpscSender<WorkerToGuiMessage>,
+) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        Worker::new(source, fallback, status_tx).run(download_rx);
+    })
+}
+
+/// A fresh connection to the daemon, if it answers (does not start one).
+type Reconnect = Box<dyn FnMut() -> Option<Box<dyn JobSource>> + Send>;
+
+fn reconnect_to_daemon() -> Reconnect {
+    Box::new(|| {
+        DaemonSource::connect(false)
+            .ok()
+            .map(|s| Box::new(s) as Box<dyn JobSource>)
+    })
 }
 
 /// The [`DownloadJob`] for a GUI [`DownloadCommand::Start`].
@@ -163,97 +284,411 @@ pub fn gui_job(
     job
 }
 
-/// A GUI job tracked by the worker.
+/// A job tracked by the worker.
 struct Tracked {
     gui_id: JobId,
     output_path: String,
     saved: Option<String>,
+    /// Remove it from the source once it stops ([`DownloadCommand::Remove`]
+    /// of a job that was still running).
+    remove_when_done: bool,
+    /// URL and output as the source stored them. A daemon that comes back
+    /// may be another one (its queue deleted, another config dir) whose ids
+    /// start again at 1: the same id is then a different download.
+    identity: (String, Option<String>),
 }
 
-fn download_worker(
-    manager: JobManager,
-    download_rx: MpscReceiver<DownloadCommand>,
-    status_tx: MpscSender<WorkerToGuiMessage>,
-) {
-    // Subscribe before submitting anything so no event is missed.
-    let events = manager.subscribe();
-    let mut jobs: HashMap<JobId, Tracked> = HashMap::new();
-    let mut by_gui: HashMap<JobId, JobId> = HashMap::new();
+fn identity(job: &DownloadJob) -> (String, Option<String>) {
+    (job.url.clone(), job.output.clone())
+}
 
-    loop {
-        match download_rx.recv_timeout(Duration::from_millis(50)) {
-            Ok(DownloadCommand::Start {
+struct Worker {
+    source: Box<dyn JobSource>,
+    fallback: Config,
+    tx: MpscSender<WorkerToGuiMessage>,
+    /// By source job id
+    jobs: HashMap<JobId, Tracked>,
+    /// Frontend id to source job id
+    by_gui: HashMap<JobId, JobId>,
+    bandwidth: Option<BandwidthStatus>,
+    bandwidth_at: Instant,
+    /// Jobs of a daemon that stopped answering, by frontend id. They may
+    /// still run there, so they are never started again in this process
+    /// while that daemon could still be writing their files.
+    lost: HashMap<JobId, (JobId, Tracked)>,
+    reconnect: Reconnect,
+}
+
+impl Worker {
+    fn new(
+        source: Box<dyn JobSource>,
+        fallback: Config,
+        tx: MpscSender<WorkerToGuiMessage>,
+    ) -> Self {
+        Self {
+            source,
+            fallback,
+            tx,
+            jobs: HashMap::new(),
+            by_gui: HashMap::new(),
+            bandwidth: None,
+            bandwidth_at: Instant::now(),
+            lost: HashMap::new(),
+            reconnect: reconnect_to_daemon(),
+        }
+    }
+
+    fn send(&self, message: WorkerToGuiMessage) {
+        let _ = self.tx.send(message);
+    }
+
+    fn run(mut self, commands: MpscReceiver<DownloadCommand>) {
+        self.announce();
+        loop {
+            match commands.recv_timeout(Duration::from_millis(50)) {
+                Ok(command) => self.command(command),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => {
+                    // The app is closing. A daemon's downloads keep running;
+                    // local ones stop with their partial data kept.
+                    if !self.source.is_daemon() {
+                        for job_id in self.jobs.keys() {
+                            let _ = self.source.cancel(*job_id);
+                        }
+                    }
+                    break;
+                }
+            }
+            for event in self.source.poll_events() {
+                self.event(event);
+            }
+            if !self.source.is_connected() {
+                self.daemon_lost();
+            }
+            if self.bandwidth_at.elapsed() >= BANDWIDTH_POLL {
+                self.refresh_bandwidth(false);
+            }
+        }
+    }
+
+    /// Where downloads run, the bandwidth status and (with a daemon) the
+    /// jobs already in its queue.
+    fn announce(&mut self) {
+        self.send(WorkerToGuiMessage::Backend {
+            daemon: self.source.is_daemon(),
+            label: self.source.label(),
+            download_dir: self.source.download_dir(),
+        });
+        self.refresh_bandwidth(true);
+        let mut infos = self.source.snapshot();
+        infos.sort_by_key(|info| info.id);
+        for info in infos {
+            self.attach(info);
+        }
+    }
+
+    fn attach(&mut self, info: JobInfo) {
+        if self.jobs.contains_key(&info.id) {
+            return;
+        }
+        let gui_id = ATTACHED_ID_BASE + info.id;
+        let output_path = info
+            .path
+            .clone()
+            .or_else(|| info.job.output.clone())
+            .unwrap_or_default();
+        self.jobs.insert(
+            info.id,
+            Tracked {
+                gui_id,
+                output_path,
+                saved: info.path.clone(),
+                remove_when_done: false,
+                identity: identity(&info.job),
+            },
+        );
+        self.by_gui.insert(gui_id, info.id);
+        self.send(WorkerToGuiMessage::Attached {
+            id: gui_id,
+            info: Box::new(info),
+        });
+    }
+
+    fn refresh_bandwidth(&mut self, always: bool) {
+        self.bandwidth_at = Instant::now();
+        if let Ok(status) = self.source.bandwidth()
+            && (always || self.bandwidth.as_ref() != Some(&status))
+        {
+            self.bandwidth = Some(status.clone());
+            self.send(WorkerToGuiMessage::Bandwidth { status });
+        }
+    }
+
+    fn command(&mut self, command: DownloadCommand) {
+        match command {
+            DownloadCommand::Start {
                 id,
                 url,
                 output_path,
                 is_advanced,
                 verify_iso,
                 expected_sha256,
-            }) => {
-                let _ = status_tx.send(WorkerToGuiMessage::StatusUpdate {
+                scheduled_at,
+            } => {
+                self.send(WorkerToGuiMessage::StatusUpdate {
                     id,
                     text: format!("Initializing: {url}"),
                 });
                 let job = gui_job(&url, &output_path, is_advanced, verify_iso, expected_sha256);
-                let job_id = manager.submit(job);
-                jobs.insert(
-                    job_id,
-                    Tracked {
-                        gui_id: id,
-                        output_path,
-                        saved: None,
-                    },
-                );
-                by_gui.insert(id, job_id);
+                let submitted = identity(&job);
+                match self.source.submit_at(job, scheduled_at) {
+                    Ok(job_id) => {
+                        // The daemon trims the URL and resolves the output.
+                        let identity = self
+                            .source
+                            .get(job_id)
+                            .map(|info| identity(&info.job))
+                            .unwrap_or(submitted);
+                        self.jobs.insert(
+                            job_id,
+                            Tracked {
+                                gui_id: id,
+                                output_path,
+                                saved: None,
+                                remove_when_done: false,
+                                identity,
+                            },
+                        );
+                        self.by_gui.insert(id, job_id);
+                    }
+                    Err(message) => self.send(WorkerToGuiMessage::Error { id, message }),
+                }
             }
-            Ok(DownloadCommand::Cancel { id }) => {
-                if let Some(job_id) = by_gui.get(&id)
-                    && manager.cancel(*job_id).is_ok()
+            DownloadCommand::Cancel { id } => {
+                if let Some(job_id) = self.by_gui.get(&id)
+                    && self.source.cancel(*job_id).is_ok()
                 {
-                    let _ = status_tx.send(WorkerToGuiMessage::StatusUpdate {
+                    self.send(WorkerToGuiMessage::StatusUpdate {
                         id,
                         text: "Cancelling download...".into(),
                     });
                 }
             }
-            Ok(DownloadCommand::PauseAll) => {
-                for job_id in jobs.keys() {
-                    // Jobs that already finished refuse; they report their own end.
-                    let _ = manager.pause(*job_id);
+            DownloadCommand::Resume { id } => {
+                let Some(job_id) = self.by_gui.get(&id).copied() else {
+                    if self.lost.contains_key(&id) {
+                        self.resume_lost(id);
+                    } else {
+                        self.send(WorkerToGuiMessage::Forgotten { id });
+                    }
+                    return;
+                };
+                if let Err(message) = self.source.resume(job_id) {
+                    if self.source.get(job_id).is_some() {
+                        // It is there but cannot resume (e.g. it already runs).
+                        self.send(WorkerToGuiMessage::Error { id, message });
+                    } else {
+                        self.forget(job_id);
+                        self.send(WorkerToGuiMessage::Forgotten { id });
+                    }
                 }
             }
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => {
-                for job_id in jobs.keys() {
-                    let _ = manager.cancel(*job_id);
+            DownloadCommand::Remove { id } => {
+                let Some(job_id) = self.by_gui.get(&id).copied() else {
+                    return;
+                };
+                let finished = self
+                    .source
+                    .get(job_id)
+                    .is_none_or(|info| info.state.is_finished());
+                if finished {
+                    let _ = self.source.remove(job_id);
+                    self.forget(job_id);
+                } else if let Some(tracked) = self.jobs.get_mut(&job_id) {
+                    tracked.remove_when_done = true;
+                    let _ = self.source.cancel(job_id);
                 }
-                break;
+            }
+            DownloadCommand::PauseAll => {
+                for job_id in self.jobs.keys() {
+                    // Jobs that already finished refuse; they report their own end.
+                    let _ = self.source.pause(*job_id);
+                }
+            }
+            DownloadCommand::SetMetered { on } => match self.source.set_metered(on) {
+                Ok(status) => {
+                    self.bandwidth = Some(status.clone());
+                    self.bandwidth_at = Instant::now();
+                    self.send(WorkerToGuiMessage::Bandwidth { status });
+                }
+                Err(e) => self.send(WorkerToGuiMessage::Notice {
+                    text: format!("Could not switch metered mode: {e}"),
+                }),
+            },
+        }
+    }
+
+    fn forget(&mut self, job_id: JobId) {
+        if let Some(tracked) = self.jobs.remove(&job_id) {
+            self.by_gui.remove(&tracked.gui_id);
+        }
+    }
+
+    fn event(&mut self, event: JobEvent) {
+        let job_id = event.id();
+        if !self.jobs.contains_key(&job_id) {
+            // Added by another client (or before this one subscribed).
+            match (&event, self.source.get(job_id)) {
+                (JobEvent::Removed { .. }, _) | (_, None) => return,
+                (_, Some(info)) => {
+                    // The snapshot already shows this event's effect.
+                    self.attach(info);
+                    return;
+                }
             }
         }
+        let gone = matches!(event, JobEvent::Removed { .. });
+        let source = &self.source;
+        let Some(tracked) = self.jobs.get_mut(&job_id) else {
+            return;
+        };
+        let (message, stopped) = translate(|id| source.get(id), tracked, event);
+        let remove = stopped && tracked.remove_when_done;
+        if let Some(m) = message {
+            self.send(m);
+        }
+        if remove {
+            let _ = self.source.remove(job_id);
+        }
+        if remove || gone {
+            self.forget(job_id);
+        }
+    }
 
-        while let Ok(event) = events.try_recv() {
-            let job_id = event.id();
-            let Some(tracked) = jobs.get_mut(&job_id) else {
+    /// The daemon's event stream ended: say so, and run new jobs here.
+    fn daemon_lost(&mut self) {
+        let gui_ids: Vec<JobId> = self.jobs.values().map(|t| t.gui_id).collect();
+        for id in gui_ids {
+            self.send(WorkerToGuiMessage::Error {
+                id,
+                message: "Lost the KGet daemon (it stopped or does not answer). If it is still \
+                          running, the download goes on there; reopen KGet to see it."
+                    .into(),
+            });
+        }
+        self.by_gui.clear();
+        for (job_id, tracked) in self.jobs.drain() {
+            self.lost.insert(tracked.gui_id, (job_id, tracked));
+        }
+        let manager = JobManager::with_concurrency(self.fallback.clone(), usize::MAX);
+        self.source = Box::new(LocalSource::new(manager));
+        self.send(WorkerToGuiMessage::Notice {
+            text: "The KGet daemon stopped or does not answer; new downloads run in this app."
+                .into(),
+        });
+        self.send(WorkerToGuiMessage::Backend {
+            daemon: false,
+            label: self.source.label(),
+            download_dir: None,
+        });
+        self.refresh_bandwidth(true);
+    }
+
+    /// Resume or Retry of a job from a daemon that stopped answering. Asks
+    /// that daemon again; never starts the job in this process while the
+    /// daemon may still be writing its file.
+    fn resume_lost(&mut self, id: JobId) {
+        let Some((job_id, known)) = self
+            .lost
+            .get(&id)
+            .map(|(job_id, tracked)| (*job_id, tracked.identity.clone()))
+        else {
+            return;
+        };
+        let Some(daemon) = (self.reconnect)() else {
+            self.send(WorkerToGuiMessage::Error {
+                id,
+                message: "The KGet daemon still does not answer. This download may still be \
+                          running there, so it is not started again here (two copies would \
+                          write the same file). Start the daemon or reopen KGet to see it."
+                    .into(),
+            });
+            return;
+        };
+        if daemon
+            .get(job_id)
+            .is_none_or(|info| identity(&info.job) != known)
+        {
+            // The daemon no longer has it (or the id is now another
+            // download): nothing else writes this file.
+            self.lost.remove(&id);
+            self.send(WorkerToGuiMessage::Forgotten { id });
+            return;
+        }
+        let busy = self
+            .source
+            .snapshot()
+            .iter()
+            .any(|info| !info.state.is_finished());
+        if busy {
+            self.send(WorkerToGuiMessage::Error {
+                id,
+                message: "The KGet daemon is back and still has this download. Downloads \
+                          started since then run in this app, so it keeps them; reopen KGet \
+                          to see this one in the daemon."
+                    .into(),
+            });
+            return;
+        }
+        self.use_daemon_again(daemon);
+        if let Some(job_id) = self.by_gui.get(&id).copied()
+            && let Some(info) = self.source.get(job_id)
+            && matches!(
+                info.state,
+                DownloadState::Paused | DownloadState::Failed | DownloadState::Cancelled
+            )
+            && let Err(message) = self.source.resume(job_id)
+        {
+            self.send(WorkerToGuiMessage::Error { id, message });
+        }
+    }
+
+    /// Go back to a daemon that answers again: its jobs get their cards
+    /// back with their current state, and new downloads go there.
+    fn use_daemon_again(&mut self, daemon: Box<dyn JobSource>) {
+        let mut local = std::mem::replace(&mut self.source, daemon);
+        local.shutdown();
+        // Jobs of this process are all finished; their cards stay as they are.
+        self.jobs.clear();
+        self.by_gui.clear();
+        let lost: Vec<_> = self.lost.drain().collect();
+        for (gui_id, (job_id, tracked)) in lost {
+            let Some(info) = self
+                .source
+                .get(job_id)
+                .filter(|info| identity(&info.job) == tracked.identity)
+            else {
                 continue;
             };
-            let (message, finished) = translate(&manager, tracked, event);
-            if let Some(m) = message {
-                let _ = status_tx.send(m);
-            }
-            if finished {
-                if let Some(t) = jobs.remove(&job_id) {
-                    by_gui.remove(&t.gui_id);
-                }
-                let _ = manager.remove(job_id);
-            }
+            self.jobs.insert(job_id, tracked);
+            self.by_gui.insert(gui_id, job_id);
+            // Refreshes the card in place.
+            self.send(WorkerToGuiMessage::Attached {
+                id: gui_id,
+                info: Box::new(info),
+            });
         }
+        self.send(WorkerToGuiMessage::Notice {
+            text: "The KGet daemon answers again; downloads run there.".into(),
+        });
+        self.announce();
     }
 }
 
-/// Translate one manager event into a GUI message; the flag is `true` when
-/// the job is over.
+/// Translate one source event into a frontend message; the flag is `true`
+/// when the job stopped (finished, failed, cancelled or paused).
 fn translate(
-    manager: &JobManager,
+    get: impl Fn(JobId) -> Option<JobInfo>,
     tracked: &mut Tracked,
     event: JobEvent,
 ) -> (Option<WorkerToGuiMessage>, bool) {
@@ -295,7 +730,14 @@ fn translate(
             state,
             error,
         } => match state {
-            DownloadState::Queued | DownloadState::Running => (None, false),
+            DownloadState::Queued => (
+                Some(WorkerToGuiMessage::Queued {
+                    id,
+                    scheduled_at: get(job_id).and_then(|info| info.scheduled_at),
+                }),
+                false,
+            ),
+            DownloadState::Running => (Some(WorkerToGuiMessage::Started { id }), false),
             DownloadState::Verifying => (
                 Some(WorkerToGuiMessage::StatusUpdate {
                     id,
@@ -307,7 +749,7 @@ fn translate(
                 let path = tracked
                     .saved
                     .clone()
-                    .or_else(|| manager.get(job_id).and_then(|i| i.path))
+                    .or_else(|| get(job_id).and_then(|i| i.path))
                     .unwrap_or_else(|| tracked.output_path.clone());
                 (Some(WorkerToGuiMessage::Completed { id, path }), true)
             }
@@ -321,7 +763,7 @@ fn translate(
             DownloadState::Paused => (Some(WorkerToGuiMessage::Paused { id }), true),
             DownloadState::Cancelled => (Some(WorkerToGuiMessage::Cancelled { id }), true),
         },
-        JobEvent::Removed { .. } => (None, true),
+        JobEvent::Removed { .. } => (Some(WorkerToGuiMessage::Removed { id }), true),
     }
 }
 
@@ -334,6 +776,11 @@ mod tests {
             gui_id: 7,
             output_path: "/tmp/a.iso".into(),
             saved: None,
+            remove_when_done: false,
+            identity: (
+                "https://example.com/a.iso".into(),
+                Some("/tmp/a.iso".into()),
+            ),
         }
     }
 
@@ -364,9 +811,13 @@ mod tests {
                 is_advanced: false,
                 verify_iso: false,
                 expected_sha256: None,
+                scheduled_at: None,
             })
             .unwrap();
-        let first = msg_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        // Messages about the app (where downloads run, bandwidth) come first.
+        let first = std::iter::from_fn(|| msg_rx.recv_timeout(Duration::from_secs(5)).ok())
+            .find(|m| m.job_id().is_some())
+            .unwrap();
         assert!(
             matches!(&first, WorkerToGuiMessage::StatusUpdate { id: 9, text } if text.starts_with("Initializing")),
             "{first}"
@@ -375,17 +826,395 @@ mod tests {
 
     #[test]
     fn paused_and_cancelled_jobs_end_with_their_own_message() {
-        let manager = JobManager::with_concurrency(Config::default(), 1);
-        let (paused, done) = translate(&manager, &mut tracked(), state(DownloadState::Paused));
+        let (paused, done) = translate(|_| None, &mut tracked(), state(DownloadState::Paused));
         assert!(done);
         assert!(matches!(paused, Some(WorkerToGuiMessage::Paused { id: 7 })));
         let (cancelled, done) =
-            translate(&manager, &mut tracked(), state(DownloadState::Cancelled));
+            translate(|_| None, &mut tracked(), state(DownloadState::Cancelled));
         assert!(done);
         assert!(matches!(
             cancelled,
             Some(WorkerToGuiMessage::Cancelled { id: 7 })
         ));
+    }
+
+    /// A worker on a local queue, its command sender and its messages.
+    fn local_worker() -> (
+        JobManager,
+        std::sync::mpsc::Sender<DownloadCommand>,
+        std::sync::mpsc::Receiver<WorkerToGuiMessage>,
+    ) {
+        let manager = JobManager::with_concurrency(Config::default(), 1);
+        manager.set_record_history(false);
+        let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
+        let (msg_tx, msg_rx) = std::sync::mpsc::channel();
+        let _ = spawn_download_worker_with_manager(manager.clone(), cmd_rx, msg_tx);
+        (manager, cmd_tx, msg_rx)
+    }
+
+    fn wait_for(
+        rx: &std::sync::mpsc::Receiver<WorkerToGuiMessage>,
+        what: impl Fn(&WorkerToGuiMessage) -> bool,
+    ) -> WorkerToGuiMessage {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let m = rx.recv_timeout(left).expect("message from the worker");
+            if what(&m) {
+                return m;
+            }
+        }
+    }
+
+    fn start(id: JobId, dir: &std::path::Path, scheduled_at: Option<u64>) -> DownloadCommand {
+        DownloadCommand::Start {
+            id,
+            url: "http://127.0.0.1:9/never.iso".into(),
+            output_path: dir.join("never.iso").to_string_lossy().into_owned(),
+            is_advanced: false,
+            verify_iso: false,
+            expected_sha256: None,
+            scheduled_at,
+        }
+    }
+
+    #[test]
+    fn the_worker_says_where_downloads_run_and_the_bandwidth_first() {
+        let (_manager, _tx, rx) = local_worker();
+        let first = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(
+            matches!(&first, WorkerToGuiMessage::Backend { daemon: false, .. }),
+            "{first}"
+        );
+        let second = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(
+            matches!(second, WorkerToGuiMessage::Bandwidth { .. }),
+            "{second}"
+        );
+        assert_eq!(first.job_id(), None);
+        assert_eq!(first.id(), 0);
+    }
+
+    #[test]
+    fn a_scheduled_start_waits_and_remove_takes_it_out_of_the_queue() {
+        let dir = tempfile::tempdir().unwrap();
+        let (manager, tx, rx) = local_worker();
+        let later = manager.now() + 3600;
+        tx.send(start(5, dir.path(), Some(later))).unwrap();
+        let queued = wait_for(&rx, |m| {
+            matches!(m, WorkerToGuiMessage::Queued { id: 5, .. })
+        });
+        assert!(
+            matches!(queued, WorkerToGuiMessage::Queued { scheduled_at: Some(at), .. } if at == later),
+            "{queued}"
+        );
+        assert_eq!(manager.list().len(), 1);
+
+        // Still queued, so it is cancelled first and then forgotten.
+        tx.send(DownloadCommand::Remove { id: 5 }).unwrap();
+        wait_for(&rx, |m| {
+            matches!(m, WorkerToGuiMessage::Cancelled { id: 5 })
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !manager.list().is_empty() {
+            assert!(Instant::now() < deadline, "job still in the queue");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn resume_keeps_the_job_and_its_start_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let (manager, tx, rx) = local_worker();
+        let later = manager.now() + 3600;
+        tx.send(start(3, dir.path(), Some(later))).unwrap();
+        wait_for(&rx, |m| {
+            matches!(m, WorkerToGuiMessage::Queued { id: 3, .. })
+        });
+        tx.send(DownloadCommand::PauseAll).unwrap();
+        wait_for(&rx, |m| matches!(m, WorkerToGuiMessage::Paused { id: 3 }));
+        let job_id = manager.list()[0].id;
+
+        tx.send(DownloadCommand::Resume { id: 3 }).unwrap();
+        let queued = wait_for(&rx, |m| {
+            matches!(m, WorkerToGuiMessage::Queued { id: 3, .. })
+        });
+        assert!(
+            matches!(queued, WorkerToGuiMessage::Queued { scheduled_at: Some(at), .. } if at == later),
+            "{queued}"
+        );
+        // The same job, still waiting for its time.
+        let jobs = manager.list();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].id, job_id);
+        assert!(jobs[0].is_waiting_for_schedule(manager.now()));
+
+        // A job the queue does not have is answered with Forgotten.
+        tx.send(DownloadCommand::Resume { id: 99 }).unwrap();
+        wait_for(&rx, |m| {
+            matches!(m, WorkerToGuiMessage::Forgotten { id: 99 })
+        });
+    }
+
+    /// A daemon that can stop answering and come back: a local queue that
+    /// says it is the daemon's, and that outlives the worker's connection.
+    struct FlakyDaemon {
+        inner: LocalSource,
+        alive: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl JobSource for FlakyDaemon {
+        fn label(&self) -> String {
+            "daemon".into()
+        }
+        fn submit(&self, job: DownloadJob) -> Result<JobId, String> {
+            self.inner.submit(job)
+        }
+        fn submit_at(&self, job: DownloadJob, at: Option<u64>) -> Result<JobId, String> {
+            self.inner.submit_at(job, at)
+        }
+        fn pause(&self, id: JobId) -> Result<(), String> {
+            self.inner.pause(id)
+        }
+        fn resume(&self, id: JobId) -> Result<(), String> {
+            self.inner.resume(id)
+        }
+        fn cancel(&self, id: JobId) -> Result<(), String> {
+            self.inner.cancel(id)
+        }
+        fn remove(&self, id: JobId) -> Result<(), String> {
+            self.inner.remove(id)
+        }
+        fn snapshot(&self) -> Vec<JobInfo> {
+            self.inner.snapshot()
+        }
+        fn get(&self, id: JobId) -> Option<JobInfo> {
+            self.inner.get(id)
+        }
+        fn poll_events(&mut self) -> Vec<JobEvent> {
+            self.inner.poll_events()
+        }
+        fn history(
+            &self,
+            query: &crate::queue::HistoryQuery,
+        ) -> Result<Vec<crate::queue::HistoryEntry>, String> {
+            self.inner.history(query)
+        }
+        fn shutdown(&mut self) {}
+        fn is_daemon(&self) -> bool {
+            true
+        }
+        fn is_connected(&self) -> bool {
+            self.alive.load(std::sync::atomic::Ordering::Relaxed)
+        }
+    }
+
+    type Flaky = (
+        JobManager,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        std::sync::mpsc::Sender<DownloadCommand>,
+        std::sync::mpsc::Receiver<WorkerToGuiMessage>,
+    );
+
+    /// A worker on a [`FlakyDaemon`] whose reconnect works while it is alive.
+    fn flaky_worker() -> Flaky {
+        flaky_worker_back_on(None)
+    }
+
+    /// As [`flaky_worker`]; the daemon that answers again is `back`, if
+    /// given (another daemon), instead of the first one.
+    fn flaky_worker_back_on(back: Option<JobManager>) -> Flaky {
+        use std::sync::atomic::Ordering::Relaxed;
+        let daemon = JobManager::with_concurrency(Config::default(), 1);
+        daemon.set_record_history(false);
+        let alive = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let first = FlakyDaemon {
+            inner: LocalSource::new(daemon.clone()),
+            alive: alive.clone(),
+        };
+        let connect = {
+            let (daemon, alive) = (back.unwrap_or_else(|| daemon.clone()), alive.clone());
+            move || FlakyDaemon {
+                inner: LocalSource::new(daemon.clone()),
+                alive: alive.clone(),
+            }
+        };
+        let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
+        let (msg_tx, rx) = std::sync::mpsc::channel();
+        let mut worker = Worker::new(Box::new(first), Config::default(), msg_tx);
+        worker.reconnect = {
+            let alive = alive.clone();
+            Box::new(move || {
+                alive
+                    .load(Relaxed)
+                    .then(|| Box::new(connect()) as Box<dyn JobSource>)
+            })
+        };
+        let _worker = thread::spawn(move || worker.run(cmd_rx));
+        (daemon, alive, cmd_tx, rx)
+    }
+
+    #[test]
+    fn retry_after_the_daemon_is_lost_never_starts_a_second_copy() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let dir = tempfile::tempdir().unwrap();
+        let (daemon, alive, cmd_tx, rx) = flaky_worker();
+        let later = daemon.now() + 3600;
+        cmd_tx.send(start(4, dir.path(), Some(later))).unwrap();
+        wait_for(&rx, |m| {
+            matches!(m, WorkerToGuiMessage::Queued { id: 4, .. })
+        });
+        let job_id = daemon.list()[0].id;
+
+        // The daemon stops answering: the card fails, new downloads run here.
+        alive.store(false, Relaxed);
+        wait_for(&rx, |m| {
+            matches!(m, WorkerToGuiMessage::Error { id: 4, .. })
+        });
+        wait_for(&rx, |m| {
+            matches!(m, WorkerToGuiMessage::Backend { daemon: false, .. })
+        });
+
+        // Retry while it is still silent: an error, never a fresh start.
+        cmd_tx.send(DownloadCommand::Resume { id: 4 }).unwrap();
+        let answer = wait_for(&rx, |m| {
+            matches!(
+                m,
+                WorkerToGuiMessage::Error { id: 4, .. } | WorkerToGuiMessage::Forgotten { id: 4 }
+            )
+        });
+        assert!(
+            matches!(&answer, WorkerToGuiMessage::Error { message, .. } if message.contains("not started again")),
+            "{answer}"
+        );
+
+        // It answers again: the same job, back on its card, still waiting.
+        alive.store(true, Relaxed);
+        cmd_tx.send(DownloadCommand::Resume { id: 4 }).unwrap();
+        let back = wait_for(&rx, |m| {
+            matches!(
+                m,
+                WorkerToGuiMessage::Attached { id: 4, .. }
+                    | WorkerToGuiMessage::Forgotten { id: 4 }
+            )
+        });
+        assert!(
+            matches!(&back, WorkerToGuiMessage::Attached { info, .. }
+                if info.id == job_id && info.scheduled_at == Some(later)),
+            "{back}"
+        );
+        wait_for(&rx, |m| {
+            matches!(m, WorkerToGuiMessage::Backend { daemon: true, .. })
+        });
+        assert_eq!(daemon.list().len(), 1, "no second job");
+
+        // And it is followed there again: pausing it reaches the daemon.
+        cmd_tx.send(DownloadCommand::PauseAll).unwrap();
+        wait_for(&rx, |m| matches!(m, WorkerToGuiMessage::Paused { id: 4 }));
+        assert_eq!(daemon.get(job_id).unwrap().state, DownloadState::Paused);
+    }
+
+    #[test]
+    fn another_daemon_with_the_same_job_id_is_not_taken_for_the_lost_one() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let dir = tempfile::tempdir().unwrap();
+        // Another daemon (new queue): its first job, a paused download of
+        // someone else, has the same id as the lost one.
+        let other = JobManager::with_concurrency(Config::default(), 1);
+        other.set_record_history(false);
+        let mut theirs = DownloadJob::new("http://127.0.0.1:9/theirs.iso");
+        theirs.output = Some(dir.path().join("theirs.iso").to_string_lossy().into_owned());
+        let their_id = other.submit_scheduled(theirs, Some(other.now() + 3600));
+        other.pause(their_id).unwrap();
+
+        let (daemon, alive, cmd_tx, rx) = flaky_worker_back_on(Some(other.clone()));
+        cmd_tx
+            .send(start(4, dir.path(), Some(daemon.now() + 3600)))
+            .unwrap();
+        wait_for(&rx, |m| {
+            matches!(m, WorkerToGuiMessage::Queued { id: 4, .. })
+        });
+        assert_eq!(daemon.list()[0].id, their_id, "same id in both queues");
+        alive.store(false, Relaxed);
+        wait_for(&rx, |m| {
+            matches!(m, WorkerToGuiMessage::Backend { daemon: false, .. })
+        });
+
+        alive.store(true, Relaxed);
+        cmd_tx.send(DownloadCommand::Resume { id: 4 }).unwrap();
+        let answer = wait_for(&rx, |m| {
+            matches!(
+                m,
+                WorkerToGuiMessage::Error { id: 4, .. }
+                    | WorkerToGuiMessage::Forgotten { id: 4 }
+                    | WorkerToGuiMessage::Attached { id: 4, .. }
+            )
+        });
+        assert!(
+            matches!(answer, WorkerToGuiMessage::Forgotten { id: 4 }),
+            "{answer}"
+        );
+        // Their download is left alone.
+        assert_eq!(other.get(their_id).unwrap().state, DownloadState::Paused);
+    }
+
+    #[test]
+    fn a_daemon_back_while_this_app_downloads_or_without_the_job() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let dir = tempfile::tempdir().unwrap();
+        let (daemon, alive, cmd_tx, rx) = flaky_worker();
+        let later = daemon.now() + 3600;
+        cmd_tx.send(start(4, dir.path(), Some(later))).unwrap();
+        wait_for(&rx, |m| {
+            matches!(m, WorkerToGuiMessage::Queued { id: 4, .. })
+        });
+        let job_id = daemon.list()[0].id;
+        alive.store(false, Relaxed);
+        wait_for(&rx, |m| {
+            matches!(m, WorkerToGuiMessage::Backend { daemon: false, .. })
+        });
+
+        // A download of this app waits for its time: the app keeps its
+        // queue, and the daemon's job is left to the daemon.
+        cmd_tx.send(start(5, dir.path(), Some(later))).unwrap();
+        wait_for(&rx, |m| {
+            matches!(m, WorkerToGuiMessage::Queued { id: 5, .. })
+        });
+        alive.store(true, Relaxed);
+        cmd_tx.send(DownloadCommand::Resume { id: 4 }).unwrap();
+        let answer = wait_for(&rx, |m| {
+            matches!(
+                m,
+                WorkerToGuiMessage::Error { id: 4, .. }
+                    | WorkerToGuiMessage::Forgotten { id: 4 }
+                    | WorkerToGuiMessage::Attached { id: 4, .. }
+            )
+        });
+        assert!(
+            matches!(&answer, WorkerToGuiMessage::Error { message, .. } if message.contains("is back")),
+            "{answer}"
+        );
+
+        // The daemon no longer has it: nothing writes its file, so the app
+        // may start it again.
+        daemon.cancel(job_id).unwrap();
+        daemon.remove(job_id).unwrap();
+        cmd_tx.send(DownloadCommand::Resume { id: 4 }).unwrap();
+        wait_for(&rx, |m| {
+            matches!(m, WorkerToGuiMessage::Forgotten { id: 4 })
+        });
+    }
+
+    #[test]
+    fn metered_mode_is_switched_through_the_worker() {
+        let (_manager, tx, rx) = local_worker();
+        wait_for(&rx, |m| matches!(m, WorkerToGuiMessage::Bandwidth { .. }));
+        tx.send(DownloadCommand::SetMetered { on: true }).unwrap();
+        let on = wait_for(&rx, |m| matches!(m, WorkerToGuiMessage::Bandwidth { .. }));
+        assert!(matches!(on, WorkerToGuiMessage::Bandwidth { status } if status.metered.on));
+        tx.send(DownloadCommand::SetMetered { on: false }).unwrap();
+        let off = wait_for(&rx, |m| matches!(m, WorkerToGuiMessage::Bandwidth { .. }));
+        assert!(matches!(off, WorkerToGuiMessage::Bandwidth { status } if !status.metered.on));
     }
 
     #[test]

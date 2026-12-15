@@ -23,11 +23,14 @@ cargo build --release --features torrent-native
 
 # Check that main is ready to release; changes nothing
 ./release.sh --dry-run
+
+# Rehearse the whole Release workflow on the current (pushed) branch; publishes nothing
+./release.sh --rehearse
 ```
 
 Changelog entries go in `changelog.d/<card>.md` (English, Portuguese and Spanish; format in `changelog.d/README.md`), never directly in the CHANGELOG files; `python3 scripts/changelog.py check` validates them and `assemble X.Y.Z` writes them into the three CHANGELOGs in the version-bump PR.
 
-Releases (including Linux/Windows binaries, the `kget-gui` desktop app for both, the Linux `.deb`/AppImage from `packaging/linux/` via `scripts/build-linux-packages.sh` and the Windows `.msi` from `packaging/windows/kget.wxs` via `scripts/build-windows-installer.ps1`) are built only by GitHub Actions: `./release.sh` validates `main` and starts `release.yml`, which creates the tag. Never push a release tag by hand. The Homebrew formula lives only in the `davimf721/homebrew-kget` tap. Manifests for winget, Scoop and the AUR are templates in `packaging/` (see `packaging/README.md`); `release.yml` fills them and attaches them to the release, and submitting them is a manual step.
+Releases (including Linux/Windows binaries, the `kget-gui` desktop app for both, the Linux `.deb`/AppImage from `packaging/linux/` via `scripts/build-linux-packages.sh` and the Windows `.msi` from `packaging/windows/kget.wxs` via `scripts/build-windows-installer.ps1`) are built only by GitHub Actions: `./release.sh` validates `main` and starts `release.yml`, which creates the tag. Never push a release tag by hand. `./release.sh --rehearse` runs `release.yml` with `dry_run` on the current pushed branch: every build, package and test job runs with the Cargo.toml version, and the `rehearsal-check` job compares the files with `scripts/release-files.sh` (update that list when the release gains or loses a file); no tag, release, crates.io or Homebrew step runs, and the files stay as the run's `release-rehearsal` artifact. The Homebrew formula lives only in the `davimf721/homebrew-kget` tap. Manifests for winget, Scoop and the AUR are templates in `packaging/` (see `packaging/README.md`); `release.yml` fills them and attaches them to the release, and submitting them is a manual step.
 
 The Rust binary is `target/release/kget`. The macOS `.app` bundle and `.dmg` go to `release/`.
 
@@ -75,6 +78,7 @@ The root package is the published `Kget` crate, with both a `lib` and a `bin` ta
 - `src/advanced_download.rs` — resumable multi-connection HTTP downloader (`AdvancedDownloader`); splits the file into byte ranges and downloads them as tokio tasks with async reqwest (idle connections split the slowest range)
 - `src/runner.rs` — `run_job`, the dispatcher every frontend uses (protocol, resume, checksum, rules, history, extraction); also runs `--batch` on a rayon pool
 - `src/jobs.rs` — `JobManager`, the download queue with bounded concurrency behind the GUI worker, daemon, MCP server and TUI
+- `src/source.rs` — `JobSource`: one API over the daemon's queue (`DaemonSource`) or an in-process `JobManager` (`LocalSource`); the TUI and the egui GUI worker use it, and so should new frontends
 - `src/builder.rs` — fluent API (`kget::builder()`, `kget::batch()`); `BatchBuilder::download_all` uses a rayon pool. This and `runner.rs` are the only direct uses of rayon
 - `src/ftp/` and `src/sftp/` — protocol adapters for FTP (suppaftp) and SFTP (ssh2)
 - `src/torrent/` — torrent support: `native.rs` (librqbit, behind `torrent-native` feature), `transmission.rs` (Transmission RPC, behind `torrent-transmission` feature), `external.rs`, and `mod.rs` which dispatches
@@ -89,7 +93,7 @@ The root package is the published `Kget` crate, with both a `lib` and a `bin` ta
 - `src/http.rs` — shared reqwest client (proxy, timeouts, user agent) for every HTTP path
 - `src/progress.rs` — indicatif progress bar factory
 - `src/utils.rs` — filename extraction, output path resolution, print helpers
-- `src/app.rs` — `DownloadCommand`/`WorkerToGuiMessage` channel contract + `spawn_download_worker`, a thin adapter over `JobManager` used by the egui GUI
+- `src/app.rs` — `DownloadCommand`/`WorkerToGuiMessage` channel contract + `spawn_download_worker`, a thin adapter over a `JobSource` (the daemon when one runs) used by the egui GUI
 
 **Binary** (`src/main.rs`):
 - Parses CLI args with clap

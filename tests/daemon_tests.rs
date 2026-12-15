@@ -1022,3 +1022,350 @@ async fn via_daemon_ctrl_c_detaches_a_running_download() {
     .await
     .unwrap();
 }
+
+/// Parse `--jsonl` stdout; every line must be a `"v":1` event.
+fn jsonl_lines(stdout: &str) -> Vec<Value> {
+    stdout
+        .lines()
+        .map(|l| {
+            let v: Value = serde_json::from_str(l).unwrap_or_else(|e| panic!("{e}: {l}"));
+            assert_eq!(v["v"], 1, "{l}");
+            assert!(v["event"].is_string(), "{l}");
+            v
+        })
+        .collect()
+}
+
+/// Sorted keys of an event, to compare shapes.
+fn keys(v: &Value) -> Vec<String> {
+    let mut k: Vec<String> = v.as_object().unwrap().keys().cloned().collect();
+    k.sort();
+    k
+}
+
+/// `kget --via-daemon --at ... --jsonl` (KGE-93): the first line names the
+/// daemon job and its start time; after Ctrl+C the last line is `detached`.
+#[cfg(unix)]
+#[test]
+fn via_daemon_jsonl_names_the_job_and_reports_the_detach() {
+    let dirs = Dirs::new();
+    let daemon = Daemon::start(&dirs, &[], &[]);
+    let spec = time_spec_tomorrow();
+    let expected = kget::runner::next_start_time(&spec).unwrap();
+    let out = dirs.downloads.join("night.iso");
+    let args = [
+        "--jsonl",
+        "--via-daemon",
+        "--at",
+        &spec,
+        "-O",
+        out.to_str().unwrap(),
+        "http://127.0.0.1:9/night.iso",
+    ];
+    let mut run = ClientRun::spawn(&dirs, &args);
+    let first = run.expect_line("\"event\"");
+    let queued = &jsonl_lines(&first)[0];
+    assert_eq!(queued["event"], "queued", "{first}");
+    assert_eq!(queued["job_id"], 1, "{first}");
+    assert_eq!(queued["scheduled_at"].as_u64(), Some(expected), "{first}");
+
+    run.interrupt();
+    assert_eq!(run.exit_code(Duration::from_secs(5)), 130);
+    let rest: Vec<String> = run.lines.try_iter().collect();
+    let events = jsonl_lines(&rest.join("\n"));
+    let last = events.last().expect("a detached line");
+    assert_eq!(last["event"], "detached", "{rest:?}");
+    assert_eq!(last["job_id"], 1, "{rest:?}");
+    assert_eq!(last["state"], "queued", "{rest:?}");
+    assert_eq!(last["scheduled_at"].as_u64(), Some(expected), "{rest:?}");
+    // The event replaces the human message.
+    assert!(!run.stderr().contains("Detached"), "{}", run.stderr());
+    assert_eq!(client(&dirs).get(1).unwrap()["state"], "queued");
+    daemon.shutdown(&dirs);
+}
+
+/// A download through the daemon prints the same JSONL events, in the same
+/// shape, as the same download run locally; only `queued` is added.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn via_daemon_jsonl_matches_a_local_download() {
+    let server = MockServer::start().await;
+    mount(&server, "ok.bin", b"hello daemon jsonl").await;
+    let uri = server.uri();
+
+    tokio::task::spawn_blocking(move || {
+        let dirs = Dirs::new();
+        let daemon = Daemon::start(&dirs, &[], &[]);
+        let local_dir = TempDir::new().unwrap();
+        let run = |via_daemon: bool, name: &str| {
+            let dir = if via_daemon {
+                dirs.downloads.clone()
+            } else {
+                local_dir.path().to_path_buf()
+            };
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut cmd = dirs.command();
+            cmd.arg("--jsonl");
+            if via_daemon {
+                cmd.arg("--via-daemon");
+            }
+            let out = cmd
+                .args(["-O", dir.join(name).to_str().unwrap()])
+                .arg(format!("{uri}/{name}"))
+                .current_dir(&dir)
+                .stdin(Stdio::null())
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+            (out.status.code(), jsonl_lines(&stdout))
+        };
+
+        for (name, ok) in [("ok.bin", true), ("missing.bin", false)] {
+            let (local_code, local) = run(false, name);
+            let (daemon_code, daemon_events) = run(true, name);
+            assert_eq!(daemon_code, local_code, "{name}");
+            assert_eq!(daemon_code, Some(if ok { 0 } else { 1 }), "{name}");
+
+            let queued = &daemon_events[0];
+            assert_eq!(queued["event"], "queued", "{daemon_events:?}");
+            assert!(queued["job_id"].as_u64().is_some(), "{queued}");
+            assert!(queued["scheduled_at"].is_null(), "{queued}");
+
+            let kinds = |evs: &[Value]| -> Vec<String> {
+                evs.iter()
+                    .map(|e| e["event"].as_str().unwrap().to_string())
+                    .filter(|k| k != "progress" && k != "status")
+                    .collect()
+            };
+            assert_eq!(
+                kinds(&daemon_events[1..]),
+                kinds(&local),
+                "{name}: daemon {daemon_events:?}\nlocal {local:?}"
+            );
+            for ev in &daemon_events[1..] {
+                if let Some(twin) = local.iter().find(|l| l["event"] == ev["event"]) {
+                    assert_eq!(keys(ev), keys(twin), "{name}: {ev} vs {twin}");
+                }
+            }
+            let last = daemon_events.last().unwrap();
+            if ok {
+                assert_eq!(last["event"], "completed", "{daemon_events:?}");
+            } else {
+                assert_eq!(last["event"], "error", "{daemon_events:?}");
+                let local_err = local.last().unwrap();
+                assert_eq!(last["code"], local_err["code"], "{last} vs {local_err}");
+            }
+        }
+        daemon.shutdown(&dirs);
+    })
+    .await
+    .unwrap();
+}
+
+/// A daemon job that ends without a download event (cancelled or paused
+/// while it waits for its time) still ends the --jsonl stream with an
+/// `error` line; a cancel has the same code and message as a local one.
+#[cfg(unix)]
+#[test]
+fn via_daemon_jsonl_always_ends_with_a_terminal_event() {
+    let dirs = Dirs::new();
+    let daemon = Daemon::start(&dirs, &[], &[]);
+    let c = client(&dirs);
+    let spec = time_spec_tomorrow();
+    let out = dirs.downloads.join("later.iso");
+    let args = [
+        "--jsonl",
+        "--via-daemon",
+        "--at",
+        &spec,
+        "-O",
+        out.to_str().unwrap(),
+        "http://127.0.0.1:9/later.iso",
+    ];
+    for (id, method, code, message) in [
+        (1, "cancel", "cancelled", "Download cancelled"),
+        (
+            2,
+            "pause",
+            "paused",
+            "The job was paused in the daemon queue",
+        ),
+    ] {
+        let mut run = ClientRun::spawn(&dirs, &args);
+        let first = run.expect_line("\"queued\"");
+        assert_eq!(jsonl_lines(&first)[0]["job_id"], id, "{first}");
+        c.call(method, json!({ "id": id })).unwrap();
+        assert_eq!(run.exit_code(Duration::from_secs(10)), 1, "{method}");
+        let rest: Vec<String> = run.lines.try_iter().collect();
+        let events = jsonl_lines(&rest.join("\n"));
+        assert_eq!(
+            events.last(),
+            Some(
+                &json!({"v": 1, "event": "error", "code": code, "message": message, "retryable": false})
+            ),
+            "{method}: {rest:?}"
+        );
+    }
+    daemon.shutdown(&dirs);
+}
+
+/// The desktop app's worker (KGE-82): with a daemon running, a download
+/// started from the app goes on after the app closes and is there when the
+/// app opens again; scheduling, metered mode and remove go to the daemon.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gui_worker_uses_the_daemon_queue_across_sessions() {
+    use kget::app::{
+        ATTACHED_ID_BASE, DownloadCommand, WorkerToGuiMessage, spawn_download_worker_with_source,
+    };
+    use kget::jobs::DownloadState;
+    use kget::source::DaemonSource;
+    use std::sync::mpsc;
+
+    let server = MockServer::start().await;
+    let body = vec![3u8; 300_000];
+    mount(&server, "gui.bin", &body).await;
+    let url = format!("{}/gui.bin", server.uri());
+    let never = format!("{}/later.bin", server.uri());
+
+    tokio::task::spawn_blocking(move || {
+        let dirs = Dirs::new();
+        let daemon = Daemon::start(&dirs, &[], &[]);
+        let open = || {
+            let source = DaemonSource::with_client(client(&dirs)).unwrap();
+            let (cmd_tx, cmd_rx) = mpsc::channel();
+            let (msg_tx, msg_rx) = mpsc::channel();
+            let worker = spawn_download_worker_with_source(
+                Box::new(source),
+                kget::Config::default(),
+                cmd_rx,
+                msg_tx,
+            );
+            (cmd_tx, msg_rx, worker)
+        };
+        let next = |rx: &mpsc::Receiver<WorkerToGuiMessage>,
+                    what: &dyn Fn(&WorkerToGuiMessage) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            loop {
+                let left = deadline.saturating_duration_since(Instant::now());
+                let m = rx.recv_timeout(left).expect("message from the worker");
+                if what(&m) {
+                    return m;
+                }
+            }
+        };
+        let start = |id, url: &str, name: &str, scheduled_at| DownloadCommand::Start {
+            id,
+            url: url.to_string(),
+            output_path: dirs.downloads.join(name).to_string_lossy().into_owned(),
+            is_advanced: false,
+            verify_iso: false,
+            expected_sha256: None,
+            scheduled_at,
+        };
+
+        // First session: one download now, one at a later time.
+        let (tx, rx, worker) = open();
+        let backend = next(&rx, &|m| matches!(m, WorkerToGuiMessage::Backend { .. }));
+        assert!(
+            matches!(&backend, WorkerToGuiMessage::Backend { daemon: true, .. }),
+            "{backend}"
+        );
+        // The daemon saves only inside its folder, and says so.
+        let WorkerToGuiMessage::Backend {
+            download_dir: Some(daemon_dir),
+            ..
+        } = &backend
+        else {
+            panic!("no download_dir in {backend}");
+        };
+        assert!(dirs.downloads.ends_with(daemon_dir.file_name().unwrap()));
+        let outside = tempfile::tempdir().unwrap();
+        tx.send(DownloadCommand::Start {
+            id: 9,
+            url: url.clone(),
+            output_path: outside.path().join("x.bin").to_string_lossy().into_owned(),
+            is_advanced: false,
+            verify_iso: false,
+            expected_sha256: None,
+            scheduled_at: None,
+        })
+        .unwrap();
+        let refused = next(&rx, &|m| matches!(m, WorkerToGuiMessage::Error { id: 9, .. }));
+        let WorkerToGuiMessage::Error { message, .. } = refused else {
+            unreachable!()
+        };
+        assert!(
+            message.starts_with("KGet's daemon only saves inside ")
+                && message.contains("--allow-outside-download-dir"),
+            "{message}"
+        );
+        let later = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 3600;
+        tx.send(start(1, &url, "gui.bin", None)).unwrap();
+        tx.send(start(2, &never, "later.bin", Some(later))).unwrap();
+        next(&rx, &|m| {
+            matches!(m, WorkerToGuiMessage::Queued { id: 2, scheduled_at: Some(at) } if *at == later)
+        });
+        // Close the app: the daemon's jobs must not be cancelled.
+        drop(tx);
+        worker.join().unwrap();
+
+        let c = client(&dirs);
+        let done = wait_state(&c, 1, &["completed"]);
+        assert_eq!(std::fs::read(done["path"].as_str().unwrap()).unwrap(), body);
+        assert_eq!(c.get(2).unwrap()["state"], "queued");
+
+        // Second session: both jobs come back, under ids the worker picks.
+        let (tx, rx, worker) = open();
+        let mut attached = Vec::new();
+        while attached.len() < 2 {
+            if let WorkerToGuiMessage::Attached { id, info } =
+                next(&rx, &|m| matches!(m, WorkerToGuiMessage::Attached { .. }))
+            {
+                assert!(id >= ATTACHED_ID_BASE);
+                attached.push((id, info));
+            }
+        }
+        let (_, finished) = attached.iter().find(|(_, i)| i.job.url == url).unwrap();
+        assert_eq!(finished.state, DownloadState::Completed);
+        assert!(finished.path.is_some());
+        let (waiting_id, waiting) = attached.iter().find(|(_, i)| i.job.url == never).unwrap();
+        assert_eq!(waiting.scheduled_at, Some(later));
+
+        // Metered mode is the daemon's.
+        tx.send(DownloadCommand::SetMetered { on: true }).unwrap();
+        next(&rx, &|m| {
+            matches!(m, WorkerToGuiMessage::Bandwidth { status } if status.metered.on)
+        });
+        assert_eq!(c.call("throttle.get", Value::Null).unwrap()["metered"]["on"], true);
+        tx.send(DownloadCommand::SetMetered { on: false }).unwrap();
+        next(&rx, &|m| {
+            matches!(m, WorkerToGuiMessage::Bandwidth { status } if !status.metered.on)
+        });
+
+        // Pause and Resume keep the daemon's job: same id, same start time.
+        tx.send(DownloadCommand::PauseAll).unwrap();
+        next(&rx, &|m| matches!(m, WorkerToGuiMessage::Paused { id } if id == waiting_id));
+        assert_eq!(c.get(2).unwrap()["state"], "paused");
+        tx.send(DownloadCommand::Resume { id: *waiting_id }).unwrap();
+        next(&rx, &|m| matches!(m, WorkerToGuiMessage::Queued { id, .. } if id == waiting_id));
+        let resumed = c.get(2).unwrap();
+        assert_eq!(resumed["state"], "queued");
+        assert_eq!(resumed["scheduled_at"], later);
+
+        // Remove takes the scheduled job out of the daemon's queue.
+        tx.send(DownloadCommand::Remove { id: *waiting_id }).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while c.get(2).is_ok() {
+            assert!(Instant::now() < deadline, "scheduled job still in the queue");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        drop(tx);
+        worker.join().unwrap();
+        daemon.shutdown(&dirs);
+    })
+    .await
+    .unwrap();
+}
