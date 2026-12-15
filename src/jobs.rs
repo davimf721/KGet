@@ -860,9 +860,9 @@ impl Inner {
     /// force at the clock's local time.
     fn apply_bandwidth(&self, st: &mut State) {
         let limit = if st.metered.on {
-            // Also in `pause` mode: a transfer that cannot stop at once (FTP
-            // and SFTP do not check the cancel flag mid-file) must not run
-            // faster on a metered network than with the mode off.
+            // Also in `pause` mode: a transfer that is still stopping (it
+            // checks the cancel flag between blocks) must not run faster on
+            // a metered network than with the mode off.
             Some(st.metered.limit)
                 .filter(|l| *l > 0)
                 .or(Some(bandwidth::DEFAULT_METERED_LIMIT))
@@ -1574,7 +1574,7 @@ mod tests {
             limit: 1,
         };
         m.set_metered(pause);
-        // Whatever cannot stop at once stays at the metered limit.
+        // Whatever is still stopping stays at the metered limit.
         assert_eq!(m.limiter().limit(), Some(1));
         m.set_metered(MeteredState { limit: 0, ..pause });
         assert_eq!(m.limiter().limit(), Some(bandwidth::DEFAULT_METERED_LIMIT));

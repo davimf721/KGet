@@ -445,19 +445,34 @@ pub fn config_dir() -> Result<PathBuf, io::Error> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Not able to find config directory"))
 }
 
-/// Write `contents` to `path` atomically (temporary file + rename).
+/// Held (shared) by every [`write_atomic`] in progress; taken exclusively by
+/// [`exit_after_pending_writes`].
+static PENDING_WRITES: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+/// Write `contents` to `path` atomically: a temporary file, flushed to disk,
+/// then renamed over `path`. A reader sees the old file or the new one,
+/// never part of it; [`exit_after_pending_writes`] lets a write in progress
+/// finish, so no temporary file is left behind either.
 pub(crate) fn write_atomic(
     path: &std::path::Path,
     contents: &[u8],
     private: bool,
 ) -> io::Result<()> {
+    let _writing = PENDING_WRITES.read().unwrap_or_else(|e| e.into_inner());
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)?;
     }
     let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
     tmp_name.push(format!(".{}.tmp", std::process::id()));
     let tmp = path.with_file_name(tmp_name);
-    fs::write(&tmp, contents)?;
+    {
+        use std::io::Write;
+        let mut file = fs::File::create(&tmp)?;
+        file.write_all(contents)?;
+        // Without it, a crash right after the rename can leave an empty
+        // file on some filesystems.
+        file.sync_all()?;
+    }
     #[cfg(unix)]
     if private {
         use std::os::unix::fs::PermissionsExt;
@@ -468,6 +483,33 @@ pub(crate) fn write_atomic(
     fs::rename(&tmp, path).inspect_err(|_| {
         let _ = fs::remove_file(&tmp);
     })
+}
+
+/// Wait until the atomic writes in progress (resume state, config, ...)
+/// finish, at most `max`, then exit the process with `code`. No new write
+/// starts in the meantime. For signal handlers that quit at once, such as a
+/// second Ctrl+C.
+pub fn exit_after_pending_writes(code: i32, max: std::time::Duration) -> ! {
+    let _hold = hold_pending_writes(max);
+    std::process::exit(code)
+}
+
+/// Block new atomic writes once the ones in progress finish; `None` if they
+/// take longer than `max`.
+fn hold_pending_writes(
+    max: std::time::Duration,
+) -> Option<std::sync::RwLockWriteGuard<'static, ()>> {
+    let deadline = std::time::Instant::now() + max;
+    loop {
+        match PENDING_WRITES.try_write() {
+            Ok(guard) => return Some(guard),
+            Err(std::sync::TryLockError::Poisoned(e)) => return Some(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        }
+    }
 }
 
 impl Config {
@@ -586,6 +628,46 @@ fn set_value_in(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_exit_waits_for_the_atomic_write_in_progress() {
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            // Stands for a write_atomic call that takes 300 ms.
+            let _writing = PENDING_WRITES.read().unwrap();
+            started_tx.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(300));
+        });
+        started_rx.recv().unwrap();
+        let t0 = std::time::Instant::now();
+        let held = hold_pending_writes(std::time::Duration::from_secs(5));
+        assert!(held.is_some());
+        assert!(t0.elapsed() >= std::time::Duration::from_millis(250));
+        drop(held);
+        writer.join().unwrap();
+    }
+
+    #[test]
+    fn an_exit_gives_up_on_a_write_that_hangs() {
+        let _writing = PENDING_WRITES.read().unwrap();
+        let t0 = std::time::Instant::now();
+        assert!(hold_pending_writes(std::time::Duration::from_millis(100)).is_none());
+        assert!(t0.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    #[test]
+    fn an_atomic_write_leaves_no_temporary_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f.kget");
+        write_atomic(&path, b"old", false).unwrap();
+        write_atomic(&path, b"new", false).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        let names: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, vec![std::ffi::OsString::from("f.kget")]);
+    }
 
     #[test]
     fn the_clipboard_monitor_is_off_unless_the_user_turned_it_on() {

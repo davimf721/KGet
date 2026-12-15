@@ -1141,7 +1141,7 @@ impl AdvancedDownloader {
         if engine.discard_state.load(Ordering::Relaxed) {
             let _ = std::fs::remove_file(state_path);
         } else {
-            let _ = final_state.save(state_path);
+            let _ = save_after_data(&engine.file, &final_state, state_path);
         }
         engine.report();
         let steals = engine.sched.steals.load(Ordering::Relaxed);
@@ -1372,8 +1372,10 @@ impl Engine {
             if last_save.elapsed() >= Duration::from_secs(1)
                 && !self.discard_state.load(Ordering::Relaxed)
             {
-                let (state, path) = (self.snapshot(), self.state_path.clone());
-                let _ = tokio::task::spawn_blocking(move || state.save(&path)).await;
+                let (state, path, file) =
+                    (self.snapshot(), self.state_path.clone(), self.file.clone());
+                let _ = tokio::task::spawn_blocking(move || save_after_data(&file, &state, &path))
+                    .await;
                 last_save = Instant::now();
             }
         }
@@ -1684,6 +1686,17 @@ impl Engine {
 
 fn is_cancel(e: &BoxError) -> bool {
     matches!(e.downcast_ref::<KgetError>(), Some(KgetError::Cancelled))
+}
+
+/// Save `state` once the `.part` bytes it counts as done are on disk. The
+/// state file itself is synced (`write_atomic`); if it reached the disk
+/// before the data, a crash could leave a state that claims bytes the
+/// `.part` lost, and the resume would skip them. The snapshot is taken
+/// first, so everything it counts was written before this sync. If the
+/// sync fails, the previous state stays.
+fn save_after_data(file: &File, state: &ResumeState, path: &Path) -> std::io::Result<()> {
+    file.sync_data()?;
+    state.save(path)
 }
 
 /// `write_at`/`seek_write` may write fewer bytes than requested; write everything.

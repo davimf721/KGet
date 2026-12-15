@@ -193,7 +193,12 @@ class MergeIntoTheRealUnreleasedSection(unittest.TestCase):
             frag = cl.parse(tmp / "changelog.d" / "kge-1.md")
             originals = {}
             for lang, rel in cl.LANGUAGES.items():
-                originals[lang] = (cl.ROOT / rel).read_text(encoding="utf-8")
+                text = (cl.ROOT / rel).read_text(encoding="utf-8")
+                if cl.unreleased_span(text) is None:
+                    # Entries now live in fragments: turn the latest release
+                    # into the unreleased section to have a real one to merge into.
+                    text = re.sub(r"^## \[\d[^\n]*", f"## [{cl.UNRELEASED[lang]}]", text, count=1, flags=re.M)
+                originals[lang] = text
                 (tmp / rel).parent.mkdir(parents=True, exist_ok=True)
                 (tmp / rel).write_text(originals[lang], encoding="utf-8")
             code, _, err = run("--dir", str(tmp / "changelog.d"), "--root", str(tmp), "assemble", "1.9.0", "--date", "2027-01-15")
@@ -226,6 +231,26 @@ class MergeIntoTheRealUnreleasedSection(unittest.TestCase):
                 self.assertTrue(section_text.rstrip("\n").endswith(frag.sections["Added"][lang][-1]), rel)
                 self.assertNotIn(f"## [{cl.UNRELEASED[lang]}]", new, rel)
             self.assertEqual(list((tmp / "changelog.d").iterdir()), [])
+
+
+class NoFragments(unittest.TestCase):
+    def test_renames_unreleased_sections_when_there_are_no_fragments(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            (tmp / "changelog.d").mkdir()
+            for lang, rel in cl.LANGUAGES.items():
+                (tmp / rel).parent.mkdir(parents=True, exist_ok=True)
+                (tmp / rel).write_text(f"# C\n\n## [{cl.UNRELEASED[lang]}]\n\n### {cl.SECTIONS['Fixed'][lang]}\n- a\n\n## [1.0.0] - 2026-01-01\n", encoding="utf-8")
+            code, _, err = run("--dir", str(tmp / "changelog.d"), "--root", str(tmp), "assemble", "1.0.1", "--date", "2026-02-01")
+            self.assertEqual(code, 0, err)
+            for lang, rel in cl.LANGUAGES.items():
+                self.assertEqual(
+                    (tmp / rel).read_text(encoding="utf-8"),
+                    f"# C\n\n## [1.0.1] - 2026-02-01\n\n### {cl.SECTIONS['Fixed'][lang]}\n- a\n\n## [1.0.0] - 2026-01-01\n",
+                )
+            # Without fragments and without an unreleased section there is nothing to do.
+            code, _, _ = run("--dir", str(tmp / "changelog.d"), "--root", str(tmp), "assemble", "1.0.2")
+            self.assertEqual(code, 1)
 
 
 class RepositoryFragments(unittest.TestCase):

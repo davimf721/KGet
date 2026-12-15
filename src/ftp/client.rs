@@ -7,16 +7,20 @@ use crate::optimization::Optimizer;
 use crate::progress::{Throttle, create_progress_bar};
 use crate::utils::print;
 use std::error::Error;
-use std::io::Write;
+use std::io::{ErrorKind, Read, Write};
 use std::net::ToSocketAddrs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 use suppaftp::FtpStream;
 use url::Url;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const IO_TIMEOUT: Duration = Duration::from_secs(60);
+/// The data socket's read timeout: how often a stalled transfer re-checks
+/// the cancel flag. [`IO_TIMEOUT`] still bounds the whole silence.
+const CANCEL_POLL: Duration = Duration::from_millis(200);
 
 /// FTP file downloader with progress tracking.
 ///
@@ -72,6 +76,7 @@ pub struct FtpDownloader {
     resume: bool,
     progress_callback: Option<ByteProgressCallback>,
     credentials: Option<Arc<CredentialResolver>>,
+    cancel: Option<Arc<AtomicBool>>,
 }
 
 impl FtpDownloader {
@@ -101,7 +106,22 @@ impl FtpDownloader {
             resume: true,
             progress_callback: None,
             credentials: None,
+            cancel: None,
         }
+    }
+
+    /// Stop when `cancel` becomes true: the transfer ends at the next block
+    /// (within about [`CANCEL_POLL`] on a stalled server), keeps the `.part`
+    /// file for a later resume and returns [`crate::KgetError::Cancelled`].
+    pub fn with_cancel_token(mut self, cancel: Arc<AtomicBool>) -> Self {
+        self.cancel = Some(cancel);
+        self
+    }
+
+    fn cancelled(&self) -> bool {
+        self.cancel
+            .as_ref()
+            .is_some_and(|c| c.load(Ordering::SeqCst))
     }
 
     /// Use the passive-mode / default-port settings from the configuration.
@@ -131,6 +151,9 @@ impl FtpDownloader {
 
     /// Download the file.
     pub fn download(&self) -> Result<(), Box<dyn Error + Send + Sync>> {
+        if self.cancelled() {
+            return Err(Box::new(crate::KgetError::Cancelled));
+        }
         let url = Url::parse(&self.url)?;
         if url.scheme().eq_ignore_ascii_case("ftps") {
             return Err("FTPS (ftp over TLS) is not supported yet; use sftp:// or ftp://".into());
@@ -243,31 +266,56 @@ impl FtpDownloader {
         let mut throttle = Throttle::new(200);
         let cb = self.progress_callback.clone();
         if size != Some(offset) {
-            ftp.retr(&path, |reader| {
-                let mut buffer = vec![0; 64 * 1024];
-                loop {
-                    match reader.read(&mut buffer) {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            file.write_all(&buffer[..n])
-                                .map_err(suppaftp::FtpError::ConnectionError)?;
-                            self.optimizer.pace(n as u64, || false);
-                            downloaded += n as u64;
-                            progress.set_position(downloaded);
-                            if let Some(cb) = &cb {
-                                let pct = size
-                                    .map(|s| downloaded as f64 / s.max(1) as f64 * 100.0)
-                                    .unwrap_or(0.0);
-                                if throttle.ready(pct) {
-                                    cb(downloaded, size);
-                                }
+            let mut stream = ftp.retr_as_stream(&path)?;
+            stream.get_ref().set_read_timeout(Some(CANCEL_POLL))?;
+            let mut buffer = vec![0; 64 * 1024];
+            let mut last_data = Instant::now();
+            loop {
+                if self.cancelled() {
+                    // Keep what arrived; dropping the data socket (and the
+                    // control connection, without waiting for the server's
+                    // reply) ends the transfer on the server too.
+                    file.flush()?;
+                    progress.abandon();
+                    return Err(Box::new(crate::KgetError::Cancelled));
+                }
+                match stream.read(&mut buffer) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        file.write_all(&buffer[..n])?;
+                        // The shared limit's wait ends on cancel, and does
+                        // not count as the server's silence.
+                        self.optimizer.pace(n as u64, || self.cancelled());
+                        last_data = Instant::now();
+                        downloaded += n as u64;
+                        progress.set_position(downloaded);
+                        if let Some(cb) = &cb {
+                            let pct = size
+                                .map(|s| downloaded as f64 / s.max(1) as f64 * 100.0)
+                                .unwrap_or(0.0);
+                            if throttle.ready(pct) {
+                                cb(downloaded, size);
                             }
                         }
-                        Err(e) => return Err(suppaftp::FtpError::ConnectionError(e)),
+                    }
+                    Err(e)
+                        if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)
+                            && last_data.elapsed() < IO_TIMEOUT => {}
+                    Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                    Err(e) => {
+                        file.flush()?;
+                        if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) {
+                            return Err(format!(
+                                "FTP server sent nothing for {} s; run again to resume",
+                                IO_TIMEOUT.as_secs()
+                            )
+                            .into());
+                        }
+                        return Err(e.into());
                     }
                 }
-                Ok(())
-            })?;
+            }
+            ftp.finalize_retr_stream(stream)?;
         }
         file.flush()?;
         drop(file);

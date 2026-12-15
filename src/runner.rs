@@ -332,6 +332,8 @@ pub fn is_cancel_aware(proto: Protocol) -> bool {
         proto,
         Protocol::Http
             | Protocol::WebDav
+            | Protocol::Ftp
+            | Protocol::Sftp
             | Protocol::Torrent
             | Protocol::Video
             | Protocol::HuggingFace
@@ -844,6 +846,7 @@ fn dispatch(
             )
             .with_config(config.ftp.clone())
             .with_credentials(creds.clone())
+            .with_cancel_token(ctx.cancel.clone())
             .with_resume(job.resume || job.overwrite != OverwritePolicy::Overwrite);
             if let Some(cb) = event_progress(reporter) {
                 dl = dl.with_progress_callback(cb);
@@ -868,6 +871,7 @@ fn dispatch(
             )
             .with_key_path(config.sftp.key_path.clone())
             .with_credentials(creds.clone())
+            .with_cancel_token(ctx.cancel.clone())
             .with_resume(job.resume || job.overwrite != OverwritePolicy::Overwrite);
             if let Some(cb) = event_progress(reporter) {
                 dl = dl.with_progress_callback(cb);
@@ -1428,6 +1432,15 @@ pub fn wait_until(time: &str, quiet: bool) -> Result<(), BoxError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ftp_and_sftp_stop_cleanly_on_cancel() {
+        // The CLI's first Ctrl+C then cancels them (keeping the `.part`)
+        // instead of exiting at once.
+        assert!(is_cancel_aware(Protocol::Ftp));
+        assert!(is_cancel_aware(Protocol::Sftp));
+        assert!(!is_cancel_aware(Protocol::Metalink));
+    }
 
     #[test]
     fn start_time_parsing() {
