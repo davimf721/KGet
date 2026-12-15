@@ -251,6 +251,11 @@ class DownloadManager: ObservableObject {
     private var cancellables = Set<AnyCancellable>()
     private var clipboardChangeCount = NSPasteboard.general.changeCount
     private var clipboardTimer: Timer?
+    /// Downloads whose resume or retry waits for the interrupted process to exit,
+    /// so two kget processes never write the same `.part`/`.kget` at once.
+    private var pendingRelaunch: Set<UUID> = []
+    /// Where the kget binary is found; tests point it at a fake binary.
+    var kgetBinaryPath: () -> String? = BinaryLocator.findKgetBinary
     
     init() {
         defaultDownloadPath = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first!
@@ -308,32 +313,33 @@ class DownloadManager: ObservableObject {
     
     func cancelDownload(_ download: Download) {
         updateStatus(for: download.id, to: .cancelled)
+        DispatchQueue.main.async { self.pendingRelaunch.remove(download.id) }
         terminateProcess(for: download.id)
     }
 
     /// Pause = SIGINT: kget saves its resume state (.part / .kget) and exits.
     func pauseDownload(_ download: Download) {
         DispatchQueue.main.async {
-            guard let process = self.processes[download.id], process.isRunning else { return }
-            if let index = self.downloads.firstIndex(where: { $0.id == download.id }) {
-                self.downloads[index].status = .paused
-                self.downloads[index].speed = ""
-                self.downloads[index].eta = ""
-            }
+            guard let process = self.processes[download.id], process.isRunning,
+                  let index = self.downloads.firstIndex(where: { $0.id == download.id }),
+                  self.downloads[index].status == .downloading else { return }
+            self.downloads[index].status = .paused
+            self.downloads[index].speed = ""
+            self.downloads[index].eta = ""
             process.interrupt()
         }
     }
 
-    /// Resume = run the same download again with `-c`.
+    /// Resume = run the same download again with `-c`. Does nothing unless the
+    /// download is still paused, so a double click or a repeated Resume All
+    /// starts only one process.
     func resumeDownload(_ download: Download) {
-        updateDownload(download.id) { dl in
-            dl.status = .pending
-            dl.error = nil
-        }
         DispatchQueue.main.async {
-            if let current = self.downloads.first(where: { $0.id == download.id }) {
-                self.executeDownload(current, advanced: current.isAdvanced, extraArgs: ["-c"])
-            }
+            guard let index = self.downloads.firstIndex(where: { $0.id == download.id }),
+                  self.downloads[index].canResume else { return }
+            self.downloads[index].status = .pending
+            self.downloads[index].error = nil
+            self.relaunch(download.id)
         }
     }
 
@@ -348,19 +354,29 @@ class DownloadManager: ObservableObject {
     }
 
     func retryDownload(_ download: Download) {
-        updateDownload(download.id) { dl in
-            dl.status = .pending
-            dl.progress = 0
-            dl.error = nil
-            dl.expectedBytes = 0
-        }
         DispatchQueue.main.async {
-            if let current = self.downloads.first(where: { $0.id == download.id }) {
-                // Turbo downloads resume automatically from their .kget state;
-                // -c lets simple downloads continue their .part file too.
-                self.executeDownload(current, advanced: current.isAdvanced, extraArgs: ["-c"])
-            }
+            guard let index = self.downloads.firstIndex(where: { $0.id == download.id }),
+                  [.failed, .cancelled].contains(self.downloads[index].status) else { return }
+            self.downloads[index].status = .pending
+            self.downloads[index].progress = 0
+            self.downloads[index].error = nil
+            self.downloads[index].expectedBytes = 0
+            self.relaunch(download.id)
         }
+    }
+
+    /// Main queue only. Starts the download again with `-c` (turbo downloads
+    /// resume from their .kget state, simple ones from their .part file). If the
+    /// previous process is still exiting after SIGINT, waits for it: its
+    /// termination handler calls this again.
+    private func relaunch(_ id: UUID) {
+        if let process = processes[id], process.isRunning {
+            pendingRelaunch.insert(id)
+            return
+        }
+        pendingRelaunch.remove(id)
+        guard let current = downloads.first(where: { $0.id == id }) else { return }
+        executeDownload(current, advanced: current.isAdvanced, extraArgs: ["-c"])
     }
     
     func deleteDownload(_ download: Download, deleteFile: Bool = false) {
@@ -667,7 +683,7 @@ class DownloadManager: ObservableObject {
     // MARK: - Download Execution
     
     private func executeDownload(_ download: Download, advanced: Bool, extraArgs: [String] = []) {
-        guard let binaryPath = BinaryLocator.findKgetBinary() else {
+        guard let binaryPath = kgetBinaryPath() else {
             updateDownload(download.id) { $0.status = .failed; $0.error = "kget binary not found" }
             return
         }
@@ -760,24 +776,26 @@ class DownloadManager: ObservableObject {
         process.standardError = stderrPipe
 
         // availableData returns arbitrary chunks: buffer and split on newlines.
-        stdoutPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
+        stdoutPipe.fileHandleForReading.readabilityHandler = { [weak self, weak process] handle in
             let chunk = handle.availableData
-            guard !chunk.isEmpty else { return }
+            guard !chunk.isEmpty, let process else { return }
             DispatchQueue.main.async {
-                self?.consume(chunk, downloadId: downloadId, isStderr: false)
+                self?.consume(chunk, downloadId: downloadId, from: process, isStderr: false)
             }
         }
-        stderrPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
+        stderrPipe.fileHandleForReading.readabilityHandler = { [weak self, weak process] handle in
             let chunk = handle.availableData
-            guard !chunk.isEmpty else { return }
+            guard !chunk.isEmpty, let process else { return }
             DispatchQueue.main.async {
-                self?.consume(chunk, downloadId: downloadId, isStderr: true)
+                self?.consume(chunk, downloadId: downloadId, from: process, isStderr: true)
             }
         }
     }
 
     /// Main queue only.
-    private func consume(_ chunk: Data, downloadId: UUID, isStderr: Bool) {
+    private func consume(_ chunk: Data, downloadId: UUID, from process: Process, isStderr: Bool) {
+        // Output of a process that is being replaced belongs to no one.
+        guard processes[downloadId] === process, !pendingRelaunch.contains(downloadId) else { return }
         var buffer = (isStderr ? stderrBuffers[downloadId] : stdoutBuffers[downloadId]) ?? Data()
         buffer.append(chunk)
         while let newline = buffer.firstIndex(of: 0x0A) {
@@ -903,18 +921,37 @@ class DownloadManager: ObservableObject {
         process.terminationHandler = { [weak self] proc in
             let status = proc.terminationStatus
             DispatchQueue.main.async {
-                self?.cleanupProcess(downloadId: downloadId, process: proc)
-                self?.finalizeDownload(downloadId: downloadId, exitCode: status)
+                guard let self else { return }
+                // Only the current process decides the download's state.
+                guard self.processes[downloadId] === proc else {
+                    Self.detachPipes(of: proc)
+                    return
+                }
+                self.cleanupProcess(downloadId: downloadId, process: proc)
+                if self.pendingRelaunch.contains(downloadId) {
+                    // A resume or retry was waiting for this exit; it replaces
+                    // whatever this interrupted run would have reported.
+                    self.lastStderrError.removeValue(forKey: downloadId)
+                    self.relaunch(downloadId)
+                } else {
+                    self.finalizeDownload(downloadId: downloadId, exitCode: status)
+                }
             }
         }
     }
 
     /// Main queue only.
-    private func cleanupProcess(downloadId: UUID, process: Process) {
+    private static func detachPipes(of process: Process) {
         (process.standardOutput as? Pipe)?.fileHandleForReading.readabilityHandler = nil
         (process.standardError as? Pipe)?.fileHandleForReading.readabilityHandler = nil
+    }
+
+    /// Main queue only. `process` must be the download's current process.
+    private func cleanupProcess(downloadId: UUID, process: Process) {
+        Self.detachPipes(of: process)
         // Flush a last line without a trailing newline.
-        if let rest = stdoutBuffers[downloadId], !rest.isEmpty,
+        if !pendingRelaunch.contains(downloadId),
+           let rest = stdoutBuffers[downloadId], !rest.isEmpty,
            let line = String(data: rest, encoding: .utf8) {
             handleLine(line, downloadId: downloadId)
         }
