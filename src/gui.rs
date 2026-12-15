@@ -1,6 +1,5 @@
 use eframe::egui;
 use kget::app::{DownloadCommand, WorkerToGuiMessage};
-use kget::queue::DownloadHistory;
 use rfd::FileDialog;
 use std::path::PathBuf;
 use std::sync::mpsc;
@@ -9,6 +8,9 @@ use std::time::Instant;
 // ============================================================================
 // Entry point
 // ============================================================================
+
+#[path = "gui_history.rs"]
+mod history;
 
 /// Tray icon on Linux and Windows; elsewhere a stand-in that is never created.
 #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -691,8 +693,7 @@ pub struct KGetGui {
     sidebar_tab: SidebarTab,
 
     // History tab
-    history_entries: Vec<kget::queue::HistoryEntry>,
-    history_loaded: bool,
+    history: history::HistoryView,
 
     // Resources
     logo_texture: Option<egui::TextureHandle>,
@@ -735,8 +736,7 @@ impl KGetGui {
             last_clipboard_check: Instant::now(),
             clipboard_banner: None,
             sidebar_tab: SidebarTab::Downloads,
-            history_entries: Vec::new(),
-            history_loaded: false,
+            history: history::HistoryView::new(),
             logo_texture,
             download_tx,
             status_rx,
@@ -868,18 +868,18 @@ impl KGetGui {
                         download.output_path = path;
                     }
                     self.status_text = "Download completed!".into();
-                    self.history_loaded = false;
+                    self.history.invalidate();
                 }
                 WorkerToGuiMessage::Error { message, .. } => {
                     download.status = DownloadStatus::Failed;
                     download.error = Some(message.clone());
                     self.status_text = format!("Error: {message}");
-                    self.history_loaded = false;
+                    self.history.invalidate();
                 }
                 WorkerToGuiMessage::Cancelled { .. } => {
                     download.status = DownloadStatus::Cancelled;
                     self.status_text = "Download cancelled".into();
-                    self.history_loaded = false;
+                    self.history.invalidate();
                 }
                 WorkerToGuiMessage::Paused { .. } => {
                     download.status = DownloadStatus::Paused;
@@ -1399,17 +1399,12 @@ impl KGetGui {
         });
         ui.add_space(4.0);
 
-        let history_count = self.history_entries.len();
+        let history_count = self.history.all();
         let history_selected = self.sidebar_tab == SidebarTab::History;
         if Self::render_sidebar_item(ui, "All Downloads", history_count, history_selected, c) {
             self.sidebar_tab = SidebarTab::History;
-            if !self.history_loaded {
-                let h = DownloadHistory::load();
-                self.history_entries = h.entries().to_vec();
-                self.history_entries
-                    .sort_by_key(|e| std::cmp::Reverse(e.created_at));
-                self.history_loaded = true;
-            }
+            // Pick up downloads other KGet processes recorded meanwhile.
+            self.history.invalidate();
         }
 
         // Bottom: theme toggle + version
@@ -2031,187 +2026,19 @@ impl KGetGui {
     // ========================================================================
 
     fn render_history_tab(&mut self, ui: &mut egui::Ui, c: &Colors) {
-        // Reload button at the top
-        ui.horizontal(|ui| {
-            ui.label(
-                egui::RichText::new("Download History")
-                    .size(16.0)
-                    .strong()
-                    .color(c.text_primary),
-            );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.small_button("Reload").clicked() {
-                    let h = DownloadHistory::load();
-                    self.history_entries = h.entries().to_vec();
-                    self.history_entries
-                        .sort_by_key(|e| std::cmp::Reverse(e.created_at));
-                }
-            });
-        });
-        ui.add_space(10.0);
-
-        if self.history_entries.is_empty() {
-            ui.vertical_centered(|ui| {
-                ui.add_space(60.0);
-                ui.label(
-                    egui::RichText::new("No history yet")
-                        .size(16.0)
-                        .color(c.text_muted),
-                );
-                ui.add_space(6.0);
-                ui.label(
-                    egui::RichText::new("Completed downloads will appear here")
-                        .size(12.0)
-                        .color(c.text_muted),
-                );
-            });
-            return;
-        }
-
-        let mut redownload_url: Option<String> = None;
-        let item_width = ui.available_width();
-
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                for entry in &self.history_entries {
-                    let status_color = match entry.status {
-                        kget::queue::EntryStatus::Completed => c.success,
-                        kget::queue::EntryStatus::Failed => c.error,
-                        kget::queue::EntryStatus::Cancelled => c.warning,
-                        kget::queue::EntryStatus::HandedOff => c.text_secondary,
-                    };
-
-                    egui::Frame::new()
-                        .fill(c.card)
-                        .corner_radius(10.0)
-                        .inner_margin(egui::Margin::same(12))
-                        .stroke(egui::Stroke::new(0.5_f32, c.border))
-                        .shadow(egui::epaint::Shadow {
-                            offset: [0, 1],
-                            blur: 4,
-                            spread: 0,
-                            color: egui::Color32::from_black_alpha(if c.is_dark { 30 } else { 8 }),
-                        })
-                        .show(ui, |ui| {
-                            ui.set_width(item_width - 28.0);
-
-                            ui.horizontal(|ui| {
-                                // Status dot
-                                let (dot_rect, _) = ui.allocate_exact_size(
-                                    egui::vec2(14.0, 8.0),
-                                    egui::Sense::hover(),
-                                );
-                                ui.painter_at(dot_rect).circle_filled(
-                                    dot_rect.center(),
-                                    4.0,
-                                    status_color,
-                                );
-
-                                // Filename
-                                let max_chars = ((item_width - 280.0) / 7.5).max(20.0) as usize;
-                                let display_name = if entry.filename.len() > max_chars {
-                                    format!("{}…", &entry.filename[..max_chars])
-                                } else {
-                                    entry.filename.clone()
-                                };
-                                ui.label(
-                                    egui::RichText::new(&display_name)
-                                        .size(13.0)
-                                        .strong()
-                                        .color(c.text_primary),
-                                );
-
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        // Re-download button
-                                        if ui
-                                            .small_button(
-                                                egui::RichText::new("↓ Re-download")
-                                                    .color(c.accent),
-                                            )
-                                            .on_hover_text(&entry.url)
-                                            .clicked()
-                                        {
-                                            redownload_url = Some(entry.url.clone());
-                                        }
-
-                                        // Copy URL
-                                        if ui.small_button("Copy URL").clicked() {
-                                            Self::copy_to_clipboard(&entry.url);
-                                        }
-
-                                        ui.add_space(8.0);
-
-                                        // Status badge
-                                        ui.label(
-                                            egui::RichText::new(entry.status.to_string())
-                                                .size(11.0)
-                                                .color(status_color),
-                                        );
-                                    },
-                                );
-                            });
-
-                            // URL + date row
-                            ui.add_space(2.0);
-                            ui.horizontal(|ui| {
-                                let url_trunc = if entry.url.len() > 70 {
-                                    format!("{}…", &entry.url[..70])
-                                } else {
-                                    entry.url.clone()
-                                };
-                                ui.label(
-                                    egui::RichText::new(&url_trunc)
-                                        .size(10.0)
-                                        .color(c.text_muted),
-                                );
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        ui.label(
-                                            egui::RichText::new(entry.created_at_display())
-                                                .size(10.0)
-                                                .color(c.text_muted),
-                                        );
-                                        if let Some(bytes) = entry.bytes_total {
-                                            ui.label(
-                                                egui::RichText::new(format_bytes(bytes))
-                                                    .size(10.0)
-                                                    .color(c.text_secondary),
-                                            );
-                                            ui.add_space(8.0);
-                                        }
-                                    },
-                                );
-                            });
-
-                            // Error row (for failed entries)
-                            if let Some(ref err) = entry.error {
-                                ui.add_space(2.0);
-                                let short = if err.len() > 80 {
-                                    format!("{}…", &err[..80])
-                                } else {
-                                    err.clone()
-                                };
-                                ui.label(
-                                    egui::RichText::new(format!("Error: {short}"))
-                                        .size(10.0)
-                                        .color(c.error),
-                                );
-                            }
-                        });
-
-                    ui.add_space(6.0);
-                }
-            });
-
-        // Handle re-download after borrow ends
-        if let Some(url) = redownload_url {
-            self.url = url;
-            self.sidebar_tab = SidebarTab::Downloads;
-            self.start_download();
+        match self.history.show(ui, c) {
+            Some(history::HistoryAction::Redownload(url)) => {
+                self.url = url;
+                self.sidebar_tab = SidebarTab::Downloads;
+                self.start_download();
+            }
+            Some(history::HistoryAction::Open(path)) => {
+                self.open_download_file(&path.to_string_lossy());
+            }
+            Some(history::HistoryAction::ShowInFolder(path)) => {
+                self.open_download_folder(&path.to_string_lossy());
+            }
+            None => {}
         }
     }
 
@@ -2385,6 +2212,11 @@ impl eframe::App for KGetGui {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.process_status_updates();
         self.animation_phase = (self.animation_phase + 0.018) % 1.0;
+
+        // Reads history.db only when a filter changed or a download ended.
+        if self.history.refresh() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
 
         let c = Colors::for_mode(self.dark_mode);
         self.apply_visuals(ctx, &c);

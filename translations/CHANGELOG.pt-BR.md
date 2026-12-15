@@ -46,6 +46,9 @@ e este projeto adere ao [Versionamento Semântico](https://semver.org/spec/v2.0.
 - **Notificações** quando um download termina ou falha, também com a janela fechada.
 - **Um app só por usuário:** abrir o KGet de novo (menu, arquivo .desktop, um link) mostra a janela do app que já está
   aberto em vez de iniciar outro, e repassa a URL com que foi aberto.
+- **Aba de histórico no app de desktop:** busca e filtra o `history.db` com os mesmos filtros de `kget --history`
+  (texto, status, ordem, tipo ou extensões, domínio, protocolo, tags, desde e até, ex.: `7d`), e cada entrada pode
+  ser aberta, mostrada na pasta, baixada de novo ou removida do histórico (o arquivo fica).
 
 ### Alterado
 - O banco da fila do daemon (`jobs.db`) passa para a versão 2 do esquema, com a coluna `scheduled_at`. A atualização

@@ -45,6 +45,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Notifications** when a download finishes or fails, also while the window is closed.
 - **One app per user:** opening KGet again (menu, desktop file, a link) shows the running app's window instead of
   starting a second one, and passes along the URL it was opened with.
+- **History tab in the desktop app:** searches and filters `history.db` with the same filters as `kget --history`
+  (text, status, order, type or extensions, domain, protocol, tags, since and until, e.g. `7d`), and each entry can
+  be opened, shown in its folder, downloaded again or removed from the history (the file stays).
 
 ### Changed
 - The daemon's queue database (`jobs.db`) moves to schema version 2 with a `scheduled_at` column. The upgrade happens
