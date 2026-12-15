@@ -32,7 +32,10 @@ export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
 # desktop-file-utils and xdg-utils stand in for a desktop: the first keeps
 # mimeinfo.cache current through its dpkg trigger, the second has xdg-mime.
-apt-get install -y -qq --no-install-recommends desktop-file-utils xdg-utils > /dev/null
+apt-get install -y -qq --no-install-recommends desktop-file-utils xdg-utils lintian > /dev/null
+
+echo "== lintian (informational: findings do not fail the test)"
+lintian --no-tag-display-limit "$DEB" || true
 
 echo "== Install $DEB"
 apt-get install -y -qq --no-install-recommends "$DEB" > /dev/null
@@ -46,9 +49,12 @@ check "kget-gui --version" version_is /usr/bin/kget-gui "kget-gui $VERSION"
 check "desktop-file-validate kget.desktop" desktop-file-validate /usr/share/applications/kget.desktop
 check "mimeinfo.cache maps kget:// to kget.desktop" \
     grep -qxF 'x-scheme-handler/kget=kget.desktop;' /usr/share/applications/mimeinfo.cache
-HANDLER=$(xdg-mime query default x-scheme-handler/kget || true)
-echo "  xdg-mime query default x-scheme-handler/kget: $HANDLER"
-check "xdg-mime picks kget.desktop for kget://" test "$HANDLER" = kget.desktop
+# Informational: with no desktop session xdg-mime may not consult
+# mimeinfo.cache; the check above is the one that counts.
+HANDLER=$(xdg-mime query default x-scheme-handler/kget 2>&1 || true)
+echo "  info: xdg-mime query default x-scheme-handler/kget: ${HANDLER:-<empty>}"
+check "kget.desktop declares StartupWMClass=kget" \
+    grep -qxF 'StartupWMClass=kget' /usr/share/applications/kget.desktop
 
 echo "== Remove the package"
 apt-get remove -y -qq kget > /dev/null

@@ -102,7 +102,15 @@ fetch "$APPIMAGETOOL_URL" "$APPIMAGETOOL_SHA256" "$WORK/appimagetool"
 fetch "$RUNTIME_URL" "$RUNTIME_SHA256" "$WORK/runtime"
 chmod +x "$WORK/appimagetool"
 # Containers have no FUSE: let appimagetool run from its extracted copy.
-APPIMAGE_EXTRACT_AND_RUN=1 ARCH=x86_64 "$WORK/appimagetool" \
+# On GitHub Actions appimagetool would read GITHUB_REPOSITORY, embed update
+# information and write a .zsync file. KGet does not publish .zsync files
+# (yet), so build without update information.
+env -u GITHUB_REPOSITORY APPIMAGE_EXTRACT_AND_RUN=1 ARCH=x86_64 "$WORK/appimagetool" \
     --runtime-file "$WORK/runtime" "$APPDIR" "$OUT/KGet-${VERSION}-x86_64.AppImage"
+for z in "$OUT"/*.zsync; do
+    [ -e "$z" ] || continue
+    echo "warning: removing unexpected $z" >&2
+    rm -f "$z"
+done
 
 ls -la "$OUT"

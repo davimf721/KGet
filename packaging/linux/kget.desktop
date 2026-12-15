@@ -9,3 +9,4 @@ Terminal=false
 Categories=Network;FileTransfer;
 Keywords=download;torrent;ftp;sftp;video;
 MimeType=x-scheme-handler/kget;
+StartupWMClass=kget

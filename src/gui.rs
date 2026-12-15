@@ -27,6 +27,7 @@ pub fn run(config: kget::config::Config, initial_url: Option<String>) -> Result<
     native_options.viewport.inner_size = Some(egui::Vec2::new(980.0, 680.0));
     native_options.viewport.min_inner_size = Some(egui::Vec2::new(820.0, 560.0));
     native_options.viewport.resizable = Some(true);
+    native_options.viewport.app_id = Some("kget".into()); // matches kget.desktop (StartupWMClass)
 
     // Embed the logo in the binary so the window icon needs no files on disk.
     let logo_bytes = include_bytes!("../logo.png");
