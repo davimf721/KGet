@@ -46,6 +46,15 @@ y este proyecto se adhiere al [Versionado Semántico](https://semver.org/spec/v2
 - **Notificaciones** cuando una descarga termina o falla, también con la ventana cerrada.
 - **Una sola app por usuario:** abrir KGet otra vez (menú, archivo .desktop, un enlace) muestra la ventana de la app
   que ya está abierta en lugar de iniciar otra, y le pasa la URL con la que se abrió.
+- **App de escritorio, soltar y pegar:** soltar en la ventana un archivo `.torrent`, `.meta4` o `.metalink`, o un
+  archivo de enlace (`.url`, `.desktop`, `.webloc` o un archivo de texto con un enlace), rellena el campo de URL.
+  Ctrl+V en cualquier parte fuera de un campo de texto hace lo mismo con un enlace copiado. Soltar funciona en Windows
+  y en Linux con X11. Los enlaces arrastrados directamente desde un navegador no llegan en Linux ni en Windows, y en
+  Wayland ningún archivo soltado llega a la app (un límite de la biblioteca de ventanas); ahí usa Ctrl+V o el monitor
+  del portapapeles.
+- **Monitor del portapapeles en la app de escritorio:** "Suggest copied links" en la barra lateral ofrece descargar
+  los enlaces copiados mientras KGet está abierto. Viene desactivado y se guarda como `gui.clipboard_monitor` en la
+  configuración.
 
 - **Perfiles de ancho de banda por horario:** `bandwidth.profiles` en `config.json` define un límite global para toda
   la cola por franja de hora local, por ejemplo 2 MiB/s de 08:00 a 18:00 y sin límite el resto del día. Una franja

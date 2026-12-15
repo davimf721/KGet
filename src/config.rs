@@ -377,6 +377,8 @@ pub struct Config {
     /// Time-of-day bandwidth profiles and metered mode, applied by the job
     /// queue (daemon, GUI, TUI, MCP); see [`crate::bandwidth`]
     pub bandwidth: crate::bandwidth::BandwidthConfig,
+    /// Desktop app (egui) settings
+    pub gui: GuiConfig,
 }
 
 impl Default for Config {
@@ -394,8 +396,18 @@ impl Default for Config {
             rules: Vec::new(),
             daemon: DaemonConfig::default(),
             bandwidth: Default::default(),
+            gui: GuiConfig::default(),
         }
     }
+}
+
+/// Settings of the desktop app (`kget-gui`, `kget --gui`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GuiConfig {
+    /// Watch the clipboard and offer to download links copied while the app
+    /// runs. Off by default: reading the clipboard is opt-in.
+    pub clipboard_monitor: bool,
 }
 
 /// Directory set by [`set_config_dir_override`].
@@ -505,5 +517,136 @@ impl Config {
     /// Full path of `config.json` (see [`config_dir`]).
     pub fn path() -> Result<PathBuf, io::Error> {
         Ok(config_dir()?.join("config.json"))
+    }
+
+    /// Set one setting in `config.json` and leave the rest of the file as it
+    /// is, including keys this version does not know (written by a newer
+    /// KGet). `keys` is the path to the setting, e.g. `["gui",
+    /// "clipboard_monitor"]`.
+    ///
+    /// Unlike [`load`](Self::load) followed by [`save`](Self::save), this
+    /// never replaces a file it cannot parse with the defaults.
+    ///
+    /// # Errors
+    ///
+    /// Fails, without writing, when `config.json` is not valid JSON, when the
+    /// result would not load as a [`Config`], or when the file cannot be
+    /// written.
+    pub fn set_value(
+        keys: &[&str],
+        value: serde_json::Value,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        set_value_in(&Self::path()?, keys, value)
+    }
+}
+
+/// [`Config::set_value`] on the config file at `path`.
+fn set_value_in(
+    path: &std::path::Path,
+    keys: &[&str],
+    value: serde_json::Value,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    use serde_json::{Map, Value};
+
+    let (last, parents) = keys.split_last().ok_or("no setting named")?;
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e.into()),
+    };
+    let mut root = if text.trim().is_empty() {
+        Value::Object(Map::new())
+    } else {
+        serde_json::from_str(&text).map_err(|e| format!("config.json is invalid ({e})"))?
+    };
+    if !root.is_object() {
+        return Err("config.json is invalid (it is not a JSON object)".into());
+    }
+    let mut node = &mut root;
+    for key in parents {
+        let object = node.as_object_mut().ok_or_else(|| {
+            format!("config.json: '{key}' is inside a value that is not an object")
+        })?;
+        node = object
+            .entry(key.to_string())
+            .or_insert_with(|| Value::Object(Map::new()));
+    }
+    node.as_object_mut()
+        .ok_or_else(|| format!("config.json: '{last}' is inside a value that is not an object"))?
+        .insert(last.to_string(), value);
+
+    // Refuse a value of the wrong type rather than write a file that would
+    // then load as the defaults.
+    serde_json::from_value::<Config>(root.clone())
+        .map_err(|e| format!("the new setting would make config.json invalid ({e})"))?;
+    write_atomic(path, serde_json::to_string_pretty(&root)?.as_bytes(), true)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_clipboard_monitor_is_off_unless_the_user_turned_it_on() {
+        // A config written before the `gui` section existed.
+        let old: Config = serde_json::from_str(r#"{"rules_enabled": true}"#).unwrap();
+        assert!(!old.gui.clipboard_monitor);
+        assert!(!Config::default().gui.clipboard_monitor);
+
+        let mut on = Config::default();
+        on.gui.clipboard_monitor = true;
+        let text = serde_json::to_string(&on).unwrap();
+        let back: Config = serde_json::from_str(&text).unwrap();
+        assert!(back.gui.clipboard_monitor);
+    }
+
+    #[test]
+    fn set_value_changes_one_key_and_keeps_the_rest_of_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let key = ["gui", "clipboard_monitor"];
+
+        // No file yet: one is written with just the setting.
+        set_value_in(&path, &key, true.into()).unwrap();
+        let written: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            written,
+            serde_json::json!({"gui": {"clipboard_monitor": true}})
+        );
+
+        // Other settings and keys from a newer KGet stay as they were.
+        fs::write(
+            &path,
+            r#"{"rules_enabled": true, "from_newer_kget": [1, 2], "gui": {"later": "x"}}"#,
+        )
+        .unwrap();
+        set_value_in(&path, &key, false.into()).unwrap();
+        let written: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            written,
+            serde_json::json!({
+                "rules_enabled": true,
+                "from_newer_kget": [1, 2],
+                "gui": {"later": "x", "clipboard_monitor": false}
+            })
+        );
+
+        // A file that does not parse is left alone.
+        let broken = r#"{"rules_enabled": true,}"#;
+        fs::write(&path, broken).unwrap();
+        let err = set_value_in(&path, &key, true.into()).unwrap_err();
+        assert!(err.to_string().contains("config.json is invalid"), "{err}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), broken);
+
+        // So is one the new value would make unloadable.
+        fs::write(&path, "{}").unwrap();
+        assert!(set_value_in(&path, &key, "yes".into()).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "{}");
+        fs::write(&path, "[1]").unwrap();
+        let err = set_value_in(&path, &key, true.into()).unwrap_err();
+        assert!(err.to_string().contains("config.json is invalid"), "{err}");
     }
 }
