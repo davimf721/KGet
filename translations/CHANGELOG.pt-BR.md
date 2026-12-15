@@ -46,6 +46,13 @@ e este projeto adere ao [Versionamento Semântico](https://semver.org/spec/v2.0.
 - **Notificações** quando um download termina ou falha, também com a janela fechada.
 - **Um app só por usuário:** abrir o KGet de novo (menu, arquivo .desktop, um link) mostra a janela do app que já está
   aberto em vez de iniciar outro, e repassa a URL com que foi aberto.
+- **App de desktop, soltar e colar:** soltar na janela um arquivo `.torrent`, `.meta4` ou `.metalink`, ou um arquivo
+  de link (`.url`, `.desktop`, `.webloc` ou um arquivo de texto com um link), preenche o campo de URL. Ctrl+V em
+  qualquer lugar fora de um campo de texto faz o mesmo com um link copiado. Soltar funciona no Windows e no Linux com
+  X11. Links arrastados direto de um navegador não chegam no Linux nem no Windows, e no Wayland nenhum arquivo solto
+  chega ao app (um limite da biblioteca de janelas); nesses casos use Ctrl+V ou o monitor da área de transferência.
+- **Monitor da área de transferência no app de desktop:** "Suggest copied links" na barra lateral oferece baixar os
+  links copiados enquanto o KGet está aberto. Vem desligado e é salvo como `gui.clipboard_monitor` na configuração.
 - **Pacotes de Linux em todo release:** `KGet-<versão>-x86_64.AppImage` roda em qualquer distribuição x86_64 com glibc
   2.35 ou mais nova (basta `chmod +x` e abrir), e `kget_<versão>_amd64.deb` instala o `kget` e o `kget-gui` no
   Debian 12, Ubuntu 22.04 e mais novos, com entrada no menu de apps, o ícone do KGet e os links `kget://`. O `.deb`
