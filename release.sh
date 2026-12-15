@@ -3,7 +3,8 @@
 # KGet release helper
 # ===================
 # Releases are built and published by GitHub Actions (.github/workflows/release.yml).
-# This script compiles nothing: it checks that origin/main is ready and starts
+# This script compiles nothing: it checks that origin/main (or, from a
+# release-X.Y.x maintenance branch, that branch) is ready and starts
 # that workflow. The workflow creates the tag once every build has passed, so
 # do not create or push the tag by hand.
 #
@@ -11,6 +12,9 @@
 #   ./release.sh                 # validate, ask for confirmation, start the Release workflow
 #   ./release.sh --dry-run       # validate only; changes nothing, locally or on GitHub
 #   ./release.sh --local-build   # build the macOS CLI and DMG on this Mac; publishes nothing
+#   ./release.sh --rehearse      # run the whole Release workflow on the current branch with
+#                                # dry_run: builds and checks every file, publishes nothing,
+#                                # creates no tag (the branch must be pushed)
 #   ./release.sh --help
 #
 # Requires: git, curl and an authenticated gh. --local-build needs macOS, cargo and Xcode.
@@ -35,10 +39,12 @@ usage() { sed -n '/^# Usage:/,/^# Requires/p' "$0" | sed 's/^# \{0,1\}//'; }
 
 DRY_RUN=false
 LOCAL_BUILD=false
+REHEARSE=false
 for arg in "$@"; do
     case "$arg" in
         --dry-run)     DRY_RUN=true ;;
         --local-build) LOCAL_BUILD=true ;;
+        --rehearse)    REHEARSE=true ;;
         --help|-h)     usage; exit 0 ;;
         *)             die "Unknown argument: $arg. Use --help." ;;
     esac
@@ -70,6 +76,15 @@ json_version() { sed -n 's/^  "version": "\(.*\)",\{0,1\}$/\1/p' "$1" | head -n 
 VERSION=$(cargo_version Cargo.toml)
 [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "Cargo.toml version '$VERSION' is not X.Y.Z"
 TAG="v${VERSION}"
+
+# Releases come from main, or from a release-X.Y.x maintenance branch for
+# X.Y.* versions, when that branch is checked out.
+CURRENT=$(git rev-parse --abbrev-ref HEAD 2>/dev/null || true)
+if [[ "$CURRENT" =~ ^release-([0-9]+\.[0-9]+)\.x$ ]]; then
+    [[ "$VERSION" == "${BASH_REMATCH[1]}".* ]] ||
+        die "$CURRENT releases ${BASH_REMATCH[1]}.* only, but Cargo.toml has $VERSION"
+    BRANCH="$CURRENT"
+fi
 
 local_build() {
     local cli="release/kget-${VERSION}-macos-arm64"
@@ -168,7 +183,7 @@ check_github() {
         return
     fi
 
-    # Latest CI run of this exact commit on main.
+    # Latest CI run of this exact commit on the release branch.
     if ! ci=$(gh run list -R "$REPO" --workflow ci.yml --branch "$BRANCH" --commit "$HEAD_SHA" \
         --limit 1 --json status,conclusion --jq '.[] | .status + "/" + .conclusion'); then
         problem "Could not read the CI runs"
@@ -214,6 +229,26 @@ if $LOCAL_BUILD; then
     exit 0
 fi
 
+# Rehearsal: the Release workflow with dry_run on the current branch, as it is
+# on GitHub. It passes no tag; the workflow then publishes nothing (see the
+# dry_run guards in release.yml) and keeps the files as the run's artifacts.
+if $REHEARSE; then
+    command -v gh >/dev/null 2>&1 || die "gh not found"
+    REF=$(git rev-parse --abbrev-ref HEAD)
+    [ "$REF" != HEAD ] || die "Detached HEAD: check out the branch to rehearse"
+    git fetch --quiet "$REMOTE" "$REF" 2>/dev/null || die "Branch $REF is not on $REMOTE; push it first"
+    [ "$(git rev-parse HEAD)" = "$(git rev-parse FETCH_HEAD)" ] ||
+        die "$REF differs from $REMOTE/$REF; push (or pull) first so the rehearsal runs what you have"
+    REHEARSAL=(gh workflow run "$WORKFLOW" -R "$REPO" --ref "$REF" -f dry_run=true)
+    if $DRY_RUN; then
+        echo "DRY RUN: would run: ${REHEARSAL[*]}"
+        exit 0
+    fi
+    "${REHEARSAL[@]}"
+    ok "Rehearsal of $REF started (nothing is published): https://github.com/${REPO}/actions/workflows/${WORKFLOW}"
+    exit 0
+fi
+
 command -v git >/dev/null 2>&1 || die "git not found"
 command -v gh >/dev/null 2>&1 || die "gh not found"
 command -v curl >/dev/null 2>&1 || die "curl not found"
@@ -226,7 +261,7 @@ check_github
 check_crates_io
 [ "$PROBLEMS" -eq 0 ] || die "${PROBLEMS} check(s) failed; nothing was started"
 
-# `commit` makes the workflow stop if main moved after these checks.
+# `commit` makes the workflow stop if the branch moved after these checks.
 DISPATCH=(gh workflow run "$WORKFLOW" -R "$REPO" --ref "$BRANCH" -f "tag=${TAG}" -f "commit=${HEAD_SHA}")
 
 if $DRY_RUN; then
