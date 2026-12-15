@@ -114,7 +114,7 @@ pub fn definitions() -> Vec<Value> {
                     "select_glob": { "type": "array", "items": { "type": "string" }, "description": "Torrents only: download just the files whose path matches one of these patterns, e.g. [\"*.mkv\"]." },
                     "seed_ratio": { "type": "number", "exclusiveMinimum": 0, "description": "Torrents only: keep seeding after the download until this upload/size ratio." },
                     "seed_time_secs": { "type": "integer", "minimum": 0, "description": "Torrents only: keep seeding after the download for this many seconds." },
-                    "start_at": { "type": "string", "description": "Start the download later instead of now: 'HH:MM' (the next time the user's local clock shows it), 'YYYY-MM-DD HH:MM' (user's local time) or an RFC 3339 timestamp. Must be in the future. The job waits in the queue as 'queued' with scheduled_at set; wait is ignored." }
+                    "start_at": { "type": "string", "description": "Start the download later instead of now: 'HH:MM' (the next time the user's local clock shows it), 'YYYY-MM-DD HH:MM' (user's local time) or an RFC 3339 timestamp. Must be in the future. Needs the KGet daemon (the schedule must outlive this session); without one the call fails. The job waits in the queue as 'queued' with scheduled_at set; wait is ignored." }
                 },
                 "required": ["url"],
                 "additionalProperties": false
@@ -415,6 +415,13 @@ fn download(ctx: &ToolContext, args: &Value) -> Result<ToolResult, RpcError> {
         },
         ..SubmitParams::default()
     };
+    // An in-process queue ends with this session: a schedule kept there would
+    // be lost silently when the client disconnects.
+    if params.scheduled_at.is_some() && ctx.backend.mode() != "daemon" {
+        return Err(RpcError::invalid_params(
+            "start_at needs the KGet daemon, which keeps scheduled downloads after this session ends. Ask the user to start it with `kget daemon` (or run the MCP server with `kget mcp --start-daemon`), or download now without start_at.",
+        ));
+    }
     let wait =
         params.scheduled_at.is_none() && args.get("wait").and_then(Value::as_bool).unwrap_or(true);
     let timeout = args
@@ -429,10 +436,13 @@ fn download(ctx: &ToolContext, args: &Value) -> Result<ToolResult, RpcError> {
     } else {
         None
     };
-    let job = ctx.backend.call(
-        "submit",
-        serde_json::to_value(&params).map_err(RpcError::internal)?,
-    )?;
+    let job = ctx
+        .backend
+        .call(
+            "submit",
+            serde_json::to_value(&params).map_err(RpcError::internal)?,
+        )
+        .map_err(crate::daemon::protocol::explain_old_daemon)?;
     let id = job["id"].as_u64().unwrap_or(0);
     if let Some(at) = params.scheduled_at {
         let mut r = job_result(&job);

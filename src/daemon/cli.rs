@@ -123,7 +123,9 @@ pub fn add(
     } else {
         None
     };
-    let job = c.submit(params)?;
+    let job = c
+        .submit(params)
+        .map_err(super::protocol::explain_old_daemon)?;
     let id = job["id"].as_u64().unwrap_or(0);
     if json_out && !wait {
         println!("{job}");
@@ -287,8 +289,12 @@ pub fn job_status(id: u64, json_out: bool) -> Result<i32, BoxError> {
     } else {
         println!("Job {id}");
         println!("  State:    {}", state_label(&j));
-        if let Some(at) = j["scheduled_at"].as_u64() {
-            println!("  Starts:   {}", crate::runner::format_local_time(at));
+        match (scheduled_start(&j), j["scheduled_at"].as_u64()) {
+            (Some(at), _) => println!("  Starts:   {}", crate::runner::format_local_time(at)),
+            (None, Some(at)) => {
+                println!("  Scheduled: {}", crate::runner::format_local_time(at))
+            }
+            (None, None) => {}
         }
         println!("  URL:      {}", j["job"]["url"].as_str().unwrap_or(""));
         println!(

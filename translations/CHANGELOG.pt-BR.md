@@ -22,7 +22,8 @@ e este projeto adere ao [Versionamento Semântico](https://semver.org/spec/v2.0.
   existentes continuam funcionando. `submit` recusa um horário mais de 60 segundos no passado ou mais de um ano à
   frente.
 - **MCP:** a ferramenta `download` aceita `start_at` (`HH:MM`, `YYYY-MM-DD HH:MM` ou RFC 3339) e os resultados de job
-  incluem `scheduled_at`.
+  incluem `scheduled_at`. O agendamento precisa do daemon: sem ele, `start_at` é recusado, porque o agendamento se
+  perderia quando a sessão terminasse.
 
 ### Alterado
 - O banco da fila do daemon (`jobs.db`) passa para a versão 2 do esquema, com a coluna `scheduled_at`. A atualização

@@ -258,6 +258,23 @@ impl std::error::Error for JobError {}
 #[derive(Clone)]
 pub struct JobManager {
     inner: Arc<Inner>,
+    /// Shared by every clone; when the last one is dropped the manager is
+    /// closed (see [`Handles`])
+    _handles: Arc<Handles>,
+}
+
+/// Dropped with the last [`JobManager`] clone. The scheduler thread may still
+/// hold `Inner` for a while, so this marks the manager closed and wakes the
+/// thread, which then exits without starting scheduled jobs.
+struct Handles(Weak<Inner>);
+
+impl Drop for Handles {
+    fn drop(&mut self) {
+        if let Some(inner) = self.0.upgrade() {
+            inner.lock().closed = true;
+            inner.timer.notify_all();
+        }
+    }
 }
 
 impl fmt::Debug for JobManager {
@@ -292,6 +309,8 @@ struct State {
     scheduled: BTreeSet<(u64, JobId)>,
     /// The scheduler thread is alive
     timer_running: bool,
+    /// Every `JobManager` handle is gone: scheduled jobs never start
+    closed: bool,
     clock: Clock,
     jobs: BTreeMap<JobId, Entry>,
 }
@@ -334,24 +353,27 @@ impl JobManager {
 
     /// A manager running up to `max_concurrent` jobs at a time (at least 1).
     pub fn with_concurrency(config: Config, max_concurrent: usize) -> Self {
-        Self {
-            inner: Arc::new(Inner {
-                state: Mutex::new(State {
-                    config,
-                    record_history: true,
-                    max_concurrent: max_concurrent.max(1),
-                    running: 0,
-                    queue: VecDeque::new(),
-                    scheduled: BTreeSet::new(),
-                    timer_running: false,
-                    clock: Arc::new(unix_now),
-                    jobs: BTreeMap::new(),
-                }),
-                changed: Condvar::new(),
-                timer: Condvar::new(),
-                subscribers: Mutex::new(Vec::new()),
-                next_id: AtomicU64::new(1),
+        let inner = Arc::new(Inner {
+            state: Mutex::new(State {
+                config,
+                record_history: true,
+                max_concurrent: max_concurrent.max(1),
+                running: 0,
+                queue: VecDeque::new(),
+                scheduled: BTreeSet::new(),
+                timer_running: false,
+                closed: false,
+                clock: Arc::new(unix_now),
+                jobs: BTreeMap::new(),
             }),
+            changed: Condvar::new(),
+            timer: Condvar::new(),
+            subscribers: Mutex::new(Vec::new()),
+            next_id: AtomicU64::new(1),
+        });
+        Self {
+            _handles: Arc::new(Handles(Arc::downgrade(&inner))),
+            inner,
         }
     }
 
@@ -709,6 +731,9 @@ impl Inner {
     /// Move scheduled jobs whose time has come to the run queue, earliest
     /// first (ties by id).
     fn promote_due(st: &mut State) {
+        if st.closed {
+            return;
+        }
         let now = (st.clock)();
         while let Some(&(at, id)) = st.scheduled.first() {
             if at > now {
@@ -746,7 +771,8 @@ impl Inner {
             };
             {
                 let mut st = inner.lock();
-                let Some(&(at, _)) = st.scheduled.first() else {
+                let next = st.scheduled.first().filter(|_| !st.closed);
+                let Some(&(at, _)) = next else {
                     st.timer_running = false;
                     return;
                 };
@@ -1179,6 +1205,49 @@ mod tests {
         let id = m.submit_scheduled(DownloadJob::new(PANIC_URL), Some(at));
         let done = wait_finished(&m, id);
         assert!(done.started_at.unwrap() >= at);
+    }
+
+    #[test]
+    fn an_earlier_job_wakes_the_sleeping_timer() {
+        // Real clock: the timer sleeps toward A (25 s); B (2 s) must cut that
+        // sleep short. Fails if submit does not notify a running timer.
+        let m = JobManager::new(Config::default());
+        m.set_record_history(false);
+        let now = unix_now();
+        let a = m.submit_scheduled(DownloadJob::new(PANIC_URL), Some(now + 25));
+        std::thread::sleep(Duration::from_millis(200)); // let the timer sleep
+        let b = m.submit_scheduled(DownloadJob::new(PANIC_URL), Some(now + 2));
+        let done = m
+            .wait(b, Some(Duration::from_secs(10)))
+            .expect("the timer did not wake up for the earlier job");
+        assert!(done.started_at.is_some());
+        assert!(m.get(a).unwrap().is_waiting_for_schedule(unix_now()));
+        m.cancel(a).unwrap();
+    }
+
+    #[test]
+    fn a_dropped_manager_never_starts_scheduled_jobs() {
+        let (m, clock) = fake_clock_manager(1_000);
+        let events = m.subscribe();
+        let id = m.submit_scheduled(DownloadJob::new(PANIC_URL), Some(1_010));
+        std::thread::sleep(Duration::from_millis(200)); // the timer is asleep
+        // Due now, but the last handle goes away before anything polls.
+        clock.store(2_000, Ordering::SeqCst);
+        drop(m);
+        // The channel closes once the scheduler thread lets go of the
+        // manager; until then (at most 3 s) no job may start.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+            match events.recv_timeout(left) {
+                Ok(JobEvent::State {
+                    id: j,
+                    state: DownloadState::Running,
+                    ..
+                }) if j == id => panic!("a dropped manager started job {id}"),
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
     }
 
     #[test]

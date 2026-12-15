@@ -186,6 +186,20 @@ impl From<super::PathError> for RpcError {
     }
 }
 
+/// A daemon older than this client rejects a `submit` field it does not know
+/// (`deny_unknown_fields`), e.g. `scheduled_at` sent to a KGet 1.8 daemon
+/// still running after an upgrade. Turn that into advice; other errors pass
+/// through unchanged.
+pub fn explain_old_daemon(e: RpcError) -> RpcError {
+    if e.code == codes::INVALID_PARAMS && e.message.contains("unknown field `scheduled_at`") {
+        return RpcError::new(
+            codes::INVALID_PARAMS,
+            "The running KGet daemon is older than this kget and cannot schedule downloads. Restart it (`kget daemon stop`, then `kget daemon`) and try again.",
+        );
+    }
+    e
+}
+
 /// Successful response.
 pub fn success(id: &Value, result: Value) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "result": result})
@@ -588,6 +602,19 @@ mod tests {
         // Absent stays absent on the wire (older daemons reject unknown fields).
         let wire = serde_json::to_value(SubmitParams::new("u")).unwrap();
         assert!(wire.get("scheduled_at").is_none());
+    }
+
+    #[test]
+    fn old_daemons_rejecting_scheduled_at_get_advice() {
+        // What a KGet 1.8 daemon answers (serde's deny_unknown_fields).
+        let old = RpcError::invalid_params(
+            "unknown field `scheduled_at`, expected one of `url`, `dir`, `filename`",
+        );
+        let e = explain_old_daemon(old);
+        assert_eq!(e.code, codes::INVALID_PARAMS);
+        assert!(e.message.contains("kget daemon stop"), "{}", e.message);
+        let other = RpcError::invalid_params("url is required");
+        assert_eq!(explain_old_daemon(other.clone()), other);
     }
 
     #[test]

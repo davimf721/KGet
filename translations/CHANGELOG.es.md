@@ -21,7 +21,8 @@ y este proyecto se adhiere al [Versionado Semántico](https://semver.org/spec/v2
   `scheduled_at` (`null` si no está programado). Un trabajo en espera sigue en el estado `queued`, así que los clientes
   existentes siguen funcionando. `submit` rechaza una hora más de 60 segundos en el pasado o más de un año por delante.
 - **MCP:** la herramienta `download` acepta `start_at` (`HH:MM`, `YYYY-MM-DD HH:MM` o RFC 3339) y los resultados de
-  trabajo incluyen `scheduled_at`.
+  trabajo incluyen `scheduled_at`. La programación necesita el daemon: sin él, `start_at` se rechaza, porque la
+  programación se perdería al terminar la sesión.
 
 ### Cambiado
 - La base de datos de la cola del daemon (`jobs.db`) pasa a la versión 2 del esquema, con la columna `scheduled_at`.

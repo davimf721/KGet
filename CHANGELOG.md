@@ -18,9 +18,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   as the daemon starts again.
 - **Daemon protocol:** `submit` accepts `scheduled_at` (Unix seconds) and every job snapshot has a `scheduled_at`
   field (`null` when not scheduled). A waiting job is still in the `queued` state, so existing clients keep working.
-  `submit` rejects a time more than 60 seconds in the past or more than a year ahead.
+  `submit` rejects a time more than 60 seconds in the past or more than a year ahead. A daemon from an older KGet that
+  is still running after an upgrade cannot schedule; `kget queue add --at` then says to restart it.
 - **MCP:** the `download` tool accepts `start_at` (`HH:MM`, `YYYY-MM-DD HH:MM` or RFC 3339) and job results include
-  `scheduled_at`.
+  `scheduled_at`. Scheduling needs the daemon: without one, `start_at` is refused, because the schedule would be lost
+  when the session ends.
 
 ### Changed
 - The daemon's queue database (`jobs.db`) moves to schema version 2 with a `scheduled_at` column. The upgrade happens

@@ -493,11 +493,15 @@ async fn mcp_uses_a_running_daemon() {
     tokio::task::spawn_blocking(move || {
         let dirs = Dirs::new();
         let _daemon = Daemon::start(&dirs, &[], &[]);
+        let when = (chrono::Local::now() + chrono::Duration::days(2))
+            .format("%Y-%m-%d %H:%M")
+            .to_string();
         let input = [
             json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}),
             json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
             json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"download","arguments":{"url": url, "dir": "agent"}}}),
             json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_config","arguments":{}}}),
+            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"download","arguments":{"url": format!("{url}?later"), "dir": "agent", "start_at": when}}}),
         ]
         .iter()
         .map(|v| format!("{v}\n"))
@@ -516,7 +520,7 @@ async fn mcp_uses_a_running_daemon() {
         stdin.write_all(input.as_bytes()).unwrap();
         let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
         let mut answers = std::collections::HashMap::new();
-        while answers.len() < 3 {
+        while answers.len() < 4 {
             let msg: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
             if let Some(id) = msg["id"].as_u64() {
                 answers.insert(id, msg);
@@ -528,8 +532,17 @@ async fn mcp_uses_a_running_daemon() {
         assert_eq!(dl["isError"], false, "{dl}");
         assert_eq!(dl["structuredContent"]["state"], "completed");
         assert_eq!(answers[&3]["result"]["structuredContent"]["backend"], "daemon");
-        // The job lives in the daemon.
-        assert_eq!(client(&dirs).list().unwrap().len(), 1);
+        let sched = &answers[&4]["result"];
+        assert_eq!(sched["isError"], false, "{sched}");
+        assert_eq!(sched["structuredContent"]["state"], "queued");
+        let sched_id = sched["structuredContent"]["id"].as_u64().unwrap();
+        // The jobs live in the daemon: the schedule outlives the MCP session.
+        let c = client(&dirs);
+        assert_eq!(c.list().unwrap().len(), 2);
+        let kept = c.get(sched_id).unwrap();
+        assert_eq!(kept["state"], "queued");
+        assert!(kept["scheduled_at"].as_u64().is_some(), "{kept}");
+        assert!(kept["started_at"].is_null());
     })
     .await
     .unwrap();

@@ -343,10 +343,11 @@ fn parse_errors_keep_the_session_alive() {
 }
 
 #[test]
-fn download_can_be_scheduled_and_cancelled_before_it_starts() {
+fn scheduling_without_a_daemon_is_refused() {
+    // `--no-daemon`: the queue lives in this process and would vanish with
+    // the session, so start_at is refused instead of silently lost.
     let env = Env::new();
     let mut s = Session::start(&env);
-    // Never contacted: the job is cancelled before its time.
     let url = "http://127.0.0.1:9/later.iso";
 
     let past = s.tool(
@@ -362,21 +363,9 @@ fn download_can_be_scheduled_and_cancelled_before_it_starts() {
         .format("%Y-%m-%d %H:%M")
         .to_string();
     let r = s.tool(21, "download", json!({"url": url, "start_at": when}));
-    let res = &r["result"];
-    assert_eq!(res["isError"], false, "{r}");
-    let data = &res["structuredContent"];
-    assert_eq!(data["state"], "queued");
-    let at = data["scheduled_at"].as_u64().expect("scheduled_at");
-    assert!(at > chrono::Utc::now().timestamp() as u64 + 86_400);
-    let text = res["content"][0]["text"].as_str().unwrap();
-    assert!(text.contains("Scheduled job"), "{text}");
-    assert!(text.contains(&when), "{text}");
-
-    let id = data["id"].as_u64().unwrap();
-    let st = s.tool(22, "download_status", json!({"id": id}));
-    assert_eq!(st["result"]["structuredContent"]["scheduled_at"], at);
-    assert_eq!(st["result"]["structuredContent"]["state"], "queued");
-
-    let c = s.tool(23, "cancel_download", json!({"id": id}));
-    assert_eq!(c["result"]["structuredContent"]["state"], "cancelled");
+    assert_eq!(r["result"]["isError"], true, "{r}");
+    let text = r["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("needs the KGet daemon"), "{text}");
+    let list = s.tool(22, "list_downloads", json!({}));
+    assert_eq!(list["result"]["structuredContent"]["jobs"], json!([]));
 }
