@@ -32,7 +32,7 @@ export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
 # desktop-file-utils and xdg-utils stand in for a desktop: the first keeps
 # mimeinfo.cache current through its dpkg trigger, the second has xdg-mime.
-apt-get install -y -qq --no-install-recommends desktop-file-utils xdg-utils lintian > /dev/null
+apt-get install -y -qq --no-install-recommends desktop-file-utils xdg-utils lintian file > /dev/null
 
 echo "== lintian (informational: findings do not fail the test)"
 lintian --no-tag-display-limit "$DEB" || true
@@ -41,11 +41,13 @@ echo "== Install $DEB"
 apt-get install -y -qq --no-install-recommends "$DEB" > /dev/null
 check "dpkg lists kget $VERSION" test "$(dpkg-query -W -f='${Version}' kget)" = "$VERSION"
 for f in /usr/bin/kget /usr/bin/kget-gui /usr/share/applications/kget.desktop \
-    /usr/share/icons/hicolor/256x256/apps/kget.png /usr/share/doc/kget/copyright; do
+    /usr/share/icons/hicolor/256x256/apps/kget.png /usr/share/doc/kget/copyright \
+    /usr/share/doc/kget/changelog.gz; do
     check "$f installed" test -e "$f"
 done
 check "kget --version" version_is /usr/bin/kget "kget $VERSION"
 check "kget-gui --version" version_is /usr/bin/kget-gui "kget-gui $VERSION"
+check "installed binaries are stripped" sh -c '! file /usr/bin/kget /usr/bin/kget-gui | grep -q "not stripped"'
 check "desktop-file-validate kget.desktop" desktop-file-validate /usr/share/applications/kget.desktop
 check "mimeinfo.cache maps kget:// to kget.desktop" \
     grep -qxF 'x-scheme-handler/kget=kget.desktop;' /usr/share/applications/mimeinfo.cache
