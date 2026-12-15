@@ -85,6 +85,18 @@ jobs:
             echo "::error::kget-gui --version printed '$REPORTED', expected 'kget-gui $EXPECTED'"
             exit 1
           fi
+      # The release builds the same installer from release binaries; here the
+      # debug ones are enough to check what it installs and removes.
+      - name: Windows installer (build, silent install, uninstall)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          cargo build --locked --bin kget
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          ./scripts/build-windows-installer.ps1 -Kget target/debug/kget.exe -KgetGui target/debug/kget-gui.exe -Out installer/KGet-ci.msi
+          # Same files with a higher version, to test upgrades and downgrades.
+          ./scripts/build-windows-installer.ps1 -Version 9.9.9 -Kget target/debug/kget.exe -KgetGui target/debug/kget-gui.exe -Out installer/KGet-ci-9.9.9.msi
+          ./scripts/test-windows-installer.ps1 -Msi installer/KGet-ci.msi -UpgradeMsi installer/KGet-ci-9.9.9.msi -UpgradeVersion 9.9.9
 
   gui-linux:
     name: Desktop app (Linux, Ubuntu 22.04 container)
