@@ -46,6 +46,13 @@ e este projeto adere ao [Versionamento Semântico](https://semver.org/spec/v2.0.
 - **Notificações** quando um download termina ou falha, também com a janela fechada.
 - **Um app só por usuário:** abrir o KGet de novo (menu, arquivo .desktop, um link) mostra a janela do app que já está
   aberto em vez de iniciar outro, e repassa a URL com que foi aberto.
+- **App de desktop, soltar e colar:** soltar na janela um arquivo `.torrent`, `.meta4` ou `.metalink`, ou um arquivo
+  de link (`.url`, `.desktop`, `.webloc` ou um arquivo de texto com um link), preenche o campo de URL. Ctrl+V em
+  qualquer lugar fora de um campo de texto faz o mesmo com um link copiado. Soltar funciona no Windows e no Linux com
+  X11. Links arrastados direto de um navegador não chegam no Linux nem no Windows, e no Wayland nenhum arquivo solto
+  chega ao app (um limite da biblioteca de janelas); nesses casos use Ctrl+V ou o monitor da área de transferência.
+- **Monitor da área de transferência no app de desktop:** "Suggest copied links" na barra lateral oferece baixar os
+  links copiados enquanto o KGet está aberto. Vem desligado e é salvo como `gui.clipboard_monitor` na configuração.
 
 ### Alterado
 - O banco da fila do daemon (`jobs.db`) passa para a versão 2 do esquema, com a coluna `scheduled_at`. A atualização
