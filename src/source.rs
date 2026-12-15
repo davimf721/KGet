@@ -23,10 +23,11 @@
 use crate::bandwidth::MeteredState;
 use crate::config::Config;
 use crate::daemon::client::DaemonClient;
-use crate::daemon::protocol::{SubmitParams, SubscribeParams};
+use crate::daemon::protocol::{RpcError, SubmitParams, SubscribeParams, codes};
 use crate::jobs::{BandwidthStatus, JobEvent, JobId, JobInfo, JobManager};
 use crate::queue::{DownloadHistory, HistoryEntry, HistoryQuery};
 use crate::runner::DownloadJob;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::Duration;
 
@@ -88,8 +89,8 @@ pub trait JobSource: Send {
         false
     }
 
-    /// False once the source can no longer deliver events (the daemon
-    /// stopped). Known after a [`poll_events`](Self::poll_events) call.
+    /// False once the source can no longer be used: the daemon stopped (its
+    /// event stream ended) or did not answer a request in time.
     fn is_connected(&self) -> bool {
         true
     }
@@ -205,7 +206,8 @@ pub struct DaemonSource {
     client: DaemonClient,
     events: Receiver<serde_json::Value>,
     label: String,
-    connected: bool,
+    /// Cleared when the event stream ends or a request times out
+    connected: AtomicBool,
 }
 
 impl DaemonSource {
@@ -237,22 +239,29 @@ impl DaemonSource {
             client,
             events,
             label,
-            connected: true,
+            connected: AtomicBool::new(true),
         })
     }
 
+    /// The error text of `e`; a daemon that does not answer counts as lost.
+    fn failed(&self, e: RpcError) -> String {
+        if e.code == codes::TIMEOUT {
+            self.connected.store(false, Ordering::Relaxed);
+        }
+        crate::daemon::protocol::explain_old_daemon(e).to_string()
+    }
+
+    fn call(&self, method: &str, params: serde_json::Value) -> Result<serde_json::Value, String> {
+        self.client.call(method, params).map_err(|e| self.failed(e))
+    }
+
     fn action(&self, method: &str, id: JobId) -> Result<(), String> {
-        self.client
-            .call(method, serde_json::json!({ "id": id }))
+        self.call(method, serde_json::json!({ "id": id }))
             .map(|_| ())
-            .map_err(|e| e.to_string())
     }
 
     fn throttle(&self, method: &str, params: serde_json::Value) -> Result<BandwidthStatus, String> {
-        let status = self
-            .client
-            .call(method, params)
-            .map_err(|e| crate::daemon::protocol::explain_old_daemon(e).to_string())?;
+        let status = self.call(method, params)?;
         serde_json::from_value(status)
             .map_err(|e| format!("Unexpected answer from the daemon: {e}"))
     }
@@ -271,10 +280,7 @@ impl JobSource for DaemonSource {
         let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
         let mut params = SubmitParams::from_job(&job, &cwd);
         params.scheduled_at = scheduled_at;
-        let info = self
-            .client
-            .submit(&params)
-            .map_err(|e| crate::daemon::protocol::explain_old_daemon(e).to_string())?;
+        let info = self.client.submit(&params).map_err(|e| self.failed(e))?;
         info.get("id")
             .and_then(|id| id.as_u64())
             .ok_or_else(|| "The daemon returned no job id".to_string())
@@ -299,6 +305,7 @@ impl JobSource for DaemonSource {
     fn snapshot(&self) -> Vec<JobInfo> {
         self.client
             .list()
+            .map_err(|e| self.failed(e))
             .unwrap_or_default()
             .into_iter()
             .filter_map(|v| serde_json::from_value(v).ok())
@@ -306,7 +313,7 @@ impl JobSource for DaemonSource {
     }
 
     fn get(&self, id: JobId) -> Option<JobInfo> {
-        let info = self.client.get(id).ok()?;
+        let info = self.client.get(id).map_err(|e| self.failed(e)).ok()?;
         serde_json::from_value(info).ok()
     }
 
@@ -317,7 +324,7 @@ impl JobSource for DaemonSource {
                 Ok(v) => events.extend(serde_json::from_value(v).ok()),
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
-                    self.connected = false;
+                    self.connected.store(false, Ordering::Relaxed);
                     break;
                 }
             }
@@ -348,14 +355,156 @@ impl JobSource for DaemonSource {
     }
 
     fn is_connected(&self) -> bool {
-        self.connected
+        self.connected.load(Ordering::Relaxed)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::daemon::DaemonPaths;
+    use crate::daemon::transport::{Endpoint, TcpEndpoint};
     use crate::jobs::DownloadState;
+    use serde_json::{Value, json};
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::time::Instant;
+
+    /// A daemon that answers only `methods` (with `{}`; `version` with a
+    /// protocol number) and never answers anything else, like a frozen one.
+    /// After `subscribe` it sends one event `event_after` later.
+    struct FakeDaemon {
+        port: u16,
+        _dir: tempfile::TempDir,
+        paths: DaemonPaths,
+    }
+
+    impl FakeDaemon {
+        fn start(methods: &'static [&'static str], event_after: Option<Duration>) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            std::thread::spawn(move || {
+                for stream in listener.incoming().flatten() {
+                    std::thread::spawn(move || {
+                        let mut writer = stream.try_clone().unwrap();
+                        let reader = BufReader::new(stream);
+                        for line in reader.lines() {
+                            let Ok(line) = line else { return };
+                            let msg: Value = serde_json::from_str(&line).unwrap();
+                            let method = msg["method"].as_str().unwrap_or("").to_string();
+                            if !methods.contains(&method.as_str()) {
+                                continue; // frozen: no answer, connection kept
+                            }
+                            let result = match method.as_str() {
+                                "version" => {
+                                    json!({"protocol": crate::daemon::protocol::PROTOCOL_VERSION})
+                                }
+                                _ => json!({}),
+                            };
+                            let answer =
+                                json!({"jsonrpc": "2.0", "id": msg["id"], "result": result});
+                            writeln!(writer, "{answer}").unwrap();
+                            if method == "subscribe"
+                                && let Some(after) = event_after
+                            {
+                                std::thread::sleep(after);
+                                let event = json!({"jsonrpc": "2.0", "method": "job.event",
+                                    "params": {"type": "removed", "id": 1}});
+                                let _ = writeln!(writer, "{event}");
+                            }
+                        }
+                    });
+                }
+            });
+            let dir = tempfile::tempdir().unwrap();
+            let paths = DaemonPaths::in_dirs(dir.path(), dir.path());
+            Self {
+                port,
+                _dir: dir,
+                paths,
+            }
+        }
+
+        fn client(&self, timeout: Duration) -> DaemonClient {
+            let endpoint = Endpoint::Tcp(TcpEndpoint {
+                port: self.port,
+                token: "t".into(),
+            });
+            DaemonClient::new(endpoint, self.paths.clone()).with_timeout(timeout)
+        }
+    }
+
+    #[test]
+    fn a_daemon_that_does_not_answer_times_out() {
+        let daemon = FakeDaemon::start(&["auth"], None);
+        let client = daemon.client(Duration::from_millis(300));
+        let started = Instant::now();
+        let err = client.call("version", Value::Null).unwrap_err();
+        assert_eq!(err.code, codes::TIMEOUT, "{err:?}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+
+        // `wait` may take its own timeout before the answer comes.
+        let started = Instant::now();
+        let err = client
+            .call("wait", json!({"id": 1, "timeout_secs": 1}))
+            .unwrap_err();
+        assert_eq!(err.code, codes::TIMEOUT);
+        assert!(started.elapsed() >= Duration::from_secs(1));
+
+        // So does the default client, after REQUEST_TIMEOUT, not forever.
+        assert_eq!(
+            crate::daemon::client::REQUEST_TIMEOUT,
+            Duration::from_secs(10)
+        );
+    }
+
+    #[test]
+    fn the_event_stream_has_no_timeout() {
+        let quiet = Duration::from_millis(900);
+        let daemon = FakeDaemon::start(&["auth", "subscribe"], Some(quiet));
+        let client = daemon.client(Duration::from_millis(200));
+        let events = client.events(&SubscribeParams::default()).unwrap();
+        // Quiet for longer than the request timeout, then an event.
+        let event = events.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(event["type"], "removed");
+    }
+
+    #[test]
+    fn a_frozen_daemon_is_a_lost_one() {
+        // Answers the connection set-up, then nothing.
+        let daemon = FakeDaemon::start(&["auth", "subscribe", "version"], None);
+        let source = DaemonSource::with_client(daemon.client(Duration::from_millis(300))).unwrap();
+        assert!(source.is_connected());
+        let started = Instant::now();
+        assert!(source.bandwidth().is_err());
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(!source.is_connected());
+
+        // The GUI worker then runs downloads in its own process.
+        let source = DaemonSource::with_client(daemon.client(Duration::from_millis(300))).unwrap();
+        let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
+        let (msg_tx, msg_rx) = std::sync::mpsc::channel();
+        let _worker = crate::app::spawn_download_worker_with_source(
+            Box::new(source),
+            Config::default(),
+            cmd_rx,
+            msg_tx,
+        );
+        cmd_tx
+            .send(crate::app::DownloadCommand::SetMetered { on: true })
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match msg_rx
+                .recv_timeout(left)
+                .expect("the worker falls back to local")
+            {
+                crate::app::WorkerToGuiMessage::Backend { daemon: false, .. } => break,
+                _ => continue,
+            }
+        }
+    }
 
     fn local() -> LocalSource {
         let mut config = Config::default();

@@ -22,7 +22,8 @@ pub fn client(autostart: bool) -> Result<DaemonClient, BoxError> {
         DaemonClient::connect_default()
     };
     result.map_err(|e| {
-        if autostart {
+        // A frozen daemon is running: starting another would not help.
+        if autostart || e.code == super::protocol::codes::TIMEOUT {
             e.message.into()
         } else {
             format!("{} (start it with `kget daemon`)", e.message).into()

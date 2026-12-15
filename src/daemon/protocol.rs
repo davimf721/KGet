@@ -138,6 +138,9 @@ pub mod codes {
     pub const SHUTTING_DOWN: i64 = -32006;
     /// Client and daemon speak incompatible protocol versions
     pub const VERSION_MISMATCH: i64 = -32007;
+    /// Set by the client, never sent by the daemon: it did not answer in
+    /// time (it is stopped, frozen or overloaded)
+    pub const TIMEOUT: i64 = -32008;
 }
 
 /// JSON-RPC error object.

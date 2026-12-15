@@ -505,8 +505,8 @@ impl Worker {
         for id in gui_ids {
             self.send(WorkerToGuiMessage::Error {
                 id,
-                message: "Lost the KGet daemon. If it is still running, the download goes on \
-                          there; reopen KGet to see it."
+                message: "Lost the KGet daemon (it stopped or does not answer). If it is still \
+                          running, the download goes on there; reopen KGet to see it."
                     .into(),
             });
         }
@@ -515,7 +515,8 @@ impl Worker {
         let manager = JobManager::with_concurrency(self.fallback.clone(), usize::MAX);
         self.source = Box::new(LocalSource::new(manager));
         self.send(WorkerToGuiMessage::Notice {
-            text: "The KGet daemon stopped; new downloads run in this app.".into(),
+            text: "The KGet daemon stopped or does not answer; new downloads run in this app."
+                .into(),
         });
         self.send(WorkerToGuiMessage::Backend {
             daemon: false,
