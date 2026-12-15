@@ -1,12 +1,11 @@
 use std::error::Error;
+#[cfg(not(windows))]
 use std::process::Command;
 
 pub fn open_magnet_in_default_client(magnet: &str) -> Result<(), Box<dyn Error + Send + Sync>> {
     #[cfg(windows)]
     {
-        Command::new("cmd")
-            .args(["/C", "start", "", magnet])
-            .spawn()?;
+        crate::shell_open::open(magnet.as_ref())?;
         return Ok(());
     }
 

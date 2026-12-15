@@ -838,10 +838,7 @@ pub(crate) fn open_with_system(path: &Path, reveal: bool) -> Result<(), BoxError
                 .raw_arg(format!("/select,\"{}\"", path.display()))
                 .spawn()?;
         } else {
-            std::process::Command::new("cmd")
-                .args(["/C", "start", ""])
-                .arg(path)
-                .spawn()?;
+            kget::shell_open::open(path.as_os_str())?;
         }
     }
     #[cfg(all(unix, not(target_os = "macos")))]

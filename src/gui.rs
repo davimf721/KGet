@@ -632,9 +632,7 @@ impl KGetGui {
         #[cfg(target_os = "linux")]
         let _ = std::process::Command::new("xdg-open").arg(path).spawn();
         #[cfg(target_os = "windows")]
-        let _ = std::process::Command::new("cmd")
-            .args(["/C", "start", "", path])
-            .spawn();
+        let _ = kget::shell_open::open(path.as_ref());
     }
 
     fn copy_to_clipboard(text: &str) {
