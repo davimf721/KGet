@@ -949,8 +949,30 @@ fn main() {
     std::process::exit(code);
 }
 
+/// Stack for building the clap command (see [`on_parse_stack`]).
+const PARSE_STACK: usize = 8 * 1024 * 1024;
+
+/// Run `f` on a thread with [`PARSE_STACK`] bytes of stack and return its
+/// result (a panic is re-raised here; the thread failing to start is an
+/// error).
+///
+/// The code clap's derive generates to build the command keeps every
+/// argument in its own stack slot in debug builds: `Args`, `QueueAction` and
+/// `QueueAddArgs` nest to about 1 MiB, the whole main-thread stack on
+/// Windows. Only the build moves; the rest stays on the main thread, where
+/// the GUI must run.
+fn on_parse_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> std::io::Result<T> {
+    let thread = std::thread::Builder::new()
+        .name("kget-args".into())
+        .stack_size(PARSE_STACK)
+        .spawn(f)?;
+    Ok(thread
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
+}
+
 fn real_main() -> Result<i32, BoxError> {
-    let args = Args::parse();
+    let args = on_parse_stack(Args::parse)?;
     if let Some(Command::Tui(t)) = &args.command {
         // Global flags (`--proxy`, `--limit`…) apply to in-process downloads.
         let mut config = Config::load()?;
@@ -1164,7 +1186,7 @@ fn launch_gui(args: &Args, _config: Config) -> Result<i32, BoxError> {
         eprintln!("GUI support was not compiled in. Rebuild with `--features gui` to enable it.");
         return Err("GUI not available (compile with --features gui)".into());
     }
-    Args::command().print_help()?;
+    on_parse_stack(|| Args::command().print_help())??;
     Ok(0)
 }
 
