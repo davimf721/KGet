@@ -193,7 +193,12 @@ class MergeIntoTheRealUnreleasedSection(unittest.TestCase):
             frag = cl.parse(tmp / "changelog.d" / "kge-1.md")
             originals = {}
             for lang, rel in cl.LANGUAGES.items():
-                originals[lang] = (cl.ROOT / rel).read_text(encoding="utf-8")
+                text = (cl.ROOT / rel).read_text(encoding="utf-8")
+                if cl.unreleased_span(text) is None:
+                    # Entries now live in fragments: turn the latest release
+                    # into the unreleased section to have a real one to merge into.
+                    text = re.sub(r"^## \[\d[^\n]*", f"## [{cl.UNRELEASED[lang]}]", text, count=1, flags=re.M)
+                originals[lang] = text
                 (tmp / rel).parent.mkdir(parents=True, exist_ok=True)
                 (tmp / rel).write_text(originals[lang], encoding="utf-8")
             code, _, err = run("--dir", str(tmp / "changelog.d"), "--root", str(tmp), "assemble", "1.9.0", "--date", "2027-01-15")
