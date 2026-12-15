@@ -520,24 +520,11 @@ pub fn watch(ids: &[u64], json_out: bool) -> Result<i32, BoxError> {
 
 /// `kget <url> --via-daemon`: submit, show progress, exit like a normal
 /// download (0 on success).
-pub fn download_via_daemon(params: &SubmitParams, quiet: bool) -> Result<i32, BoxError> {
-    let c = client(true)?;
-    let rx = c.events(&SubscribeParams::default())?;
-    let job = c.submit(params)?;
-    let id = job["id"].as_u64().unwrap_or(0);
-    if quiet {
-        drop(rx);
-        return wait_quietly(&c, id, None);
-    }
-    follow(&c, id, rx, false, None)
-}
-
-/// `kget --via-daemon --at`: the daemon keeps the schedule
-/// (`params.scheduled_at`) and this process follows the job to the end, with
-/// the same exit codes as [`download_via_daemon`]. When `detach` is set (the
-/// first Ctrl+C), it stops following, leaves the job in the daemon and
-/// returns 130.
-pub fn schedule_via_daemon(
+/// `kget --via-daemon` (with `--at`, `params.scheduled_at` is set and the
+/// daemon keeps the schedule): submit the job and follow it to the end; 0 if
+/// it completed, else 1. When `detach` is set (the first Ctrl+C), it stops
+/// following, leaves the job in the daemon and returns 130.
+pub fn download_via_daemon(
     params: &SubmitParams,
     quiet: bool,
     detach: &AtomicBool,
@@ -548,9 +535,8 @@ pub fn schedule_via_daemon(
         .submit(params)
         .map_err(super::protocol::explain_old_daemon)?;
     let id = job["id"].as_u64().unwrap_or(0);
-    if !quiet {
+    if !quiet && let Some(at) = job["scheduled_at"].as_u64() {
         let output = job["job"]["output"].as_str().unwrap_or_default();
-        let at = job["scheduled_at"].as_u64().unwrap_or_default();
         println!(
             "Scheduled job {id} for {}: {output}",
             crate::runner::format_local_time(at)
@@ -564,12 +550,14 @@ pub fn schedule_via_daemon(
     };
     if code == DETACHED {
         let job = c.get(id)?;
-        let where_ = match scheduled_start(&job) {
-            Some(at) => format!(
+        let where_ = match (scheduled_start(&job), job["state"].as_str()) {
+            (Some(at), _) => format!(
                 "stays scheduled for {}",
                 crate::runner::format_local_time(at)
             ),
-            None => "keeps running".to_string(),
+            (None, Some("queued")) => "stays queued".to_string(),
+            (None, Some("paused")) => "stays paused".to_string(),
+            _ => "keeps running".to_string(),
         };
         eprintln!(
             "Detached: job {id} {where_} in the daemon. \

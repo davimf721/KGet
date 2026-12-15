@@ -368,7 +368,7 @@ kget daemon                          # start the background daemon (detaches; --
 kget queue add -a https://example.com/big.iso --wait   # queue a download and follow it
 kget queue add https://example.com/big.iso --at "03:00"   # start at 03:00, even with the terminal closed
 kget queue list                      # also: status <id>, pause, resume, cancel, rm, watch [ids]
-kget https://example.com/file.zip --via-daemon         # any download through the daemon
+kget https://example.com/file.zip --via-daemon         # any download through the daemon (Ctrl+C leaves it running)
 kget daemon status                   # exit code 3 if not running
 kget daemon stop                     # unfinished jobs resume on the next start
 ```
