@@ -125,7 +125,9 @@ state:
 | Failed, Cancelled | Retry, Remove (Log In instead of Retry when the server refused the login) |
 | Paused | Resume, Remove |
 
-Every card has **Copy URL**. A failed card shows its error, with **Copy error** for the whole text.
+Every card has **Copy URL**. A failed card shows its error, with **Copy error** for the whole text. When a
+[rule's command](#rules-and-tags) ran after the download, the card says so ("Rule 'Notify' ran notify-send"), or,
+in a warning color, why it failed; pointing at the line shows the end of what it printed.
 
 Cancel, Pause All and Quit keep what was downloaded: Retry and Resume continue from the partial file (`.part`, and
 the `.kget` state of a turbo download) instead of starting over.
@@ -200,7 +202,7 @@ tag them by domain, extension, category, protocol, MIME type, URL pattern or siz
   which are listed under yours and apply after them.
 - **Add rule** opens the form: **When** (domains, extensions, categories, protocols, MIME types, URL glob or regex,
   minimum and maximum size) and **Then** (folder, such as `ISOs/{domain}/{date:%Y-%m}`, tags, connections, speed
-  limit, extract, refuse without a checksum).
+  limit, extract, refuse without a checksum, a command to run).
 - Each rule can be turned off, edited, moved up or down (the first match wins) or deleted.
 - **Test a URL** shows which rule a link matches and where the file would go, like `kget --rules test`. It does
   not ask the server, so rules by MIME type or size never match in the test.
@@ -208,6 +210,16 @@ tag them by domain, extension, category, protocol, MIME type, URL pattern or siz
 Changes are saved in `config.json` at once. If the rules changed outside the app since the tab read them, the change
 is refused and the tab reloads them. Tags typed in the add row are recorded together with the tags of the matching
 rule.
+
+**Run** starts a program once the matching download is saved, like `run` in `kget --rules add`. Type the program
+and its arguments on one line, split like the command line splits them (quotes group words); the form shows the
+list it reads, `program: notify-send  [Downloaded]  [{name}]`. In the arguments, `{path}` is the saved file,
+`{name}` its name, `{url}` the link (without a user name or password) and `{size}` its size in bytes. The program
+runs without a shell (`$VAR`, `|` and `;` mean nothing), in the file's folder, with no input, and is stopped after
+**Run time limit** seconds (600 when empty, at most 3600). It does not run when the file was skipped (a duplicate,
+or a file kept as it was). A program that fails is a warning on the download's card, never a failed download. The
+form refuses what `kget --rules add` refuses: an unknown placeholder, a placeholder as the program, a time limit
+without a command.
 
 ## Settings
 

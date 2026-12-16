@@ -128,6 +128,8 @@ botões dependem do estado:
 | Paused | Resume, Remove |
 
 Todo card tem **Copy URL**. Um card com falha mostra o erro, com **Copy error** para copiar o texto inteiro.
+Quando o [comando de uma regra](#regras-e-tags) rodou depois do download, o card diz isso ("Rule 'Notify' ran
+notify-send") ou, em cor de aviso, por que ele falhou; passar o mouse sobre a linha mostra o fim do que ele imprimiu.
 
 Cancel, Pause All e Quit mantêm o que foi baixado: Retry e Resume continuam a partir do arquivo parcial (`.part`, e o
 estado `.kget` de um download turbo) em vez de começar de novo.
@@ -204,13 +206,23 @@ põem tags por domínio, extensão, categoria, protocolo, tipo MIME, padrão de 
   abaixo das suas e aplicadas depois delas.
 - **Add rule** abre o formulário: **When** (domínios, extensões, categorias, protocolos, tipos MIME, glob ou regex de
   URL, tamanho mínimo e máximo) e **Then** (pasta, como `ISOs/{domain}/{date:%Y-%m}`, tags, conexões, limite de
-  velocidade, extrair, recusar sem checksum).
+  velocidade, extrair, recusar sem checksum, um comando a rodar).
 - Cada regra pode ser desligada, editada, movida para cima ou para baixo (vale a primeira que bater) ou apagada.
 - **Test a URL** mostra qual regra um link atende e para onde o arquivo iria, como o `kget --rules test`. Ele não
   consulta o servidor, então regras por tipo MIME ou tamanho nunca batem no teste.
 
 As mudanças vão para o `config.json` na hora. Se as regras mudaram fora do app desde que a aba as leu, a mudança é
 recusada e a aba as recarrega. As tags digitadas na linha de adicionar são gravadas junto com as da regra que bater.
+
+**Run** roda um programa quando o download que bate com a regra é salvo, como o `run` do `kget --rules add`. Digite
+o programa e os argumentos numa linha, separados como a linha de comando os separa (aspas agrupam palavras); o
+formulário mostra a lista que entendeu, `program: notify-send  [Downloaded]  [{name}]`. Nos argumentos, `{path}` é o
+arquivo salvo, `{name}` o nome dele, `{url}` o link (sem usuário nem senha) e `{size}` o tamanho em bytes. O programa
+roda sem shell (`$VAR`, `|` e `;` não significam nada), na pasta do arquivo, sem entrada, e é parado depois de **Run
+time limit** segundos (600 quando vazio, no máximo 3600). Ele não roda quando o arquivo foi pulado (uma duplicata,
+ou um arquivo mantido como estava). Um programa que falha vira um aviso no card do download, nunca um download com
+falha. O formulário recusa o que o `kget --rules add` recusa: um marcador desconhecido, um marcador no lugar do
+programa, um tempo limite sem comando.
 
 ## Settings
 

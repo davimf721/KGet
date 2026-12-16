@@ -502,6 +502,31 @@ fn error_row(ui: &mut egui::Ui, error: &str, color: egui::Color32) {
     });
 }
 
+/// What a rule's command did: one short line (a warning color when it
+/// failed; the download still succeeded), the message and its output on
+/// hover.
+fn rule_command_row(ui: &mut egui::Ui, result: &RuleCommandResult, c: &Colors) {
+    let (line, color) = if result.ok {
+        (
+            format!("Rule '{}' ran {}", result.rule, result.program),
+            c.text_muted,
+        )
+    } else {
+        (
+            format!("Rule '{}': {}", result.rule, ellipsize(&result.message, 90)),
+            c.warning,
+        )
+    };
+    let shown = ui.label(egui::RichText::new(line).size(11.0).color(color));
+    shown.on_hover_ui(|ui| {
+        ui.set_max_width(480.0);
+        ui.label(&result.message);
+        if !result.output.is_empty() {
+            ui.label(egui::RichText::new(&result.output).monospace().size(11.0));
+        }
+    });
+}
+
 /// Sits between the download worker and the window. Sends the end-of-download
 /// notifications and counts active downloads for the tray, whether or not a
 /// window is open.
@@ -1002,6 +1027,19 @@ pub struct DownloadItem {
     pub needs_login: bool,
     /// Password to save in the keychain once the server accepts it
     pub save_login: Option<login::PendingSave>,
+    /// What the matching rule's `run` command did after the download
+    pub rule_command: Option<RuleCommandResult>,
+}
+
+/// A rule's command after a download ([`WorkerToGuiMessage::RuleCommand`]).
+#[derive(Debug, Clone)]
+pub struct RuleCommandResult {
+    pub rule: String,
+    pub program: String,
+    pub ok: bool,
+    pub message: String,
+    /// The end of what it printed
+    pub output: String,
 }
 
 impl DownloadItem {
@@ -1060,6 +1098,7 @@ impl DownloadItem {
             total_bytes: None,
             needs_login: false,
             save_login: None,
+            rule_command: None,
         }
     }
 
@@ -1595,6 +1634,22 @@ impl KGetGui {
                         download.total_size = size_str;
                     }
                     self.status_text = text;
+                }
+                WorkerToGuiMessage::RuleCommand {
+                    rule,
+                    program,
+                    ok,
+                    message,
+                    output,
+                    ..
+                } => {
+                    download.rule_command = Some(RuleCommandResult {
+                        rule,
+                        program,
+                        ok,
+                        message,
+                        output,
+                    });
                 }
                 WorkerToGuiMessage::TorrentStats { stats, .. } => {
                     let mut info = format!(
@@ -3217,6 +3272,12 @@ impl KGetGui {
                                 ui.end_row();
                             }
                         });
+                }
+
+                // The rule's command, after the file was saved
+                if let Some(result) = &download.rule_command {
+                    ui.add_space(4.0);
+                    rule_command_row(ui, result, c);
                 }
 
                 // Error

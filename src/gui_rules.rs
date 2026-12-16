@@ -46,10 +46,11 @@ struct RuleForm {
     require_checksum: bool,
     connections: String,
     speed_limit: String,
-    /// The rule's `run` command and its time limit: kept as they are (the
-    /// form has no field for them yet), so editing a rule never drops them
-    run: Vec<String>,
-    run_timeout: Option<u64>,
+    /// The command run after the download, as one line: the program and its
+    /// arguments, split like `kget --rules add run=...` splits them
+    run: String,
+    /// Its time limit in seconds; empty = the default (600)
+    run_timeout: String,
 }
 
 impl Default for RuleForm {
@@ -73,8 +74,8 @@ impl Default for RuleForm {
             require_checksum: false,
             connections: String::new(),
             speed_limit: String::new(),
-            run: Vec::new(),
-            run_timeout: None,
+            run: String::new(),
+            run_timeout: String::new(),
         }
     }
 }
@@ -107,8 +108,8 @@ impl RuleForm {
             require_checksum: a.require_checksum,
             connections: a.connections.map(|n| n.to_string()).unwrap_or_default(),
             speed_limit: num(a.speed_limit),
-            run: a.run.clone(),
-            run_timeout: a.run_timeout,
+            run: command_line(&a.run),
+            run_timeout: num(a.run_timeout),
         }
     }
 
@@ -129,6 +130,8 @@ impl RuleForm {
             ("tags", &self.tags),
             ("connections", &self.connections),
             ("limit", &self.speed_limit),
+            ("run", &self.run),
+            ("run-timeout", &self.run_timeout),
         ];
         for (key, value) in fields {
             if !value.trim().is_empty() {
@@ -145,12 +148,38 @@ impl RuleForm {
         }
         items.push(format!("enabled={}", self.enabled));
         let items: Vec<&str> = items.iter().map(String::as_str).collect();
-        let (mut rule, _) = rules::parse_rule_spec(&items).map_err(|e| e.to_string())?;
-        rule.action.run = self.run.clone();
-        rule.action.run_timeout = self.run_timeout;
+        let (rule, _) = rules::parse_rule_spec(&items).map_err(|e| e.to_string())?;
+        // What `kget --rules add` checks, the command included.
         rule.validate()?;
         Ok(rule)
     }
+}
+
+/// A `run` list as one line that splits back into the same list: an
+/// argument is quoted only when it needs it, so `{path}` stays readable.
+fn command_line(argv: &[String]) -> String {
+    argv.iter()
+        .map(|a| {
+            let plain = !a.is_empty()
+                && !a
+                    .chars()
+                    .any(|ch| ch.is_whitespace() || "'\"\\$`#;&|<>()*?![]~".contains(ch));
+            if plain {
+                a.clone()
+            } else {
+                shlex::try_quote(a)
+                    .map(|q| q.into_owned())
+                    .unwrap_or_else(|_| a.clone())
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The program and arguments a `run` line stands for, as the form shows
+/// them under the field.
+fn command_preview(line: &str) -> Result<Vec<String>, String> {
+    shlex::split(line).ok_or_else(|| "unbalanced quotes".to_string())
 }
 
 /// `rules` with `rule` added at the end or put in place of the one being
@@ -532,6 +561,35 @@ impl RulesView {
                     row(ui, "Tags", &mut form.tags, "linux, iso");
                     row(ui, "Connections", &mut form.connections, "1-32");
                     row(ui, "Speed limit", &mut form.speed_limit, "2MB (per second)");
+                    row(
+                        ui,
+                        "Run",
+                        &mut form.run,
+                        "notify-send \"Downloaded\" {name}",
+                    );
+                    if !form.run.trim().is_empty() {
+                        ui.label("");
+                        let (text, color) = match command_preview(&form.run) {
+                            Ok(argv) => (
+                                argv.iter()
+                                    .enumerate()
+                                    .map(|(i, a)| {
+                                        if i == 0 {
+                                            format!("program: {a}")
+                                        } else {
+                                            format!("[{a}]")
+                                        }
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join("  "),
+                                c.text_muted,
+                            ),
+                            Err(e) => (e, c.error),
+                        };
+                        ui.label(egui::RichText::new(text).size(11.0).color(color));
+                        ui.end_row();
+                    }
+                    row(ui, "Run time limit", &mut form.run_timeout, "600 (seconds)");
                     ui.label(
                         egui::RichText::new("Extract")
                             .size(12.0)
@@ -553,7 +611,10 @@ impl RulesView {
             ui.label(
                 egui::RichText::new(
                     "Folder templates may use {category}, {domain}, {ext}, {protocol} and \
-                     {date:%Y-%m}; folders stay inside the download folder.",
+                     {date:%Y-%m}; folders stay inside the download folder. Run starts a \
+                     program once the file is saved, without a shell, with {path}, {name}, \
+                     {url} and {size} in its arguments; if it fails, the download still \
+                     counts as done.",
                 )
                 .size(11.0)
                 .color(c.text_muted),
@@ -680,6 +741,8 @@ mod tests {
         original.action.run = vec!["notify".into(), "--file".into(), "{path}".into()];
         original.action.run_timeout = Some(30);
         let mut form = RuleForm::of(0, &original);
+        assert_eq!(form.run, "notify --file {path}");
+        assert_eq!(form.run_timeout, "30");
         form.folder = "ISOs".into();
         let edited = form.to_rule().unwrap();
         assert_eq!(edited.action.run, original.action.run);
@@ -687,6 +750,57 @@ mod tests {
         assert_eq!(edited.action.folder.as_deref(), Some("ISOs"));
         let rules = with_rule(&[original], Some(0), edited).unwrap();
         assert_eq!(rules[0].action.run.len(), 3);
+    }
+
+    #[test]
+    fn the_run_line_splits_back_into_the_same_list() {
+        let lists: [&[&str]; 4] = [
+            &["notify-send", "Downloaded", "{name}"],
+            &["/opt/my tools/scan", "--file", "{path}", "it's", ""],
+            &["sh", "-c", "echo $HOME; ls | wc"],
+            &["C:\\Tools\\scan.exe", "{path}"],
+        ];
+        for list in lists {
+            let argv: Vec<String> = list.iter().map(|a| a.to_string()).collect();
+            let line = command_line(&argv);
+            assert_eq!(command_preview(&line).unwrap(), argv, "{line}");
+        }
+        assert_eq!(
+            command_line(&["notify".into(), "{path}".into()]),
+            "notify {path}"
+        );
+        assert!(command_preview("notify \"open").is_err());
+    }
+
+    #[test]
+    fn the_run_fields_are_checked_like_the_engine() {
+        let form = |run: &str, timeout: &str| RuleForm {
+            name: "Notify".into(),
+            extensions: "iso".into(),
+            run: run.into(),
+            run_timeout: timeout.into(),
+            ..Default::default()
+        };
+        let rule = form("notify-send \"Downloaded\" {name}", "30")
+            .to_rule()
+            .unwrap();
+        assert_eq!(rule.action.run, ["notify-send", "Downloaded", "{name}"]);
+        assert_eq!(rule.action.run_timeout, Some(30));
+        let plain = form("", "").to_rule().unwrap();
+        assert!(plain.action.run.is_empty() && plain.action.run_timeout.is_none());
+
+        for (run, timeout, says) in [
+            ("notify {file}", "", "unknown placeholder"),
+            ("{path} --x", "", "cannot be a placeholder"),
+            ("notify {path}", "0", "run_timeout"),
+            ("notify {path}", "3601", "run_timeout"),
+            ("notify {path}", "soon", "run-timeout"),
+            ("", "30", "needs a program"),
+            ("notify \"open", "", "unbalanced"),
+        ] {
+            let e = form(run, timeout).to_rule().unwrap_err();
+            assert!(e.contains(says), "{run:?} {timeout:?}: {e}");
+        }
     }
 
     #[test]

@@ -128,7 +128,9 @@ restante. Los botones dependen del estado:
 | Paused | Resume, Remove |
 
 Toda tarjeta tiene **Copy URL**. Una tarjeta con fallo muestra su error, con **Copy error** para copiar el texto
-entero.
+entero. Cuando el [comando de una regla](#reglas-y-etiquetas) se ejecutó después de la descarga, la tarjeta lo dice
+("Rule 'Notify' ran notify-send") o, en color de aviso, por qué falló; pasar el puntero sobre la línea muestra el
+final de lo que imprimió.
 
 Cancel, Pause All y Quit conservan lo descargado: Retry y Resume continúan desde el archivo parcial (`.part`, y el
 estado `.kget` de una descarga turbo) en lugar de empezar de nuevo.
@@ -206,7 +208,7 @@ les ponen etiquetas por dominio, extensión, categoría, protocolo, tipo MIME, p
   debajo de las tuyas y aplicadas después de ellas.
 - **Add rule** abre el formulario: **When** (dominios, extensiones, categorías, protocolos, tipos MIME, glob o regex
   de URL, tamaño mínimo y máximo) y **Then** (carpeta, como `ISOs/{domain}/{date:%Y-%m}`, etiquetas, conexiones,
-  límite de velocidad, extraer, rechazar sin checksum).
+  límite de velocidad, extraer, rechazar sin checksum, un comando que ejecutar).
 - Cada regla se puede desactivar, editar, mover arriba o abajo (vale la primera que coincida) o borrar.
 - **Test a URL** muestra con qué regla coincide un enlace y adónde iría el archivo, como `kget --rules test`. No
   consulta al servidor, así que las reglas por tipo MIME o tamaño nunca coinciden en la prueba.
@@ -214,6 +216,16 @@ les ponen etiquetas por dominio, extensión, categoría, protocolo, tipo MIME, p
 Los cambios se guardan en `config.json` al momento. Si las reglas cambiaron fuera de la app desde que la pestaña las
 leyó, el cambio se rechaza y la pestaña las recarga. Las etiquetas escritas en la fila de agregar se guardan junto
 con las de la regla que coincida.
+
+**Run** ejecuta un programa cuando se guarda la descarga que coincide con la regla, como `run` en `kget --rules add`.
+Escribe el programa y sus argumentos en una línea, separados como los separa la línea de comandos (las comillas
+agrupan palabras); el formulario muestra la lista que entendió, `program: notify-send  [Downloaded]  [{name}]`. En
+los argumentos, `{path}` es el archivo guardado, `{name}` su nombre, `{url}` el enlace (sin usuario ni contraseña) y
+`{size}` su tamaño en bytes. El programa se ejecuta sin shell (`$VAR`, `|` y `;` no significan nada), en la carpeta
+del archivo, sin entrada, y se detiene después de **Run time limit** segundos (600 si está vacío, como máximo 3600).
+No se ejecuta cuando el archivo se omitió (un duplicado, o un archivo que se dejó como estaba). Un programa que falla
+es un aviso en la tarjeta de la descarga, nunca una descarga fallida. El formulario rechaza lo que rechaza
+`kget --rules add`: un marcador desconocido, un marcador como programa, un tiempo límite sin comando.
 
 ## Settings
 
