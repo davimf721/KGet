@@ -1527,3 +1527,136 @@ async fn the_desktop_app_has_the_daemon_reload_its_rules() {
     .await
     .unwrap();
 }
+
+/// `kget queue when-done`: a `command` runs once when the queue finishes,
+/// then the setting is off; `shutdown` goes through the test gate
+/// (`KGET_POWER_COMMAND=record:`), so nothing is ever shut down.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn when_done_runs_the_command_once_and_never_powers_off_in_tests() {
+    let server = MockServer::start().await;
+    mount(&server, "a.bin", b"first").await;
+    mount(&server, "b.bin", b"second").await;
+    let dirs = Dirs::new();
+    let record = dirs.config.join("power.txt");
+    let marker = dirs.config.join("queue done");
+    let gate = format!("record:{}", record.display());
+    let daemon = Daemon::start(
+        &dirs,
+        &[
+            ("KGET_POWER_COMMAND", gate.as_str()),
+            ("KGET_WHEN_DONE_COUNTDOWN", "1"),
+        ],
+        &[],
+    );
+
+    let (ok, out, err) = queue_cli(&dirs, &["when-done"]);
+    assert!(ok && out.contains("When done: nothing"), "{out}{err}");
+    // Bad combinations are refused before reaching the daemon.
+    for bad in [
+        &["when-done", "off", "--always"][..],
+        &["when-done", "shutdown", "now"][..],
+        &["when-done", "command"][..],
+        &["when-done", "command", "'unbalanced"][..],
+    ] {
+        let (ok, _, err) = queue_cli(&dirs, bad);
+        assert!(!ok, "{bad:?} was accepted: {err}");
+    }
+
+    // Several words after `--` are taken as they are: no shell, so the
+    // space in the file name needs no quoting.
+    let m = marker.to_str().unwrap();
+    let (ok, out, err) = queue_cli(&dirs, &["when-done", "command", "--", "touch", m]);
+    assert!(ok, "{out}{err}");
+    assert!(out.contains("When done: run touch"), "{out}");
+    let (ok, out, _) = queue_cli(&dirs, &["list"]);
+    assert!(ok && out.contains("When done: run touch"), "{out}");
+
+    let c = client(&dirs);
+    let id = c
+        .submit(&SubmitParams::new(format!("{}/a.bin", server.uri())))
+        .unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    wait_state(&c, id, &["completed"]);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !marker.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "the when-done command did not run"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let st = c.call("when_done.get", Value::Null).unwrap();
+        if !st["last"].is_null() {
+            assert_eq!(st["last"]["ok"], true, "{st}");
+            assert_eq!(st["setting"]["action"], "off", "{st}");
+            break;
+        }
+        assert!(Instant::now() < deadline, "no last run: {st}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // Shutdown: the countdown ends and the gate records it instead.
+    let (ok, out, err) = queue_cli(&dirs, &["when-done", "shutdown"]);
+    assert!(ok && out.contains("shut down (once)"), "{out}{err}");
+    let doctor = dirs.command().arg("--doctor").output().unwrap();
+    let text = String::from_utf8_lossy(&doctor.stdout);
+    assert!(text.contains("When done: shut down (once)"), "{text}");
+    let id = c
+        .submit(&SubmitParams::new(format!("{}/b.bin", server.uri())))
+        .unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    wait_state(&c, id, &["completed"]);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while std::fs::read_to_string(&record).unwrap_or_default() != "shutdown\n" {
+        assert!(Instant::now() < deadline, "the shutdown was not recorded");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let log = std::fs::read_to_string(dirs.config.join("daemon.log")).unwrap();
+    assert!(log.contains("when-done shutdown: recorded in"), "{log}");
+    let (ok, out, _) = queue_cli(&dirs, &["when-done"]);
+    assert!(ok && out.contains("When done: nothing"), "{out}");
+    assert!(out.contains("Last run: shutdown"), "{out}");
+    daemon.shutdown(&dirs);
+}
+
+/// Without `KGET_POWER_COMMAND`, a test daemon refuses to shut down and
+/// says so in daemon.log.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn when_done_shutdown_is_refused_in_tests_and_logged() {
+    let server = MockServer::start().await;
+    mount(&server, "c.bin", b"third").await;
+    let dirs = Dirs::new();
+    let mut cmd_env = vec![("KGET_WHEN_DONE_COUNTDOWN", "0")];
+    // The developer's shell must not turn the gate off for this test.
+    cmd_env.push(("KGET_POWER_COMMAND", ""));
+    let daemon = Daemon::start(&dirs, &cmd_env, &[]);
+    let c = client(&dirs);
+    c.call("when_done.set", json!({"action": "sleep"})).unwrap();
+    let id = c
+        .submit(&SubmitParams::new(format!("{}/c.bin", server.uri())))
+        .unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    wait_state(&c, id, &["completed"]);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let st = c.call("when_done.get", Value::Null).unwrap();
+        if !st["last"].is_null() {
+            assert_eq!(st["last"]["ok"], false, "{st}");
+            break;
+        }
+        assert!(Instant::now() < deadline, "no last run: {st}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let log = std::fs::read_to_string(dirs.config.join("daemon.log")).unwrap();
+    assert!(
+        log.contains("ERROR") && log.contains("when-done sleep failed"),
+        "{log}"
+    );
+    daemon.shutdown(&dirs);
+}

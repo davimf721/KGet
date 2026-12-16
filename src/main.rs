@@ -474,6 +474,24 @@ enum QueueAction {
         #[arg(long = "json")]
         json: bool,
     },
+    /// What to do when the queue finishes: shut down, sleep or run a command
+    #[command(name = "when-done")]
+    WhenDone {
+        /// shutdown, sleep, command, off, or cancel (stops a countdown);
+        /// omit to show the setting
+        #[arg(value_parser = ["shutdown", "sleep", "command", "off", "cancel"])]
+        action: Option<String>,
+        /// For `command`: the program and its arguments, run without a
+        /// shell. One quoted string is split into words (quotes group,
+        /// nothing is expanded); put arguments that start with `-` after `--`
+        command: Vec<String>,
+        /// Keep the setting after it fires (default: once, then off)
+        #[arg(long = "always")]
+        always: bool,
+        /// Print JSON
+        #[arg(long = "json")]
+        json: bool,
+    },
     /// Print job events as they happen (until the given jobs finish)
     Watch {
         /// Job ids (none = every job, until Ctrl+C)
@@ -762,6 +780,12 @@ fn run_command(cmd: &Command) -> Result<i32, BoxError> {
                 limit,
                 json,
             } => daemon_cli::throttle(state.as_deref(), *pause, limit.as_deref(), *json),
+            QueueAction::WhenDone {
+                action,
+                command,
+                always,
+                json,
+            } => daemon_cli::when_done(action.as_deref(), command, *always, *json),
         },
         // Handled in `real_main` (needs the global flags).
         Command::Tui(t) => launch_tui(Config::load()?, t),
