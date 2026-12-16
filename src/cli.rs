@@ -199,7 +199,39 @@ pub fn print_doctor(config: &Config) {
             .unwrap_or_else(|| "unlimited".into())
     );
     println!("Connections: {}", config.optimization.max_connections);
+    match crate::update::check(&config.proxy) {
+        Ok(info) => println!("Update:   {}", info.line()),
+        Err(e) => println!("Update:   {e}"),
+    }
     print_bandwidth_doctor(config);
+}
+
+/// `kget --check-update`: one line (or one JSON line with `--jsonl`). Exit
+/// code 0 when the check worked (newer or not), 1 when it could not.
+pub fn check_update(config: &Config, jsonl: bool) -> i32 {
+    match crate::update::check(&config.proxy) {
+        Ok(info) => {
+            if jsonl {
+                crate::events::UpdateEvent::from_info(&info).emit();
+            } else {
+                println!("{}", info.line());
+            }
+            0
+        }
+        Err(e) => {
+            if jsonl {
+                crate::events::JsonEvent::Error {
+                    code: "update_check_failed".into(),
+                    message: e.message.clone(),
+                    retryable: e.retryable,
+                }
+                .emit();
+            } else {
+                eprintln!("{e}");
+            }
+            1
+        }
+    }
 }
 
 /// Save `config` to `config.json` (`kget --save-config`) and return its path.

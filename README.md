@@ -191,6 +191,9 @@ kget --checksum-url https://releases.ubuntu.com/24.04/SHA256SUMS https://release
 
 # Check your environment (paths, yt-dlp, tools, features)
 kget --doctor
+
+# Is there a newer KGet? (the desktop app checks once a day; turn it off with gui.check_updates)
+kget --check-update
 ```
 
 ### Protocols
@@ -445,6 +448,14 @@ claude mcp add kget -- kget mcp --root ~/Downloads/agent  # restrict the agent t
 download directory). It uses a running daemon, so downloads outlive the agent session (`--start-daemon` starts
 one; `--no-daemon` keeps everything in-process).
 
+### Desktop app (Linux and Windows)
+
+`kget-gui` is a window for the same engine: add links by pasting, dropping or copying them, schedule them, follow
+them in cards, and browse the history, rules and settings. It logs in to FTP, SFTP, WebDAV and HTTP servers (with
+the system keychain), lists unfinished downloads again after a restart, and uses the daemon when it runs. Install it
+with the Windows `.msi`, the Linux `.deb` or AppImage, or the plain `-gui` executables from the release. The
+[desktop app guide](docs/DESKTOP.md) explains every part of it.
+
 ### Terminal UI
 
 ```bash
@@ -583,6 +594,7 @@ Run `kget --help` for the full list.
 | `--dedupe` | Hard-link identical content already in the history |
 | `--via-daemon` | Run the download through the background daemon |
 | `--doctor` | Print diagnostics and exit |
+| `--check-update` | Say whether a newer KGet is available (asks GitHub, 3 s at most; with `--jsonl`, one `update` event) |
 | `--ftp`, `--sftp`, `--webdav` | Force FTP / SFTP / WebDAV |
 | `--ytdlp` | Route through yt-dlp (auto-detected for video sites) |
 | `--quality <q>` | yt-dlp quality: `best`, `1080p`, `720p`, `480p`, `360p`, `audio` |
