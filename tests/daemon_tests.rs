@@ -1260,6 +1260,7 @@ async fn gui_worker_uses_the_daemon_queue_across_sessions() {
             verify_iso: false,
             expected_sha256: None,
             scheduled_at,
+            options: kget::app::StartOptions::default(),
         };
 
         // First session: one download now, one at a later time.
@@ -1287,6 +1288,7 @@ async fn gui_worker_uses_the_daemon_queue_across_sessions() {
             verify_iso: false,
             expected_sha256: None,
             scheduled_at: None,
+            options: kget::app::StartOptions::default(),
         })
         .unwrap();
         let refused = next(&rx, &|m| matches!(m, WorkerToGuiMessage::Error { id: 9, .. }));

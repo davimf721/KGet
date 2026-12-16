@@ -587,9 +587,7 @@ fn entry_card(ui: &mut egui::Ui, c: &Colors, row: &Row, item_width: f32) -> Opti
 mod tests {
     use super::*;
 
-    /// `set_config_dir_override` is process-wide: tests that use it hold
-    /// this lock so they never see each other's history database.
-    static CONFIG_DIR: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    use super::super::TEST_CONFIG_DIR as CONFIG_DIR;
 
     #[test]
     fn blank_fields_are_not_filters_and_set_ones_match_the_cli() {

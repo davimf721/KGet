@@ -84,6 +84,13 @@ pub trait JobSource: Send {
         Err("This queue has no bandwidth control".into())
     }
 
+    /// Use `config` (rules, folders, limits) for jobs started from now on.
+    /// `false` when the source keeps its own: the daemon reads
+    /// `config.json` when it starts.
+    fn set_config(&self, _config: Config) -> bool {
+        false
+    }
+
     /// The jobs run in the background daemon and outlive the frontend.
     fn is_daemon(&self) -> bool {
         false
@@ -193,6 +200,11 @@ impl JobSource for LocalSource {
 
     fn bandwidth(&self) -> Result<BandwidthStatus, String> {
         Ok(self.manager.bandwidth_status())
+    }
+
+    fn set_config(&self, config: Config) -> bool {
+        self.manager.set_config(config);
+        true
     }
 
     /// Lasts while this process runs; the daemon saves it instead.
