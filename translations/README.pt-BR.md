@@ -334,6 +334,14 @@ claude mcp add kget -- kget mcp --root ~/Downloads/agente # restringe o agente a
 de downloads do daemon). Usa o daemon em execução, então os downloads sobrevivem à sessão do agente
 (`--start-daemon` inicia um; `--no-daemon` mantém tudo no próprio processo).
 
+### App de desktop (Linux e Windows)
+
+O `kget-gui` é uma janela para o mesmo motor: adicione links colando, arrastando ou copiando, agende, acompanhe em
+cards e veja o histórico, as regras e as configurações. Ele faz login em servidores FTP, SFTP, WebDAV e HTTP (com o
+keychain do sistema), lista de novo os downloads inacabados depois de reiniciar e usa o daemon quando ele está
+rodando. Instale pelo `.msi` do Windows, pelo `.deb` ou AppImage do Linux, ou pelos executáveis `-gui` simples do
+release. O [guia do app de desktop](DESKTOP.pt-BR.md) explica cada parte dele.
+
 ### Interface de terminal
 
 ```bash

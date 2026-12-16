@@ -1,0 +1,286 @@
+# KGet desktop app (Linux and Windows)
+
+**English** | [Português (Brasil)](../translations/DESKTOP.pt-BR.md) | [Español](../translations/DESKTOP.es.md)
+
+The desktop app is a window for KGet's download engine: the same protocols, history, rules and settings as the
+`kget` command line, which it shares `config.json` and `history.db` with. It runs on Linux and Windows. On macOS,
+use the native app (`KGet-<version>-macOS-Native.dmg`) instead.
+
+<!-- SCREENSHOT: desktop-main.png: the main window with a few downloads (one running, one completed) -->
+
+- [Install](#install)
+- [The main window](#the-main-window)
+- [Adding a download](#adding-a-download)
+- [Download cards](#download-cards)
+- [Scheduling and bandwidth](#scheduling-and-bandwidth)
+- [Tray and notifications](#tray-and-notifications)
+- [History](#history)
+- [Torrents](#torrents)
+- [Rules and tags](#rules-and-tags)
+- [Settings](#settings)
+- [Logging in to FTP, SFTP, WebDAV and HTTP servers](#logging-in-to-ftp-sftp-webdav-and-http-servers)
+- [Unfinished downloads after a restart](#unfinished-downloads-after-a-restart)
+- [Using the app with the daemon](#using-the-app-with-the-daemon)
+- [kget:// links](#kget-links)
+- [Known limits](#known-limits)
+
+## Install
+
+Every release on the [Releases page](https://github.com/davimf721/KGet/releases) has these files for the app
+(`<version>` is the release number):
+
+| System | File | What it does |
+|--------|------|--------------|
+| Windows | `KGet-<version>-windows-x64.msi` | Installer: the app (`kget-gui.exe`) and the `kget` command, a Start menu shortcut, the `kget://` link handler and, optionally, `kget` on the PATH |
+| Windows | `kget-<version>-windows-x64-gui.exe` (or `.zip`) | The app alone, nothing to install |
+| Linux (Debian, Ubuntu) | `kget_<version>_amd64.deb` | Both programs, the menu entry and the `kget://` link handler: `sudo apt install ./kget_<version>_amd64.deb` |
+| Linux (any) | `KGet-<version>-x86_64.AppImage` | The app in one file: `chmod +x` it and run it |
+| Linux (any) | `kget-<version>-linux-x64-gui` (or `.tar.gz`) | The app alone, as a plain executable |
+
+The executable is `kget-gui`. A `kget` built from source with `--features gui` opens the same window with
+`kget --gui`. `kget-gui --doctor` prints the version, the system, the config folder and the helper tools found,
+like `kget --doctor`.
+
+On Linux, the `.deb` recommends `zenity` and `xdg-desktop-portal` (the folder picker and error dialogs use them)
+and `xdg-utils` (opening files and folders).
+
+## The main window
+
+<!-- SCREENSHOT: desktop-sidebar.png: the sidebar with the filters, Rules & Tags, Settings and the queue status at the bottom -->
+
+The sidebar on the left has:
+
+- **Library**: All Downloads, Active, Completed and Failed, each with its count. They filter the download cards,
+  including the ones [kept from the last session](#unfinished-downloads-after-a-restart) and the daemon's jobs.
+  Active also counts queued and paused downloads; Failed also counts cancelled ones.
+- **History**: All Downloads, the [history](#history) of every download KGet recorded, from the app or the command
+  line.
+- **Organize**: [Rules & Tags](#rules-and-tags) and [Settings](#settings).
+- At the bottom: where downloads run ("Downloads run in this app" or "Downloads run in the KGet daemon"), the speed
+  limit in force (see [Scheduling and bandwidth](#scheduling-and-bandwidth)), the **Metered network** switch,
+  **Suggest copied links** and the Light/Dark theme button.
+
+The status bar at the bottom counts the running and completed downloads. Once a download has completed, it also has
+**Clear Completed**, which takes every finished card off the list: completed, failed and cancelled (the history
+keeps them).
+
+KGet runs once: opening it again (or opening a `kget://` link, or a file you open with it) brings the open window to
+the front, shows the Downloads tab and puts the link in its URL field.
+
+## Adding a download
+
+Put a link in the URL field at the top and press **Download** (or Enter). The field takes `http://`, `https://`,
+`ftp://`, `sftp://`, `webdav://`, `webdavs://` and `magnet:` links, video pages, Hugging Face and Ollama models
+(`hf://`, `ollama://`), and the path of a `.torrent` or Metalink file. Video pages need
+[yt-dlp](https://github.com/yt-dlp/yt-dlp) installed (the `.deb` only suggests it).
+
+Other ways to fill the field:
+
+- **Paste**, next to the field, puts whatever text the clipboard has.
+- Ctrl+V, when no text field has the focus, takes an `http(s)://`, `ftp://`, `sftp://`, `webdav(s)://` or
+  `magnet:?` link.
+- Drag a `.torrent`, `.meta4` or `.metalink` file onto the window: its path goes in the field. Any other text file
+  up to 64 KiB is read for the first such link in it (a Windows `.url`, a Linux `.desktop` or a macOS `.webloc`
+  shortcut, a plain list).
+- **Suggest copied links** (sidebar): while the app is open, an `http(s)://`, `ftp://`, `sftp://`, `webdav(s)://`
+  or `magnet:?` link you copy anywhere shows a "Link copied to the clipboard" bar with a **Download** button. The
+  choice is saved in `config.json` (`gui.clipboard_monitor`).
+
+A link that arrives from outside is only put in the field: the download starts when you press Download.
+
+The row under the field sets the download:
+
+- **Save to**: the folder. Click it to choose another; the app remembers it (`gui.download_dir`). Without one, it
+  starts in the daemon's folder (`daemon.download_dir`) when that is set, else the system Downloads folder.
+- **Turbo**: several connections at once, resumable (`kget -a`). On by default.
+- **Verify** (on by default): checks the SHA-256 of the file when it finishes. Without an expected checksum, only
+  ISO files are hashed. With it on, a **SHA256** field takes the expected checksum, and a mismatch fails HTTP(S),
+  WebDAV and `hf://` downloads; FTP and SFTP downloads are not checked yet.
+- **Start**: empty starts now; `03:00` starts at the next 03:00; `2026-12-20 03:00` on that day (see
+  [Scheduling](#scheduling-and-bandwidth)).
+- **Tags**: comma-separated, recorded in the history like `--tag`.
+- For a torrent, **Choose files...** (see [Torrents](#torrents)).
+
+## Download cards
+
+<!-- SCREENSHOT: desktop-cards.png: cards in several states (downloading with the speed graph, completed with SHA256, failed with its error) -->
+
+Each download is a card with its name, its type (TORRENT, ISO, TURBO), its state and its link. A running download
+shows the progress bar, the percent, a small speed graph, the speed and the time left. The buttons depend on the
+state:
+
+| State | Buttons |
+|-------|---------|
+| Downloading, Verifying | Cancel |
+| Queued | Remove |
+| Completed | Open, Folder, Remove; Copy SHA256 when it was verified |
+| Failed, Cancelled | Retry, Remove (Log In instead of Retry when the server refused the login) |
+| Paused | Resume, Remove |
+
+Every card has **Copy URL**. A failed card shows its error, with **Copy error** for the whole text.
+
+Cancel, Pause All and Quit keep what was downloaded: Retry and Resume continue from the partial file (`.part`, and
+the `.kget` state of a turbo download) instead of starting over.
+
+## Scheduling and bandwidth
+
+**Start** in the add row delays a download: the card says "Starts 03:00" (Queued) and the download waits in the
+queue until then. A scheduled download that comes back [after a restart](#unfinished-downloads-after-a-restart) is
+Paused: Resume keeps its start time if it is still to come.
+
+<!-- SCREENSHOT: desktop-bandwidth.png: the bottom of the sidebar with a limit, its profile and the Metered network switch -->
+
+The bottom of the sidebar shows the speed limit in force: "No speed limit", "Limit 2.0 MB/s" with the time-of-day
+profile in force, and when it changes next. In metered mode it says "Metered network: 256 KB/s" or "Metered
+network: downloads paused". The profiles and the metered settings live in the `bandwidth` section of
+`config.json`, the same ones the daemon and `kget queue throttle` use (see the
+[README](../README.md#bandwidth-by-time-of-day-and-metered-networks)).
+
+**Metered network** switches metered mode on and off: downloads slow down to the metered limit, or pause, as
+`bandwidth.metered` says. The per-download speed limit is in [Settings](#settings).
+
+## Tray and notifications
+
+On Windows, and on Linux desktops with a tray, KGet puts an icon in the system tray. Its menu shows how many
+downloads are active and has **Open KGet**, **Pause All** and **Quit KGet**; a left click opens the window.
+
+<!-- SCREENSHOT: desktop-tray.png: the tray menu with the active count, Open KGet, Pause All and Quit KGet -->
+
+Closing the window then keeps KGet running in the tray, and downloads continue (a notification says so the first
+time). **Quit KGet** ends the app. When downloads run in the app and some are running or queued, the app asks first,
+because quitting stops them; what was downloaded is kept, and they are listed again the next time you open KGet.
+With the daemon it does not ask: its downloads go on.
+
+Without a tray (see [Known limits](#known-limits)), closing the window quits the app, with the same question.
+
+The app shows a system notification when a download completes or fails.
+
+## History
+
+<!-- SCREENSHOT: desktop-history.png: the history with the search field and More filters open -->
+
+**History > All Downloads** lists the recorded downloads, newest first, with the filters of `kget --history`. It
+shows at most 500 at once and says "(first 500 shown)" when more match.
+
+- a search field (URL or file name) and the state (Completed, Failed, Cancelled, Handed off);
+- the order: newest, oldest, largest, smallest, name, fastest;
+- **More filters**: type (`video`, `iso,zip`...), domain, protocol, tags, and since/until (`7d`, a date...).
+
+Each entry has **Download again** (starts it again into the current folder), **Copy URL**, **Show in folder** and
+**Open** when the file is there, and **Remove**, which takes it out of the history and leaves the file. **Reload**
+reads the history again; downloads from the command line show up too.
+
+## Torrents
+
+Torrents download in the app (the built-in BitTorrent client). For a magnet link or a `.torrent` file, **Choose
+files...** reads the file list (from the swarm, for a magnet) and lets you tick the files to download, like
+`--select`; **All** and **None** tick everything or nothing.
+
+<!-- SCREENSHOT: desktop-torrent-files.png: the Choose files window with some files ticked -->
+
+A running torrent's card shows its peers, upload speed and ratio. **Swarm** opens the details (**Hide swarm**
+closes them): peers, seeders and leechers, speeds, downloaded and uploaded, ratio, seeding time, files and tracker.
+
+## Rules and tags
+
+**Rules & Tags** shows and changes the smart rules, as `kget --rules` does. They sort downloads into folders and
+tag them by domain, extension, category, protocol, MIME type, URL pattern or size.
+
+<!-- SCREENSHOT: desktop-rules.png: the rules list and the New rule form -->
+
+- **Organize downloads** turns the rules on or off; **Built-in rules** turns on the rules that come with KGet,
+  which are listed under yours and apply after them.
+- **Add rule** opens the form: **When** (domains, extensions, categories, protocols, MIME types, URL glob or regex,
+  minimum and maximum size) and **Then** (folder, such as `ISOs/{domain}/{date:%Y-%m}`, tags, connections, speed
+  limit, extract, refuse without a checksum).
+- Each rule can be turned off, edited, moved up or down (the first match wins) or deleted.
+- **Test a URL** shows which rule a link matches and where the file would go, like `kget --rules test`. It does
+  not ask the server, so rules by MIME type or size never match in the test.
+
+Changes are saved in `config.json` at once. If the rules changed outside the app since the tab read them, the change
+is refused and the tab reloads them. Tags typed in the add row are recorded together with the tags of the matching
+rule.
+
+## Settings
+
+<!-- SCREENSHOT: desktop-settings.png: the Settings tab -->
+
+**Settings** holds settings the command line saves with `kget --save-config`, and the app's downloads folder:
+
+- **Proxy**: on or off, type (HTTP, HTTPS, SOCKS5), host, port, user name and password. The password goes to the
+  system keychain, never to `config.json`.
+- **Speed**: the speed limit of each download (`500K`, `2MB`, `1.5G`; empty for none) and the connections of a
+  turbo download (1 to 32).
+- **Torrent**: the listening port.
+- **Downloads folder**, with **Browse…**: the app's **Save to** folder (`gui.download_dir`, which
+  `--save-config` does not set).
+
+**Save** writes them to `config.json`; **Revert** drops the changes. If one of these settings changed outside the
+app since the tab read it, the save is refused and the tab reloads. Downloads started after a save use the new
+settings; with the daemon, see [Using the app with the daemon](#using-the-app-with-the-daemon).
+
+## Logging in to FTP, SFTP, WebDAV and HTTP servers
+
+When a server refuses the login (or asks for one), the download fails and a **Log in** window opens: type the user
+name and password and press **Log In**, and the download starts again with them. The card's **Log In** button opens
+the window again.
+
+<!-- SCREENSHOT: desktop-login.png: the Log in window with a user name filled in and the keychain box -->
+
+- **Save the password in the system keychain** saves it (Windows Credential Manager, or the Secret Service on
+  Linux) once the server accepts it. It uses the same entry as `kget --credentials add`, such as
+  `ftp://alice@files.example.com`.
+- When the keychain already has a password for that server, the window fills in the user name; leave the password
+  empty to use the saved one.
+- An FTP, SFTP or WebDAV link that names the user (`ftp://alice@host/file`) finds a saved password by itself, as on
+  the command line. HTTP does not read the keychain by itself: the window opens when the server answers 401, with the
+  saved password offered.
+- SFTP also tries your SSH agent and keys before asking. The first time you connect to a server, its key is added
+  to `~/.ssh/known_hosts`; a key that changed later is refused.
+
+A password typed without saving is kept in memory for that download (with the daemon, in the daemon's private queue
+file until the job is removed). It never goes to the app's list of
+[unfinished downloads](#unfinished-downloads-after-a-restart), so after a restart you log in again (or save the
+password the first time).
+
+## Unfinished downloads after a restart
+
+When downloads run in the app, the unfinished ones (queued, running, paused, failed or cancelled) come back when
+you open KGet again: they are listed as Paused (Failed and Cancelled keep their state), and **Resume** or
+**Retry** continues each one from its partial file.
+
+The list is kept in `gui-downloads.json` in the config folder (`%APPDATA%\kget` on Windows, `~/.config/kget` on
+Linux). It holds no passwords. Downloads of the daemon are not kept there; the daemon keeps its own queue.
+
+## Using the app with the daemon
+
+If `kget daemon` is running when the app opens, downloads go to the daemon's queue: the sidebar says "Downloads run
+in the KGet daemon", and downloads continue when the window and the app are closed. The daemon's queued, running
+and finished jobs show up as cards, including the ones added by other clients, such as `kget queue add`.
+
+- The app never starts the daemon. Start it with `kget daemon` before opening the app (see the
+  [README](../README.md#daemon-and-queue)).
+- The daemon saves only inside its folder (`daemon.download_dir`, the system Downloads folder by default), and the
+  app warns when **Save to** is outside it. A daemon started with `--allow-outside-download-dir` saves anywhere.
+- Saving in Settings or Rules & Tags makes the daemon reread `config.json` (like `kget daemon reload`): the
+  downloads it starts next use the new rules, tags, bandwidth and settings. Only its own `daemon` section (folder,
+  concurrency) waits for a restart. If the daemon cannot reread the file, the app says so.
+- If the daemon stops, the app says so and runs new downloads itself. Retry or Resume on one of the daemon's cards
+  asks the daemon again: when it answers, the app goes back to it (a download is never started twice).
+
+Without the daemon, downloads run in the app ("Downloads run in this app") and stop when you quit it.
+
+## kget:// links
+
+The Windows installer and the `.deb` register the `kget://` scheme, so links like
+`kget://download?url=<percent-encoded link>` (and the older `kget://host/path`, read as `https://host/path`) open
+KGet with the link in the URL field. The download starts only when you press Download.
+
+## Known limits
+
+- **Tray on Linux**: the icon needs a desktop with a system tray (KDE, Xfce, Cinnamon, MATE, Ubuntu's GNOME). Stock
+  GNOME needs the AppIndicator extension. Without a tray, closing the window quits KGet.
+- **Dragging links from a browser**: the window only receives files. Dragging a link from a web page does nothing,
+  and on Wayland no drop reaches the app. Copy the link instead (with **Suggest copied links** on, the app offers
+  it), or paste it with Ctrl+V.
+- The AppImage and the plain executables do not register `kget://` links; the `.deb` and the Windows installer do.
