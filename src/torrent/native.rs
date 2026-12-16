@@ -472,7 +472,8 @@ impl NativeTorrentDownloader {
             // magnet are reused), then add the torrent with only the chosen
             // files, so only they are downloaded. librqbit 9.0.1 still creates
             // the other files, and on macOS one of them was seen growing to
-            // full size, filled with zeros (KGE-110).
+            // full size, filled with zeros (KGE-110; KGE-111 tracks the fix
+            // with a newer librqbit).
             self.emit_status("Fetching torrent metadata from peers...");
             let listed = cancellable(&self.cancel, async {
                 session
