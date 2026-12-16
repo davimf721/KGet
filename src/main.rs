@@ -1008,6 +1008,11 @@ fn real_main() -> Result<i32, BoxError> {
             ai: args.ai,
             apply: args.apply,
         };
+        // These commands save config.json: never over a file that does not
+        // parse (that would save the defaults and, with a daemon running,
+        // hand them to it at once).
+        let mut config = Config::load_strict()
+            .map_err(|e| format!("{e}; fix it before changing the rules (nothing was changed)"))?;
         let before = serde_json::to_string(&config.rules).ok();
         let enabled_before = config.rules_enabled;
         kget::rules::command(&parts, &mut config, opts)?;

@@ -1414,23 +1414,115 @@ async fn rules_added_by_the_cli_apply_to_the_next_job_without_restart() {
             "the rule did not apply: {done}"
         );
 
-        // A broken file: reload fails and the daemon keeps its rules.
-        std::fs::write(dirs.config.join("config.json"), "{ not json").unwrap();
-        let out = dirs.command().args(["daemon", "reload"]).output().unwrap();
-        assert!(!out.status.success(), "{out:?}");
-        assert!(
-            String::from_utf8_lossy(&out.stderr).contains("keeps its current configuration"),
-            "{out:?}"
-        );
-        let cfg = c.call("config.get", Value::Null).unwrap();
-        assert_eq!(cfg["config"]["rules"][0]["name"], "bins", "{cfg}");
-        assert_eq!(cfg["config"]["rules_enabled"], true, "{cfg}");
+        // A broken or empty file (an editor truncates before it writes):
+        // reload fails and the daemon keeps its rules; `--rules add` refuses
+        // to save over it, so nothing reaches the daemon.
+        let file = dirs.config.join("config.json");
+        for broken in ["{ not json", ""] {
+            std::fs::write(&file, broken).unwrap();
+            let out = dirs.command().args(["daemon", "reload"]).output().unwrap();
+            assert!(!out.status.success(), "{broken:?}: {out:?}");
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains("keeps its current configuration"),
+                "{broken:?}: {out:?}"
+            );
+            let out = dirs
+                .command()
+                .args(["--rules", "add", "name=isos", "ext=iso", "folder=Isos"])
+                .output()
+                .unwrap();
+            assert!(!out.status.success(), "{broken:?}: {out:?}");
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains("nothing was changed"),
+                "{broken:?}: {out:?}"
+            );
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), broken);
+            let cfg = c.call("config.get", Value::Null).unwrap();
+            assert_eq!(cfg["config"]["rules"].as_array().unwrap().len(), 1, "{cfg}");
+            assert_eq!(cfg["config"]["rules"][0]["name"], "bins", "{cfg}");
+            assert_eq!(cfg["config"]["rules_enabled"], true, "{cfg}");
+        }
 
         daemon.shutdown(&dirs);
 
         // No daemon: `daemon reload` says so with exit code 3.
         let out = dirs.command().args(["daemon", "reload"]).output().unwrap();
         assert_eq!(out.status.code(), Some(3), "{out:?}");
+    })
+    .await
+    .unwrap();
+}
+
+/// KGE-97: the desktop app saves a rule and sends `ConfigChanged`; its worker
+/// has the real daemon reload `config.json` (no notice to restart), and the
+/// daemon's next job follows the rule.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_desktop_app_has_the_daemon_reload_its_rules() {
+    use kget::app::{DownloadCommand, WorkerToGuiMessage, spawn_download_worker_with_source};
+    use kget::source::DaemonSource;
+    use std::sync::mpsc;
+
+    let server = MockServer::start().await;
+    mount(&server, "app.bin", &[2u8; 4096]).await;
+    let url = format!("{}/app.bin", server.uri());
+
+    tokio::task::spawn_blocking(move || {
+        let dirs = Dirs::new();
+        let daemon = Daemon::start(&dirs, &[], &[]);
+        let c = client(&dirs);
+        let source = DaemonSource::with_client(client(&dirs)).unwrap();
+        let (tx, cmd_rx) = mpsc::channel();
+        let (msg_tx, rx) = mpsc::channel();
+        let _worker = spawn_download_worker_with_source(
+            Box::new(source),
+            kget::Config::default(),
+            cmd_rx,
+            msg_tx,
+        );
+
+        // What the Rules & Tags tab does: save config.json, then tell the
+        // worker. The file is written while the daemon runs.
+        let mut config = kget::Config::default();
+        let (rule, _) =
+            kget::rules::parse_rule_spec(&["name=apps", "ext=bin", "folder=Apps"]).unwrap();
+        config.rules.push(rule);
+        config.rules_enabled = true;
+        std::fs::write(
+            dirs.config.join("config.json"),
+            serde_json::to_string_pretty(&config).unwrap(),
+        )
+        .unwrap();
+        tx.send(DownloadCommand::ConfigChanged {
+            config: Box::new(config),
+        })
+        .unwrap();
+        // The worker handles commands in order: everything it says about
+        // ConfigChanged comes before the answer to the Resume of a job it
+        // does not have (Forgotten).
+        tx.send(DownloadCommand::Resume { id: 777 }).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match rx.recv_timeout(left).expect("message from the worker") {
+                WorkerToGuiMessage::Notice { text } => panic!("unexpected notice: {text}"),
+                WorkerToGuiMessage::Forgotten { id: 777 } => break,
+                _ => {}
+            }
+        }
+        let cfg = c.call("config.get", Value::Null).unwrap();
+        assert_eq!(cfg["config"]["rules"][0]["name"], "apps", "{cfg}");
+
+        let job = c.submit(&SubmitParams::new(url)).unwrap();
+        let id = job["id"].as_u64().unwrap();
+        let done = wait_state(&c, id, &["completed", "failed"]);
+        assert_eq!(done["state"], "completed", "{done}");
+        assert!(
+            dirs.downloads.join("Apps").join("app.bin").is_file(),
+            "the rule did not apply: {done}"
+        );
+
+        drop(tx);
+        daemon.shutdown(&dirs);
     })
     .await
     .unwrap();

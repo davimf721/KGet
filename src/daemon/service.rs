@@ -64,6 +64,9 @@ struct ServiceInner {
     shutdown: Arc<AtomicBool>,
     /// Serializes `submit` so two jobs never reserve the same file name
     submit_lock: Mutex<()>,
+    /// The configuration came from `config.json`, so `config.reload` may
+    /// reread it. Off for a configuration handed in by an embedder.
+    config_reload: AtomicBool,
 }
 
 impl std::fmt::Debug for Service {
@@ -107,8 +110,17 @@ impl Service {
                 transport: Mutex::new("in-process".into()),
                 shutdown: Arc::new(AtomicBool::new(false)),
                 submit_lock: Mutex::new(()),
+                config_reload: AtomicBool::new(false),
             }),
         }
+    }
+
+    /// Let `config.reload` replace the configuration with `config.json`.
+    /// Only for a manager whose configuration was read from that file: a
+    /// service is built with reload refused, so a client of the socket
+    /// cannot swap a configuration an embedder handed in.
+    pub fn allow_config_reload(&self) {
+        self.inner.config_reload.store(true, Ordering::Relaxed);
     }
 
     /// The job manager.
@@ -401,8 +413,16 @@ impl Service {
     /// (download directory, writes outside it, concurrency) stays as the
     /// daemon started, with its command-line overrides: it decides the path
     /// policy, which does not change while running. A file that cannot be
-    /// read or parsed changes nothing.
+    /// read or parsed changes nothing. Refused unless
+    /// [`allow_config_reload`](Self::allow_config_reload) was called.
     fn reload_config(&self) -> Result<Value, RpcError> {
+        if !self.inner.config_reload.load(Ordering::Relaxed) {
+            return Err(RpcError::new(
+                codes::INVALID_STATE,
+                "This daemon was started with an explicit configuration, not config.json; \
+                 it does not reload config.json",
+            ));
+        }
         let mut fresh = crate::config::Config::load_strict().map_err(|e| {
             RpcError::new(
                 codes::INVALID_STATE,
@@ -867,6 +887,20 @@ mod tests {
         p.hf_cache = true;
         p.dir = Some("x".into());
         assert_eq!(s.build_job(p).unwrap_err().code, codes::INVALID_PARAMS);
+    }
+
+    /// A service handed its configuration (an embedder, `DaemonOptions::config`)
+    /// never swaps it for `config.json` on a client's `config.reload`.
+    #[test]
+    fn reload_is_refused_for_a_configuration_handed_in() {
+        let (s, _dir) = service();
+        let mut config = crate::Config::default();
+        config.rules_enabled = !config.rules_enabled;
+        s.manager().set_config(config.clone());
+        let err = s.handle("config.reload", Value::Null).unwrap_err();
+        assert_eq!(err.code, codes::INVALID_STATE);
+        assert!(err.message.contains("explicit configuration"), "{err}");
+        assert_eq!(s.manager().config().rules_enabled, config.rules_enabled);
     }
 
     #[test]

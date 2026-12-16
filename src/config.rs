@@ -541,9 +541,11 @@ impl Config {
         }
     }
 
-    /// Like [`load`](Self::load), but a file that cannot be parsed is an
-    /// error instead of the defaults, and nothing is written. For reloading a
-    /// running daemon: a half-edited file must not wipe its rules.
+    /// Like [`load`](Self::load), but a file that cannot be parsed, or is
+    /// empty, is an error instead of the defaults, and nothing is written.
+    /// Only a missing file gives the defaults. For reloading a running daemon
+    /// and for commands that save the file: a half-edited file (an editor
+    /// truncates it before writing) must not wipe the rules.
     pub fn load_strict() -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let config_path = Self::path()?;
         let config_str = match fs::read_to_string(&config_path) {
@@ -552,7 +554,7 @@ impl Config {
             Err(e) => return Err(format!("cannot read {}: {e}", config_path.display()).into()),
         };
         if config_str.trim().is_empty() {
-            return Ok(Self::default());
+            return Err(format!("{} is empty", config_path.display()).into());
         }
         serde_json::from_str(&config_str)
             .map_err(|e| format!("invalid config {}: {e}", config_path.display()).into())

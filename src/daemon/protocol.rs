@@ -19,7 +19,7 @@
 //! | `unsubscribe` | – | `{subscribed: false}` |
 //! | `history.query` | [`HistoryParams`] | `{entries: [entry], total}` |
 //! | `config.get` | – | `{config, download_dir, allow_outside_download_dir, max_concurrent}` |
-//! | `config.reload` | – | same as `config.get`, after rereading `config.json` (rules, tags, bandwidth, profiles; the `daemon` section stays as started); running jobs go on |
+//! | `config.reload` | – | same as `config.get`, after rereading `config.json` (rules, tags, bandwidth, profiles; the `daemon` section stays as started); running jobs go on. `INVALID_STATE` if the file is empty or does not parse, or if the daemon was started with a configuration other than `config.json` |
 //! | `throttle.get` | – | bandwidth status (below) |
 //! | `throttle.set` | [`ThrottleParams`] | bandwidth status |
 //! | `shutdown` | – | `{ok: true}`; running jobs are saved and resumed on the next start |
