@@ -214,15 +214,16 @@ põem tags por domínio, extensão, categoria, protocolo, tipo MIME, padrão de 
 As mudanças vão para o `config.json` na hora. Se as regras mudaram fora do app desde que a aba as leu, a mudança é
 recusada e a aba as recarrega. As tags digitadas na linha de adicionar são gravadas junto com as da regra que bater.
 
-**Run** roda um programa quando o download que bate com a regra é salvo, como o `run` do `kget --rules add`. Digite
-o programa e os argumentos numa linha, separados como a linha de comando os separa (aspas agrupam palavras); o
-formulário mostra a lista que entendeu, `program: notify-send  [Downloaded]  [{name}]`. Nos argumentos, `{path}` é o
-arquivo salvo, `{name}` o nome dele, `{url}` o link (sem usuário nem senha) e `{size}` o tamanho em bytes. O programa
-roda sem shell (`$VAR`, `|` e `;` não significam nada), na pasta do arquivo, sem entrada, e é parado depois de **Run
-time limit** segundos (600 quando vazio, no máximo 3600). Ele não roda quando o arquivo foi pulado (uma duplicata,
-ou um arquivo mantido como estava). Um programa que falha vira um aviso no card do download, nunca um download com
-falha. O formulário recusa o que o `kget --rules add` recusa: um marcador desconhecido, um marcador no lugar do
-programa, um tempo limite sem comando.
+**Run** roda um programa quando o download que bate com a regra é salvo, como o `run` do `kget --rules add`. Digite o
+programa e os argumentos numa linha, separados como a linha de comando os separa (aspas agrupam palavras); o formulário
+mostra a lista que entendeu, `program: notify-send [Downloaded] [{path}]`. No Windows, ponha entre aspas um caminho com
+contrabarras (`"C:\Tools\scan.exe" {path}`): fora das aspas a contrabarra some, e o formulário avisa quando isso
+acontece. Nos argumentos, `{path}` é o arquivo salvo, `{name}` o nome dele, `{url}` o link (sem usuário nem senha) e
+`{size}` o tamanho em bytes. O programa roda sem shell (`$VAR`, `|` e `;` não significam nada), na pasta do arquivo, sem
+entrada, e é parado depois de **Run time limit** segundos (600 quando vazio, no máximo 3600). Ele não roda quando o
+arquivo foi pulado (uma duplicata, ou um arquivo mantido como estava). Um programa que falha vira um aviso no card do
+download, nunca um download com falha. O formulário recusa o que o `kget --rules add` recusa: um marcador desconhecido,
+um marcador no lugar do programa, um tempo limite sem comando.
 
 ## Settings
 

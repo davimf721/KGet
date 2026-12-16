@@ -166,6 +166,9 @@ fn command_line(argv: &[String]) -> String {
                     .any(|ch| ch.is_whitespace() || "'\"\\$`#;&|<>()*?![]~".contains(ch));
             if plain {
                 a.clone()
+            } else if !a.contains('\'') {
+                // Everything inside single quotes is kept as it is.
+                format!("'{a}'")
             } else {
                 shlex::try_quote(a)
                     .map(|q| q.into_owned())
@@ -181,6 +184,35 @@ fn command_line(argv: &[String]) -> String {
 fn command_preview(line: &str) -> Result<Vec<String>, String> {
     shlex::split(line).ok_or_else(|| "unbalanced quotes".to_string())
 }
+
+/// Outside quotes a backslash escapes the next character, so an unquoted
+/// Windows path (`C:\Tools\scan.exe`) loses its backslashes: say so when
+/// the line has a backslash outside quotes.
+fn backslash_warning(line: &str) -> Option<&'static str> {
+    let (mut single, mut double, mut chars) = (false, false, line.chars());
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\'' if !double => single = !single,
+            '"' if !single => double = !double,
+            // Inside double quotes it escapes the next character.
+            '\\' if double => {
+                chars.next();
+            }
+            '\\' if !single => {
+                return Some(r#"Backslashes need quotes: "C:\Tools\scan.exe" {path}"#);
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Example in the empty Run field.
+const RUN_HINT: &str = if cfg!(windows) {
+    r#""C:\Tools\scan.exe" {path}"#
+} else {
+    "notify-send Downloaded {path}"
+};
 
 /// `rules` with `rule` added at the end or put in place of the one being
 /// edited, checked like `kget --rules add` checks a rule.
@@ -561,12 +593,7 @@ impl RulesView {
                     row(ui, "Tags", &mut form.tags, "linux, iso");
                     row(ui, "Connections", &mut form.connections, "1-32");
                     row(ui, "Speed limit", &mut form.speed_limit, "2MB (per second)");
-                    row(
-                        ui,
-                        "Run",
-                        &mut form.run,
-                        "notify-send \"Downloaded\" {name}",
-                    );
+                    row(ui, "Run", &mut form.run, RUN_HINT);
                     if !form.run.trim().is_empty() {
                         ui.label("");
                         let (text, color) = match command_preview(&form.run) {
@@ -588,6 +615,11 @@ impl RulesView {
                         };
                         ui.label(egui::RichText::new(text).size(11.0).color(color));
                         ui.end_row();
+                        if let Some(warning) = backslash_warning(&form.run) {
+                            ui.label("");
+                            ui.label(egui::RichText::new(warning).size(11.0).color(c.warning));
+                            ui.end_row();
+                        }
                     }
                     row(ui, "Run time limit", &mut form.run_timeout, "600 (seconds)");
                     ui.label(
@@ -770,6 +802,26 @@ mod tests {
             "notify {path}"
         );
         assert!(command_preview("notify \"open").is_err());
+    }
+
+    #[test]
+    fn an_unquoted_windows_path_is_pointed_out() {
+        let warn = backslash_warning;
+        // Unquoted, the backslashes are gone: C:Toolsscan.exe.
+        assert_eq!(
+            command_preview(r"C:\Tools\scan.exe {path}").unwrap()[0],
+            "C:Toolsscan.exe"
+        );
+        assert!(warn(r"C:\Tools\scan.exe {path}").is_some());
+        assert!(warn(r#""C:\Tools\scan.exe" {path}"#).is_none());
+        assert!(warn(r"'C:\Tools\scan.exe' {path}").is_none());
+        assert!(warn("notify-send Downloaded {path}").is_none());
+        // A saved Windows path comes back quoted, without a warning.
+        let saved = command_line(&[r"C:\Tools\scan.exe".into(), "{path}".into()]);
+        assert_eq!(saved, r"'C:\Tools\scan.exe' {path}");
+        assert!(warn(&saved).is_none(), "{saved}");
+        assert!(warn(r#""a \" b" c\d"#).is_some());
+        assert!(warn(r#""a \" b" 'c\d'"#).is_none());
     }
 
     #[test]
