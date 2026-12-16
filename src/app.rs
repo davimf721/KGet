@@ -46,6 +46,8 @@ const BANDWIDTH_POLL: Duration = Duration::from_secs(10);
 /// Command sent from a frontend to the download worker.
 ///
 /// New commands may be added in minor versions (`#[non_exhaustive]`).
+// One command per user action: the size of `Start` does not matter.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum DownloadCommand {
@@ -134,6 +136,11 @@ pub enum WorkerToGuiMessage {
     /// Answer to [`DownloadCommand::Resume`] for a job the queue no longer
     /// has (its submit failed, or the daemon was lost): start it again.
     Forgotten { id: JobId },
+    /// The server refused the login of this FTP, SFTP, WebDAV or HTTP
+    /// download (error code `auth_failed` or `http_401`). Sent just before
+    /// the job's [`Error`](Self::Error): ask for a user name and password
+    /// and start it again with [`StartOptions::login`].
+    LoginRequired { id: JobId },
     /// Where downloads run: the daemon (they outlive the app) or this
     /// process. Sent first, and again if the daemon stops. `download_dir`
     /// is the only folder the queue saves into, when it has one.
@@ -171,7 +178,8 @@ impl WorkerToGuiMessage {
             | WorkerToGuiMessage::Started { id }
             | WorkerToGuiMessage::Attached { id, .. }
             | WorkerToGuiMessage::Removed { id }
-            | WorkerToGuiMessage::Forgotten { id } => Some(*id),
+            | WorkerToGuiMessage::Forgotten { id }
+            | WorkerToGuiMessage::LoginRequired { id } => Some(*id),
             WorkerToGuiMessage::Backend { .. }
             | WorkerToGuiMessage::Bandwidth { .. }
             | WorkerToGuiMessage::Notice { .. } => None,
@@ -205,6 +213,7 @@ impl fmt::Display for WorkerToGuiMessage {
             }
             WorkerToGuiMessage::Removed { id } => write!(f, "[{id}] Removed"),
             WorkerToGuiMessage::Forgotten { id } => write!(f, "[{id}] Not in the queue"),
+            WorkerToGuiMessage::LoginRequired { id } => write!(f, "[{id}] Login required"),
             WorkerToGuiMessage::Backend { label, .. } => write!(f, "Backend: {label}"),
             WorkerToGuiMessage::Bandwidth { status } => match status.limit {
                 Some(limit) => write!(f, "Bandwidth: {limit} B/s"),
@@ -277,6 +286,85 @@ pub struct StartOptions {
     pub tags: Vec<String>,
     /// Torrent: files to download (`--select`) and seeding limits
     pub torrent: TorrentJobOptions,
+    /// User name and password typed in the app for an FTP, SFTP, WebDAV or
+    /// HTTP download (see [`WorkerToGuiMessage::LoginRequired`]). Ignored
+    /// by other protocols.
+    pub login: Option<Login>,
+}
+
+/// A user name and password for one download, typed in a frontend.
+///
+/// FTP, SFTP and WebDAV get them in the job's URL, HTTP as an
+/// `Authorization: Basic` header (so they never show in a URL that an
+/// error message may quote). Saving them in the keychain is up to the
+/// frontend ([`crate::credentials`]); a job kept by the daemon holds them in
+/// its private queue file, like a URL with a password given to the CLI.
+/// `Debug` does not show the password.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Login {
+    pub user: String,
+    pub password: String,
+}
+
+impl fmt::Debug for Login {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Login")
+            .field("user", &self.user)
+            .field("password", &"<redacted>")
+            .finish()
+    }
+}
+
+impl Login {
+    /// Put the login on `job` (see [`Login`]). Returns `false` when its
+    /// protocol takes no login or its URL cannot carry one.
+    pub fn apply(&self, job: &mut DownloadJob) -> bool {
+        let Ok(mut url) = url::Url::parse(&job.url) else {
+            return false;
+        };
+        match job.protocol() {
+            Protocol::Ftp | Protocol::Sftp | Protocol::WebDav => {
+                // The url crate leaves '%' as it is and the engine decodes
+                // the user and password: encode them whole.
+                if url.set_username(&urlencoding::encode(&self.user)).is_err() {
+                    return false;
+                }
+                let password = urlencoding::encode(&self.password);
+                let password = (!self.password.is_empty()).then_some(password.as_ref());
+                if url.set_password(password).is_err() {
+                    return false;
+                }
+            }
+            Protocol::Http => {
+                // A user in the URL would make reqwest send a second
+                // Authorization header.
+                if url.set_username("").is_err() || url.set_password(None).is_err() {
+                    return false;
+                }
+                let pair = format!("{}:{}", self.user, self.password);
+                job.headers
+                    .retain(|(k, _)| !k.eq_ignore_ascii_case("authorization"));
+                job.headers.push((
+                    "Authorization".into(),
+                    format!("Basic {}", crate::webdav::base64_encode(pair.as_bytes())),
+                ));
+            }
+            _ => return false,
+        }
+        job.url = url.to_string();
+        true
+    }
+}
+
+/// Whether a failed job's error `code` means the server wants a (different)
+/// login that the user can type: `auth_failed` (FTP, SFTP) or `http_401`
+/// (HTTP, WebDAV).
+pub fn wants_login(protocol: Protocol, code: &str) -> bool {
+    match protocol {
+        Protocol::Ftp | Protocol::Sftp => code == "auth_failed",
+        Protocol::Http | Protocol::WebDav => code == "http_401",
+        _ => false,
+    }
 }
 
 impl StartOptions {
@@ -284,13 +372,18 @@ impl StartOptions {
     pub fn apply(&self, job: &mut DownloadJob) {
         job.tags = self.tags.clone();
         job.torrent = self.torrent.clone();
+        if let Some(login) = &self.login {
+            login.apply(job);
+        }
     }
 
-    /// The settings of an existing job (to start it again).
+    /// The settings of an existing job (to start it again). The login is
+    /// not read back from the job.
     pub fn of(job: &DownloadJob) -> Self {
         Self {
             tags: job.tags.clone(),
             torrent: job.torrent.clone(),
+            login: None,
         }
     }
 }
@@ -771,6 +864,13 @@ fn translate(
                 JsonEvent::TorrentStats(stats) => {
                     Some(WorkerToGuiMessage::TorrentStats { id, stats: *stats })
                 }
+                // Comes before the job's `Failed` state, so the frontend
+                // knows why the Error that follows happened.
+                JsonEvent::Error { code, .. }
+                    if wants_login(protocol::detect(&tracked.identity.0), &code) =>
+                {
+                    Some(WorkerToGuiMessage::LoginRequired { id })
+                }
                 _ => None,
             };
             (message, false)
@@ -873,6 +973,105 @@ mod tests {
             matches!(&first, WorkerToGuiMessage::StatusUpdate { id: 9, text } if text.starts_with("Initializing")),
             "{first}"
         );
+    }
+
+    /// Neutral stand-in for a typed password in these tests.
+    const LOGIN_FIXTURE: &str = "kge-100-login-fixture";
+
+    fn login() -> Login {
+        Login {
+            user: "alice".into(),
+            password: LOGIN_FIXTURE.into(),
+        }
+    }
+
+    #[test]
+    fn a_login_goes_in_the_url_or_in_a_header_and_debug_hides_it() {
+        let mut ftp = DownloadJob::new("ftp://files.example.com/a.iso");
+        assert!(login().apply(&mut ftp));
+        assert_eq!(
+            ftp.url,
+            format!("ftp://alice:{LOGIN_FIXTURE}@files.example.com/a.iso")
+        );
+
+        // '%', '@', ':' and '/' reach the engine as typed (it decodes).
+        let odd = Login {
+            user: "al%41ce@corp".into(),
+            password: format!("{LOGIN_FIXTURE}%41@:/"),
+        };
+        let mut job = DownloadJob::new("ftp://files.example.com/a.iso");
+        assert!(odd.apply(&mut job));
+        let url = url::Url::parse(&job.url).unwrap();
+        assert_eq!(url.host_str(), Some("files.example.com"));
+        assert_eq!(urlencoding::decode(url.username()).unwrap(), odd.user);
+        assert_eq!(
+            urlencoding::decode(url.password().unwrap()).unwrap(),
+            odd.password
+        );
+
+        // An empty password leaves the keychain to the engine.
+        let mut sftp = DownloadJob::new("sftp://host.example.com/a.iso");
+        let user_only = Login {
+            password: String::new(),
+            ..login()
+        };
+        assert!(user_only.apply(&mut sftp));
+        assert_eq!(sftp.url, "sftp://alice@host.example.com/a.iso");
+
+        let mut http = DownloadJob::new("https://bob@example.com/a.iso");
+        assert!(login().apply(&mut http));
+        assert_eq!(http.url, "https://example.com/a.iso");
+        let expected = crate::webdav::base64_encode(format!("alice:{LOGIN_FIXTURE}").as_bytes());
+        assert_eq!(
+            http.headers,
+            vec![("Authorization".to_string(), format!("Basic {expected}"))]
+        );
+
+        let mut torrent = DownloadJob::new("magnet:?xt=urn:btih:abc");
+        assert!(!login().apply(&mut torrent));
+
+        let shown = format!("{:?}", login());
+        assert!(shown.contains("alice") && !shown.contains(LOGIN_FIXTURE));
+        assert!(
+            !format!(
+                "{:?}",
+                StartOptions {
+                    login: Some(login()),
+                    ..Default::default()
+                }
+            )
+            .contains(LOGIN_FIXTURE)
+        );
+    }
+
+    #[test]
+    fn a_refused_login_is_announced_before_the_error() {
+        let mut ftp = tracked();
+        ftp.identity.0 = "ftp://files.example.com/a.iso".into();
+        let error = |code: &str| JobEvent::Download {
+            id: 1,
+            event: JsonEvent::Error {
+                code: code.into(),
+                message: "refused".into(),
+                retryable: false,
+            },
+        };
+        let (m, stopped) = translate(|_| None, &mut ftp, error("auth_failed"));
+        assert!(matches!(
+            m,
+            Some(WorkerToGuiMessage::LoginRequired { id: 7 })
+        ));
+        assert!(!stopped);
+        // HTTP asks on 401; other codes and protocols do not.
+        let (m, _) = translate(|_| None, &mut tracked(), error("http_401"));
+        assert!(matches!(
+            m,
+            Some(WorkerToGuiMessage::LoginRequired { id: 7 })
+        ));
+        let (m, _) = translate(|_| None, &mut tracked(), error("http_404"));
+        assert!(m.is_none());
+        assert!(!wants_login(Protocol::Torrent, "http_401"));
+        assert!(!wants_login(Protocol::Ftp, "http_401"));
     }
 
     #[test]

@@ -160,6 +160,12 @@ event also has the `url` it belongs to.
 | `completed` | — | Job succeeded |
 | `error` | `code`, `message`, `retryable` | Job failed |
 
+The `code` of `error` comes from `KgetError::code`: `network`, `io`,
+`checksum_mismatch`, `protocol`, `cancelled`, `http_<status>` (`http_404`,
+`http_401`…), `sidecar`, `auth_failed` (the FTP or SFTP server refused the
+login; HTTP and WebDAV use `http_401`) or `error`. New codes may be added, so
+treat an unknown one like `error`.
+
 `kget --via-daemon --jsonl` relays the daemon job's download events in the
 same shape (each daemon `download` event goes through `JsonEvent::to_line`),
 and adds two `DaemonJobEvent`s about the job itself:

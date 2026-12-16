@@ -210,7 +210,8 @@ impl FtpDownloader {
         }
 
         print(&format!("Logging in as {}...", username), self.quiet_mode);
-        ftp.login(&username, &password)?;
+        ftp.login(&username, &password)
+            .map_err(|e| login_error(e, &username, host))?;
         if let Some((r, t)) = creds {
             r.accepted(t);
         }
@@ -374,6 +375,20 @@ impl FtpDownloader {
                 Ok(FtpStream::connect_with_stream(stream.into_inner())?)
             }
         }
+    }
+}
+
+/// A refused login (reply 530) becomes [`KgetError::AuthFailed`], so a
+/// frontend can ask for a user name and password; other failures keep
+/// their FTP error.
+fn login_error(e: suppaftp::FtpError, username: &str, host: &str) -> Box<dyn Error + Send + Sync> {
+    match &e {
+        suppaftp::FtpError::UnexpectedResponse(r) if r.status == suppaftp::Status::NotLoggedIn => {
+            Box::new(crate::KgetError::AuthFailed(format!(
+                "the FTP server {host} refused the login of '{username}'"
+            )))
+        }
+        _ => Box::new(e),
     }
 }
 

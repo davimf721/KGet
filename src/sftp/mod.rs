@@ -238,8 +238,11 @@ impl SftpDownloader {
         let target = Target::from_url(&self.url);
         if let Some(password) = parsed.password() {
             let password = urlencoding::decode(password)?.into_owned();
-            sess.userauth_password(&username, &password)
-                .map_err(|e| format!("Password authentication for '{}' failed: {}", username, e))?;
+            sess.userauth_password(&username, &password).map_err(|e| {
+                crate::KgetError::AuthFailed(format!(
+                    "password authentication for '{username}' failed: {e}"
+                ))
+            })?;
             if let (Some(r), Some(t)) = (creds, &target) {
                 r.provided(t, &password);
                 r.accepted(t);
@@ -260,7 +263,9 @@ impl SftpDownloader {
                 && let Some(password) = r.prompt(t, "SSH password")
             {
                 sess.userauth_password(&username, &password).map_err(|e| {
-                    format!("Password authentication for '{}' failed: {}", username, e)
+                    crate::KgetError::AuthFailed(format!(
+                        "password authentication for '{username}' failed: {e}"
+                    ))
                 })?;
                 if sess.authenticated() {
                     r.accepted(t);
@@ -269,12 +274,11 @@ impl SftpDownloader {
         }
 
         if !sess.authenticated() {
-            return Err(format!(
+            return Err(Box::new(crate::KgetError::AuthFailed(format!(
                 "SFTP authentication failed for user '{}' on {}:{}. \
                  Provide password in URL (sftp://user:pass@host/path) or configure SSH keys/agent.",
                 username, host, port
-            )
-            .into());
+            ))));
         }
 
         if !self.quiet {

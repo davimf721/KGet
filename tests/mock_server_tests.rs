@@ -1155,3 +1155,103 @@ mod turbo {
         );
     }
 }
+
+// ============================================================================
+// Login typed in the desktop app (KGE-100)
+// ============================================================================
+
+/// Neutral stand-in for a password typed in the app.
+const HTTP_FIXTURE: &str = "kge-100-http-fixture";
+
+/// An HTTP or WebDAV server that answers 401 asks the app for a login
+/// (`LoginRequired`); the login typed there goes out as an
+/// `Authorization: Basic` header and the download works (HTTP simple and
+/// turbo, WebDAV).
+#[tokio::test(flavor = "multi_thread")]
+async fn the_app_logs_in_to_an_http_server_that_answers_401() {
+    use kget::app::{DownloadCommand, Login, StartOptions, WorkerToGuiMessage as M};
+    let server = MockServer::start().await;
+    let body = b"behind basic auth".to_vec();
+    let login = Login {
+        user: "alice".into(),
+        password: HTTP_FIXTURE.into(),
+    };
+    // The exact header the app sends for this login.
+    let mut probe = kget::runner::DownloadJob::new("http://example.com/");
+    assert!(login.apply(&mut probe));
+    let (_, basic) = probe.headers[0].clone();
+    Mock::given(path("/secret.bin"))
+        .and(header("authorization", basic.as_str()))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_bytes(body.clone())
+                .insert_header("content-length", body.len().to_string()),
+        )
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(path("/secret.bin"))
+        .respond_with(ResponseTemplate::new(401).insert_header("www-authenticate", "Basic"))
+        .mount(&server)
+        .await;
+
+    let url = format!("{}/secret.bin", server.uri());
+    let dir = TempDir::new().unwrap();
+    let result = tokio::task::spawn_blocking(move || {
+        let manager = kget::jobs::JobManager::with_concurrency(kget::Config::default(), 2);
+        manager.set_record_history(false);
+        let (tx, rx_worker) = std::sync::mpsc::channel();
+        let (tx_gui, rx) = std::sync::mpsc::channel();
+        let _worker = kget::app::spawn_download_worker_with_manager(manager, rx_worker, tx_gui);
+        let ends = |want: u64| loop {
+            let m = rx
+                .recv_timeout(std::time::Duration::from_secs(30))
+                .expect("a message from the worker");
+            if m.job_id() == Some(want)
+                && matches!(
+                    m,
+                    M::LoginRequired { .. } | M::Error { .. } | M::Completed { .. }
+                )
+            {
+                return m;
+            }
+        };
+        // WebDAV runs over the same server (webdav:// is plain HTTP).
+        let webdav = url.replacen("http://", "webdav://", 1);
+        let mut id = 0;
+        for (url, advanced) in [(&url, false), (&url, true), (&webdav, false)] {
+            for with_login in [false, true] {
+                id += 1;
+                let out = dir.path().join(format!("secret-{id}.bin"));
+                let mut options = StartOptions::default();
+                options.login = with_login.then(|| login.clone());
+                tx.send(DownloadCommand::Start {
+                    id,
+                    url: url.clone(),
+                    output_path: out.to_string_lossy().into_owned(),
+                    is_advanced: advanced,
+                    verify_iso: false,
+                    expected_sha256: None,
+                    scheduled_at: None,
+                    options,
+                })
+                .unwrap();
+                let m = ends(id);
+                if with_login {
+                    assert!(
+                        matches!(m, M::Completed { .. }),
+                        "{url} turbo {advanced}: {m}"
+                    );
+                    assert_eq!(fs::read(&out).unwrap(), body);
+                } else {
+                    assert!(
+                        matches!(m, M::LoginRequired { .. }),
+                        "turbo {advanced}: {m}"
+                    );
+                }
+            }
+        }
+    })
+    .await;
+    result.unwrap();
+}
