@@ -7,6 +7,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0.html),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.8.2] - 2026-12-15
+
+### Fixed
+- On Windows, opening a file, folder or link (the REPL `open` command, the desktop app, magnet links without a torrent
+  backend, the Transmission web page) now uses the Windows shell API directly instead of `cmd.exe`, so file names with
+  characters such as `&`, `^` or `%` open correctly.
+
 ## [1.8.1] - 2026-12-14
 
 Maintenance release: updated dependencies and a new release process. Download features and behavior are the same as
