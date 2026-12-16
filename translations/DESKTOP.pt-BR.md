@@ -23,6 +23,7 @@ O app está em inglês; os nomes de botões e campos aparecem aqui como na tela.
 - [Login em servidores FTP, SFTP, WebDAV e HTTP](#login-em-servidores-ftp-sftp-webdav-e-http)
 - [Downloads inacabados depois de reiniciar](#downloads-inacabados-depois-de-reiniciar)
 - [Usar o app com o daemon](#usar-o-app-com-o-daemon)
+- [Quando a fila terminar](#quando-a-fila-terminar)
 - [Links kget://](#links-kget)
 - [Limites conhecidos](#limites-conhecidos)
 
@@ -59,8 +60,9 @@ A barra lateral, à esquerda, tem:
   pela linha de comando.
 - **Organize**: [Rules & Tags](#regras-e-tags) e [Settings](#settings).
 - Embaixo: onde os downloads rodam ("Downloads run in this app" ou "Downloads run in the KGet daemon"), o limite de
-  velocidade em vigor (veja [Agendamento e banda](#agendamento-e-banda)), a chave **Metered network**, **Suggest
-  copied links** e o botão de tema Light/Dark.
+  velocidade em vigor (veja [Agendamento e banda](#agendamento-e-banda)), a chave **Metered network**, com o
+  daemon [o que acontece quando a fila terminar](#quando-a-fila-terminar), **Suggest copied links** e o botão de
+  tema Light/Dark.
 
 A barra de status, no rodapé, conta os downloads em andamento e os concluídos. Depois que um download termina, ela
 também tem **Clear Completed**, que tira da lista todos os cards terminados: concluídos, com falha e cancelados (o
@@ -274,6 +276,28 @@ fila, em andamento e terminados aparecem como cards, inclusive os adicionados po
   pergunta ao daemon de novo: quando ele responde, o app volta a usá-lo (um download nunca é iniciado duas vezes).
 
 Sem o daemon, os downloads rodam no app ("Downloads run in this app") e param quando você o fecha.
+
+## Quando a fila terminar
+
+<!-- SCREENSHOT: desktop-when-done.png: the When the queue finishes window with Shut down chosen, and the countdown with Cancel -->
+
+Com o daemon, o pé da barra lateral diz o que o daemon faz quando não sobrar download na fila, agendado, em
+andamento ou pausado: "When done: nothing", "When done: shut down (once)". **Change** abre a janela **When the queue
+finishes**, a mesma configuração do `kget queue when-done`:
+
+- **Nothing**, **Shut down the computer**, **Put the computer to sleep** ou **Run a command**. Um comando é o
+  programa e os argumentos numa linha, separados como a linha de comando os separa; ele roda sem shell (`$VAR`, `|`
+  e `;` não significam nada) e é parado depois de 10 minutos.
+- **Every time the queue finishes** mantém a escolha; senão ela acontece uma vez e volta para Nothing.
+
+O daemon guarda a escolha, então ela acontece mesmo com o app fechado, e depois de o daemon reiniciar. Sem o daemon
+essa linha não aparece: os downloads que rodam no app param quando ele fecha.
+
+Desligar e suspender esperam 60 segundos antes (por padrão). Enquanto isso, uma barra por cima de todas as abas diz
+"Shutting down in 42 s" (ou "Going to sleep") com **Cancel**, e o app pede ao sistema para chamar a atenção para a
+janela. O `kget queue when-done cancel` também interrompe, assim como salvar uma nova escolha. Quando a ação falhou da
+última vez (o sistema recusou, o comando falhou), passar o mouse sobre a linha da barra lateral mostra o motivo; o
+daemon também o grava no `daemon.log`.
 
 ## Links kget://
 

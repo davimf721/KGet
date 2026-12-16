@@ -21,6 +21,7 @@ use the native app (`KGet-<version>-macOS-Native.dmg`) instead.
 - [Logging in to FTP, SFTP, WebDAV and HTTP servers](#logging-in-to-ftp-sftp-webdav-and-http-servers)
 - [Unfinished downloads after a restart](#unfinished-downloads-after-a-restart)
 - [Using the app with the daemon](#using-the-app-with-the-daemon)
+- [When the queue finishes](#when-the-queue-finishes)
 - [kget:// links](#kget-links)
 - [Known limits](#known-limits)
 
@@ -57,8 +58,9 @@ The sidebar on the left has:
   line.
 - **Organize**: [Rules & Tags](#rules-and-tags) and [Settings](#settings).
 - At the bottom: where downloads run ("Downloads run in this app" or "Downloads run in the KGet daemon"), the speed
-  limit in force (see [Scheduling and bandwidth](#scheduling-and-bandwidth)), the **Metered network** switch,
-  **Suggest copied links** and the Light/Dark theme button.
+  limit in force (see [Scheduling and bandwidth](#scheduling-and-bandwidth)), the **Metered network** switch, with the
+  daemon [what happens when the queue finishes](#when-the-queue-finishes), **Suggest copied links** and the
+  Light/Dark theme button.
 
 The status bar at the bottom counts the running and completed downloads. Once a download has completed, it also has
 **Clear Completed**, which takes every finished card off the list: completed, failed and cancelled (the history
@@ -269,6 +271,28 @@ and finished jobs show up as cards, including the ones added by other clients, s
   asks the daemon again: when it answers, the app goes back to it (a download is never started twice).
 
 Without the daemon, downloads run in the app ("Downloads run in this app") and stop when you quit it.
+
+## When the queue finishes
+
+<!-- SCREENSHOT: desktop-when-done.png: the When the queue finishes window with Shut down chosen, and the countdown with Cancel -->
+
+With the daemon, the bottom of the sidebar says what the daemon does once no download is left queued, scheduled,
+running or paused: "When done: nothing", "When done: shut down (once)". **Change** opens the **When the queue
+finishes** window, the same setting as `kget queue when-done`:
+
+- **Nothing**, **Shut down the computer**, **Put the computer to sleep** or **Run a command**. A command is the
+  program and its arguments on one line, split like the command line splits them; it runs without a shell (`$VAR`,
+  `|` and `;` mean nothing) and is stopped after 10 minutes.
+- **Every time the queue finishes** keeps the choice; otherwise it happens once and goes back to Nothing.
+
+The daemon keeps the choice, so it happens even with the app closed, and after a daemon restart. Without the
+daemon there is no such line: downloads that run in the app stop when it closes.
+
+Shutdown and sleep wait 60 seconds first (by default). Meanwhile a bar on top of every tab says "Shutting down in 42 s"
+(or "Going to sleep") with **Cancel**, and the app asks the system to draw attention to its window.
+`kget queue when-done cancel` stops it too, and so does saving a new choice. When the action failed the last time (the
+system refused, the command failed), pointing at the line in the sidebar says why; the daemon also writes it to
+`daemon.log`.
 
 ## kget:// links
 

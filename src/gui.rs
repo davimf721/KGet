@@ -27,6 +27,9 @@ mod settings_tab;
 #[path = "gui_torrent.rs"]
 mod torrents;
 
+#[path = "gui_when_done.rs"]
+mod when_done;
+
 /// Tray icon on Linux and Windows; elsewhere a stand-in that is never created.
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 #[path = "gui_tray.rs"]
@@ -1319,6 +1322,13 @@ pub struct KGetGui {
 
     /// The "Log In" window, while open
     login_dialog: Option<login::LoginDialog>,
+    /// What the daemon does when its queue finishes; `None` without a
+    /// daemon, or with one too old to have it
+    when_done: Option<kget::when_done::WhenDoneStatus>,
+    /// The "When the queue finishes" window, while open
+    when_done_dialog: Option<when_done::WhenDoneDialog>,
+    /// The countdown already asked the system to draw attention to the window
+    when_done_alerted: bool,
     /// The app's list of unfinished local downloads ([`saved`])
     saved: SavedList,
 
@@ -1378,6 +1388,9 @@ impl KGetGui {
             rules: rules_tab::RulesView::new(),
             settings: settings_tab::SettingsView::new(),
             login_dialog: None,
+            when_done: None,
+            when_done_dialog: None,
+            when_done_alerted: false,
             saved: SavedList::new(saved::default_path()),
             logo_texture,
             download_tx,
@@ -1436,12 +1449,22 @@ impl KGetGui {
                     self.daemon_dir = download_dir;
                     self.folder_check = None;
                     if !daemon {
+                        // The action belongs to the daemon.
+                        self.when_done = None;
+                        self.when_done_dialog = None;
                         self.restore_saved();
                     }
                     continue;
                 }
                 WorkerToGuiMessage::Bandwidth { status } => {
                     self.bandwidth = Some(status);
+                    continue;
+                }
+                WorkerToGuiMessage::WhenDone { status } => {
+                    if status.pending.is_none() {
+                        self.when_done_alerted = false;
+                    }
+                    self.when_done = Some(status);
                     continue;
                 }
                 WorkerToGuiMessage::Notice { text } => {
@@ -1966,6 +1989,18 @@ impl KGetGui {
             .ok();
     }
 
+    /// What the daemon does when its queue finishes (the daemon saves it).
+    fn set_when_done(&mut self, setting: kget::when_done::WhenDone) {
+        self.download_tx
+            .send(DownloadCommand::SetWhenDone { setting })
+            .ok();
+    }
+
+    /// Stops a shutdown or sleep counting down.
+    fn cancel_when_done(&mut self) {
+        self.download_tx.send(DownloadCommand::CancelWhenDone).ok();
+    }
+
     /// Resume (Paused) or Retry (Failed, Cancelled): the queue continues
     /// the same job, with its start time and partial data. If the queue no
     /// longer has it, the worker says so and [`Self::restart_download`]
@@ -2438,6 +2473,24 @@ impl KGetGui {
             ui.horizontal(|ui| {
                 ui.add_space(14.0);
                 ui.label(muted(line));
+            });
+        }
+        if let Some(status) = self.when_done.clone() {
+            let line = when_done::summary(&status);
+            let failure = when_done::last_failure(&status);
+            ui.horizontal(|ui| {
+                ui.add_space(14.0);
+                let label = ui.label(muted(line));
+                if let Some(failure) = failure {
+                    label.on_hover_text(failure);
+                }
+                if ui
+                    .small_button(egui::RichText::new("Change").size(11.0))
+                    .on_hover_text("Shut down, sleep or run a command when the queue finishes")
+                    .clicked()
+                {
+                    self.when_done_dialog = Some(when_done::WhenDoneDialog::open(&status));
+                }
             });
         }
         ui.horizontal(|ui| {
@@ -3389,6 +3442,33 @@ impl eframe::App for KGetGui {
                 Some(torrents::PickerOutcome::Closed) => self.file_picker = None,
                 None => {}
             }
+        }
+
+        // "When the queue finishes" window
+        if let Some(dialog) = &mut self.when_done_dialog
+            && let Some(outcome) = dialog.show(ctx, &c)
+        {
+            self.when_done_dialog = None;
+            if let when_done::WhenDoneOutcome::Save(setting) = outcome {
+                self.set_when_done(setting);
+            }
+        }
+
+        // A shutdown or sleep counting down: on top of every tab
+        if let Some((what, secs)) = self
+            .when_done
+            .as_ref()
+            .and_then(|status| when_done::countdown(status, unix_now()))
+        {
+            if !std::mem::replace(&mut self.when_done_alerted, true) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+                    egui::UserAttentionType::Critical,
+                ));
+            }
+            if when_done::show_countdown(ctx, &c, what, secs) {
+                self.cancel_when_done();
+            }
+            ctx.request_repaint_after(Duration::from_millis(500));
         }
 
         // "Log In" window of a download whose server refused the login
