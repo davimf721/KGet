@@ -1006,6 +1006,20 @@ fn on_parse_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> 
         .unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
 }
 
+/// For listings that only print (`--history`, `--rules list`): when stdout
+/// is closed early (`kget --history | head`), end quietly as other Unix
+/// tools do, instead of panicking on the failed print. Rust ignores SIGPIPE;
+/// this restores the default for this process only. Never used by modes
+/// that download or serve a socket.
+fn quit_quietly_on_a_closed_stdout() {
+    #[cfg(unix)]
+    // SAFETY: setting a signal disposition to SIG_DFL installs no handler
+    // and has no other effect on this process's state.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
+}
+
 fn real_main() -> Result<i32, BoxError> {
     let args = on_parse_stack(Args::parse)?;
     if let Some(Command::Tui(t)) = &args.command {
@@ -1020,7 +1034,7 @@ fn real_main() -> Result<i32, BoxError> {
     let mut config = Config::load()?;
 
     if args.doctor {
-        cli::print_doctor(&config);
+        cli::doctor(&config, args.jsonl);
         return Ok(0);
     }
 
@@ -1037,6 +1051,9 @@ fn real_main() -> Result<i32, BoxError> {
 
     if let Some(cmd) = &args.rules {
         let parts: Vec<&str> = cmd.iter().map(String::as_str).collect();
+        if matches!(parts.first(), Some(&"list") | Some(&"test")) {
+            quit_quietly_on_a_closed_stdout();
+        }
         let opts = kget::rules::CommandOptions {
             ai: args.ai,
             apply: args.apply,
@@ -1076,6 +1093,7 @@ fn real_main() -> Result<i32, BoxError> {
 
     // History commands (don't require a URL)
     if args.history {
+        quit_quietly_on_a_closed_stdout();
         cli::print_history(
             &args.history_filter().query()?,
             args.history_json,
@@ -1183,8 +1201,15 @@ fn run_cli(args: &Args, config: Config) -> Result<i32, BoxError> {
         return run_batch(batch_file, args, &job, &ctx);
     }
 
-    runner::run_job(&job, &ctx, &args.reporter())?;
-    Ok(0)
+    match runner::run_job(&job, &ctx, &args.reporter()) {
+        Ok(_) => Ok(0),
+        Err(e) if matches!(e.downcast_ref::<KgetError>(), Some(KgetError::Cancelled)) => {
+            // Plain HTTP and WebDAV start over without -c: say so.
+            eprintln!("{}", runner::cancelled_message(&job));
+            Ok(130)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 fn run_batch(

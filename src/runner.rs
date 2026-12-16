@@ -341,6 +341,28 @@ pub fn is_cancel_aware(proto: Protocol) -> bool {
     )
 }
 
+/// Whether running the same job again continues the `.part` a cancelled run
+/// left. Turbo HTTP always resumes, FTP and SFTP do unless the file is
+/// overwritten, and plain HTTP and WebDAV only with `resume` (`-c`); the
+/// other protocols resume on their own.
+pub fn resumes_on_rerun(job: &DownloadJob) -> bool {
+    match job.protocol() {
+        Protocol::Http => job.advanced || job.resume,
+        Protocol::WebDav => job.resume,
+        Protocol::Ftp | Protocol::Sftp => job.resume || job.overwrite != OverwritePolicy::Overwrite,
+        _ => true,
+    }
+}
+
+/// What the CLI prints after a cancelled `job`: how to resume it.
+pub fn cancelled_message(job: &DownloadJob) -> &'static str {
+    if resumes_on_rerun(job) {
+        "Download cancelled; run the same command again to resume."
+    } else {
+        "Download cancelled; run the same command again with -c to resume (without it the download starts over)."
+    }
+}
+
 // ============================================================================
 // Running a job
 // ============================================================================
@@ -1600,6 +1622,38 @@ mod tests {
         assert!(is_cancel_aware(Protocol::Ftp));
         assert!(is_cancel_aware(Protocol::Sftp));
         assert!(!is_cancel_aware(Protocol::Metalink));
+    }
+
+    #[test]
+    fn the_cancel_message_says_when_a_rerun_needs_c() {
+        let job = |url: &str, advanced: bool, resume: bool, overwrite| {
+            let mut j = DownloadJob::new(url.to_string());
+            j.advanced = advanced;
+            j.resume = resume;
+            j.overwrite = overwrite;
+            j
+        };
+        let o = OverwritePolicy::Overwrite;
+        let needs_c = [
+            job("https://h/a.bin", false, false, o),
+            job("ftp://h/a.bin", false, false, o),
+            job("sftp://h/a.bin", false, false, o),
+        ];
+        for j in &needs_c {
+            assert!(!resumes_on_rerun(j), "{}", j.url);
+            assert!(cancelled_message(j).contains("with -c"), "{}", j.url);
+        }
+        let resumes = [
+            job("https://h/a.bin", true, false, o),
+            job("https://h/a.bin", false, true, o),
+            job("ftp://h/a.bin", false, true, o),
+            job("ftp://h/a.bin", false, false, OverwritePolicy::Rename),
+            job("hf://org/model", false, false, o),
+        ];
+        for j in &resumes {
+            assert!(resumes_on_rerun(j), "{}", j.url);
+            assert!(!cancelled_message(j).contains("-c"), "{}", j.url);
+        }
     }
 
     #[test]

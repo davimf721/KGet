@@ -841,11 +841,21 @@ pub fn command(
         ["add", spec @ ..] if !spec.is_empty() => {
             let (rule, position) = parse_rule_spec(spec)?;
             let name = rule.name.clone();
+            let run = rule.action.run.clone();
             add_rule(config, rule, position)?;
             crate::cli::save_config(config)?;
             println!("Added rule '{name}'.");
+            if let Some(problem) = command::program_problem(&run) {
+                eprintln!("Warning: {problem}");
+            }
             if !config.rules_enabled {
-                println!("Organizing is off: use --organize, or `kget --rules enable`.");
+                if run.is_empty() {
+                    println!("Organizing is off: use --organize, or `kget --rules enable`.");
+                } else {
+                    println!(
+                        "Organizing is off: its command runs only for downloads with --organize, or after `kget --rules enable`."
+                    );
+                }
             }
             Ok(())
         }
@@ -910,8 +920,14 @@ pub fn list_text(config: &crate::Config) -> String {
     }
     for (i, r) in rules.iter().enumerate() {
         let flag = if r.enabled { ' ' } else { '-' };
+        // A command does nothing while organizing is off: say so where it shows.
+        let note = if !r.action.run.is_empty() && !config.rules_enabled {
+            "  (organizing is off: the command runs only with --organize)"
+        } else {
+            ""
+        };
         out.push_str(&format!(
-            "{:>3}{flag} {:<22} {}  {}\n",
+            "{:>3}{flag} {:<22} {}  {}{note}\n",
             format!("#{}", i + 1),
             r.name,
             r.describe_match(),

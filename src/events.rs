@@ -199,6 +199,13 @@ pub struct FileProgressEntry {
 /// {"v":1,"event":"update","current":"1.9.0","latest":"1.9.1","newer":true,"url":"https://github.com/…"}
 /// ```
 ///
+/// `kget --doctor --jsonl` prints one `doctor` line with the same facts as
+/// the text report ([`crate::cli::DoctorReport`]) (KGet 1.9):
+///
+/// ```text
+/// {"v":1,"event":"doctor","version":"1.9.0","os":"macos","features":{…},"rules":{…},"update":{…},"daemon":{…},…}
+/// ```
+///
 /// Smart rules and duplicate detection add (KGet 1.8):
 ///
 /// ```text

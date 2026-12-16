@@ -348,6 +348,11 @@ fn cli_ctrl_c_cancels_ftp_cleanly_and_the_next_run_resumes() {
         assert_eq!(result.status.code(), Some(130), "{stderr}");
         assert!(took < Duration::from_secs(1), "Ctrl+C took {took:?}");
         assert_eq!(stderr.contains("press Ctrl+C again"), !jsonl, "{stderr}");
+        // With -c the same command resumes, so the hint asks for nothing more.
+        assert!(
+            stderr.contains("run the same command again to resume"),
+            "{stderr}"
+        );
         assert!(part_len(&out) > before && !out.exists());
     }
 
@@ -360,6 +365,72 @@ fn cli_ctrl_c_cancels_ftp_cleanly_and_the_next_run_resumes() {
     );
     assert_eq!(std::fs::read(&out).unwrap(), *data);
     assert_eq!(server.offsets(), resumed_at, "each run resumes the .part");
+}
+
+/// Without `-c` the same command would start the FTP download over, so the
+/// hint after Ctrl+C asks for `-c`, and the run with `-c` resumes the
+/// `.part` at its length.
+#[cfg(unix)]
+#[test]
+fn cli_ctrl_c_without_c_says_to_add_c() {
+    use std::process::{Command, Stdio};
+
+    let data = payload();
+    let server = FtpServer::start(data.clone(), None);
+    let dir = TempDir::new().unwrap();
+    let out = dir.path().join("plain.bin");
+    let stderr_path = dir.path().join("stderr.txt");
+    let run = |resume: bool| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_kget"));
+        cmd.env("KGET_CONFIG_DIR", dir.path().join("config"))
+            .env("KGET_KEYCHAIN", "off")
+            .arg(server.url("file.bin"))
+            .arg("-O")
+            .arg(&out)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(std::fs::File::create(&stderr_path).unwrap());
+        if resume {
+            cmd.arg("-c");
+        }
+        cmd.spawn().unwrap()
+    };
+    let warm = Command::new(env!("CARGO_BIN_EXE_kget"))
+        .arg("--version")
+        .output()
+        .unwrap();
+    assert!(warm.status.success());
+
+    let mut child = run(false);
+    wait_for("256 KiB", Duration::from_secs(20), || {
+        if let Ok(Some(status)) = child.try_wait() {
+            let err = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+            panic!("kget exited early ({status}): {err}");
+        }
+        part_len(&out) >= 256 * 1024
+    });
+    let killed = Command::new("kill")
+        .args(["-INT", &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(killed.success());
+    let result = child.wait_with_output().unwrap();
+    let stderr = std::fs::read_to_string(&stderr_path).unwrap();
+    assert_eq!(result.status.code(), Some(130), "{stderr}");
+    assert!(
+        stderr.contains("run the same command again with -c to resume"),
+        "{stderr}"
+    );
+
+    let kept = part_len(&out);
+    let done = run(true).wait_with_output().unwrap();
+    assert!(
+        done.status.success(),
+        "{}",
+        std::fs::read_to_string(&stderr_path).unwrap()
+    );
+    assert_eq!(std::fs::read(&out).unwrap(), *data);
+    assert_eq!(server.offsets(), vec![0, kept], "the run with -c resumes");
 }
 
 /// A pause also ends the wait for the queue's shared speed limit: at
