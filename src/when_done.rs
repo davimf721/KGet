@@ -1,8 +1,8 @@
 //! What the daemon does when its queue finishes (`kget queue when-done`).
 //!
 //! The queue has finished when a job reaches `completed`, `failed` or
-//! `cancelled`, or a paused job is removed, and no job is left queued (scheduled ones included), running,
-//! verifying or paused. Then the daemon does the chosen [`WhenDoneAction`]:
+//! `cancelled`, or a paused job is removed, and no job is left queued
+//! (scheduled ones included), running, verifying or paused. Then the daemon does the chosen [`WhenDoneAction`]:
 //!
 //! - `shutdown` / `sleep`: after a countdown ([`DEFAULT_COUNTDOWN_SECS`],
 //!   cancelled by `kget queue when-done cancel`), with the system's own

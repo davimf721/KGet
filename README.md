@@ -429,8 +429,8 @@ paused. Shutdown and sleep use the system's own command (System Events and `pmse
 `shutdown` on Windows); if the daemon may not do it, the reason goes to `daemon.log`. On macOS the first shutdown asks
 for Automation permission (System Settings, Privacy & Security, Automation); without it the log shows error -1743. A
 command runs with its arguments as given (no `$VAR`, pipes or `;`) and is stopped after 10 minutes; on Windows a `.bat`
-or `.cmd` file still goes through `cmd.exe`, so prefer an `.exe`. The setting survives a daemon restart and shows in `kget queue list`, the TUI
-and `kget --doctor`. The MCP server and the browser extension cannot set it.
+or `.cmd` file still goes through `cmd.exe`, so prefer an `.exe`. The setting survives a daemon restart and shows in
+`kget queue list`, the TUI and `kget --doctor`. The MCP server and the browser extension cannot set it.
 
 ### Use from AI agents (MCP)
 
