@@ -24,9 +24,10 @@ A native macOS frontend for KGet built with SwiftUI, providing deep system integ
 
 ### System Integration
 - **Menu bar icon** — always accessible; its panel lists the active downloads and takes a URL
-- **Share Extension** — share URLs from Safari (or any app) directly to KGet
-- **URL scheme** — `kget://download?url=<encoded>` opens KGet and starts a download
-- **Torrents** — `.torrent` files and `magnet:` links open directly in KGet
+- **Share Extension** — share URLs from Safari (or any app) to KGet's New Download sheet
+- **URL scheme** — `kget://download?url=<encoded>` opens KGet with the link in the New Download sheet; the download
+  starts when you click Download, never on its own
+- **Torrents** — `.torrent` files and `magnet:` links open in KGet's New Download sheet
 - **Services menu** — "Download with KGet" for a selected URL in any app
 - **Native notifications** — download completion and error notifications
 
