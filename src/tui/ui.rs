@@ -4,7 +4,7 @@
 //! used, and the selection is shown reversed, so the UI reads the same on
 //! light and dark themes.
 
-use super::state::{App, Focus, JobRow, Mode, Tab};
+use super::state::{App, Focus, JobRow, Mode, Tab, unix_now};
 use kget::jobs::DownloadState;
 use kget::queue::{EntryStatus, HistoryEntry};
 use ratatui::Frame;
@@ -572,7 +572,10 @@ pub const HELP: &[(&str, &str)] = &[
     ("/", "history: search URL or file name"),
     ("f", "history: cycle status filter"),
     ("mouse", "click to select, wheel to scroll"),
-    ("q / ctrl-c", "quit (active downloads are paused)"),
+    (
+        "q / ctrl-c",
+        "quit (unfinished downloads are paused; a daemon's keep going)",
+    ),
     ("?", "this help"),
 ];
 
@@ -612,13 +615,6 @@ fn kv(key: &str, value: &str) -> Line<'static> {
         Span::styled(format!("{key} "), bold()),
         Span::raw(value.to_string()),
     ])
-}
-
-fn unix_now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
 }
 
 fn bold() -> Style {

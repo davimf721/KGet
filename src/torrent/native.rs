@@ -470,7 +470,9 @@ impl NativeTorrentDownloader {
         if !self.selection.is_empty() {
             // Fetch the file list first (the peers seen while resolving a
             // magnet are reused), then add the torrent with only the chosen
-            // files so the others are never created on disk.
+            // files, so only they are downloaded. librqbit 9.0.1 still creates
+            // the other files, and on macOS one of them was seen growing to
+            // full size, filled with zeros (KGE-110).
             self.emit_status("Fetching torrent metadata from peers...");
             let listed = cancellable(&self.cancel, async {
                 session
