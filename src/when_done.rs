@@ -411,6 +411,7 @@ pub fn run_command(setting: &WhenDone) -> Result<String, String> {
 mod tests {
     use super::*;
     use std::ffi::OsStr;
+    #[cfg(unix)]
     use std::time::Instant;
 
     fn m(v: Option<&str>, test: bool) -> PowerMode {
