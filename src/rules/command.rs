@@ -11,10 +11,10 @@
 //!
 //! The program and its arguments are a list and run with no shell, no
 //! stdin and a time limit ([`DEFAULT_TIMEOUT`], or `run_timeout` seconds),
-//! in the saved file's folder. At the limit the command is stopped with
-//! everything it started (on Unix, its process group); something it leaves
-//! running in the background after it exits (a viewer) does not hold the
-//! job. `{name}` comes from the server and may start with `-`: prefer the
+//! in the saved file's folder. At the limit, when the download is
+//! cancelled (Ctrl+C), or when KGet quits, the command is stopped with
+//! everything it started; something it leaves running in the background
+//! after it exits (a viewer) holds nothing (see [`crate::process`]). `{name}` comes from the server and may start with `-`: prefer the
 //! absolute `{path}` where a program could read it as an option.
 //! In each argument `{path}` (absolute path of the saved file or folder),
 //! `{name}` (its file name), `{url}` (the URL, credentials removed) and
@@ -203,26 +203,38 @@ pub fn describe(argv: &[String]) -> String {
 
 /// Run `cmd` for a saved file and report it (`rule_command` event, or a
 /// line in text mode). Never fails: a problem is a warning.
-pub fn run_after(cmd: &RuleCommand, v: &Values, reporter: &Reporter) {
+pub fn run_after(
+    cmd: &RuleCommand,
+    v: &Values,
+    cancel: &std::sync::atomic::AtomicBool,
+    reporter: &Reporter,
+) {
     let argv = render(&cmd.argv, v);
     let program = cmd.argv.first().cloned().unwrap_or_default();
-    let (ok, exit_code, message, output) =
-        match crate::when_done::run_program(&argv, cmd.timeout, true, v.path.parent()) {
-            Ok(done) => {
-                let output = [done.stdout, done.stderr]
-                    .into_iter()
-                    .filter(|s| !s.is_empty())
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                (
-                    done.status.success(),
-                    done.status.code(),
-                    format!("{} exited with {}", done.program, done.status),
-                    output,
-                )
-            }
-            Err(e) => (false, None, e, String::new()),
-        };
+    let (ok, exit_code, message, output) = match crate::process::run(
+        &argv,
+        crate::process::Options {
+            timeout: cmd.timeout,
+            keep_stdout: true,
+            cwd: v.path.parent(),
+            cancel: Some(cancel),
+        },
+    ) {
+        Ok(done) => {
+            let output = [done.stdout, done.stderr]
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n");
+            (
+                done.status.success(),
+                done.status.code(),
+                format!("{} exited with {}", done.program, done.status),
+                output,
+            )
+        }
+        Err(e) => (false, None, e, String::new()),
+    };
     if reporter.events.is_some() {
         reporter.emit(&JsonEvent::RuleCommand {
             rule: cmd.rule.clone(),
@@ -365,107 +377,6 @@ mod tests {
         for key in ["run", "rules", "command", "run_timeout"] {
             assert!(job.get(key).is_none(), "DownloadJob has '{key}'");
         }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_slow_command_is_stopped_and_a_failure_is_reported() {
-        let r = crate::when_done::run_program(
-            &["sleep".into(), "5".into()],
-            Duration::from_millis(300),
-            true,
-            None,
-        );
-        assert!(r.unwrap_err().contains("was stopped"));
-        let done = crate::when_done::run_program(
-            &[
-                "/bin/sh".into(),
-                "-c".into(),
-                "echo out; echo err >&2; exit 3".into(),
-            ],
-            Duration::from_secs(10),
-            true,
-            None,
-        )
-        .unwrap();
-        assert_eq!(done.status.code(), Some(3));
-        assert_eq!(done.stdout, "out");
-        assert_eq!(done.stderr, "err");
-    }
-
-    /// Something the command leaves in the background (a viewer opened by
-    /// `xdg-open`) keeps the pipes open: the job goes on shortly after the
-    /// command itself exits, and a command that runs out of time is stopped
-    /// with everything it started (KGE-103 review).
-    #[cfg(unix)]
-    #[test]
-    fn background_children_never_hold_the_job() {
-        let sh = |script: &str, timeout: Duration| {
-            let started = std::time::Instant::now();
-            let r = crate::when_done::run_program(
-                &["/bin/sh".into(), "-c".into(), script.into()],
-                timeout,
-                true,
-                None,
-            );
-            (r, started.elapsed())
-        };
-        let (r, took) = sh("echo started; sleep 30 & exit 0", Duration::from_secs(60));
-        let done = r.unwrap();
-        assert!(done.status.success());
-        assert_eq!(done.stdout, "started");
-        assert!(
-            took < Duration::from_secs(5),
-            "waited {took:?} for a background child"
-        );
-
-        // At the time limit the whole group is killed: the background
-        // `sleep` (which would touch the marker) dies with the shell.
-        let dir = tempfile::tempdir().unwrap();
-        let marker = dir.path().join("late");
-        let script = format!("(sleep 2; touch '{}') & sleep 30", marker.display());
-        let (r, took) = sh(&script, Duration::from_millis(500));
-        assert!(r.unwrap_err().contains("was stopped"));
-        assert!(took < Duration::from_secs(4), "timeout took {took:?}");
-        std::thread::sleep(Duration::from_secs(3));
-        assert!(!marker.exists(), "a child outlived the time limit");
-    }
-
-    /// The command runs in the saved file's folder.
-    #[cfg(unix)]
-    #[test]
-    fn the_command_runs_in_the_files_folder() {
-        let dir = tempfile::tempdir().unwrap();
-        let done = crate::when_done::run_program(
-            &["/bin/pwd".into(), "-P".into()],
-            Duration::from_secs(10),
-            true,
-            Some(dir.path()),
-        )
-        .unwrap();
-        assert_eq!(
-            std::fs::canonicalize(done.stdout).unwrap(),
-            std::fs::canonicalize(dir.path()).unwrap()
-        );
-    }
-
-    /// Only the end of a long output is kept, while it is read.
-    #[cfg(unix)]
-    #[test]
-    fn only_the_end_of_the_output_is_kept() {
-        let done = crate::when_done::run_program(
-            &[
-                "/bin/sh".into(),
-                "-c".into(),
-                "i=0; while [ $i -lt 20000 ]; do echo line$i; i=$((i+1)); done; echo last".into(),
-            ],
-            Duration::from_secs(30),
-            true,
-            None,
-        )
-        .unwrap();
-        assert!(done.stdout.len() <= 2048, "{}", done.stdout.len());
-        assert!(done.stdout.ends_with("last"));
     }
 
     #[test]

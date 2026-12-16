@@ -498,7 +498,12 @@ pub fn run_job(
                         url: &job.url,
                         size: bytes,
                     };
-                    crate::rules::command::run_after(cmd, &values, reporter);
+                    // The command stops on a cancel (the first Ctrl+C in
+                    // the CLI), whatever the protocol was.
+                    if let Some(flag) = &ctx.cancel_aware {
+                        flag.store(true, Ordering::SeqCst);
+                    }
+                    crate::rules::command::run_after(cmd, &values, &ctx.cancel, reporter);
                 }
             }
             reporter.emit(&JsonEvent::Completed);
