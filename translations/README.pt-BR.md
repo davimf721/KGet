@@ -308,6 +308,7 @@ kget daemon                          # inicia o daemon em segundo plano (--foreg
 kget queue add -a https://example.com/grande.iso --wait   # enfileira um download e acompanha
 kget queue add https://example.com/grande.iso --at "03:00"   # começa às 03:00, mesmo com o terminal fechado
 kget queue throttle on --limit 500K   # rede limitada: limita a fila inteira (--pause pausa; off volta aos perfis)
+kget queue when-done shutdown        # desliga quando a fila terminar (sleep, command "<cmd>", off, cancel; --always)
 kget queue list                      # também: status <id>, pause, resume, cancel, rm, watch [ids]
 kget https://example.com/arquivo.zip --via-daemon         # qualquer download pelo daemon (Ctrl+C o deixa rodando)
 kget daemon status                   # código de saída 3 se não estiver rodando

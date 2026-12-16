@@ -148,6 +148,7 @@ pub fn run(options: DaemonOptions) -> Result<(), BoxError> {
     }
     let persist = service.start_persistence();
     let restored = service.restore_saved();
+    let when_done = service.start_when_done();
 
     let kind = options.transport.unwrap_or_else(TransportKind::from_env);
     let listener = Listener::bind(kind, &paths)?;
@@ -179,6 +180,10 @@ pub fn run(options: DaemonOptions) -> Result<(), BoxError> {
 
     logger.info("shutting down");
     drop(listener);
+    // First, so pausing the running jobs below can never fire it.
+    if let Some(w) = when_done {
+        w.stop();
+    }
     stop(&service, persist);
     let _ = std::fs::remove_file(paths.pid());
     logger.info("stopped");

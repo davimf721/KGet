@@ -124,6 +124,7 @@ pub mod single_instance;
 pub mod source;
 pub mod system_open;
 pub mod utils;
+pub mod when_done;
 
 // Protocol modules
 pub mod ftp;
