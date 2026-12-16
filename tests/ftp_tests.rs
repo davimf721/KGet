@@ -705,3 +705,41 @@ fn ftp_dedupe_never_links_different_files() {
         );
     }
 }
+
+/// `--no-clobber` keeps an existing file. It was not downloaded, so a
+/// wrong `--sha256` neither removes it nor marks it verified (KGE-105
+/// review: the first fix removed the file the user asked to keep).
+#[test]
+fn ftp_no_clobber_keeps_the_file_and_claims_no_checksum() {
+    let server = FtpServer::start(Arc::new(b"kge-105 server copy".to_vec()), None);
+    let dir = TempDir::new().unwrap();
+    let config = dir.path().join("config");
+    let mine = dir.path().join("mine.bin");
+    std::fs::write(&mine, b"the user's own file").unwrap();
+    let zeros = "0".repeat(64);
+
+    let (ok, events) = kget_cli(
+        &config,
+        &[
+            &server.url("file.bin"),
+            "-O",
+            mine.to_str().unwrap(),
+            "--no-clobber",
+            "--sha256",
+            &zeros,
+        ],
+    );
+    assert!(ok, "{events:?}");
+    assert_eq!(std::fs::read(&mine).unwrap(), b"the user's own file");
+    assert!(verified(&events).is_empty(), "{events:?}");
+    assert!(
+        events.iter().any(|e| e["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("was kept"))),
+        "{events:?}"
+    );
+    let entries = history(&config);
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    assert!(entries[0]["sha256"].is_null(), "{}", entries[0]);
+    assert!(entries[0]["checksum_ok"].is_null(), "{}", entries[0]);
+}
