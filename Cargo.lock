@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "Kget"
-version = "1.8.1"
+version = "1.8.2"
 dependencies = [
  "apple-native-keyring-store",
  "arboard",
@@ -3849,7 +3849,7 @@ dependencies = [
 
 [[package]]
 name = "kget-ffi"
-version = "1.8.1"
+version = "1.8.2"
 dependencies = [
  "Kget",
  "tempfile",

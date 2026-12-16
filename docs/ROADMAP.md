@@ -29,6 +29,9 @@ Not planned for a version yet:
 
 ## Shipped
 
+### v1.8.2
+- Windows opens files, folders and links through the shell API instead of `cmd.exe`.
+
 ### v1.8.1
 - Release binaries, the crates.io package and the Homebrew formula built and published only by GitHub Actions.
 - Dependency updates for published security advisories.

@@ -1,6 +1,6 @@
 <img width="1000" height="500" alt="KGet Banner" src="https://github.com/user-attachments/assets/d0888e3f-90a2-42d6-a9aa-b216dc36f1f4" />
 
-# KGet v1.8.1
+# KGet v1.8.2
 
 **Um gerenciador de downloads rápido e moderno escrito em Rust.**  
 HTTP/HTTPS · FTP/SFTP · WebDAV · BitTorrent · Metalink · yt-dlp · Hugging Face · Ollama · CLI · TUI · GUI · MCP · Biblioteca
@@ -11,7 +11,8 @@ HTTP/HTTPS · FTP/SFTP · WebDAV · BitTorrent · Metalink · yt-dlp · Hugging 
 > **1.8** coloca o KGet na era dos agentes: daemon com fila persistente, servidor MCP,
 > extensão de navegador, TUI, fontes de modelos de IA, downloads turbo HTTP/2 e histórico
 > SQLite — com extração de arquivos reforçada e credenciais no chaveiro do sistema.
-> A **1.8.1** atualiza dependências que tinham alertas de segurança publicados. Veja o [CHANGELOG](CHANGELOG.pt-BR.md).
+> A **1.8.2** corrige a abertura de arquivos, pastas e links no Windows: ela não passa mais pelo `cmd.exe`, então nomes
+> com `&`, `^` ou `%` abrem corretamente. Veja o [CHANGELOG](CHANGELOG.pt-BR.md).
 
 ---
 
@@ -97,7 +98,7 @@ brew install davimf721/kget/kget --with-gui --with-torrent # todas as features o
 ### Binários prontos
 
 Baixe a versão mais recente em [Releases](https://github.com/davimf721/KGet/releases):
-- **macOS** — `KGet-1.8.1-macOS-Native.dmg` (app SwiftUI nativo, sem necessidade de Rust)
+- **macOS** — `KGet-1.8.2-macOS-Native.dmg` (app SwiftUI nativo, sem necessidade de Rust)
 - **Linux/Windows** — binário CLI ou GUI (veja os assets do release)
 
 ### Via crates.io
@@ -460,7 +461,7 @@ O KGet também é uma biblioteca Rust reutilizável. Adicione ao seu projeto:
 
 ```toml
 [dependencies]
-Kget = "1.8.1"
+Kget = "1.8.2"
 ```
 
 ### API Builder (recomendada)
