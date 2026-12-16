@@ -64,6 +64,8 @@ commands and events instead of reimplementing download behavior.
 - Left `SidePanel` (180px): Library nav + per-category count badges + dark/light toggle
 - Download cards: 10px radius, status dot, type badges, 3px shimmer progress bar
 - Status bar: live counts + Clear Completed action
+- Tabs beside the downloads: History (`src/gui_history.rs`, `history.db` with the `kget --history` filters) and Rules & Tags (`src/gui_rules.rs`, the smart rules in `config.json`, read with the `kget --rules add` parser)
+- Torrents (`src/gui_torrent.rs`): file choice from `torrent::list_files` (the `--select` numbers) and the swarm panel from the `torrent_stats` event
 
 **FFI bindings** (`crates/kget-ffi`): UniFFI bindings (Swift, Kotlin) over `JobManager`, generated with `scripts/gen-bindings.sh`.
 

@@ -23,6 +23,7 @@ use crate::jobs::{BandwidthStatus, DownloadState, JobEvent, JobInfo, JobManager}
 use crate::protocol::{self, Protocol};
 use crate::runner::DownloadJob;
 use crate::source::{DaemonSource, JobSource, LocalSource};
+use crate::torrent::TorrentJobOptions;
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::mpsc::{Receiver as MpscReceiver, RecvTimeoutError, Sender as MpscSender};
@@ -58,6 +59,8 @@ pub enum DownloadCommand {
         expected_sha256: Option<String>,
         /// Start no earlier than this time (Unix seconds); `None` = now
         scheduled_at: Option<u64>,
+        /// Tags, torrent files and other settings (new settings go there)
+        options: StartOptions,
     },
     /// Cancel one running job (its partial data is kept for resume).
     Cancel { id: JobId },
@@ -69,6 +72,10 @@ pub enum DownloadCommand {
     /// Forget a job: a finished one at once, a running one once it stops.
     /// With a daemon, it leaves the daemon's queue too.
     Remove { id: JobId },
+    /// `config.json` changed (rules, tags, folders): jobs started from now
+    /// on use `config`. A daemon reads it when it starts, so this changes
+    /// only downloads that run in this process.
+    ConfigChanged { config: Box<Config> },
     /// Turn metered mode on or off; answered with
     /// [`WorkerToGuiMessage::Bandwidth`] (or a [`WorkerToGuiMessage::Notice`]).
     SetMetered { on: bool },
@@ -258,6 +265,36 @@ fn reconnect_to_daemon() -> Reconnect {
     })
 }
 
+/// Settings of a [`DownloadCommand::Start`] beyond the URL and the output.
+///
+/// `#[non_exhaustive]`: start from [`StartOptions::default`] and set the
+/// fields, so settings added later do not break the code that builds it.
+#[derive(Debug, Clone, Default, PartialEq)]
+#[non_exhaustive]
+pub struct StartOptions {
+    /// Tags recorded in the history (`--tag`), merged with the matching
+    /// smart rule's
+    pub tags: Vec<String>,
+    /// Torrent: files to download (`--select`) and seeding limits
+    pub torrent: TorrentJobOptions,
+}
+
+impl StartOptions {
+    /// Put these settings on `job`.
+    pub fn apply(&self, job: &mut DownloadJob) {
+        job.tags = self.tags.clone();
+        job.torrent = self.torrent.clone();
+    }
+
+    /// The settings of an existing job (to start it again).
+    pub fn of(job: &DownloadJob) -> Self {
+        Self {
+            tags: job.tags.clone(),
+            torrent: job.torrent.clone(),
+        }
+    }
+}
+
 /// The [`DownloadJob`] for a GUI [`DownloadCommand::Start`].
 pub fn gui_job(
     url: &str,
@@ -434,12 +471,14 @@ impl Worker {
                 verify_iso,
                 expected_sha256,
                 scheduled_at,
+                options,
             } => {
                 self.send(WorkerToGuiMessage::StatusUpdate {
                     id,
                     text: format!("Initializing: {url}"),
                 });
-                let job = gui_job(&url, &output_path, is_advanced, verify_iso, expected_sha256);
+                let mut job = gui_job(&url, &output_path, is_advanced, verify_iso, expected_sha256);
+                options.apply(&mut job);
                 let submitted = identity(&job);
                 match self.source.submit_at(job, scheduled_at) {
                     Ok(job_id) => {
@@ -514,6 +553,11 @@ impl Worker {
                     // Jobs that already finished refuse; they report their own end.
                     let _ = self.source.pause(*job_id);
                 }
+            }
+            DownloadCommand::ConfigChanged { config } => {
+                // Also for the queue this process starts if the daemon stops.
+                self.fallback = (*config).clone();
+                self.source.set_config(*config);
             }
             DownloadCommand::SetMetered { on } => match self.source.set_metered(on) {
                 Ok(status) => {
@@ -812,6 +856,7 @@ mod tests {
                 verify_iso: false,
                 expected_sha256: None,
                 scheduled_at: None,
+                options: StartOptions::default(),
             })
             .unwrap();
         // Messages about the app (where downloads run, bandwidth) come first.
@@ -875,6 +920,7 @@ mod tests {
             verify_iso: false,
             expected_sha256: None,
             scheduled_at,
+            options: StartOptions::default(),
         }
     }
 
@@ -1203,6 +1249,42 @@ mod tests {
         wait_for(&rx, |m| {
             matches!(m, WorkerToGuiMessage::Forgotten { id: 4 })
         });
+    }
+
+    #[test]
+    fn start_options_and_config_changes_reach_the_queue() {
+        let dir = tempfile::tempdir().unwrap();
+        let (manager, tx, rx) = local_worker();
+        let mut options = StartOptions {
+            tags: vec!["linux".into()],
+            ..Default::default()
+        };
+        options.torrent.select.indices = vec![0, 2];
+        let mut cmd = start(6, dir.path(), Some(manager.now() + 3600));
+        if let DownloadCommand::Start { options: o, .. } = &mut cmd {
+            *o = options.clone();
+        }
+        tx.send(cmd).unwrap();
+        wait_for(&rx, |m| {
+            matches!(m, WorkerToGuiMessage::Queued { id: 6, .. })
+        });
+        let job = manager.list()[0].job.clone();
+        assert_eq!(job.tags, vec!["linux"]);
+        assert_eq!(job.torrent.select.indices, vec![0, 2]);
+        // The same settings come back from the job to start it again.
+        assert_eq!(StartOptions::of(&job), options);
+
+        let mut config = Config::default();
+        config.rules_enabled = !manager.config().rules_enabled;
+        tx.send(DownloadCommand::ConfigChanged {
+            config: Box::new(config.clone()),
+        })
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while manager.config().rules_enabled != config.rules_enabled {
+            assert!(Instant::now() < deadline, "config not applied");
+            thread::sleep(Duration::from_millis(20));
+        }
     }
 
     #[test]
