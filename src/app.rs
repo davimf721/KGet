@@ -24,6 +24,7 @@ use crate::protocol::{self, Protocol};
 use crate::runner::DownloadJob;
 use crate::source::{DaemonSource, JobSource, LocalSource};
 use crate::torrent::TorrentJobOptions;
+use crate::when_done::{WhenDone, WhenDoneStatus};
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::mpsc::{Receiver as MpscReceiver, RecvTimeoutError, Sender as MpscSender};
@@ -42,6 +43,11 @@ pub const ATTACHED_ID_BASE: JobId = 1 << 40;
 /// How often the worker asks for the bandwidth status (profiles change by
 /// the clock, and another client may switch metered mode).
 const BANDWIDTH_POLL: Duration = Duration::from_secs(10);
+
+/// How often the worker asks a daemon what happens when its queue finishes:
+/// a shutdown countdown (60 s by default) must show up at once, and another
+/// client may change or cancel it.
+const WHEN_DONE_POLL: Duration = Duration::from_secs(2);
 
 /// Command sent from a frontend to the download worker.
 ///
@@ -85,6 +91,14 @@ pub enum DownloadCommand {
     /// [`WorkerToGuiMessage::Paused`]; starting it again continues its
     /// partial data.
     PauseAll,
+    /// Choose what the daemon does when its queue finishes (shut down,
+    /// sleep, run a command, nothing); answered with
+    /// [`WorkerToGuiMessage::WhenDone`], or a [`WorkerToGuiMessage::Notice`]
+    /// without a daemon.
+    SetWhenDone { setting: WhenDone },
+    /// Stop a shutdown or sleep countdown; answered like
+    /// [`SetWhenDone`](Self::SetWhenDone).
+    CancelWhenDone,
 }
 
 /// Message sent from the download worker back to a frontend.
@@ -152,6 +166,11 @@ pub enum WorkerToGuiMessage {
     /// Bandwidth limit, time-of-day profile and metered mode, sent at start,
     /// when they change and after [`DownloadCommand::SetMetered`].
     Bandwidth { status: BandwidthStatus },
+    /// What the daemon does when its queue finishes, and a shutdown or
+    /// sleep counting down. Sent only with a daemon that has it: at start,
+    /// when it changes and after [`DownloadCommand::SetWhenDone`] or
+    /// [`DownloadCommand::CancelWhenDone`].
+    WhenDone { status: WhenDoneStatus },
     /// Something the user should read that is not about one download.
     Notice { text: String },
 }
@@ -182,6 +201,7 @@ impl WorkerToGuiMessage {
             | WorkerToGuiMessage::LoginRequired { id } => Some(*id),
             WorkerToGuiMessage::Backend { .. }
             | WorkerToGuiMessage::Bandwidth { .. }
+            | WorkerToGuiMessage::WhenDone { .. }
             | WorkerToGuiMessage::Notice { .. } => None,
         }
     }
@@ -219,6 +239,9 @@ impl fmt::Display for WorkerToGuiMessage {
                 Some(limit) => write!(f, "Bandwidth: {limit} B/s"),
                 None => write!(f, "Bandwidth: unlimited"),
             },
+            WorkerToGuiMessage::WhenDone { status } => {
+                write!(f, "When done: {}", status.setting.describe())
+            }
             WorkerToGuiMessage::Notice { text } => write!(f, "Notice: {text}"),
         }
     }
@@ -442,6 +465,9 @@ struct Worker {
     by_gui: HashMap<JobId, JobId>,
     bandwidth: Option<BandwidthStatus>,
     bandwidth_at: Instant,
+    /// Last when-done status sent (daemon only)
+    when_done: Option<WhenDoneStatus>,
+    when_done_at: Instant,
     /// Jobs of a daemon that stopped answering, by frontend id. They may
     /// still run there, so they are never started again in this process
     /// while that daemon could still be writing their files.
@@ -463,6 +489,8 @@ impl Worker {
             by_gui: HashMap::new(),
             bandwidth: None,
             bandwidth_at: Instant::now(),
+            when_done: None,
+            when_done_at: Instant::now(),
             lost: HashMap::new(),
             reconnect: reconnect_to_daemon(),
         }
@@ -498,6 +526,9 @@ impl Worker {
             if self.bandwidth_at.elapsed() >= BANDWIDTH_POLL {
                 self.refresh_bandwidth(false);
             }
+            if self.when_done_at.elapsed() >= WHEN_DONE_POLL {
+                self.refresh_when_done(false);
+            }
         }
     }
 
@@ -510,6 +541,7 @@ impl Worker {
             download_dir: self.source.download_dir(),
         });
         self.refresh_bandwidth(true);
+        self.refresh_when_done(true);
         let mut infos = self.source.snapshot();
         infos.sort_by_key(|info| info.id);
         for info in infos {
@@ -551,6 +583,35 @@ impl Worker {
         {
             self.bandwidth = Some(status.clone());
             self.send(WorkerToGuiMessage::Bandwidth { status });
+        }
+    }
+
+    /// Only a daemon has a when-done action; an older daemon without it
+    /// answers an error, and nothing is sent.
+    fn refresh_when_done(&mut self, always: bool) {
+        self.when_done_at = Instant::now();
+        if !self.source.is_daemon() {
+            self.when_done = None;
+            return;
+        }
+        if let Ok(status) = self.source.when_done()
+            && (always || self.when_done.as_ref() != Some(&status))
+        {
+            self.when_done = Some(status.clone());
+            self.send(WorkerToGuiMessage::WhenDone { status });
+        }
+    }
+
+    fn when_done_answer(&mut self, answer: Result<WhenDoneStatus, String>, what: &str) {
+        self.when_done_at = Instant::now();
+        match answer {
+            Ok(status) => {
+                self.when_done = Some(status.clone());
+                self.send(WorkerToGuiMessage::WhenDone { status });
+            }
+            Err(e) => self.send(WorkerToGuiMessage::Notice {
+                text: format!("Could not {what}: {e}"),
+            }),
         }
     }
 
@@ -668,6 +729,14 @@ impl Worker {
                     text: format!("Could not switch metered mode: {e}"),
                 }),
             },
+            DownloadCommand::SetWhenDone { setting } => {
+                let answer = self.source.set_when_done(setting);
+                self.when_done_answer(answer, "set what happens when the queue finishes");
+            }
+            DownloadCommand::CancelWhenDone => {
+                let answer = self.source.cancel_when_done();
+                self.when_done_answer(answer, "cancel the countdown");
+            }
         }
     }
 
@@ -1506,6 +1575,177 @@ mod tests {
             &rx,
             |m| matches!(m, WorkerToGuiMessage::Notice { text } if text.contains("did not reload")),
         );
+    }
+
+    /// A daemon with a when-done setting that another client can change.
+    struct WhenDoneDaemon {
+        inner: LocalSource,
+        status: std::sync::Arc<std::sync::Mutex<WhenDoneStatus>>,
+    }
+
+    impl JobSource for WhenDoneDaemon {
+        fn label(&self) -> String {
+            "daemon".into()
+        }
+        fn submit(&self, job: DownloadJob) -> Result<JobId, String> {
+            self.inner.submit(job)
+        }
+        fn submit_at(&self, job: DownloadJob, at: Option<u64>) -> Result<JobId, String> {
+            self.inner.submit_at(job, at)
+        }
+        fn pause(&self, id: JobId) -> Result<(), String> {
+            self.inner.pause(id)
+        }
+        fn resume(&self, id: JobId) -> Result<(), String> {
+            self.inner.resume(id)
+        }
+        fn cancel(&self, id: JobId) -> Result<(), String> {
+            self.inner.cancel(id)
+        }
+        fn remove(&self, id: JobId) -> Result<(), String> {
+            self.inner.remove(id)
+        }
+        fn snapshot(&self) -> Vec<JobInfo> {
+            self.inner.snapshot()
+        }
+        fn get(&self, id: JobId) -> Option<JobInfo> {
+            self.inner.get(id)
+        }
+        fn poll_events(&mut self) -> Vec<JobEvent> {
+            self.inner.poll_events()
+        }
+        fn history(
+            &self,
+            query: &crate::queue::HistoryQuery,
+        ) -> Result<Vec<crate::queue::HistoryEntry>, String> {
+            self.inner.history(query)
+        }
+        fn shutdown(&mut self) {}
+        fn is_daemon(&self) -> bool {
+            true
+        }
+        fn when_done(&self) -> Result<WhenDoneStatus, String> {
+            Ok(self.status.lock().unwrap().clone())
+        }
+        fn set_when_done(&self, setting: WhenDone) -> Result<WhenDoneStatus, String> {
+            setting.validate()?;
+            let mut status = self.status.lock().unwrap();
+            status.setting = setting;
+            Ok(status.clone())
+        }
+        fn cancel_when_done(&self) -> Result<WhenDoneStatus, String> {
+            let mut status = self.status.lock().unwrap();
+            status.cancelled = Some(status.pending.take().is_some());
+            Ok(status.clone())
+        }
+    }
+
+    #[test]
+    fn the_daemons_when_done_is_shown_set_and_its_countdown_cancelled() {
+        use crate::when_done::{Pending, WhenDoneAction};
+        let manager = JobManager::with_concurrency(Config::default(), 1);
+        manager.set_record_history(false);
+        let status = std::sync::Arc::new(std::sync::Mutex::new(WhenDoneStatus {
+            countdown_secs: 60,
+            ..Default::default()
+        }));
+        let daemon = WhenDoneDaemon {
+            inner: LocalSource::new(manager),
+            status: status.clone(),
+        };
+        let (tx, cmd_rx) = std::sync::mpsc::channel();
+        let (msg_tx, rx) = std::sync::mpsc::channel();
+        let worker = Worker::new(Box::new(daemon), Config::default(), msg_tx);
+        let _worker = thread::spawn(move || worker.run(cmd_rx));
+        let is_when_done =
+            |m: &WorkerToGuiMessage| matches!(m, WorkerToGuiMessage::WhenDone { .. });
+
+        // Announced at start.
+        let first = wait_for(&rx, is_when_done);
+        assert!(
+            matches!(&first, WorkerToGuiMessage::WhenDone { status } if status.setting.action == WhenDoneAction::Off)
+        );
+        assert_eq!(first.job_id(), None);
+
+        let shutdown = WhenDone {
+            action: WhenDoneAction::Shutdown,
+            command: vec![],
+            always: true,
+        };
+        tx.send(DownloadCommand::SetWhenDone {
+            setting: shutdown.clone(),
+        })
+        .unwrap();
+        let set = wait_for(&rx, is_when_done);
+        assert!(
+            matches!(&set, WorkerToGuiMessage::WhenDone { status } if status.setting == shutdown)
+        );
+
+        // The queue finished: the countdown shows up without asking.
+        status.lock().unwrap().pending = Some(Pending {
+            action: WhenDoneAction::Shutdown,
+            at: 4_000_000_000,
+        });
+        let counting = wait_for(&rx, is_when_done);
+        assert!(
+            matches!(&counting, WorkerToGuiMessage::WhenDone { status } if status.pending.is_some())
+        );
+
+        tx.send(DownloadCommand::CancelWhenDone).unwrap();
+        let cancelled = wait_for(&rx, is_when_done);
+        assert!(matches!(
+            &cancelled,
+            WorkerToGuiMessage::WhenDone { status }
+                if status.pending.is_none() && status.cancelled == Some(true)
+        ));
+
+        // A refused setting is a notice; the status stays.
+        tx.send(DownloadCommand::SetWhenDone {
+            setting: WhenDone {
+                action: WhenDoneAction::Command,
+                command: vec![],
+                always: false,
+            },
+        })
+        .unwrap();
+        let refused = wait_for(&rx, |m| {
+            matches!(
+                m,
+                WorkerToGuiMessage::Notice { .. } | WorkerToGuiMessage::WhenDone { .. }
+            )
+        });
+        assert!(
+            matches!(&refused, WorkerToGuiMessage::Notice { text } if text.contains("needs the program")),
+            "{refused}"
+        );
+        assert_eq!(status.lock().unwrap().setting, shutdown);
+    }
+
+    #[test]
+    fn without_a_daemon_there_is_no_when_done() {
+        let (_manager, tx, rx) = local_worker();
+        tx.send(DownloadCommand::SetWhenDone {
+            setting: WhenDone::default(),
+        })
+        .unwrap();
+        let answer = wait_for(&rx, |m| {
+            matches!(
+                m,
+                WorkerToGuiMessage::Notice { .. } | WorkerToGuiMessage::WhenDone { .. }
+            )
+        });
+        assert!(
+            matches!(answer, WorkerToGuiMessage::Notice { .. }),
+            "{answer}"
+        );
+        // Nor is one polled.
+        let deadline = Instant::now() + WHEN_DONE_POLL * 2;
+        while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+            match rx.recv_timeout(left) {
+                Ok(m) => assert!(!matches!(m, WorkerToGuiMessage::WhenDone { .. }), "{m}"),
+                Err(_) => break,
+            }
+        }
     }
 
     #[test]
