@@ -1,7 +1,7 @@
 //! What the daemon does when its queue finishes (`kget queue when-done`).
 //!
 //! The queue has finished when a job reaches `completed`, `failed` or
-//! `cancelled` and no job is left queued (scheduled ones included), running,
+//! `cancelled`, or a paused job is removed, and no job is left queued (scheduled ones included), running,
 //! verifying or paused. Then the daemon does the chosen [`WhenDoneAction`]:
 //!
 //! - `shutdown` / `sleep`: after a countdown ([`DEFAULT_COUNTDOWN_SECS`],
@@ -9,7 +9,9 @@
 //!   command ([`power_command`]); the countdown is skipped if a job starts
 //!   meanwhile. A refusal (no permission) is written to `daemon.log`.
 //! - `command`: runs a program with its arguments, never through a shell,
-//!   with no stdin and a time limit ([`COMMAND_TIMEOUT`]).
+//!   with no stdin and a time limit ([`COMMAND_TIMEOUT`]). On Windows the
+//!   system itself starts a `.bat` or `.cmd` file through `cmd.exe`, so
+//!   point it at an `.exe` to keep that guarantee.
 //!
 //! By default the action fires once and the setting goes back to `off`;
 //! with `always` it stays armed.
@@ -333,7 +335,8 @@ pub fn power(action: WhenDoneAction) -> Result<String, String> {
 /// The system's own command for `action`, program first.
 ///
 /// - macOS: System Events' `shut down` through `osascript` (apps are asked
-///   to quit, no root needed), `pmset sleepnow`;
+///   to quit, no root needed; the first time macOS asks for Automation
+///   permission, and without it the log shows error -1743), `pmset sleepnow`;
 /// - Linux: `systemctl poweroff` / `systemctl suspend` (allowed for the
 ///   user of the active session by polkit);
 /// - Windows: `shutdown /s /t 0`; sleep calls `SetSuspendState` instead

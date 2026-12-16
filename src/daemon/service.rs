@@ -427,6 +427,17 @@ impl Service {
     /// stopped (see [`crate::when_done`]).
     pub fn start_when_done(&self) -> Option<PersistHandle> {
         let rx = self.inner.manager.subscribe();
+        // Paused jobs, so that removing the last one (`remove` accepts a
+        // paused job and only sends `Removed`) also ends the queue. Removing
+        // a job that had already finished does not count.
+        let mut paused: HashSet<JobId> = self
+            .inner
+            .manager
+            .list()
+            .into_iter()
+            .filter(|j| j.state == DownloadState::Paused)
+            .map(|j| j.id)
+            .collect();
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
         let service = self.clone();
@@ -435,12 +446,20 @@ impl Service {
             .spawn(move || {
                 while !flag.load(Ordering::SeqCst) {
                     let finished = match rx.recv_timeout(Duration::from_millis(250)) {
-                        Ok(JobEvent::State { state, .. }) => matches!(
-                            state,
-                            DownloadState::Completed
-                                | DownloadState::Failed
-                                | DownloadState::Cancelled
-                        ),
+                        Ok(JobEvent::State { id, state, .. }) => {
+                            if state == DownloadState::Paused {
+                                paused.insert(id);
+                            } else {
+                                paused.remove(&id);
+                            }
+                            matches!(
+                                state,
+                                DownloadState::Completed
+                                    | DownloadState::Failed
+                                    | DownloadState::Cancelled
+                            )
+                        }
+                        Ok(JobEvent::Removed { id }) => paused.remove(&id),
                         Ok(_) | Err(RecvTimeoutError::Timeout) => false,
                         Err(RecvTimeoutError::Disconnected) => break,
                     };
@@ -1476,6 +1495,43 @@ mod tests {
         });
         std::thread::sleep(Duration::from_millis(600));
         assert!(!marker.exists());
+        watch.stop();
+    }
+
+    /// `remove` accepts a paused job and sends only `Removed`: removing
+    /// the last paused job ends the queue too. Removing a job that had
+    /// already finished does not fire.
+    #[cfg(unix)]
+    #[test]
+    fn removing_the_last_paused_job_finishes_the_queue() {
+        let (s, dir) = service();
+        let marker = dir.path().join("queue-done");
+        let watch = s.start_when_done().unwrap();
+        let done = submit_failing(&s);
+        wait_until("the first job failed", || {
+            s.manager().get(done).unwrap().state == DownloadState::Failed
+        });
+        // A job that never starts: scheduled an hour ahead, then paused.
+        let at = super::super::unix_now() + 3600;
+        let v = s
+            .handle(
+                "submit",
+                json!({"url": "http://127.0.0.1:9/y.bin", "scheduled_at": at}),
+            )
+            .unwrap();
+        let held = v["id"].as_u64().unwrap();
+        s.handle("pause", json!({"id": held})).unwrap();
+        s.handle(
+            "when_done.set",
+            json!({"action": "command", "command": ["touch", marker.to_str().unwrap()]}),
+        )
+        .unwrap();
+        // Removing the finished job: the paused one still waits.
+        s.handle("remove", json!({"id": done})).unwrap();
+        std::thread::sleep(Duration::from_millis(600));
+        assert!(!marker.exists());
+        s.handle("remove", json!({"id": held})).unwrap();
+        wait_until("the command ran", || marker.exists());
         watch.stop();
     }
 
