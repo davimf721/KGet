@@ -408,6 +408,10 @@ pub struct GuiConfig {
     /// Watch the clipboard and offer to download links copied while the app
     /// runs. Off by default: reading the clipboard is opt-in.
     pub clipboard_monitor: bool,
+    /// Folder the app saves downloads in, as last chosen in it (`None` =
+    /// `daemon.download_dir`, else the OS download folder; see
+    /// [`Config::gui_download_dir`]).
+    pub download_dir: Option<String>,
 }
 
 /// Directory set by [`set_config_dir_override`].
@@ -578,19 +582,50 @@ impl Config {
         keys: &[&str],
         value: serde_json::Value,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        set_value_in(&Self::path()?, keys, value)
+        set_values_in(&Self::path()?, &[(keys, value)])
+    }
+
+    /// [`set_value`](Self::set_value) for several settings in one write:
+    /// either all of them are saved or, on an error, none.
+    pub fn set_values(
+        changes: &[(&[&str], serde_json::Value)],
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        set_values_in(&Self::path()?, changes)
+    }
+
+    /// The folder the desktop app starts in: `gui.download_dir`, else the
+    /// folder of the daemon and the MCP server (`daemon.download_dir`, else
+    /// the OS download folder). `~` is expanded.
+    pub fn gui_download_dir(&self) -> PathBuf {
+        match self
+            .gui
+            .download_dir
+            .as_deref()
+            .filter(|d| !d.trim().is_empty())
+        {
+            Some(dir) => PathBuf::from(crate::utils::expand_tilde(dir)),
+            None => self.daemon.resolved_download_dir(),
+        }
     }
 }
 
 /// [`Config::set_value`] on the config file at `path`.
+#[cfg(test)]
 fn set_value_in(
     path: &std::path::Path,
     keys: &[&str],
     value: serde_json::Value,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    set_values_in(path, &[(keys, value)])
+}
+
+/// [`Config::set_values`] on the config file at `path`.
+fn set_values_in(
+    path: &std::path::Path,
+    changes: &[(&[&str], serde_json::Value)],
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     use serde_json::{Map, Value};
 
-    let (last, parents) = keys.split_last().ok_or("no setting named")?;
     let text = match fs::read_to_string(path) {
         Ok(text) => text,
         Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
@@ -604,18 +639,23 @@ fn set_value_in(
     if !root.is_object() {
         return Err("config.json is invalid (it is not a JSON object)".into());
     }
-    let mut node = &mut root;
-    for key in parents {
-        let object = node.as_object_mut().ok_or_else(|| {
-            format!("config.json: '{key}' is inside a value that is not an object")
-        })?;
-        node = object
-            .entry(key.to_string())
-            .or_insert_with(|| Value::Object(Map::new()));
+    for (keys, value) in changes {
+        let (last, parents) = keys.split_last().ok_or("no setting named")?;
+        let mut node = &mut root;
+        for key in parents {
+            let object = node.as_object_mut().ok_or_else(|| {
+                format!("config.json: '{key}' is inside a value that is not an object")
+            })?;
+            node = object
+                .entry(key.to_string())
+                .or_insert_with(|| Value::Object(Map::new()));
+        }
+        node.as_object_mut()
+            .ok_or_else(|| {
+                format!("config.json: '{last}' is inside a value that is not an object")
+            })?
+            .insert(last.to_string(), value.clone());
     }
-    node.as_object_mut()
-        .ok_or_else(|| format!("config.json: '{last}' is inside a value that is not an object"))?
-        .insert(last.to_string(), value);
 
     // Refuse a value of the wrong type rather than write a file that would
     // then load as the defaults.
@@ -681,6 +721,64 @@ mod tests {
         let text = serde_json::to_string(&on).unwrap();
         let back: Config = serde_json::from_str(&text).unwrap();
         assert!(back.gui.clipboard_monitor);
+    }
+
+    #[test]
+    fn set_values_writes_all_settings_or_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        fs::write(
+            &path,
+            r#"{"proxy": {"enabled": false, "later": 1}, "x": 2}"#,
+        )
+        .unwrap();
+        set_values_in(
+            &path,
+            &[
+                (&["proxy", "enabled"], true.into()),
+                (&["proxy", "url"], "http://p:3128".into()),
+                (&["optimization", "max_connections"], 8.into()),
+            ],
+        )
+        .unwrap();
+        let written: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            written,
+            serde_json::json!({
+                "proxy": {"enabled": true, "later": 1, "url": "http://p:3128"},
+                "optimization": {"max_connections": 8},
+                "x": 2
+            })
+        );
+        // One bad value and nothing is written.
+        let before = fs::read_to_string(&path).unwrap();
+        assert!(
+            set_values_in(
+                &path,
+                &[
+                    (&["proxy", "enabled"], false.into()),
+                    (&["optimization", "max_connections"], "lots".into()),
+                ],
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn the_app_folder_is_its_own_then_the_daemon_one() {
+        let mut config = Config::default();
+        assert_eq!(
+            config.gui_download_dir(),
+            config.daemon.resolved_download_dir()
+        );
+        config.daemon.download_dir = Some("/srv/daemon".into());
+        assert_eq!(config.gui_download_dir(), PathBuf::from("/srv/daemon"));
+        config.gui.download_dir = Some("/data/in".into());
+        assert_eq!(config.gui_download_dir(), PathBuf::from("/data/in"));
+        config.gui.download_dir = Some("  ".into());
+        assert_eq!(config.gui_download_dir(), PathBuf::from("/srv/daemon"));
     }
 
     #[test]
