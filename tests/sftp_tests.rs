@@ -290,4 +290,24 @@ fn sftp_pause_cancel_and_resume_against_a_local_sshd() {
     let kept = part_len(&out);
     assert!(kept > 0 && kept < SIZE as u64, "partial file kept: {kept}");
     assert!(!out.exists());
+
+    // `--sha256` is computed from the file, not taken on trust (KGE-105):
+    // the right hash passes, a wrong one fails and removes the file.
+    let real = kget::checksum::compute_checksum(&remote, &kget::ChecksumAlgorithm::Sha256).unwrap();
+    let (mut j, out) = job("checked.bin");
+    j.sha256 = Some(real.to_uppercase());
+    let info = m.wait(m.submit(j), Some(Duration::from_secs(60))).unwrap();
+    assert_eq!(info.state, DownloadState::Completed, "{:?}", info.error);
+    assert_eq!(std::fs::read(&out).unwrap(), data);
+    let (mut j, out) = job("wrong.bin");
+    j.sha256 = Some("0".repeat(64));
+    let info = m.wait(m.submit(j), Some(Duration::from_secs(60))).unwrap();
+    assert_eq!(
+        info.state,
+        DownloadState::Failed,
+        "a wrong --sha256 was accepted"
+    );
+    let err = info.error.unwrap_or_default().to_lowercase();
+    assert!(err.contains("checksum") || err.contains("sha"), "{err}");
+    assert!(!out.exists());
 }

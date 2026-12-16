@@ -389,6 +389,22 @@ pub fn run_job(
     let started = std::time::Instant::now();
     let mut content_sha: Option<String> = None;
     let mut skipped = false;
+    // `--no-clobber` kept an existing file: it was not downloaded, so it is
+    // neither checked nor removed, and no checksum is claimed for it.
+    let mut kept = false;
+    // A checksum was computed (or checked by the engine) for this file.
+    let mut checked = false;
+    let job_started = std::time::SystemTime::now();
+    // The file `--no-clobber` would keep, when its name is known up front.
+    let existing = (job.overwrite == OverwritePolicy::Skip)
+        .then(|| {
+            absolute(&utils::resolve_output_path(
+                job.output.clone(),
+                &job.url,
+                "download",
+            ))
+        })
+        .filter(|p| p.exists());
     let result = match rule_check.and_then(|()| check_duplicate(job, ctx, reporter, proto)) {
         Err(e) => Err(e),
         Ok(Some(Preempted::Skipped(path))) => {
@@ -399,16 +415,33 @@ pub fn run_job(
             content_sha = sha;
             Ok(Outcome::Saved(Some(path)))
         }
-        Ok(None) => dispatch(job, ctx, reporter, proto, &creds).and_then(|outcome| {
-            // Checksums and dedupe apply to single files, not hf:// directories.
-            if let Outcome::Saved(Some(path)) = &outcome
-                && path.is_file()
-            {
-                let verified = post_verify(job, ctx, reporter, path)?;
-                content_sha = dedupe_after(job, reporter, path, verified);
-            }
-            Ok(outcome)
-        }),
+        Ok(None) => {
+            let result = dispatch(job, ctx, reporter, proto, &creds, &mut kept);
+            result.and_then(|outcome| {
+                // Checksums and dedupe apply to single files, not hf:// directories.
+                if let Outcome::Saved(Some(path)) = &outcome
+                    && path.is_file()
+                {
+                    // The HTTP engine (also WebDAV) skips an existing file
+                    // under --no-clobber without saying so, and yt-dlp never
+                    // replaces one: it is the file that existed before the
+                    // job, or (for a name the server or yt-dlp chose) one
+                    // not modified since well before it started.
+                    kept = kept
+                        || ((job.overwrite == OverwritePolicy::Skip || proto == Protocol::Video)
+                            && (existing.as_deref() == Some(path.as_path())
+                                || untouched_since(path, job_started)));
+                    if kept {
+                        note_kept(job, reporter, path);
+                    } else {
+                        let verified = post_verify(job, ctx, reporter, proto, path)?;
+                        checked = has_checksum(job);
+                        content_sha = dedupe_after(job, reporter, path, verified);
+                    }
+                }
+                Ok(outcome)
+            })
+        }
     };
     // Offer to save / save accepted passwords once the progress output is done.
     creds.finish();
@@ -416,7 +449,18 @@ pub fn run_job(
     let cancelled = ctx.cancelled();
     if ctx.record_history && !skipped && !matches!(proto, Protocol::Metalink) {
         let elapsed = started.elapsed();
-        record_history(job, proto, &result, cancelled, elapsed, &tags, content_sha);
+        record_history(
+            job,
+            proto,
+            &result,
+            cancelled,
+            elapsed,
+            &tags,
+            FileCheck {
+                sha256: content_sha,
+                checked,
+            },
+        );
     }
 
     match &result {
@@ -541,6 +585,14 @@ fn torrent_progress(stats: &crate::events::TorrentStats) -> JsonEvent {
     }
 }
 
+/// What the history may say about the saved file's content.
+struct FileCheck {
+    /// SHA-256 computed from the file (never a typed one).
+    sha256: Option<String>,
+    /// A checksum asked for was checked.
+    checked: bool,
+}
+
 /// History entry for a finished job (best-effort; never fails the download).
 fn record_history(
     job: &DownloadJob,
@@ -549,7 +601,7 @@ fn record_history(
     cancelled: bool,
     elapsed: std::time::Duration,
     tags: &[String],
-    sha256: Option<String>,
+    check: FileCheck,
 ) {
     let output_dir = job
         .output
@@ -595,25 +647,69 @@ fn record_history(
         Err(e) if matches!(e.downcast_ref(), Some(KgetError::ChecksumMismatch { .. })) => {
             Some(false)
         }
-        Ok(Outcome::Saved(_))
-            if job.sha256.is_some() || job.checksum.is_some() || job.checksum_url.is_some() =>
-        {
-            Some(true)
-        }
+        // Only a file that was checked (post_verify, or the HTTP engine);
+        // not a torrent, a directory, or a file kept by --no-clobber.
+        Ok(Outcome::Saved(Some(_))) if check.checked => Some(true),
         _ => None,
     };
     entry.tags = tags.to_vec();
     if status == EntryStatus::Completed {
-        entry.sha256 = sha256;
+        entry.sha256 = check.sha256;
     }
     let _ = DownloadHistory::append(entry, status, error_msg);
 }
 
-/// Optional checksum verification for `--checksum` / `--checksum-url`.
+/// `--sha256`, `--checksum` or `--checksum-url` was given.
+fn has_checksum(job: &DownloadJob) -> bool {
+    job.sha256.is_some() || job.checksum.is_some() || job.checksum_url.is_some()
+}
+
+/// `path` was last modified more than two seconds before `since`, so it
+/// existed before the job (the margin covers coarse file system clocks,
+/// such as FAT's two seconds).
+fn untouched_since(path: &Path, since: std::time::SystemTime) -> bool {
+    std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .is_ok_and(|t| t + std::time::Duration::from_secs(2) < since)
+}
+
+/// Say that an existing file was kept, and that its checksum was not
+/// checked when one was asked for.
+fn note_kept(job: &DownloadJob, reporter: &Reporter, path: &Path) {
+    if !has_checksum(job) {
+        return;
+    }
+    let message = format!(
+        "{} already exists and was kept (--no-clobber); its checksum was not checked",
+        path.display()
+    );
+    if reporter.events.is_some() {
+        reporter.emit(&JsonEvent::Status { message });
+    } else if !reporter.quiet {
+        println!("{message}");
+    }
+}
+
+/// Whether `proto`'s engine already compared the file with `--sha256`
+/// (and failed on a mismatch): the HTTP engine, which WebDAV and Hugging
+/// Face files also go through. Any other protocol (FTP, SFTP, video,
+/// Ollama...) is checked by [`post_verify`].
+fn engine_checks_sha256(proto: Protocol) -> bool {
+    matches!(
+        proto,
+        Protocol::Http | Protocol::WebDav | Protocol::HuggingFace
+    )
+}
+
+/// Checksum verification for `--checksum` / `--checksum-url`, and for
+/// `--sha256` when the engine did not check it ([`engine_checks_sha256`]).
+/// Returns the file's SHA-256 only when it was computed (here or by the
+/// engine), never a value that was only typed in.
 fn post_verify(
     job: &DownloadJob,
     ctx: &RunContext,
     reporter: &Reporter,
+    proto: Protocol,
     path: &Path,
 ) -> Result<Option<String>, BoxError> {
     let mut expected = job.checksum.clone();
@@ -645,16 +741,45 @@ fn post_verify(
             ))));
         }
     }
-    let Some((algo, want)) = expected else {
-        if let Some(h) = &job.sha256 {
-            reporter.emit(&JsonEvent::Verified {
-                algorithm: "sha256".into(),
-                hash: h.trim().to_ascii_lowercase(),
-                ok: true,
-            });
+    let typed_sha256 = job.sha256.as_ref().map(|h| h.trim().to_ascii_lowercase());
+    let mut checks: Vec<(ChecksumAlgorithm, String)> = expected.into_iter().collect();
+    if let Some(h) = &typed_sha256 {
+        if engine_checks_sha256(proto) {
+            // Checked by the engine, which fails on a mismatch.
+            if checks.is_empty() {
+                reporter.emit(&JsonEvent::Verified {
+                    algorithm: "sha256".into(),
+                    hash: h.clone(),
+                    ok: true,
+                });
+            }
+        } else if !checks
+            .iter()
+            .any(|(a, w)| *a == ChecksumAlgorithm::Sha256 && w.trim().eq_ignore_ascii_case(h))
+        {
+            checks.push((ChecksumAlgorithm::Sha256, h.clone()));
         }
-        return Ok(job.sha256.as_ref().map(|h| h.trim().to_ascii_lowercase()));
-    };
+    }
+    if checks.is_empty() {
+        return Ok(typed_sha256.filter(|_| engine_checks_sha256(proto)));
+    }
+    let mut sha256 = typed_sha256.filter(|_| engine_checks_sha256(proto));
+    for (algo, want) in checks {
+        if let Some(got) = verify_one(reporter, path, algo, &want)? {
+            sha256 = Some(got);
+        }
+    }
+    Ok(sha256)
+}
+
+/// Compute `algo` of `path` and compare it with `want`; a mismatch removes
+/// the file and fails. Returns the hash when it is a SHA-256.
+fn verify_one(
+    reporter: &Reporter,
+    path: &Path,
+    algo: ChecksumAlgorithm,
+    want: &str,
+) -> Result<Option<String>, BoxError> {
     if !reporter.quiet {
         println!("Verifying {}...", algo.name());
     }
@@ -665,12 +790,14 @@ fn post_verify(
     let got = compute_checksum(path, &algo)?;
     let want = want.trim().to_ascii_lowercase();
     let ok = got == want;
-    reporter.emit(&JsonEvent::Verified {
-        algorithm: algo.name().into(),
-        hash: got.clone(),
-        ok,
-    });
-    if !ok {
+    if ok {
+        // A mismatch is reported once, with the error, by `run_job`.
+        reporter.emit(&JsonEvent::Verified {
+            algorithm: algo.name().into(),
+            hash: got.clone(),
+            ok,
+        });
+    } else {
         let _ = std::fs::remove_file(path);
         return Err(Box::new(KgetError::ChecksumMismatch {
             algorithm: algo.name().into(),
@@ -717,6 +844,7 @@ fn dispatch(
     reporter: &Reporter,
     proto: Protocol,
     creds: &Arc<CredentialResolver>,
+    kept: &mut bool,
 ) -> Result<Outcome, BoxError> {
     let config = &ctx.config;
     let optimizer =
@@ -852,6 +980,7 @@ fn dispatch(
                 dl = dl.with_progress_callback(cb);
             }
             if job.overwrite == OverwritePolicy::Skip && Path::new(&output).exists() {
+                *kept = true;
                 return Ok(Outcome::Saved(Some(absolute(&output))));
             }
             dl.download()?;
@@ -860,6 +989,7 @@ fn dispatch(
         Protocol::Sftp => {
             let output = utils::resolve_output_path(job.output.clone(), &job.url, "sftp_output");
             if job.overwrite == OverwritePolicy::Skip && Path::new(&output).exists() {
+                *kept = true;
                 return Ok(Outcome::Saved(Some(absolute(&output))));
             }
             let mut dl = SftpDownloader::new(
@@ -991,6 +1121,7 @@ fn dispatch(
                         if !quiet {
                             println!("File already exists, skipping: {}", output_abs.display());
                         }
+                        *kept = true;
                         return Ok(Outcome::Saved(Some(output_abs)));
                     }
                     OverwritePolicy::Rename | OverwritePolicy::Overwrite => {}

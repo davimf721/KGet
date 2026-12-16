@@ -98,8 +98,8 @@ A linha abaixo do campo define o download:
   pasta do daemon (`daemon.download_dir`), se estiver definida, senão na pasta Downloads do sistema.
 - **Turbo**: várias conexões ao mesmo tempo, com retomada (`kget -a`). Ligado por padrão.
 - **Verify** (ligado por padrão): confere o SHA-256 do arquivo no fim. Sem um checksum esperado, só arquivos ISO são
-  calculados. Ligado, mostra um campo **SHA256** para o checksum esperado, e uma diferença faz falhar os downloads
-  HTTP(S), WebDAV e `hf://`; os downloads FTP e SFTP ainda não são conferidos.
+  calculados. Ligado, mostra um campo **SHA256** para o checksum esperado, e uma diferença faz o download falhar e
+  apaga o arquivo, inclusive em FTP e SFTP.
 - **Start**: vazio começa agora; `03:00` começa na próxima vez que o relógio marcar 03:00; `2026-12-20 03:00` nesse
   dia (veja [Agendamento](#agendamento-e-banda)).
 - **Tags**: separadas por vírgula, gravadas no histórico como o `--tag`.

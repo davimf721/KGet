@@ -1255,3 +1255,60 @@ async fn the_app_logs_in_to_an_http_server_that_answers_401() {
     .await;
     result.unwrap();
 }
+
+/// `--no-clobber` over HTTP (simple and turbo) keeps an existing file
+/// without downloading it: a typed `--sha256` is never reported as verified
+/// nor recorded as the file's hash (KGE-105).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_clobber_never_claims_a_typed_sha256() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/kept.bin"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"server copy".to_vec()))
+        .mount(&server)
+        .await;
+    let typed = "ab".repeat(32);
+    for turbo in [false, true] {
+        let dir = TempDir::new().unwrap();
+        let config = dir.path().join("config");
+        let mine = dir.path().join("kept.bin");
+        fs::write(&mine, b"the user's own file").unwrap();
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_kget"));
+        cmd.env("KGET_CONFIG_DIR", &config)
+            .env("KGET_KEYCHAIN", "off")
+            .arg(format!("{}/kept.bin", server.uri()))
+            .arg("-O")
+            .arg(&mine)
+            .args(["--no-clobber", "--sha256", &typed, "--jsonl"])
+            .stdin(std::process::Stdio::null());
+        if turbo {
+            cmd.arg("-a");
+        }
+        let out = cmd.output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "turbo={turbo}: {stdout}");
+        assert_eq!(fs::read(&mine).unwrap(), b"the user's own file");
+        assert!(
+            !stdout.contains("\"verified\""),
+            "turbo={turbo}: a kept file was reported as verified: {stdout}"
+        );
+        let hist = std::process::Command::new(env!("CARGO_BIN_EXE_kget"))
+            .env("KGET_CONFIG_DIR", &config)
+            .env("KGET_KEYCHAIN", "off")
+            .args(["--history", "--json"])
+            .output()
+            .unwrap();
+        let entries: Vec<serde_json::Value> = serde_json::from_slice(&hist.stdout).unwrap();
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert!(
+            entries[0]["sha256"].is_null(),
+            "turbo={turbo}: {}",
+            entries[0]
+        );
+        assert!(
+            entries[0]["checksum_ok"].is_null(),
+            "turbo={turbo}: {}",
+            entries[0]
+        );
+    }
+}

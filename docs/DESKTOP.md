@@ -96,8 +96,8 @@ The row under the field sets the download:
   starts in the daemon's folder (`daemon.download_dir`) when that is set, else the system Downloads folder.
 - **Turbo**: several connections at once, resumable (`kget -a`). On by default.
 - **Verify** (on by default): checks the SHA-256 of the file when it finishes. Without an expected checksum, only
-  ISO files are hashed. With it on, a **SHA256** field takes the expected checksum, and a mismatch fails HTTP(S),
-  WebDAV and `hf://` downloads; FTP and SFTP downloads are not checked yet.
+  ISO files are hashed. With it on, a **SHA256** field takes the expected checksum, and a mismatch fails the
+  download and removes the file, FTP and SFTP included.
 - **Start**: empty starts now; `03:00` starts at the next 03:00; `2026-12-20 03:00` on that day (see
   [Scheduling](#scheduling-and-bandwidth)).
 - **Tags**: comma-separated, recorded in the history like `--tag`.
