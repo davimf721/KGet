@@ -35,6 +35,17 @@ struct Saved {
 }
 
 impl Saved {
+    /// The proxy as saved (its password is in the keychain).
+    fn proxy(&self) -> ProxyConfig {
+        ProxyConfig {
+            enabled: self.proxy_enabled,
+            url: self.proxy_url.clone(),
+            username: self.proxy_user.clone(),
+            password: None,
+            proxy_type: self.proxy_type,
+        }
+    }
+
     fn of(config: &Config) -> Self {
         Saved {
             proxy_enabled: config.proxy.enabled,
@@ -90,7 +101,9 @@ fn scheme(kind: ProxyType) -> &'static str {
     match kind {
         ProxyType::Http => "http",
         ProxyType::Https => "https",
-        ProxyType::Socks5 => "socks5",
+        // DNS resolved by the proxy, as `normalize_proxy_url` does for a
+        // bare `host:port`: with `socks5://` names would leak to local DNS.
+        ProxyType::Socks5 => "socks5h",
     }
 }
 
@@ -126,7 +139,11 @@ impl SettingsForm {
             .unwrap_or_default();
         SettingsForm {
             proxy_on: config.proxy.enabled,
-            proxy_type: config.proxy.proxy_type,
+            // A scheme in the URL is what the engine goes by.
+            proxy_type: match config.proxy.url.as_deref() {
+                Some(url) if url.contains("://") => ProxyType::from_url(url),
+                _ => config.proxy.proxy_type,
+            },
             proxy_host,
             proxy_port,
             proxy_user: config.proxy.username.clone().unwrap_or_default(),
@@ -186,73 +203,130 @@ impl SettingsForm {
         })
     }
 
-    /// The settings to write, or what is wrong with the form.
-    fn changes(&self) -> Result<Vec<Change>, String> {
-        let proxy = self.proxy()?;
-        if proxy.password.is_some() && credentials::proxy_target(&proxy).is_none() {
-            return Err("Proxy: a password needs the host and the user name".into());
-        }
-        let speed_limit = match self.speed_limit.trim() {
-            "" | "0" => None,
-            text => {
-                let text = text.strip_suffix("/s").unwrap_or(text);
-                match kget::rules::parse_size(text) {
-                    Ok(0) => None,
-                    Ok(n) => Some(n),
-                    Err(_) => {
-                        return Err(
-                            "Speed limit: a size per second, like 500K or 2MB; empty for none"
-                                .into(),
-                        );
-                    }
-                }
-            }
-        };
-        let connections: usize = self
-            .connections
-            .trim()
-            .parse()
-            .ok()
-            .filter(|n| CONNECTIONS.contains(n))
-            .ok_or("Connections: a number from 1 to 32")?;
-        let torrent_port: Option<u16> = match self.torrent_port.trim() {
-            "" => None,
-            p => Some(
-                p.parse()
-                    .ok()
-                    .filter(|p| *p > 0)
-                    .ok_or("Torrent port: a number from 1 to 65535; empty for the default")?,
-            ),
-        };
-        let folder = self.folder.trim();
-        if !folder.is_empty() && !std::path::Path::new(&kget::utils::expand_tilde(folder)).is_dir()
-        {
-            return Err("Downloads folder: that folder does not exist".into());
-        }
+    /// The proxy address as typed: type, host, port and user name.
+    fn address(&self) -> (ProxyType, &str, &str, &str) {
+        (
+            self.proxy_type,
+            self.proxy_host.trim(),
+            self.proxy_port.trim(),
+            self.proxy_user.trim(),
+        )
+    }
+
+    /// What saving this form over `loaded` (made from `saved`) writes, or
+    /// what is wrong with it. Only the fields that changed are checked and
+    /// written: a proxy URL the form cannot show in full (credentials in
+    /// it, `socks5://` on purpose) stays as it is unless the address is
+    /// edited.
+    fn plan(&self, loaded: &SettingsForm, saved: &Saved) -> Result<Plan, String> {
+        let mut changes: Vec<Change> = Vec::new();
         let opt = |v: Option<String>| v.map(Value::from).unwrap_or(Value::Null);
-        Ok(vec![
-            (&["proxy", "enabled"], proxy.enabled.into()),
-            (&["proxy", "url"], opt(proxy.url)),
-            (&["proxy", "username"], opt(proxy.username)),
-            (
+
+        let address_changed = self.address() != loaded.address();
+        if address_changed {
+            let proxy = self.proxy()?;
+            changes.push((&["proxy", "url"], opt(proxy.url)));
+            changes.push((&["proxy", "username"], opt(proxy.username)));
+            changes.push((
                 &["proxy", "proxy_type"],
                 serde_json::to_value(proxy.proxy_type).map_err(|e| e.to_string())?,
-            ),
-            (
+            ));
+        } else if self.proxy_on && !loaded.proxy_on && saved.proxy_url.is_none() {
+            return Err("Proxy: enter the host".into());
+        }
+        if self.proxy_on != loaded.proxy_on {
+            changes.push((&["proxy", "enabled"], self.proxy_on.into()));
+        }
+        // The password goes under the address it will be used with.
+        let password_for = if self.proxy_password.is_empty() {
+            None
+        } else {
+            let mut proxy = if address_changed {
+                self.proxy()?
+            } else {
+                saved.proxy()
+            };
+            proxy.password = Some(self.proxy_password.clone());
+            if credentials::proxy_target(&proxy).is_none() {
+                return Err("Proxy: a password needs the host and the user name".into());
+            }
+            Some(proxy)
+        };
+
+        if self.speed_limit.trim() != loaded.speed_limit.trim() {
+            let limit = match self.speed_limit.trim() {
+                "" | "0" => None,
+                text => {
+                    let text = text.strip_suffix("/s").unwrap_or(text);
+                    match kget::rules::parse_size(text) {
+                        Ok(0) => None,
+                        Ok(n) => Some(n),
+                        Err(_) => {
+                            return Err(
+                                "Speed limit: a size per second, like 500K or 2MB; empty for none"
+                                    .into(),
+                            );
+                        }
+                    }
+                }
+            };
+            changes.push((
                 &["optimization", "speed_limit"],
-                speed_limit.map(Value::from).unwrap_or(Value::Null),
-            ),
-            (&["optimization", "max_connections"], connections.into()),
-            (
+                limit.map(Value::from).unwrap_or(Value::Null),
+            ));
+        }
+        if self.connections.trim() != loaded.connections.trim() {
+            let connections: usize = self
+                .connections
+                .trim()
+                .parse()
+                .ok()
+                .filter(|n| CONNECTIONS.contains(n))
+                .ok_or("Connections: a number from 1 to 32")?;
+            changes.push((&["optimization", "max_connections"], connections.into()));
+        }
+        if self.torrent_port.trim() != loaded.torrent_port.trim() {
+            let port: Option<u16> = match self.torrent_port.trim() {
+                "" => None,
+                p => Some(
+                    p.parse()
+                        .ok()
+                        .filter(|p| *p > 0)
+                        .ok_or("Torrent port: a number from 1 to 65535; empty for the default")?,
+                ),
+            };
+            changes.push((
                 &["torrent", "port"],
-                torrent_port.map(Value::from).unwrap_or(Value::Null),
-            ),
-            (
+                port.map(Value::from).unwrap_or(Value::Null),
+            ));
+        }
+        let folder = self.folder.trim();
+        if folder != loaded.folder.trim() {
+            if !folder.is_empty()
+                && !std::path::Path::new(&kget::utils::expand_tilde(folder)).is_dir()
+            {
+                return Err("Downloads folder: that folder does not exist".into());
+            }
+            changes.push((
                 &["gui", "download_dir"],
                 opt((!folder.is_empty()).then(|| folder.to_string())),
-            ),
-        ])
+            ));
+        }
+        Ok(Plan {
+            changes,
+            password_for,
+            address_changed,
+        })
     }
+}
+
+/// What a save writes.
+struct Plan {
+    changes: Vec<Change>,
+    /// The proxy to save a new password for, with it.
+    password_for: Option<ProxyConfig>,
+    /// The proxy type, host, port or user name changed.
+    address_changed: bool,
 }
 
 /// What a save changed, for the rest of the app.
@@ -336,8 +410,12 @@ impl SettingsView {
             }
             (None, _) => return None,
         };
-        let changes = match form.changes() {
-            Ok(changes) => changes,
+        let loaded_form = match &self.loaded {
+            Some(Ok((_, f))) => f.clone(),
+            _ => return None,
+        };
+        let plan = match form.plan(&loaded_form, &shown) {
+            Ok(plan) => plan,
             Err(e) => {
                 self.notice = Some((false, e));
                 return None;
@@ -361,10 +439,9 @@ impl SettingsView {
         }
         // The password first: if the keychain refuses it, nothing changes.
         let mut done = "Settings saved.".to_string();
-        let proxy = form.proxy().ok()?;
-        if proxy.password.is_some() {
+        if let Some(proxy) = &plan.password_for {
             let stored = self.keychain().and_then(|k| {
-                credentials::store_proxy_password_in(&proxy, k).map_err(|e| e.to_string())
+                credentials::store_proxy_password_in(proxy, k).map_err(|e| e.to_string())
             });
             if let Err(e) = stored {
                 self.notice = Some((
@@ -374,10 +451,21 @@ impl SettingsView {
                 return None;
             }
             done = "Settings saved; the proxy password is in the system keychain.".into();
+        } else if plan.address_changed && self.has_password {
+            // Downloads look for the password under the new address.
+            done = "Settings saved. Type the proxy password again: the saved one is for the \
+                    previous proxy address or user."
+                .into();
         }
-        let refs: Vec<(&[&str], Value)> = changes.iter().map(|(k, v)| (*k, v.clone())).collect();
+        let refs: Vec<(&[&str], Value)> =
+            plan.changes.iter().map(|(k, v)| (*k, v.clone())).collect();
         if let Err(e) = Config::set_values(&refs) {
-            self.notice = Some((false, format!("Not saved: {e}")));
+            let password = if plan.password_for.is_some() {
+                " The new proxy password is already in the keychain."
+            } else {
+                ""
+            };
+            self.notice = Some((false, format!("Not saved: {e}.{password}")));
             return None;
         }
         self.invalidate();
@@ -482,10 +570,13 @@ impl SettingsView {
                 );
                 ui.end_row();
                 ui.label("Password");
+                let moved = form.address() != base.address();
                 ui.add(
                     egui::TextEdit::singleline(&mut form.proxy_password)
                         .password(true)
-                        .hint_text(if self.has_password {
+                        .hint_text(if self.has_password && moved {
+                            "type it again for this proxy"
+                        } else if self.has_password {
                             "saved in the keychain; type to replace"
                         } else {
                             "optional; saved in the keychain"
@@ -813,7 +904,9 @@ mod tests {
         let err = |edit: &dyn Fn(&mut SettingsForm)| {
             let mut f = base.clone();
             edit(&mut f);
-            f.changes().err().unwrap_or_default()
+            f.plan(&base, &Saved::of(&Config::default()))
+                .err()
+                .unwrap_or_default()
         };
         assert!(err(&|f| f.proxy_on = true).contains("host"));
         assert!(
@@ -852,8 +945,9 @@ mod tests {
         f.proxy_port = "1080".into();
         f.speed_limit = "500K/s".into();
         let proxy = f.proxy().unwrap();
-        assert_eq!(proxy.url.as_deref(), Some("socks5://[::1]:1080"));
-        assert!(f.changes().is_ok());
+        // socks5h: the proxy resolves names, so none leak to local DNS.
+        assert_eq!(proxy.url.as_deref(), Some("socks5h://[::1]:1080"));
+        assert!(f.plan(&base, &Saved::of(&Config::default())).is_ok());
         assert_eq!(
             split_proxy_url(proxy.url.as_deref().unwrap()),
             ("[::1]".into(), "1080".into())
@@ -878,6 +972,105 @@ mod tests {
                 });
             });
         }
+        kget::config::set_config_dir_override(None);
+    }
+
+    #[test]
+    fn saving_one_setting_leaves_a_proxy_the_form_cannot_show_alone() {
+        let (_lock, _dir) = config_dir();
+        // Credentials inside the URL, and a scheme that disagrees with
+        // proxy_type (the scheme is what the engine uses).
+        for (url, kind, shown) in [
+            ("http://u:p@h:3128", "Http", ProxyType::Http),
+            ("socks5h://s.example:1080", "Http", ProxyType::Socks5),
+            ("socks5://s.example:1080", "Socks5", ProxyType::Socks5),
+        ] {
+            let file = serde_json::json!({
+                "proxy": {"enabled": true, "url": url, "proxy_type": kind}
+            });
+            std::fs::write(Config::path().unwrap(), file.to_string()).unwrap();
+            let mut view = view();
+            view.load();
+            let form = match &view.loaded {
+                Some(Ok((_, form))) => form.clone(),
+                _ => panic!("not loaded"),
+            };
+            assert_eq!(form.proxy_type, shown, "{url}");
+
+            assert!(save_with(&mut view, |f| f.speed_limit = "1M".into()).is_some());
+            let raw: Value =
+                serde_json::from_str(&std::fs::read_to_string(Config::path().unwrap()).unwrap())
+                    .unwrap();
+            assert_eq!(raw["proxy"]["url"], url, "{url}");
+            assert_eq!(raw["proxy"]["proxy_type"], kind, "{url}");
+            assert_eq!(raw["proxy"]["enabled"], true, "{url}");
+
+            // Turning it off writes only that, so turning it on brings it back.
+            assert!(save_with(&mut view, |f| f.proxy_on = false).is_some());
+            let config = Config::load().unwrap();
+            assert!(!config.proxy.enabled);
+            assert_eq!(config.proxy.url.as_deref(), Some(url));
+        }
+        kget::config::set_config_dir_override(None);
+    }
+
+    #[test]
+    fn a_socks5_proxy_edited_in_the_app_resolves_names_through_the_proxy() {
+        let (_lock, _dir) = config_dir();
+        // `kget --proxy h:1080 --proxy-type socks5 --save-config`
+        let file = r#"{"proxy": {"enabled": true, "url": "h:1080", "proxy_type": "Socks5"}}"#;
+        std::fs::write(Config::path().unwrap(), file).unwrap();
+        let mut view = view();
+        assert!(save_with(&mut view, |f| f.proxy_port = "1081".into()).is_some());
+        let config = Config::load().unwrap();
+        let url = config.proxy.url.clone().unwrap();
+        assert_eq!(url, "socks5h://h:1081");
+        // What the HTTP client gets, as for the bare `h:1080` before.
+        assert_eq!(
+            kget::http::normalize_proxy_url(&url, config.proxy.proxy_type),
+            kget::http::normalize_proxy_url("h:1081", ProxyType::Socks5)
+        );
+        kget::config::set_config_dir_override(None);
+    }
+
+    #[test]
+    fn the_password_follows_the_proxy_address() {
+        let (_lock, _dir) = config_dir();
+        let file = r#"{"proxy": {"enabled": true, "url": "socks5://p.example:1080",
+                       "username": "me", "proxy_type": "Socks5"}}"#;
+        std::fs::write(Config::path().unwrap(), file).unwrap();
+        let mut view = view();
+
+        // A password typed with the address unchanged goes under the address
+        // as saved (`socks5://`, not the `socks5h://` the form would write).
+        assert!(save_with(&mut view, |f| f.proxy_password = "pw1".into()).is_some());
+        let keychain = view.keychain().unwrap().clone();
+        let mut proxy = Config::load().unwrap().proxy;
+        assert_eq!(proxy.url.as_deref(), Some("socks5://p.example:1080"));
+        assert!(credentials::fill_proxy_password_from(&mut proxy, &keychain));
+        assert_eq!(proxy.password.as_deref(), Some("pw1"));
+        assert!(view.has_password);
+
+        // A new host without a password: the old one would not be found,
+        // and the tab says so.
+        assert!(save_with(&mut view, |f| f.proxy_host = "q.example".into()).is_some());
+        let (ok, notice) = view.notice.clone().unwrap();
+        assert!(
+            ok && notice.contains("Type the proxy password again"),
+            "{notice}"
+        );
+        let mut proxy = Config::load().unwrap().proxy;
+        assert_eq!(proxy.url.as_deref(), Some("socks5h://q.example:1080"));
+        assert!(!credentials::fill_proxy_password_from(
+            &mut proxy, &keychain
+        ));
+        assert!(!view.has_password);
+
+        // Typed again, downloads find it.
+        assert!(save_with(&mut view, |f| f.proxy_password = "pw2".into()).is_some());
+        let mut proxy = Config::load().unwrap().proxy;
+        assert!(credentials::fill_proxy_password_from(&mut proxy, &keychain));
+        assert_eq!(proxy.password.as_deref(), Some("pw2"));
         kget::config::set_config_dir_override(None);
     }
 }
