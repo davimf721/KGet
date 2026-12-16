@@ -217,8 +217,8 @@ pub fn check_update(config: &Config, jsonl: bool) -> i32 {
             if jsonl {
                 crate::events::JsonEvent::Error {
                     code: "update_check_failed".into(),
-                    message: e.0.clone(),
-                    retryable: true,
+                    message: e.message.clone(),
+                    retryable: e.retryable,
                 }
                 .emit();
             } else {

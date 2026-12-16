@@ -27,6 +27,9 @@ use std::time::Duration;
 pub const RELEASES_URL: &str = "https://api.github.com/repos/davimf721/KGet/releases/latest";
 /// Where a release lives when the answer has no link.
 pub const RELEASE_PAGE: &str = "https://github.com/davimf721/KGet/releases/tag/";
+/// The only release links shown as they are; any other becomes
+/// [`RELEASE_PAGE`] plus the tag.
+pub const RELEASE_LINK_PREFIX: &str = "https://github.com/davimf721/KGet/";
 /// Replaces [`RELEASES_URL`].
 pub const UPDATE_URL_ENV: &str = "KGET_UPDATE_URL";
 /// Longest the whole request may take.
@@ -67,11 +70,35 @@ impl UpdateInfo {
 
 /// Why a check gave no answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UpdateError(pub String);
+pub struct UpdateError {
+    /// What went wrong, for people
+    pub message: String,
+    /// Trying again later may work (no network, timeout, rate limit,
+    /// server error); `false` when it would fail the same way
+    pub retryable: bool,
+}
+
+impl UpdateError {
+    /// A failure that trying again later may fix.
+    pub fn retry(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            retryable: true,
+        }
+    }
+
+    /// A failure that trying again will not fix.
+    pub fn fatal(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            retryable: false,
+        }
+    }
+}
 
 impl std::fmt::Display for UpdateError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Could not check for updates: {}", self.0)
+        write!(f, "Could not check for updates: {}", self.message)
     }
 }
 
@@ -89,7 +116,7 @@ pub fn release_url() -> Result<String, UpdateError> {
 fn resolve_url(env: Option<&str>, test: bool) -> Result<String, UpdateError> {
     match env.map(str::trim).filter(|u| !u.is_empty()) {
         Some(url) => Ok(url.to_string()),
-        None if test => Err(UpdateError(format!(
+        None if test => Err(UpdateError::fatal(format!(
             "{} is set, so kget does not ask GitHub; set {UPDATE_URL_ENV} to a test server",
             crate::system_open::TEST_ENV
         ))),
@@ -97,9 +124,25 @@ fn resolve_url(env: Option<&str>, test: bool) -> Result<String, UpdateError> {
     }
 }
 
-/// Ask for the latest release (see the [module documentation](self)).
+/// Ask for the latest release (see the [module documentation](self)). A
+/// proxy password saved in the system keychain (`--save-config`, the
+/// Settings tab) is used, as for downloads.
 pub fn check(proxy: &ProxyConfig) -> Result<UpdateInfo, UpdateError> {
-    check_url(&release_url()?, proxy, TIMEOUT)
+    check_with_password(&release_url()?, proxy, |p| {
+        crate::credentials::fill_proxy_password(p);
+    })
+}
+
+/// [`check_url`] after `fill` adds a saved proxy password to a copy of
+/// `proxy`.
+fn check_with_password(
+    url: &str,
+    proxy: &ProxyConfig,
+    fill: impl FnOnce(&mut ProxyConfig),
+) -> Result<UpdateInfo, UpdateError> {
+    let mut proxy = proxy.clone();
+    fill(&mut proxy);
+    check_url(url, &proxy, TIMEOUT)
 }
 
 /// [`check`] against `url`, with `timeout` for the whole request.
@@ -113,38 +156,44 @@ pub fn check_url(
         io_timeout: Some(timeout),
         ..Default::default()
     };
-    let client = crate::http::build_client(proxy, &opts).map_err(|e| UpdateError(e.to_string()))?;
+    let client =
+        crate::http::build_client(proxy, &opts).map_err(|e| UpdateError::fatal(e.to_string()))?;
     let resp = client
         .get(url)
         .header("Accept", "application/vnd.github+json")
         .timeout(timeout)
         .send()
-        .map_err(|e| UpdateError(describe_request_error(&e)))?;
+        .map_err(|e| describe_request_error(&e, timeout))?;
     let status = resp.status();
     if !status.is_success() {
-        let why = match status.as_u16() {
-            403 | 429 => "GitHub refused the request (rate limit); try again later".to_string(),
-            404 => "no release found".to_string(),
-            code => format!("the server answered HTTP {code}"),
-        };
-        return Err(UpdateError(why));
+        return Err(match status.as_u16() {
+            403 | 429 => {
+                UpdateError::retry("GitHub refused the request (rate limit); try again later")
+            }
+            404 => UpdateError::fatal("no release found"),
+            407 => {
+                UpdateError::fatal("the proxy refused the login; check the proxy user and password")
+            }
+            code if code >= 500 => UpdateError::retry(format!("the server answered HTTP {code}")),
+            code => UpdateError::fatal(format!("the server answered HTTP {code}")),
+        });
     }
     let mut body = Vec::new();
     use std::io::Read;
     resp.take(MAX_BODY)
         .read_to_end(&mut body)
-        .map_err(|e| UpdateError(format!("cannot read the answer: {e}")))?;
+        .map_err(|e| UpdateError::retry(format!("cannot read the answer: {e}")))?;
     parse_release(&body, env!("CARGO_PKG_VERSION"))
 }
 
-fn describe_request_error(e: &reqwest::Error) -> String {
+fn describe_request_error(e: &reqwest::Error, timeout: Duration) -> UpdateError {
     if e.is_timeout() {
-        format!("no answer within {} s", TIMEOUT.as_secs())
+        UpdateError::retry(format!("no answer within {} s", timeout.as_secs()))
     } else if e.is_connect() {
-        "no connection (offline, or the proxy or firewall blocks it)".into()
+        UpdateError::retry("no connection (offline, or the proxy or firewall blocks it)")
     } else {
         // reqwest's text may include the URL; it has no credentials here.
-        e.to_string()
+        UpdateError::retry(e.to_string())
     }
 }
 
@@ -163,25 +212,26 @@ struct Release {
 /// Turn a release object into an [`UpdateInfo`] for `current`.
 fn parse_release(body: &[u8], current: &str) -> Result<UpdateInfo, UpdateError> {
     let r: Release = serde_json::from_slice(body)
-        .map_err(|e| UpdateError(format!("unexpected answer from the server: {e}")))?;
+        .map_err(|e| UpdateError::fatal(format!("unexpected answer from the server: {e}")))?;
     if r.draft || r.prerelease {
-        return Err(UpdateError(
-            "the server returned a draft or pre-release as the latest release".into(),
+        return Err(UpdateError::fatal(
+            "the server returned a draft or pre-release as the latest release",
         ));
     }
     let latest = r.tag_name.trim().trim_start_matches(['v', 'V']).to_string();
     let newer = match (Version::parse(&latest), Version::parse(current)) {
         (Some(l), Some(c)) => l > c,
         _ => {
-            return Err(UpdateError(format!(
+            return Err(UpdateError::fatal(format!(
                 "cannot read the release version {:?}",
                 r.tag_name
             )));
         }
     };
+    // The link is shown in the app: only KGet's own release pages.
     let url = r
         .html_url
-        .filter(|u| u.starts_with("https://") || u.starts_with("http://"))
+        .filter(|u| u.starts_with(RELEASE_LINK_PREFIX) && !u.chars().any(char::is_whitespace))
         .unwrap_or_else(|| format!("{RELEASE_PAGE}{}", r.tag_name.trim()));
     Ok(UpdateInfo {
         current: current.to_string(),
@@ -353,13 +403,17 @@ mod tests {
         assert!(!i.newer);
         assert_eq!(i.url, format!("{RELEASE_PAGE}v1.9.0"));
         assert_eq!(i.line(), "KGet 1.9.0 is up to date.");
-        // A link that is not http(s) is replaced by the release page.
-        let i = parse_release(
-            br#"{"tag_name":"v2.0.0","html_url":"javascript:alert(1)"}"#,
-            "1.9.0",
-        )
-        .unwrap();
-        assert!(i.url.starts_with(RELEASE_PAGE));
+        // A link outside KGet's release pages is replaced by the release page.
+        for link in [
+            "javascript:alert(1)",
+            "http://github.com/davimf721/KGet/releases/tag/v2.0.0",
+            "https://evil.example/davimf721/KGet/",
+            "https://github.com/davimf721/KGet.evil.example/x",
+        ] {
+            let body = serde_json::json!({"tag_name": "v2.0.0", "html_url": link}).to_string();
+            let i = parse_release(body.as_bytes(), "1.9.0").unwrap();
+            assert_eq!(i.url, format!("{RELEASE_PAGE}v2.0.0"), "{link}");
+        }
         assert!(parse_release(b"<html>", "1.9.0").is_err());
         assert!(parse_release(br#"{"tag_name":"nightly"}"#, "1.9.0").is_err());
         assert!(parse_release(br#"{"tag_name":"v9.0.0","prerelease":true}"#, "1.9.0").is_err());
@@ -415,7 +469,7 @@ mod tests {
         let t0 = 1_800_000_000;
         // First run: asks, offline: nothing to show, attempt remembered.
         assert_eq!(
-            check_daily_at(&path, t0, || ask(Err(UpdateError("offline".into())))),
+            check_daily_at(&path, t0, || ask(Err(UpdateError::retry("offline")))),
             None
         );
         assert_eq!(asked.get(), 1);
@@ -432,7 +486,7 @@ mod tests {
         assert_eq!(got.current, env!("CARGO_PKG_VERSION"));
         // The answer is remembered for the rest of the day, without asking.
         let again = check_daily_at(&path, t0 + DAILY.as_secs() + 60, || {
-            ask(Err(UpdateError("x".into())))
+            ask(Err(UpdateError::retry("x")))
         });
         assert_eq!(again.unwrap().latest, "99.0.0");
         assert_eq!(asked.get(), 2);
@@ -456,5 +510,128 @@ mod tests {
         assert_eq!(check_daily(&config), None);
         let json: Config = serde_json::from_str(r#"{"gui":{"clipboard_monitor":true}}"#).unwrap();
         assert!(json.gui.check_updates);
+    }
+
+    /// Standard base64 (for the expected `Proxy-Authorization` value).
+    fn base64(input: &[u8]) -> String {
+        const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in input.chunks(3) {
+            let b = [
+                chunk[0],
+                *chunk.get(1).unwrap_or(&0),
+                *chunk.get(2).unwrap_or(&0),
+            ];
+            let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+            for i in 0..4 {
+                if i <= chunk.len() {
+                    out.push(T[((n >> (18 - 6 * i)) & 63) as usize] as char);
+                } else {
+                    out.push('=');
+                }
+            }
+        }
+        out
+    }
+
+    /// A one-request HTTP proxy that answers the release only with the
+    /// expected `Proxy-Authorization`, else 407. Returns its address and
+    /// the header it received.
+    fn fake_proxy(expected: String) -> (String, std::thread::JoinHandle<Option<String>>) {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = format!("http://{}", listener.local_addr().unwrap());
+        let handle = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().ok()?;
+            let mut reader = BufReader::new(stream.try_clone().ok()?);
+            let mut auth = None;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).ok()? == 0 || line.trim().is_empty() {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("proxy-authorization")
+                {
+                    auth = Some(value.trim().to_string());
+                }
+            }
+            let mut stream = stream;
+            let response = if auth.as_deref() == Some(expected.as_str()) {
+                let body = r#"{"tag_name":"v99.0.0"}"#;
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+            } else {
+                "HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"t\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+            };
+            let _ = stream.write_all(response.as_bytes());
+            auth
+        });
+        (addr, handle)
+    }
+
+    /// A proxy password saved in the keychain reaches the proxy, as for
+    /// downloads; without it the proxy's 407 gets a clear message.
+    #[test]
+    fn the_saved_proxy_password_is_used() {
+        let user = "kget-test";
+        // Built at run time: not a literal that looks like a secret.
+        let secret = format!("p{}x", std::process::id());
+        let expected = format!("Basic {}", base64(format!("{user}:{secret}").as_bytes()));
+        let url = "http://kget-update.invalid/repos/davimf721/KGet/releases/latest";
+
+        let (addr, handle) = fake_proxy(expected.clone());
+        let proxy = ProxyConfig {
+            enabled: true,
+            url: Some(addr),
+            username: Some(user.into()),
+            password: None,
+            ..ProxyConfig::default()
+        };
+        let keychain = crate::credentials::Keychain::mock();
+        let mut saved = proxy.clone();
+        saved.password = Some(secret.clone());
+        crate::credentials::store_proxy_password_in(&saved, &keychain).unwrap();
+        let info = check_with_password(url, &proxy, |p| {
+            crate::credentials::fill_proxy_password_from(p, &keychain);
+        })
+        .unwrap();
+        assert!(info.newer);
+        assert_eq!(handle.join().unwrap().as_deref(), Some(expected.as_str()));
+
+        // Nothing saved: the proxy refuses, and the message says why.
+        let (addr, handle) = fake_proxy(expected);
+        let proxy = ProxyConfig {
+            url: Some(addr),
+            ..proxy
+        };
+        let empty = crate::credentials::Keychain::mock();
+        let e = check_with_password(url, &proxy, |p| {
+            crate::credentials::fill_proxy_password_from(p, &empty);
+        })
+        .unwrap_err();
+        assert!(e.message.contains("proxy refused the login"), "{e}");
+        assert!(!e.retryable);
+        let _ = handle.join();
+    }
+
+    #[test]
+    fn retryable_only_when_trying_again_may_work() {
+        assert!(!resolve_url(None, true).unwrap_err().retryable);
+        assert!(!parse_release(b"{}", "1.0.0").unwrap_err().retryable);
+        assert!(
+            !parse_release(br#"{"tag_name":"x"}"#, "1.0.0")
+                .unwrap_err()
+                .retryable
+        );
+        let offline = check_url(
+            "http://127.0.0.1:9/x",
+            &ProxyConfig::default(),
+            Duration::from_secs(2),
+        )
+        .unwrap_err();
+        assert!(offline.retryable, "{offline}");
     }
 }
