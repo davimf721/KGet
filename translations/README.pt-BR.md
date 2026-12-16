@@ -256,6 +256,7 @@ Filtros: `--status` (completed, failed, cancelled, handed_off), `--domain` (incl
 
 ```bash
 kget --rules add name=ISOs ext=iso domain=ubuntu.com,debian.org folder="ISOs/{domain}" tags=linux
+kget --rules add name=Avisar ext=iso 'run=/usr/local/bin/notify --file {path}'   # um comando depois de cada download
 kget --rules test https://releases.ubuntu.com/24.04/ubuntu.iso   # qual regra casa e para onde iria
 kget --rules enable                     # organiza todo download (ou --organize para uma execução)
 kget --rules enable builtins            # usa também as pastas embutidas Videos/Music/Images/…
@@ -272,6 +273,14 @@ regex/glob da URL, extensão, categoria, tipo MIME, tamanho ou protocolo, e pode
 obrigatório. `-O` sempre vence a pasta da regra. `--rules suggest --ai` exige `ANTHROPIC_API_KEY` e envia só
 contagens agregadas, depois da sua confirmação. Sem `--duplicates`, o KGet pergunta no terminal e baixa de novo
 nos outros casos.
+
+A ação `run` de uma regra (`"run": ["programa", "arg", ...]` no `config.json`) roda um comando quando o arquivo já
+está no lugar, trocando `{path}`, `{name}`, `{url}` (sem usuário e senha) e `{size}` nos argumentos. Roda sem shell, sem
+stdin e com tempo limite (`run_timeout`, 600 segundos por padrão), para um arquivo que o job salvou: não para um
+download que falhou nem para um arquivo mantido pelo `--no-clobber`. Um código de saída diferente de zero é um aviso
+(e um evento `rule_command` no `--jsonl`, e uma linha no log do daemon); o download continua bem-sucedido. Só o
+`config.json` define o comando: jobs enviados pelo servidor MCP, pela extensão do navegador ou pelo daemon não podem.
+No Windows, um `.bat` ou `.cmd` roda pelo `cmd.exe`; aponte para um `.exe` para evitar isso.
 
 ### Senhas salvas (chaveiro)
 

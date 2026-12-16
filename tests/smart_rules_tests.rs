@@ -893,3 +893,291 @@ fn ai_flag_needs_a_key_and_never_runs_without_a_terminal() {
         .success()
         .stdout(predicates::str::contains("No suggestions"));
 }
+
+// ============================================================================
+// `run`: a command after the download (KGE-103)
+// ============================================================================
+
+/// A harmless command that writes its other arguments, one per line, to
+/// `out`, then exits with `code`: `sh` on Unix, PowerShell on Windows. No
+/// shell is involved on KGet's side: these are just programs the rule names.
+fn recorder(dir: &Path, code: i32, out: &Path) -> Vec<String> {
+    let out = out.to_string_lossy().into_owned();
+    #[cfg(windows)]
+    {
+        let script = dir.join("record.ps1");
+        std::fs::write(
+            &script,
+            format!(
+                "$args | Select-Object -Skip 1 | Set-Content -LiteralPath $args[0] -Encoding utf8\n\
+                 [Console]::Error.WriteLine('recorder stderr')\nexit {code}\n"
+            ),
+        )
+        .unwrap();
+        vec![
+            "powershell.exe".into(),
+            "-NoProfile".into(),
+            "-NonInteractive".into(),
+            "-ExecutionPolicy".into(),
+            "Bypass".into(),
+            "-File".into(),
+            script.to_string_lossy().into_owned(),
+            out,
+        ]
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = dir;
+        vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            format!(
+                "out=$1; shift; printf '%s\\n' \"$@\" > \"$out\"; echo 'recorder stderr' >&2; exit {code}"
+            ),
+            "sh".into(),
+            out,
+        ]
+    }
+}
+
+/// Write a config with one rule for `.bin` files that runs `run`.
+fn config_with_run(cfg: &Path, run: Vec<String>) {
+    let config = serde_json::json!({
+        "rules_enabled": true,
+        "builtin_rules": false,
+        "rules": [{
+            "name": "Record",
+            "match": { "extensions": ["bin"] },
+            "action": { "run": run, "run_timeout": 60 }
+        }]
+    });
+    std::fs::write(cfg.join("config.json"), config.to_string()).unwrap();
+}
+
+fn recorded(out: &Path) -> Vec<String> {
+    std::fs::read_to_string(out)
+        .unwrap_or_default()
+        .trim_start_matches('\u{feff}')
+        .lines()
+        .map(|l| l.trim_end().to_string())
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rule_runs_its_command_with_the_values_after_the_download() {
+    let server = MockServer::start().await;
+    serve(&server, "file.bin", b"twelve bytes").await;
+    let cfg = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let rec = work.path().join("args.txt");
+    let mut run = recorder(cfg.path(), 0, &rec);
+    run.extend(["{path}", "name={name}", "{url}", "{size}"].map(String::from));
+    config_with_run(cfg.path(), run);
+    // The user name in the URL must not reach the command.
+    let user = format!("u{}", std::process::id());
+    let url = server.uri().replacen("://", &format!("://{user}@"), 1) + "/file.bin";
+
+    let out = kget_in(cfg.path())
+        .current_dir(work.path())
+        .args(["--jsonl", &url])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let saved = std::fs::canonicalize(work.path().join("file.bin")).unwrap();
+    let args = recorded(&rec);
+    assert_eq!(args.len(), 4, "{args:?}");
+    assert_eq!(
+        std::fs::canonicalize(&args[0]).unwrap(),
+        saved,
+        "{{path}} is the saved file"
+    );
+    assert_eq!(args[1], "name=file.bin");
+    assert_eq!(
+        args[2],
+        format!("{}/file.bin", server.uri()),
+        "{{url}} without the user"
+    );
+    assert_eq!(args[3], "12");
+
+    // One rule_command event, after saved and before completed.
+    let events = jsonl_events(&out.stdout);
+    let kinds: Vec<&str> = events.iter().filter_map(|e| e["event"].as_str()).collect();
+    let at = |k: &str| kinds.iter().position(|x| *x == k).unwrap();
+    assert!(at("saved") < at("rule_command") && at("rule_command") < at("completed"));
+    let ev = events
+        .iter()
+        .find(|e| e["event"] == "rule_command")
+        .unwrap();
+    assert_eq!(ev["rule"], "Record");
+    assert_eq!(ev["ok"], true);
+    assert_eq!(ev["exit_code"], 0);
+    assert!(!out.stdout.windows(user.len()).any(|w| w == user.as_bytes()));
+
+    // --no-organize: no rule, no command.
+    std::fs::remove_file(&rec).unwrap();
+    kget_in(cfg.path())
+        .current_dir(work.path())
+        .args(["-q", "--no-organize", "-O", "other.bin", &url])
+        .assert()
+        .success();
+    assert!(!rec.exists(), "ran without organizing");
+
+    // A file --no-clobber kept was not downloaded: no command.
+    kget_in(cfg.path())
+        .current_dir(work.path())
+        .args(["-q", "--no-clobber", "-O", "file.bin", &url])
+        .assert()
+        .success();
+    assert!(!rec.exists(), "ran for a kept file");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failing_command_is_a_warning_not_a_failed_download() {
+    let server = MockServer::start().await;
+    serve(&server, "file.bin", b"data").await;
+    let cfg = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let rec = work.path().join("args.txt");
+    config_with_run(cfg.path(), recorder(cfg.path(), 3, &rec));
+    let url = format!("{}/file.bin", server.uri());
+
+    let out = kget_in(cfg.path())
+        .current_dir(work.path())
+        .args(["--jsonl", &url])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(work.path().join("file.bin").is_file());
+    let events = jsonl_events(&out.stdout);
+    let ev = events
+        .iter()
+        .find(|e| e["event"] == "rule_command")
+        .unwrap();
+    assert_eq!(ev["ok"], false);
+    assert_eq!(ev["exit_code"], 3);
+    assert!(
+        ev["output"]
+            .as_str()
+            .unwrap_or("")
+            .contains("recorder stderr"),
+        "{ev}"
+    );
+    assert!(events.iter().any(|e| e["event"] == "completed"));
+    assert!(!events.iter().any(|e| e["event"] == "error"));
+
+    // A program that does not exist: a warning in text mode, still exit 0.
+    config_with_run(cfg.path(), vec!["kget-no-such-program-103".into()]);
+    let out = kget_in(cfg.path())
+        .current_dir(work.path())
+        .args(["-O", "again.bin", &url])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("Warning: rule 'Record' command: cannot start"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn rules_list_and_doctor_show_the_command() {
+    let cfg = tempfile::tempdir().unwrap();
+    config_with_run(
+        cfg.path(),
+        vec!["notify".into(), "--title".into(), "Done {name}".into()],
+    );
+    let list = kget_in(cfg.path())
+        .args(["--rules", "list"])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&list.stdout);
+    assert!(text.contains("run: notify --title 'Done {name}'"), "{text}");
+
+    let doctor = kget_in(cfg.path()).arg("--doctor").output().unwrap();
+    let text = String::from_utf8_lossy(&doctor.stdout);
+    assert!(
+        text.contains("'Record' runs after the download: notify --title 'Done {name}'"),
+        "{text}"
+    );
+
+    // The command line form of `rules add`, and a placeholder typo refused.
+    kget_in(cfg.path())
+        .args(["--rules", "add", "name=Two", "ext=iso", "run=notify {path}"])
+        .assert()
+        .success();
+    let saved: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(cfg.path().join("config.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        saved["rules"][1]["action"]["run"],
+        serde_json::json!(["notify", "{path}"])
+    );
+    kget_in(cfg.path())
+        .args(["--rules", "add", "name=Three", "run=notify {pth}"])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("{pth}"));
+}
+
+/// The daemon, the TUI and the app run jobs through `JobManager`: the
+/// rule's command runs there too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_job_manager_runs_the_command_too() {
+    let server = MockServer::start().await;
+    serve(&server, "queued.bin", b"abc").await;
+    let work = tempfile::tempdir().unwrap();
+    let rec = work.path().join("args.txt");
+    let mut run = recorder(work.path(), 0, &rec);
+    run.extend(["{name}", "{size}"].map(String::from));
+    let config = Config {
+        rules_enabled: true,
+        builtin_rules: false,
+        rules: vec![Rule {
+            name: "Record".into(),
+            when: RuleMatch {
+                extensions: vec!["bin".into()],
+                ..Default::default()
+            },
+            action: RuleAction {
+                run,
+                ..Default::default()
+            },
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let m = kget::jobs::JobManager::with_concurrency(config, 1);
+    m.set_record_history(false);
+    let mut job = kget::runner::DownloadJob::new(format!("{}/queued.bin", server.uri()));
+    job.output = Some(
+        work.path()
+            .join("queued.bin")
+            .to_string_lossy()
+            .into_owned(),
+    );
+    let id = m.submit(job);
+    let info =
+        tokio::task::spawn_blocking(move || m.wait(id, Some(std::time::Duration::from_secs(60))))
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(
+        info.state,
+        kget::jobs::DownloadState::Completed,
+        "{:?}",
+        info.error
+    );
+    assert_eq!(
+        recorded(&rec),
+        vec!["queued.bin".to_string(), "3".to_string()]
+    );
+}

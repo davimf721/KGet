@@ -321,6 +321,7 @@ Filters: `--status` (completed, failed, cancelled, handed_off), `--domain` (incl
 
 ```bash
 kget --rules add name=ISOs ext=iso domain=ubuntu.com,debian.org folder="ISOs/{domain}" tags=linux
+kget --rules add name=Notify ext=iso 'run=/usr/local/bin/notify --file {path}'   # a command after each download
 kget --rules test https://releases.ubuntu.com/24.04/ubuntu.iso   # which rule matches, and where it would go
 kget --rules enable                     # organize every download (or --organize for one run)
 kget --rules enable builtins            # also use the built-in Videos/Music/Images/… folders
@@ -336,6 +337,14 @@ extension, category, MIME type, size or protocol, and can set a folder (`{catego
 `{protocol}`, `{date:%Y-%m}`), tags, connections, speed limit, extraction or a required checksum. `-O` always wins
 over a rule's folder. `--rules suggest --ai` needs `ANTHROPIC_API_KEY` and sends only aggregated counts, after you
 confirm. Without `--duplicates`, KGet asks on a terminal and downloads again otherwise.
+
+A rule's `run` action (`"run": ["program", "arg", ...]` in `config.json`) runs a command once the file is in place,
+with `{path}`, `{name}`, `{url}` (without the user name and password) and `{size}` replaced in its arguments. It runs
+with no shell, no stdin and a time limit (`run_timeout`, 600 seconds by default), for a file the job saved: not for a
+failed download or a file `--no-clobber` kept. A non-zero exit is a warning (and a `rule_command` event in `--jsonl`,
+and a line in the daemon's log); the download still succeeds. Only `config.json` sets it: jobs sent through the MCP
+server, the browser extension or the daemon cannot. On Windows a `.bat` or `.cmd` runs through `cmd.exe`; name an
+`.exe` to avoid that.
 
 ### Saved passwords (keychain)
 

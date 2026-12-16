@@ -199,6 +199,19 @@ pub fn print_doctor(config: &Config) {
             .unwrap_or_else(|| "unlimited".into())
     );
     println!("Connections: {}", config.optimization.max_connections);
+    println!(
+        "Rules:    organizing {}, {} rule(s)",
+        if config.rules_enabled { "on" } else { "off" },
+        config.rules.len()
+    );
+    for r in config.rules.iter().filter(|r| !r.action.run.is_empty()) {
+        println!(
+            "Rules:    '{}'{} runs after the download: {}",
+            r.name,
+            if r.enabled { "" } else { " (disabled)" },
+            crate::rules::command::describe(&r.action.run)
+        );
+    }
     match crate::update::check(&config.proxy) {
         Ok(info) => println!("Update:   {}", info.line()),
         Err(e) => println!("Update:   {e}"),

@@ -55,7 +55,7 @@ pub const COMMAND_TIMEOUT: Duration = Duration::from_secs(600);
 pub const MAX_COMMAND_ARGS: usize = 64;
 /// Longest argument of a `command`, in bytes.
 pub const MAX_ARG_LEN: usize = 4096;
-/// Bytes of a failed command's stderr kept for the log.
+/// Bytes of a command's stderr (and stdout) kept for the log.
 const STDERR_TAIL: usize = 2048;
 
 /// What to do when the queue finishes.
@@ -391,6 +391,37 @@ pub fn run_argv(argv: &[OsString], timeout: Duration) -> Result<String, String> 
     if argv.is_empty() {
         return windows_sleep();
     }
+    let done = run_program(argv, timeout, false)?;
+    let (shown, status, err) = (done.program, done.status, done.stderr);
+    if status.success() {
+        Ok(format!("{shown} exited with {status}"))
+    } else if err.is_empty() {
+        Err(format!("{shown} exited with {status}"))
+    } else {
+        Err(format!("{shown} exited with {status}: {err}"))
+    }
+}
+
+/// A program [`run_program`] ran to the end.
+#[derive(Debug)]
+pub(crate) struct Finished {
+    /// The program, as given
+    pub program: String,
+    pub status: std::process::ExitStatus,
+    /// End of its standard output (empty unless asked for)
+    pub stdout: String,
+    /// End of its standard error
+    pub stderr: String,
+}
+
+/// Run `argv` (program first, never empty) with no shell and no stdin,
+/// keeping the end of its stderr (and of its stdout with `keep_stdout`);
+/// wait at most `timeout`, then kill it. `Err`: could not start, or timeout.
+pub(crate) fn run_program(
+    argv: &[OsString],
+    timeout: Duration,
+    keep_stdout: bool,
+) -> Result<Finished, String> {
     let Some((program, args)) = argv.split_first() else {
         return Err("no program to run".into());
     };
@@ -398,19 +429,27 @@ pub fn run_argv(argv: &[OsString], timeout: Duration) -> Result<String, String> 
     let mut child = Command::new(program)
         .args(args)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(if keep_stdout {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("cannot start {shown}: {e}"))?;
-    // Read stderr on its own thread, so a chatty program never blocks on a
-    // full pipe while we wait for it.
-    let stderr = child.stderr.take().map(|mut s| {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = s.read_to_end(&mut buf);
-            buf
+    // Read the pipes on their own threads, so a chatty program never blocks
+    // on a full pipe while we wait for it.
+    fn drain<R: Read + Send + 'static>(r: Option<R>) -> Option<std::thread::JoinHandle<Vec<u8>>> {
+        r.map(|mut s| {
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = s.read_to_end(&mut buf);
+                buf
+            })
         })
-    });
+    }
+    let stdout = drain(child.stdout.take());
+    let stderr = drain(child.stderr.take());
     let started = Instant::now();
     let status = loop {
         match child.try_wait() {
@@ -427,24 +466,24 @@ pub fn run_argv(argv: &[OsString], timeout: Duration) -> Result<String, String> 
             Err(e) => return Err(format!("cannot wait for {shown}: {e}")),
         }
     };
-    let err = stderr
-        .and_then(|t| t.join().ok())
-        .map(|b| {
-            let text = String::from_utf8_lossy(&b).trim().to_string();
-            let start = text.len().saturating_sub(STDERR_TAIL);
-            let start = (start..=text.len())
-                .find(|i| text.is_char_boundary(*i))
-                .unwrap_or(text.len());
-            text[start..].to_string()
-        })
-        .unwrap_or_default();
-    if status.success() {
-        Ok(format!("{shown} exited with {status}"))
-    } else if err.is_empty() {
-        Err(format!("{shown} exited with {status}"))
-    } else {
-        Err(format!("{shown} exited with {status}: {err}"))
-    }
+    let tail = |t: Option<std::thread::JoinHandle<Vec<u8>>>| {
+        t.and_then(|t| t.join().ok())
+            .map(|b| {
+                let text = String::from_utf8_lossy(&b).trim().to_string();
+                let start = text.len().saturating_sub(STDERR_TAIL);
+                let start = (start..=text.len())
+                    .find(|i| text.is_char_boundary(*i))
+                    .unwrap_or(text.len());
+                text[start..].to_string()
+            })
+            .unwrap_or_default()
+    };
+    Ok(Finished {
+        program: shown,
+        status,
+        stdout: tail(stdout),
+        stderr: tail(stderr),
+    })
 }
 
 /// Run the `command` of `setting` ([`run_argv`] with [`COMMAND_TIMEOUT`]).

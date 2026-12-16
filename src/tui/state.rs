@@ -722,6 +722,15 @@ fn apply_download(row: &mut JobRow, event: JsonEvent) {
         JsonEvent::Duplicate { kind, action, .. } => {
             row.status = Some(format!("Duplicate ({kind}): {action}"));
         }
+        JsonEvent::RuleCommand {
+            rule, ok, message, ..
+        } => {
+            row.status = Some(if ok {
+                format!("Rule '{rule}' ran its command")
+            } else {
+                format!("Rule '{rule}' command failed: {message}")
+            });
+        }
         JsonEvent::Error { message, .. } => row.error = Some(message),
     }
 }

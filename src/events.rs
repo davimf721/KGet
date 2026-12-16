@@ -206,6 +206,12 @@ pub struct FileProgressEntry {
 /// {"v":1,"event":"duplicate","kind":"url","action":"skip","path":"/abs/x.iso","existing_id":"…"}
 /// {"v":1,"event":"duplicate","kind":"content","action":"linked","path":"/abs/old.iso","existing_id":"…","sha256":"…"}
 /// ```
+///
+/// A rule with a `run` command adds, after `saved` (KGet 1.9):
+///
+/// ```text
+/// {"v":1,"event":"rule_command","rule":"Notify","program":"notify","ok":true,"exit_code":0,"message":"notify exited with exit status: 0"}
+/// ```
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum JsonEvent {
@@ -281,6 +287,20 @@ pub enum JsonEvent {
     },
     /// The file was written to its final location.
     Saved { path: String, bytes: u64 },
+    /// A matching rule's `run` command finished (after `saved`, before
+    /// `completed`). `ok` is false when it could not start, exited with a
+    /// non-zero status or ran out of time; the download still succeeded.
+    /// `output` is the end of its stdout and stderr.
+    RuleCommand {
+        rule: String,
+        program: String,
+        ok: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        exit_code: Option<i32>,
+        message: String,
+        #[serde(skip_serializing_if = "String::is_empty", default)]
+        output: String,
+    },
     /// The download finished successfully.
     Completed,
     /// The download failed.

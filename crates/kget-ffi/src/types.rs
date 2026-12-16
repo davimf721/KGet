@@ -647,6 +647,17 @@ pub enum JobEventRecord {
     },
     /// The file was written to its final location
     Saved { id: u64, path: String, bytes: u64 },
+    /// A matching rule's `run` command finished; `ok` is false when it could
+    /// not start, failed or ran out of time (the download still succeeded)
+    RuleCommand {
+        id: u64,
+        rule: String,
+        program: String,
+        ok: bool,
+        exit_code: Option<i32>,
+        message: String,
+        output: String,
+    },
     /// The transfer finished successfully
     Completed { id: u64 },
     /// The transfer failed
@@ -676,6 +687,7 @@ impl JobEventRecord {
             | JobEventRecord::TorrentStats { id, .. }
             | JobEventRecord::Rule { id, .. }
             | JobEventRecord::Duplicate { id, .. }
+            | JobEventRecord::RuleCommand { id, .. }
             | JobEventRecord::Saved { id, .. }
             | JobEventRecord::Completed { id }
             | JobEventRecord::Error { id, .. }
@@ -803,6 +815,22 @@ fn download_event(id: u64, event: JsonEvent) -> JobEventRecord {
             sha256,
         },
         JsonEvent::Saved { path, bytes } => JobEventRecord::Saved { id, path, bytes },
+        JsonEvent::RuleCommand {
+            rule,
+            program,
+            ok,
+            exit_code,
+            message,
+            output,
+        } => JobEventRecord::RuleCommand {
+            id,
+            rule,
+            program,
+            ok,
+            exit_code,
+            message,
+            output,
+        },
         JsonEvent::Completed => JobEventRecord::Completed { id },
         JsonEvent::Error {
             code,
