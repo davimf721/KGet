@@ -199,7 +199,7 @@ fn backslash_warning(line: &str) -> Option<&'static str> {
                 chars.next();
             }
             '\\' if !single => {
-                return Some(r#"Backslashes need quotes: "C:\Tools\scan.exe" {path}"#);
+                return Some(r"Backslashes need single quotes: 'C:\Tools\scan.exe' {path}");
             }
             _ => {}
         }
@@ -209,7 +209,7 @@ fn backslash_warning(line: &str) -> Option<&'static str> {
 
 /// Example in the empty Run field.
 const RUN_HINT: &str = if cfg!(windows) {
-    r#""C:\Tools\scan.exe" {path}"#
+    r"'C:\Tools\scan.exe' {path}"
 } else {
     "notify-send Downloaded {path}"
 };
@@ -822,6 +822,16 @@ mod tests {
         assert!(warn(&saved).is_none(), "{saved}");
         assert!(warn(r#""a \" b" c\d"#).is_some());
         assert!(warn(r#""a \" b" 'c\d'"#).is_none());
+        // Double quotes still treat a backslash as an escape: single quotes
+        // keep a UNC path whole.
+        assert_eq!(
+            command_preview(r"'\\server\share\scan.exe' {path}").unwrap()[0],
+            r"\\server\share\scan.exe"
+        );
+        assert_eq!(
+            command_preview(r#""\\server\share\scan.exe" {path}"#).unwrap()[0],
+            r"\server\share\scan.exe"
+        );
     }
 
     #[test]

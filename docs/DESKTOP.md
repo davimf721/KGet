@@ -213,14 +213,15 @@ rule.
 
 **Run** starts a program once the matching download is saved, like `run` in `kget --rules add`. Type the program and its
 arguments on one line, split like the command line splits them (quotes group words); the form shows the list it reads,
-`program: notify-send [Downloaded] [{path}]`. On Windows, put a path with backslashes in quotes
-(`"C:\Tools\scan.exe" {path}`): outside quotes a backslash is dropped, and the form warns when that happens. In the
-arguments, `{path}` is the saved file, `{name}` its name, `{url}` the link (without a user name or password) and
-`{size}` its size in bytes. The program runs without a shell (`$VAR`, `|` and `;` mean nothing), in the file's folder,
-with no input, and is stopped after **Run time limit** seconds (600 when empty, at most 3600). It does not run when the
-file was skipped (a duplicate, or a file kept as it was). A program that fails is a warning on the download's card,
-never a failed download. The form refuses what `kget --rules add` refuses: an unknown placeholder, a placeholder as the
-program, a time limit without a command.
+`program: notify-send [Downloaded] [{path}]`. On Windows, put a path with backslashes in single quotes
+(`'C:\Tools\scan.exe' {path}`): outside quotes a backslash is dropped, and the form warns when that happens; inside
+double quotes it still escapes the next character, so `\\server\share` would lose one. In the arguments, `{path}` is the
+saved file, `{name}` its name, `{url}` the link (without a user name or password) and `{size}` its size in bytes. The
+program runs without a shell (`$VAR`, `|` and `;` mean nothing), in the file's folder, with no input, and is stopped
+after **Run time limit** seconds (600 when empty, at most 3600). It does not run when the file was skipped (a duplicate,
+or a file kept as it was). A program that fails is a warning on the download's card, never a failed download. The form
+refuses what `kget --rules add` refuses: an unknown placeholder, a placeholder as the program, a time limit without a
+command.
 
 ## Settings
 
