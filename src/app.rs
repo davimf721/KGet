@@ -451,6 +451,16 @@ struct Tracked {
     identity: (String, Option<String>),
 }
 
+/// The daemon does not know the method: `DaemonSource` turns an
+/// [`RpcError`](crate::daemon::protocol::RpcError) into its `Display`,
+/// `"<message> (code <code>)"`; a test ties the two together.
+fn is_method_not_found(error: &str) -> bool {
+    error.ends_with(&format!(
+        "(code {})",
+        crate::daemon::protocol::codes::METHOD_NOT_FOUND
+    ))
+}
+
 fn identity(job: &DownloadJob) -> (String, Option<String>) {
     (job.url.clone(), job.output.clone())
 }
@@ -468,8 +478,8 @@ struct Worker {
     /// Last when-done status sent (daemon only)
     when_done: Option<WhenDoneStatus>,
     when_done_at: Instant,
-    /// The daemon of this connection has no when-done (its first answer was
-    /// an error): not asked again until the next connection.
+    /// The daemon of this connection has no when-done (it answered
+    /// `METHOD_NOT_FOUND`): not asked again until the next connection.
     when_done_missing: bool,
     /// Jobs of a daemon that stopped answering, by frontend id. They may
     /// still run there, so they are never started again in this process
@@ -594,8 +604,9 @@ impl Worker {
     }
 
     /// Only a daemon has a when-done action. An older daemon without it
-    /// answers its first question with an error: nothing is sent, and it is
-    /// not asked again until the next connection ([`Self::announce`]).
+    /// answers `METHOD_NOT_FOUND`: nothing is sent, and it is not asked
+    /// again until the next connection ([`Self::announce`]). Other failures
+    /// are asked again at the next poll.
     fn refresh_when_done(&mut self, always: bool) {
         self.when_done_at = Instant::now();
         if !self.source.is_daemon() {
@@ -612,9 +623,8 @@ impl Worker {
                     self.send(WorkerToGuiMessage::WhenDone { status });
                 }
             }
-            // Never answered on this connection: it does not have it.
-            Err(_) if self.when_done.is_none() => self.when_done_missing = true,
-            // It did answer before: a passing failure, ask again later.
+            Err(e) if is_method_not_found(&e) => self.when_done_missing = true,
+            // A passing failure: ask again at the next poll.
             Err(_) => {}
         }
     }
@@ -1598,8 +1608,8 @@ mod tests {
     struct WhenDoneDaemon {
         inner: LocalSource,
         status: std::sync::Arc<std::sync::Mutex<WhenDoneStatus>>,
-        /// An older daemon: `when_done.get` is an unknown method
-        missing: bool,
+        /// `when_done.get` fails with this (an older daemon, a passing failure)
+        fails: Option<String>,
         /// Questions asked
         asked: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     }
@@ -1648,8 +1658,8 @@ mod tests {
         fn when_done(&self) -> Result<WhenDoneStatus, String> {
             self.asked
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            if self.missing {
-                return Err("Method not found".into());
+            if let Some(e) = &self.fails {
+                return Err(e.clone());
             }
             Ok(self.status.lock().unwrap().clone())
         }
@@ -1678,7 +1688,7 @@ mod tests {
         let daemon = WhenDoneDaemon {
             inner: LocalSource::new(manager),
             status: status.clone(),
-            missing: false,
+            fails: None,
             asked: Default::default(),
         };
         let (tx, cmd_rx) = std::sync::mpsc::channel();
@@ -1749,22 +1759,22 @@ mod tests {
         assert_eq!(status.lock().unwrap().setting, shutdown);
     }
 
-    #[test]
-    fn an_older_daemon_without_when_done_is_asked_once() {
+    /// Questions a daemon failing with `fails` gets over a bit more than
+    /// two polls, and no WhenDone is sent.
+    fn questions_when_failing_with(fails: String) -> usize {
         let manager = JobManager::with_concurrency(Config::default(), 1);
         manager.set_record_history(false);
         let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let daemon = WhenDoneDaemon {
             inner: LocalSource::new(manager),
             status: Default::default(),
-            missing: true,
+            fails: Some(fails),
             asked: asked.clone(),
         };
         let (_tx, cmd_rx) = std::sync::mpsc::channel::<DownloadCommand>();
         let (msg_tx, rx) = std::sync::mpsc::channel();
         let worker = Worker::new(Box::new(daemon), Config::default(), msg_tx);
         let _worker = thread::spawn(move || worker.run(cmd_rx));
-        // Several polls go by: no message, and a single question.
         let deadline = Instant::now() + WHEN_DONE_POLL * 2 + Duration::from_millis(500);
         while let Some(left) = deadline.checked_duration_since(Instant::now()) {
             match rx.recv_timeout(left) {
@@ -1772,7 +1782,21 @@ mod tests {
                 Err(_) => break,
             }
         }
-        assert_eq!(asked.load(std::sync::atomic::Ordering::Relaxed), 1);
+        asked.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[test]
+    fn an_older_daemon_without_when_done_is_asked_once() {
+        use crate::daemon::protocol::{RpcError, codes};
+        // What DaemonSource makes of the daemon's answer.
+        let unknown = RpcError::new(codes::METHOD_NOT_FOUND, "Method not found").to_string();
+        assert!(is_method_not_found(&unknown), "{unknown}");
+        assert_eq!(questions_when_failing_with(unknown), 1);
+
+        // A passing failure is asked again.
+        let timeout = RpcError::new(codes::TIMEOUT, "no answer").to_string();
+        assert!(!is_method_not_found(&timeout));
+        assert!(questions_when_failing_with(timeout) >= 2);
     }
 
     #[test]
