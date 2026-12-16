@@ -41,8 +41,12 @@ The script:
 1. Builds the Rust binary with the native torrent client (`--features torrent-native`)
 2. Compiles the Swift app with `swiftc` (Apple Silicon, `arm64`)
 3. Assembles `KGet.app` bundle with the Rust binary renamed to `kget-bin`
-4. Compiles and embeds `KGetShareExtension.appex` into `Contents/PlugIns/`
-5. Creates `release/KGet-<version>-macOS-Native.dmg`
+4. Compiles and embeds `KGetShareExtension.appex` into `Contents/PlugIns/`, linked like Xcode links an app
+   extension (`-application-extension`, entry point `NSExtensionMain`); a failure stops the build
+5. Signs inside out, without `--deep`: `kget-bin`, then the extension with
+   `ShareExtension/ShareExtension.entitlements` (App Sandbox, which macOS requires before it registers an extension),
+   then the app with `KGet/KGet.entitlements`; the build stops if the signed extension lacks the App Sandbox
+6. Creates `release/KGet-<version>-macOS-Native.dmg`
 
 ## Requirements
 
