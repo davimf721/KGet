@@ -1,5 +1,4 @@
 use std::error::Error;
-use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -125,27 +124,9 @@ impl TorrentDownloader {
     }
 
     fn open_url_system(url: &str) -> Result<(), Box<dyn Error + Send + Sync>> {
-        use crate::system_open::{Action, allow};
-        if !allow(Action::Open, url.as_ref())? {
-            return Ok(());
-        }
-        #[cfg(windows)]
-        {
-            Command::new("cmd").args(["/C", "start", "", url]).spawn()?;
-            return Ok(());
-        }
-        #[cfg(target_os = "macos")]
-        {
-            Command::new("open").arg(url).spawn()?;
-            return Ok(());
-        }
-        #[cfg(all(unix, not(target_os = "macos")))]
-        {
-            Command::new("xdg-open").arg(url).spawn()?;
-            return Ok(());
-        }
-        #[allow(unreachable_code)]
-        Err("Unsupported platform for opening URLs".into())
+        use crate::system_open::{Action, open};
+        open(Action::Open, url.as_ref())?;
+        Ok(())
     }
 
     fn transmission_settings() -> (String, Option<BasicAuth>, String) {
