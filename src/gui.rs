@@ -627,14 +627,16 @@ impl KGetGui {
     }
 
     fn open_download_file(&self, path: &str) {
+        let Ok(path) = kget::shell_open::absolute_target(path.as_ref()) else {
+            return;
+        };
+        let path: &std::ffi::OsStr = &path;
         #[cfg(target_os = "macos")]
         let _ = std::process::Command::new("open").arg(path).spawn();
         #[cfg(target_os = "linux")]
         let _ = std::process::Command::new("xdg-open").arg(path).spawn();
         #[cfg(target_os = "windows")]
-        let _ = std::process::Command::new("cmd")
-            .args(["/C", "start", "", path])
-            .spawn();
+        let _ = kget::shell_open::open(path);
     }
 
     fn copy_to_clipboard(text: &str) {

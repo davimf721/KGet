@@ -1,4 +1,5 @@
 use std::error::Error;
+#[cfg(not(windows))]
 use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
@@ -127,7 +128,7 @@ impl TorrentDownloader {
     fn open_url_system(url: &str) -> Result<(), Box<dyn Error + Send + Sync>> {
         #[cfg(windows)]
         {
-            Command::new("cmd").args(["/C", "start", "", url]).spawn()?;
+            crate::shell_open::open(url.as_ref())?;
             return Ok(());
         }
         #[cfg(target_os = "macos")]

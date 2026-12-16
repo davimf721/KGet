@@ -821,6 +821,9 @@ pub(crate) fn open_with_system(path: &Path, reveal: bool) -> Result<(), BoxError
     if !path.exists() {
         return Err(format!("{} does not exist", path.display()).into());
     }
+    // Absolute, so a name that starts with `-` is never read as an option
+    // and a bare name is never looked up in a search path.
+    let path = &std::path::absolute(path)?;
     #[cfg(target_os = "macos")]
     {
         let mut cmd = std::process::Command::new("open");
@@ -838,10 +841,7 @@ pub(crate) fn open_with_system(path: &Path, reveal: bool) -> Result<(), BoxError
                 .raw_arg(format!("/select,\"{}\"", path.display()))
                 .spawn()?;
         } else {
-            std::process::Command::new("cmd")
-                .args(["/C", "start", ""])
-                .arg(path)
-                .spawn()?;
+            kget::shell_open::open(path.as_os_str())?;
         }
     }
     #[cfg(all(unix, not(target_os = "macos")))]
