@@ -68,6 +68,12 @@ A barra de status, no rodapé, conta os downloads em andamento e os concluídos.
 também tem **Clear Completed**, que tira da lista todos os cards terminados: concluídos, com falha e cancelados (o
 histórico os mantém).
 
+Quando sai um KGet mais novo, a barra de status também diz "KGet 1.9.1 is available": clique para abrir a página da
+release no navegador, ou em **×** para escondê-lo até o próximo início. O app pergunta ao GitHub no máximo uma vez
+por dia, pelo proxy de [Settings](#settings), e lembra a resposta no `update-check.json` da pasta de configuração;
+nada é baixado nem instalado. **Updates**, em Settings, desliga a consulta (`gui.check_updates`); o
+`kget --check-update` pergunta pela linha de comando.
+
 O KGet abre uma vez só: abrir de novo (ou abrir um link `kget://`, ou um arquivo que você abre com ele) traz a janela
 aberta para a frente, mostra a aba Downloads e põe o link no campo de URL.
 
@@ -210,8 +216,7 @@ recusada e a aba as recarrega. As tags digitadas na linha de adicionar são grav
 
 <!-- SCREENSHOT: desktop-settings.png: the Settings tab -->
 
-**Settings** reúne configurações que a linha de comando salva com `kget --save-config`, e a pasta de downloads do
-app:
+**Settings** reúne configurações que a linha de comando salva com `kget --save-config`, e duas do próprio app:
 
 - **Proxy**: ligado ou desligado, tipo (HTTP, HTTPS, SOCKS5), host, porta, usuário e senha. A senha vai para o
   keychain do sistema, nunca para o `config.json`.
@@ -220,6 +225,8 @@ app:
 - **Torrent**: a porta de escuta.
 - **Downloads folder**, com **Browse…**: a pasta do **Save to** do app (`gui.download_dir`, que o `--save-config`
   não grava).
+- **Updates**: **Look for a new version of KGet once a day** (`gui.check_updates`, ligado por padrão), para o aviso
+  na [barra de status](#a-janela-principal).
 
 **Save** grava no `config.json`; **Revert** descarta as mudanças. Se alguma dessas configurações mudou fora do app
 desde que a aba a leu, salvar é recusado e a aba recarrega. Os downloads iniciados depois de salvar usam as novas

@@ -68,6 +68,12 @@ La barra de estado, al pie, cuenta las descargas en curso y las completadas. Cua
 tiene **Clear Completed**, que quita de la lista todas las tarjetas terminadas: completadas, con fallo y canceladas
 (el historial las conserva).
 
+Cuando sale un KGet más nuevo, la barra de estado también dice "KGet 1.9.1 is available": haz clic para abrir la
+página del release en el navegador, o en **×** para ocultarlo hasta el próximo inicio. La app pregunta a GitHub como
+máximo una vez al día, a través del proxy de [Settings](#settings), y recuerda la respuesta en `update-check.json` en
+la carpeta de configuración; no se descarga ni se instala nada. **Updates**, en Settings, desactiva la consulta
+(`gui.check_updates`); `kget --check-update` pregunta desde la línea de comandos.
+
 KGet se abre una sola vez: abrirlo de nuevo (o abrir un enlace `kget://`, o un archivo que abres con él) trae al
 frente la ventana abierta, muestra la pestaña Downloads y pone el enlace en su campo de URL.
 
@@ -213,8 +219,7 @@ con las de la regla que coincida.
 
 <!-- SCREENSHOT: desktop-settings.png: the Settings tab -->
 
-**Settings** reúne opciones que la línea de comandos guarda con `kget --save-config`, y la carpeta de descargas de la
-app:
+**Settings** reúne opciones que la línea de comandos guarda con `kget --save-config`, y dos de la propia app:
 
 - **Proxy**: activado o no, tipo (HTTP, HTTPS, SOCKS5), host, puerto, usuario y contraseña. La contraseña va al
   llavero del sistema, nunca a `config.json`.
@@ -223,6 +228,8 @@ app:
 - **Torrent**: el puerto de escucha.
 - **Downloads folder**, con **Browse…**: la carpeta de **Save to** de la app (`gui.download_dir`, que
   `--save-config` no guarda).
+- **Updates**: **Look for a new version of KGet once a day** (`gui.check_updates`, activado por defecto), para el
+  aviso en la [barra de estado](#la-ventana-principal).
 
 **Save** las escribe en `config.json`; **Revert** descarta los cambios. Si alguna de estas opciones cambió fuera de
 la app desde que la pestaña la leyó, guardar se rechaza y la pestaña se recarga. Las descargas iniciadas después de

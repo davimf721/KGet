@@ -66,6 +66,12 @@ The status bar at the bottom counts the running and completed downloads. Once a 
 **Clear Completed**, which takes every finished card off the list: completed, failed and cancelled (the history
 keeps them).
 
+When a newer KGet is out, the status bar also says "KGet 1.9.1 is available": click it to open the release page in
+the browser, or **×** to hide it until the next start. The app asks GitHub at most once a day, through the proxy in
+[Settings](#settings), and remembers the answer in `update-check.json` in the config folder; nothing is downloaded
+or installed. **Updates** in Settings turns the check off (`gui.check_updates`); `kget --check-update` asks from the
+command line.
+
 KGet runs once: opening it again (or opening a `kget://` link, or a file you open with it) brings the open window to
 the front, shows the Downloads tab and puts the link in its URL field.
 
@@ -207,7 +213,7 @@ rule.
 
 <!-- SCREENSHOT: desktop-settings.png: the Settings tab -->
 
-**Settings** holds settings the command line saves with `kget --save-config`, and the app's downloads folder:
+**Settings** holds settings the command line saves with `kget --save-config`, and two of the app's own:
 
 - **Proxy**: on or off, type (HTTP, HTTPS, SOCKS5), host, port, user name and password. The password goes to the
   system keychain, never to `config.json`.
@@ -216,6 +222,8 @@ rule.
 - **Torrent**: the listening port.
 - **Downloads folder**, with **Browse…**: the app's **Save to** folder (`gui.download_dir`, which
   `--save-config` does not set).
+- **Updates**: **Look for a new version of KGet once a day** (`gui.check_updates`, on by default), for the notice in
+  the [status bar](#the-main-window).
 
 **Save** writes them to `config.json`; **Revert** drops the changes. If one of these settings changed outside the
 app since the tab read it, the save is refused and the tab reloads. Downloads started after a save use the new

@@ -725,6 +725,34 @@ fn dropped_input(path: Option<&std::path::Path>, bytes: Option<&[u8]>) -> Option
 // Times and bandwidth
 // ============================================================================
 
+/// Ask once a day whether a newer KGet is out, on its own thread: it may
+/// block up to 3 s. Does nothing when `gui.check_updates` is off.
+fn spawn_update_check(ctx: egui::Context) -> mpsc::Receiver<kget::update::UpdateInfo> {
+    let (tx, rx) = mpsc::channel();
+    let _ = std::thread::Builder::new()
+        .name("kget-update-check".into())
+        .spawn(move || {
+            let config = kget::config::Config::load().unwrap_or_default();
+            if let Some(info) = kget::update::check_daily(&config) {
+                let _ = tx.send(info);
+                ctx.request_repaint();
+            }
+        });
+    rx
+}
+
+/// The page the notice opens: the release's own link when it is one of
+/// KGet's pages, else the release page of its tag. The answer may come from
+/// `update-check.json`, so it is checked again here.
+fn release_link(info: &kget::update::UpdateInfo) -> String {
+    use kget::update::{RELEASE_LINK_PREFIX, RELEASE_PAGE};
+    if info.url.starts_with(RELEASE_LINK_PREFIX) && !info.url.chars().any(char::is_whitespace) {
+        info.url.clone()
+    } else {
+        format!("{RELEASE_PAGE}v{}", info.latest)
+    }
+}
+
 fn unix_now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1329,6 +1357,10 @@ pub struct KGetGui {
     when_done_dialog: Option<when_done::WhenDoneDialog>,
     /// The countdown already asked the system to draw attention to the window
     when_done_alerted: bool,
+    /// Answer of the daily update check, from its thread
+    update_rx: Option<mpsc::Receiver<kget::update::UpdateInfo>>,
+    /// A newer KGet, until the notice is dismissed
+    update: Option<kget::update::UpdateInfo>,
     /// The app's list of unfinished local downloads ([`saved`])
     saved: SavedList,
 
@@ -1391,6 +1423,8 @@ impl KGetGui {
             when_done: None,
             when_done_dialog: None,
             when_done_alerted: false,
+            update_rx: Some(spawn_update_check(ctx.clone())),
+            update: None,
             saved: SavedList::new(saved::default_path()),
             logo_texture,
             download_tx,
@@ -1799,6 +1833,37 @@ impl KGetGui {
     fn open_download_file(&self, path: &str) {
         use kget::system_open::{Action, open};
         let _ = open(Action::Open, path.as_ref());
+    }
+
+    /// "KGet 1.9.1 is available" in the status bar, with its release page
+    /// and a button that hides it until the next start.
+    fn render_update_notice(&mut self, ui: &mut egui::Ui, c: &Colors) {
+        let Some(info) = &self.update else {
+            return;
+        };
+        let link = release_link(info);
+        // Right to left: the dismiss button first.
+        let dismiss = ui
+            .small_button(egui::RichText::new("×").color(c.text_muted))
+            .on_hover_text("Hide until KGet starts again (Settings turns the check off)")
+            .clicked();
+        let open = ui
+            .link(
+                egui::RichText::new(format!("KGet {} is available", info.latest))
+                    .size(11.0)
+                    .color(c.accent),
+            )
+            .on_hover_text(format!("You have {}. Opens {link}", info.current))
+            .clicked();
+        if open {
+            use kget::system_open::{Action, open};
+            if let Err(e) = open(Action::Open, link.as_ref()) {
+                self.status_text = format!("Could not open the release page: {e}");
+            }
+        }
+        if dismiss {
+            self.update = None;
+        }
     }
 
     fn copy_to_clipboard(text: &str) {
@@ -3386,6 +3451,16 @@ fn format_bytes(bytes: u64) -> String {
 impl eframe::App for KGetGui {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.process_status_updates();
+        if let Some(rx) = &self.update_rx {
+            match rx.try_recv() {
+                Ok(info) => {
+                    self.update = Some(info);
+                    self.update_rx = None;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => self.update_rx = None,
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
         self.persist_saved(false);
         self.animation_phase = (self.animation_phase + 0.018) % 1.0;
 
@@ -3500,6 +3575,7 @@ impl eframe::App for KGetGui {
                         {
                             self.clear_completed();
                         }
+                        self.render_update_notice(ui, &c);
                     });
                 });
             });
@@ -3672,6 +3748,27 @@ mod tests {
         window: mpsc::Receiver<WorkerToGuiMessage>,
         open: Arc<AtomicBool>,
         active: Arc<AtomicUsize>,
+    }
+
+    #[test]
+    fn the_update_notice_opens_only_kget_release_pages() {
+        let info = |url: &str| kget::update::UpdateInfo {
+            current: "1.9.0".into(),
+            latest: "1.9.1".into(),
+            newer: true,
+            url: url.into(),
+        };
+        let page = "https://github.com/davimf721/KGet/releases/tag/v1.9.1";
+        assert_eq!(release_link(&info(page)), page);
+        for bad in [
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "https://evil.example/davimf721/KGet/",
+            "https://github.com/davimf721/KGet/ x",
+            "",
+        ] {
+            assert_eq!(release_link(&info(bad)), page, "{bad}");
+        }
     }
 
     fn hub() -> Hub {
