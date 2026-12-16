@@ -456,8 +456,10 @@ pub fn run_job(
             cancelled,
             elapsed,
             &tags,
-            content_sha,
-            checked,
+            FileCheck {
+                sha256: content_sha,
+                checked,
+            },
         );
     }
 
@@ -583,6 +585,14 @@ fn torrent_progress(stats: &crate::events::TorrentStats) -> JsonEvent {
     }
 }
 
+/// What the history may say about the saved file's content.
+struct FileCheck {
+    /// SHA-256 computed from the file (never a typed one).
+    sha256: Option<String>,
+    /// A checksum asked for was checked.
+    checked: bool,
+}
+
 /// History entry for a finished job (best-effort; never fails the download).
 fn record_history(
     job: &DownloadJob,
@@ -591,8 +601,7 @@ fn record_history(
     cancelled: bool,
     elapsed: std::time::Duration,
     tags: &[String],
-    sha256: Option<String>,
-    checked: bool,
+    check: FileCheck,
 ) {
     let output_dir = job
         .output
@@ -640,12 +649,12 @@ fn record_history(
         }
         // Only a file that was checked (post_verify, or the HTTP engine);
         // not a torrent, a directory, or a file kept by --no-clobber.
-        Ok(Outcome::Saved(Some(_))) if checked => Some(true),
+        Ok(Outcome::Saved(Some(_))) if check.checked => Some(true),
         _ => None,
     };
     entry.tags = tags.to_vec();
     if status == EntryStatus::Completed {
-        entry.sha256 = sha256;
+        entry.sha256 = check.sha256;
     }
     let _ = DownloadHistory::append(entry, status, error_msg);
 }

@@ -97,7 +97,7 @@ La fila bajo el campo define la descarga:
 - **Turbo**: varias conexiones a la vez, reanudable (`kget -a`). Activado por defecto.
 - **Verify** (activado por defecto): comprueba el SHA-256 del archivo al terminar. Sin un checksum esperado, solo se
   calculan los archivos ISO. Activado, muestra un campo **SHA256** para el checksum esperado, y una diferencia hace
-  fallar las descargas HTTP(S), WebDAV y `hf://`; las descargas FTP y SFTP todavía no se comprueban.
+  fallar la descarga y borra el archivo, también en FTP y SFTP.
 - **Start**: vacío empieza ahora; `03:00` empieza la próxima vez que el reloj marque las 03:00; `2026-12-20 03:00`
   ese día (ver [Programación](#programación-y-ancho-de-banda)).
 - **Tags**: separadas por comas, se guardan en el historial como `--tag`.
