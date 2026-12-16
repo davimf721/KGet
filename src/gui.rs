@@ -215,7 +215,7 @@ pub fn run(config: kget::config::Config, initial_url: Option<String>) -> Result<
                         (None, None) => {}
                     }
                     if let (Some(app), Some(url)) = (slot.as_mut(), url) {
-                        app.url = url;
+                        app.take_link(url);
                     }
                 }
                 Ok(Box::new(Window {
@@ -401,7 +401,10 @@ impl QuitGuard {
                 1 => "1 download has not finished. Quitting stops it.".to_string(),
                 n => format!("{n} downloads have not finished. Quitting stops them."),
             });
-            ui.label("What was downloaded is kept: add the same link again to continue.");
+            ui.label(
+                "What was downloaded is kept: they are listed again the next time you open \
+                 KGet, and Resume continues them.",
+            );
             ui.add_space(10.0);
             ui.horizontal(|ui| {
                 quit = ui.button("Quit").clicked();
@@ -426,8 +429,9 @@ impl eframe::App for Window {
         while let Ok(action) = self.actions.try_recv() {
             match action {
                 AppAction::Show(url) => {
+                    // In the URL field of the Downloads tab, where it shows.
                     if let Some(url) = url {
-                        gui.url = url;
+                        gui.take_link(url);
                     }
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
