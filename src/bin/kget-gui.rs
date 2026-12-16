@@ -66,6 +66,8 @@ fn main() {
         .and_then(|config| {
             gui::run(config, url).map_err(|e| format!("Could not open the window: {e}"))
         });
+    // A rule's command started by the app does not outlive it.
+    kget::process::kill_running();
     if let Err(msg) = result {
         fail(&format!("Error: {msg}"), 1);
     }

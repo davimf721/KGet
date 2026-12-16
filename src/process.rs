@@ -10,7 +10,9 @@
 //!   end is read once it exits. Something it leaves running in the
 //!   background (a viewer opened by `xdg-open`) may keep those files open:
 //!   nothing waits for it, and no reader thread is left behind (the daemon
-//!   runs one command per download).
+//!   runs one command per download). Those files have no size limit (the
+//!   pipes kept at most 4 KiB in memory): with the temporary folder on a
+//!   tmpfs, a chatty background process uses RAM until it closes them.
 //! - A program that exits normally keeps what it started in the background:
 //!   that is how a viewer stays open.
 
@@ -120,8 +122,8 @@ impl Tree {
 }
 
 /// Stop every program [`run`] is waiting for, with what it started. Called
-/// before KGet quits on a second Ctrl+C, so no command is left running on
-/// its own.
+/// before KGet quits on a second Ctrl+C, at the end of the daemon's stop and
+/// when the desktop app closes, so no command is left running on its own.
 pub fn kill_running() {
     for tree in crate::guard::lock(&RUNNING).iter() {
         tree.kill();
