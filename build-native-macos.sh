@@ -274,6 +274,18 @@ if [ -n "$CERT_NAME" ]; then
     codesign --verify --strict --deep --verbose=2 "${TEMP_APP}"
 
     print_success "App signed with: $CERT_NAME"
+
+    # With an App Store Connect API key (release.yml sets these from the
+    # APPLE_API_* secrets), notarize the app itself and staple its ticket, so
+    # the copy in /Applications opens without a network check too. The DMG is
+    # notarized afterwards by release.yml.
+    if [ -n "${KGET_NOTARY_KEY:-}" ]; then
+        print_step "Notarizing the app..."
+        ditto -c -k --keepParent "${TEMP_APP}" "${TEMP_BUILD_DIR}/${APP_NAME}.zip"
+        bash scripts/notarize.sh "${TEMP_BUILD_DIR}/${APP_NAME}.zip" "${TEMP_APP}"
+        rm -f "${TEMP_BUILD_DIR}/${APP_NAME}.zip"
+        print_success "App notarized and stapled!"
+    fi
 else
     # Ad-hoc signing for local use
     codesign --force --deep --sign - "${TEMP_APP}"

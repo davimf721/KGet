@@ -113,31 +113,74 @@ Not prepared yet. A Flathub app needs more than a manifest:
 ## macOS signing and notarization
 
 The release DMG is ad-hoc signed and not notarized, so macOS blocks the first open until the user
-right-clicks the app and chooses Open. `release.yml` can sign and notarize it instead: the
-`macOS app (DMG)` job (through `.github/actions/macos-dmg`) signs `KGet.app` with a Developer ID
-Application certificate, with the hardened runtime and a secure timestamp, then signs the DMG,
-sends it to Apple's notary service with `notarytool`, and staples the ticket with `stapler`.
+right-clicks the app and chooses Open. `release.yml` can sign and notarize it instead. The
+`macOS app (DMG)` job (through `.github/actions/macos-dmg`):
+
+1. signs `KGet.app` with a Developer ID Application certificate, inside out, with the hardened
+   runtime and a secure timestamp (`build-native-macos.sh`);
+2. notarizes the app and staples its ticket, so the copy in Applications opens without a network
+   check too;
+3. builds the DMG, signs it, notarizes it and staples it.
+
+Notarization uses an App Store Connect API key (`scripts/notarize.sh`, `notarytool --key`), the
+method Apple recommends for CI: it does not depend on a personal Apple ID password and can be
+revoked on its own.
 
 It needs a membership in the Apple Developer Program and these five repository secrets
-(Settings, Secrets and variables, Actions):
+(Settings, Secrets and variables, Actions, New repository secret):
 
 | Secret | What it is |
 |--------|------------|
-| `APPLE_CERTIFICATE_P12` | The Developer ID Application certificate with its private key, exported from Keychain Access as a `.p12` file, in base64 (`base64 -i cert.p12 \| pbcopy`) |
+| `APPLE_CERTIFICATE_P12` | The Developer ID Application certificate with its private key, a `.p12` file, in base64 |
 | `APPLE_CERTIFICATE_PASSWORD` | The password chosen when exporting the `.p12` |
-| `APPLE_ID` | The Apple ID (email) of the developer account |
-| `APPLE_TEAM_ID` | The Team ID, shown in the developer account under Membership details |
-| `APPLE_APP_PASSWORD` | An app-specific password for that Apple ID, created at account.apple.com (Sign-In and Security) |
+| `APPLE_API_KEY_P8` | The App Store Connect API key, the `.p8` file: its text, or the file in base64 |
+| `APPLE_API_KEY_ID` | The Key ID of that key |
+| `APPLE_API_ISSUER_ID` | The Issuer ID shown above the list of keys |
+
+### Getting each one
+
+**The certificate** (`APPLE_CERTIFICATE_P12`, `APPLE_CERTIFICATE_PASSWORD`), on a Mac:
+
+1. Keychain Access, Certificate Assistant, Request a Certificate From a Certificate Authority:
+   your email, "Saved to disk". This creates the private key in your login keychain and a
+   `.certSigningRequest` file.
+2. At [developer.apple.com/account/resources/certificates](https://developer.apple.com/account/resources/certificates),
+   the + button, **Developer ID Application**, upload the request, download the `.cer` and
+   double-click it. Only the Account Holder of the team can create this certificate type.
+3. In Keychain Access, My Certificates, right-click "Developer ID Application: <name> (<team>)",
+   Export, format Personal Information Exchange (`.p12`), with a strong password. That password is
+   `APPLE_CERTIFICATE_PASSWORD`.
+4. `base64 -i Certificates.p12 | pbcopy` and paste it as `APPLE_CERTIFICATE_P12`. Then delete the
+   `.p12` file; keep the key in the keychain (or a backup of the `.p12` somewhere safe), since a
+   lost key means a new certificate.
+
+**The API key** (`APPLE_API_KEY_P8`, `APPLE_API_KEY_ID`, `APPLE_API_ISSUER_ID`):
+
+1. At [appstoreconnect.apple.com](https://appstoreconnect.apple.com), Users and Access,
+   Integrations, App Store Connect API, Team Keys. The first time, request access to the API.
+2. The + button, a name such as "KGet notarization", access **Developer**, Generate.
+3. Download the `.p8` file; Apple lets you download it only once. Paste its text (or
+   `base64 -i AuthKey_<id>.p8`) as `APPLE_API_KEY_P8`, then delete the file.
+4. The Key ID in that row is `APPLE_API_KEY_ID`; the Issuer ID above the list is
+   `APPLE_API_ISSUER_ID`.
+
+To revoke access later, revoke the key on that page and the certificate on the developer site;
+then delete the secrets, and releases go back to unsigned DMGs.
+
+### What the workflow does with them
 
 - **None set** (the case today): signing and notarization are skipped without an error, and the
   run shows a notice. The DMG is the same as before.
 - **All five set:** every release, and every rehearsal (`./release.sh --rehearse`), signs and
-  notarizes. A rehearsal is the way to try the secrets: it sends the DMG to Apple but publishes
-  nothing. If Apple rejects it, the job fails and prints the notary log.
+  notarizes. A rehearsal is the way to try the secrets after adding them: it sends the app and the
+  DMG to Apple but publishes nothing. If Apple rejects either, the job fails and prints the
+  notary log.
 - **Some set:** the job fails and names the missing ones, so a release never goes out unsigned by
   mistake.
 
-The test DMG of pull requests (`ci.yml`) never gets these secrets and is never signed.
+The certificate is imported into a temporary keychain with a random password and the key is
+written to a file in the runner's temporary folder; the last step deletes both, even when the job
+fails. The test DMG of pull requests (`ci.yml`) never gets these secrets and is never signed.
 
 ## Files
 
@@ -151,5 +194,6 @@ The test DMG of pull requests (`ci.yml`) never gets these secrets and is never s
 | `../scripts/check-package-manifests.py` | schema check (CI) |
 | `../scripts/fake-release-manifests.sh` | fills the templates from stand-in files (CI) |
 | `../.github/actions/macos-dmg/action.yml` | builds, and with the `APPLE_*` secrets signs and notarizes, the macOS DMG |
+| `../scripts/notarize.sh` | notarizes and staples the app and the DMG with the API key |
 
 When you change a template, keep `PKGBUILD` and `.SRCINFO` in step and run the CI.
