@@ -31,6 +31,9 @@ final class DownloadLifecycleTests: XCTestCase {
         """.write(to: fake, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fake.path)
 
+        // Any kget-bin these tests start inherits this, so it can never write
+        // to the real history.db or config.json.
+        setenv("KGET_CONFIG_DIR", dir.appendingPathComponent("config").path, 1)
         manager = DownloadManager()
         // UNUserNotificationCenter aborts outside an app bundle.
         manager.showNotifications = false

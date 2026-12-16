@@ -8,6 +8,10 @@ final class LinkSafetyTests: XCTestCase {
     private var manager: DownloadManager!
 
     override func setUp() {
+        // Any kget-bin these tests start inherits this, so it can never write
+        // to the real history.db or config.json.
+        setenv("KGET_CONFIG_DIR", FileManager.default.temporaryDirectory
+            .appendingPathComponent("kget-tests-\(UUID().uuidString)").path, 1)
         manager = DownloadManager()
         // UNUserNotificationCenter aborts outside an app bundle.
         manager.showNotifications = false
