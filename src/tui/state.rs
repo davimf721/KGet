@@ -7,6 +7,7 @@
 use kget::events::{JsonEvent, TorrentStats};
 use kget::jobs::{DownloadState, JobEvent, JobId, JobInfo};
 use kget::queue::{EntryStatus, HistoryEntry, HistoryQuery};
+use kget::when_done::WhenDoneStatus;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::collections::VecDeque;
 
@@ -187,6 +188,8 @@ pub struct App {
     pub message: Option<String>,
     /// An event mentioned a job missing from `jobs`
     pub needs_sync: bool,
+    /// The daemon's when-done action, when one is set
+    pub when_done: Option<WhenDoneStatus>,
 }
 
 impl App {
@@ -206,6 +209,7 @@ impl App {
             speed: VecDeque::with_capacity(SPEED_SAMPLES),
             message: None,
             needs_sync: false,
+            when_done: None,
         }
     }
 

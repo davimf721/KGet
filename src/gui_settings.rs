@@ -513,8 +513,8 @@ impl SettingsView {
             ui.add_space(4.0);
             ui.label(
                 egui::RichText::new(
-                    "Downloads go through the KGet daemon, which reads these settings when it \
-                     starts: restart it (kget daemon) to use them.",
+                    "Downloads go through the KGet daemon: Save also makes it reread \
+                     config.json, and the downloads it starts next use these settings.",
                 )
                 .size(11.0)
                 .color(c.warning),

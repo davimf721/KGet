@@ -436,6 +436,81 @@ pub fn throttle(
     Ok(0)
 }
 
+/// `kget queue when-done [shutdown|sleep|command <cmd>|off|cancel] [--always]`.
+pub fn when_done(
+    action: Option<&str>,
+    command: &[String],
+    always: bool,
+    json_out: bool,
+) -> Result<i32, BoxError> {
+    use crate::when_done::{WhenDone, WhenDoneAction, WhenDoneStatus, parse_command};
+    if action != Some("command") && !command.is_empty() {
+        return Err("only `command` takes a program and arguments".into());
+    }
+    if always && !matches!(action, Some("shutdown" | "sleep" | "command")) {
+        return Err("--always goes with shutdown, sleep or command".into());
+    }
+    let (method, params) = match action {
+        None => ("when_done.get", Value::Null),
+        Some("cancel") => ("when_done.cancel", Value::Null),
+        Some(name) => {
+            let action = match name {
+                "shutdown" => WhenDoneAction::Shutdown,
+                "sleep" => WhenDoneAction::Sleep,
+                "command" => WhenDoneAction::Command,
+                _ => WhenDoneAction::Off,
+            };
+            let command = if action == WhenDoneAction::Command {
+                parse_command(command)?
+            } else {
+                Vec::new()
+            };
+            let setting = WhenDone {
+                action,
+                command,
+                always,
+            };
+            setting.validate()?;
+            ("when_done.set", serde_json::to_value(setting)?)
+        }
+    };
+    let c = client(false)?;
+    let value = c.call(method, params).map_err(|e| {
+        if e.code == super::protocol::codes::METHOD_NOT_FOUND {
+            "The running KGet daemon is older than this kget and has no when-done action. Restart it (`kget daemon stop`, then `kget daemon`).".into()
+        } else {
+            BoxError::from(e)
+        }
+    })?;
+    if json_out {
+        println!("{value}");
+        return Ok(0);
+    }
+    let status: WhenDoneStatus = serde_json::from_value(value)?;
+    match status.cancelled {
+        Some(true) => println!("Countdown stopped."),
+        Some(false) => println!("No countdown was running."),
+        None => {}
+    }
+    println!("{}", status.line(super::unix_now()));
+    if let Some(last) = &status.last {
+        println!(
+            "Last run: {} at {}: {}",
+            last.action.as_str(),
+            crate::runner::format_local_time(last.at),
+            last.message
+        );
+    }
+    Ok(0)
+}
+
+/// The `when_done.get` line, if the daemon has the method.
+pub fn when_done_line(c: &DaemonClient) -> Option<String> {
+    let v = c.call("when_done.get", Value::Null).ok()?;
+    let status: crate::when_done::WhenDoneStatus = serde_json::from_value(v).ok()?;
+    Some(status.line(super::unix_now()))
+}
+
 /// `500K`, `2M`, `1.5MiB/s` (binary units) as bytes per second, above 0.
 fn parse_rate(rate: &str) -> Result<u64, BoxError> {
     let t = rate.trim();
@@ -493,6 +568,9 @@ pub fn list(json_out: bool) -> Result<i32, BoxError> {
     // Older daemons have no throttle.get: just leave the line out.
     if let Ok(status) = c.call("throttle.get", Value::Null) {
         println!("{}", bandwidth_line(&status));
+    }
+    if let Some(line) = when_done_line(&c) {
+        println!("{line}");
     }
     if jobs.is_empty() {
         println!("The queue is empty.");

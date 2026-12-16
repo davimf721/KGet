@@ -11,6 +11,7 @@ use super::protocol::{
     ThrottleParams, WaitParams, codes, parse_params, redact_info,
 };
 use super::store::JobStore;
+use super::when_done::{Step, WhenDoneCell};
 use super::{Logger, PROTOCOL_VERSION};
 use crate::bandwidth::MeteredState;
 use crate::jobs::{DownloadState, JobEvent, JobId, JobManager};
@@ -18,6 +19,7 @@ use crate::protocol::Protocol;
 use crate::queue::{DownloadHistory, redact_url};
 use crate::runner::{self, DownloadJob};
 use crate::utils;
+use crate::when_done::{LastRun, WhenDone, WhenDoneAction};
 use crate::ytdlp::VideoQuality;
 use crate::{OverwritePolicy, events::JsonEvent};
 use serde_json::{Value, json};
@@ -67,6 +69,8 @@ struct ServiceInner {
     /// The configuration came from `config.json`, so `config.reload` may
     /// reread it. Off for a configuration handed in by an embedder.
     config_reload: AtomicBool,
+    /// What to do when the queue finishes (`when_done.*`)
+    when_done: WhenDoneCell,
 }
 
 impl std::fmt::Debug for Service {
@@ -111,6 +115,7 @@ impl Service {
                 shutdown: Arc::new(AtomicBool::new(false)),
                 submit_lock: Mutex::new(()),
                 config_reload: AtomicBool::new(false),
+                when_done: WhenDoneCell::default(),
             }),
         }
     }
@@ -151,13 +156,18 @@ impl Service {
         &self.inner.logger
     }
 
+    /// The when-done state (see [`crate::when_done`]).
+    pub fn when_done(&self) -> &WhenDoneCell {
+        &self.inner.when_done
+    }
+
     /// Restore metered mode and the jobs saved in the store into the
     /// manager. Returns how many jobs were restored.
     pub fn restore_saved(&self) -> usize {
         let Some(store) = &self.inner.store else {
             return 0;
         };
-        let (saved, metered) = {
+        let (saved, metered, when_done) = {
             let store = store.lock().unwrap_or_else(|e| e.into_inner());
             let _ = store.prune_finished(super::store::MAX_FINISHED);
             let metered = store
@@ -165,8 +175,21 @@ impl Service {
                 .ok()
                 .flatten()
                 .and_then(|v| serde_json::from_str::<MeteredState>(&v).ok());
-            (store.load_all().unwrap_or_default(), metered)
+            let when_done = store
+                .setting(super::when_done::SETTING)
+                .ok()
+                .flatten()
+                .and_then(|v| serde_json::from_str::<WhenDone>(&v).ok());
+            (store.load_all().unwrap_or_default(), metered, when_done)
         };
+        if let Some(setting) = when_done.filter(|w| w.action != WhenDoneAction::Off)
+            && self.inner.when_done.set(setting).is_ok()
+        {
+            self.logger().info(&format!(
+                "when the queue finishes: {}",
+                self.inner.when_done.setting().describe()
+            ));
+        }
         // Before the jobs, so none starts unthrottled in between.
         if let Some(state) = metered.filter(|m| m.on) {
             self.inner.manager.set_metered(state);
@@ -335,6 +358,29 @@ impl Service {
                 self.set_throttle(p)?;
                 Ok(self.throttle_json())
             }
+            "when_done.get" => Ok(self.when_done_json(None)),
+            "when_done.set" => {
+                let p: WhenDone = parse_params_required(params)?;
+                self.inner
+                    .when_done
+                    .set(p)
+                    .map_err(RpcError::invalid_params)?;
+                self.save_when_done()?;
+                let setting = self.inner.when_done.setting();
+                self.logger().info(&format!(
+                    "when the queue finishes: {}",
+                    log_setting(&setting)
+                ));
+                Ok(self.when_done_json(None))
+            }
+            "when_done.cancel" => {
+                let cancelled = self.inner.when_done.cancel();
+                if cancelled {
+                    self.logger()
+                        .info("when-done countdown cancelled by a client");
+                }
+                Ok(self.when_done_json(Some(cancelled)))
+            }
             "shutdown" => {
                 self.logger().info("shutdown requested by a client");
                 self.inner.shutdown.store(true, Ordering::SeqCst);
@@ -345,6 +391,165 @@ impl Service {
                 format!("'{method}' is only available on a daemon connection"),
             )),
             other => Err(RpcError::method_not_found(other)),
+        }
+    }
+
+    fn when_done_json(&self, cancelled: Option<bool>) -> Value {
+        let mut status = self.inner.when_done.status();
+        status.cancelled = cancelled;
+        serde_json::to_value(status).unwrap_or(Value::Null)
+    }
+
+    /// Save the when-done setting for the next start.
+    fn save_when_done(&self) -> Result<(), RpcError> {
+        if let Some(store) = &self.inner.store {
+            let json = serde_json::to_string(&self.inner.when_done.setting())
+                .map_err(RpcError::internal)?;
+            crate::guard::lock(store)
+                .set_setting(super::when_done::SETTING, &json)
+                .map_err(RpcError::internal)?;
+        }
+        Ok(())
+    }
+
+    /// The queue has finished: no job is queued (scheduled ones included),
+    /// running, verifying or paused.
+    pub fn queue_idle(&self) -> bool {
+        self.inner.manager.list().iter().all(|j| {
+            matches!(
+                j.state,
+                DownloadState::Completed | DownloadState::Failed | DownloadState::Cancelled
+            )
+        })
+    }
+
+    /// Watch the queue and fire the when-done action until the handle is
+    /// stopped (see [`crate::when_done`]).
+    pub fn start_when_done(&self) -> Option<PersistHandle> {
+        let rx = self.inner.manager.subscribe();
+        // Paused jobs, so that removing the last one (`remove` accepts a
+        // paused job and only sends `Removed`) also ends the queue. Removing
+        // a job that had already finished does not count.
+        let mut paused: HashSet<JobId> = self
+            .inner
+            .manager
+            .list()
+            .into_iter()
+            .filter(|j| j.state == DownloadState::Paused)
+            .map(|j| j.id)
+            .collect();
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        let service = self.clone();
+        let thread = std::thread::Builder::new()
+            .name("kget-daemon-when-done".into())
+            .spawn(move || {
+                while !flag.load(Ordering::SeqCst) {
+                    let finished = match rx.recv_timeout(Duration::from_millis(250)) {
+                        Ok(JobEvent::State { id, state, .. }) => {
+                            if state == DownloadState::Paused {
+                                paused.insert(id);
+                            } else {
+                                paused.remove(&id);
+                            }
+                            matches!(
+                                state,
+                                DownloadState::Completed
+                                    | DownloadState::Failed
+                                    | DownloadState::Cancelled
+                            )
+                        }
+                        Ok(JobEvent::Removed { id }) => paused.remove(&id),
+                        Ok(_) | Err(RecvTimeoutError::Timeout) => false,
+                        Err(RecvTimeoutError::Disconnected) => break,
+                    };
+                    let cell = &service.inner.when_done;
+                    let now = super::unix_now();
+                    if finished && let Some(step) = cell.on_finished(service.queue_idle(), now) {
+                        service.when_done_step(step);
+                    }
+                    if cell.has_pending()
+                        && let Some(step) = cell.on_tick(service.queue_idle(), now)
+                    {
+                        service.when_done_step(step);
+                    }
+                }
+            })
+            .ok()?;
+        Some(PersistHandle { stop, thread })
+    }
+
+    /// Carry out a when-done step: log it, save the setting, and start the
+    /// command or the shutdown on its own thread.
+    fn when_done_step(&self, step: Step) {
+        let log = self.logger();
+        // The setting may have been used up (once) or re-armed.
+        if let Err(e) = self.save_when_done() {
+            log.warn(&format!("cannot save the when-done setting: {e}"));
+        }
+        let (what, setting) = match step {
+            Step::Countdown(p) => {
+                log.warn(&format!(
+                    "the queue has finished: {} in {} s; `kget queue when-done cancel` stops it",
+                    if p.action == WhenDoneAction::Sleep {
+                        "sleep"
+                    } else {
+                        "shutting down"
+                    },
+                    p.at.saturating_sub(super::unix_now())
+                ));
+                return;
+            }
+            Step::Aborted(action) => {
+                log.info(&format!(
+                    "a download started again: no {}; when-done stays armed",
+                    action.as_str()
+                ));
+                return;
+            }
+            Step::Run(setting) => {
+                log.info(&format!(
+                    "the queue has finished: running {}",
+                    log_setting(&setting)
+                ));
+                (WhenDoneAction::Command, Some(setting))
+            }
+            Step::Power(action) => {
+                log.warn(&format!("the queue has finished: {} now", action.as_str()));
+                (action, None)
+            }
+        };
+        let service = self.clone();
+        let started = std::thread::Builder::new()
+            .name("kget-when-done-action".into())
+            .spawn(move || {
+                let result = match &setting {
+                    Some(setting) => crate::when_done::run_command(setting),
+                    None => crate::when_done::power(what),
+                };
+                // A refusal (no permission, tests) goes to daemon.log, never
+                // silently.
+                match &result {
+                    Ok(msg) => service
+                        .logger()
+                        .info(&format!("when-done {}: {msg}", what.as_str())),
+                    Err(msg) => service
+                        .logger()
+                        .error(&format!("when-done {} failed: {msg}", what.as_str())),
+                }
+                let (ok, message) = match result {
+                    Ok(m) => (true, m),
+                    Err(m) => (false, m),
+                };
+                service.inner.when_done.record(LastRun {
+                    action: what,
+                    at: super::unix_now(),
+                    ok,
+                    message,
+                });
+            });
+        if let Err(e) = started {
+            log.error(&format!("cannot start the when-done action: {e}"));
         }
     }
 
@@ -691,6 +896,20 @@ impl PersistHandle {
     pub fn stop(self) {
         self.stop.store(true, Ordering::SeqCst);
         let _ = self.thread.join();
+    }
+}
+
+/// The setting for `daemon.log`: the program of a command, not its
+/// arguments (they may carry a token).
+fn log_setting(setting: &WhenDone) -> String {
+    match setting.action {
+        WhenDoneAction::Command => format!(
+            "command {} ({} argument(s), {})",
+            setting.command.first().map(String::as_str).unwrap_or("?"),
+            setting.command.len().saturating_sub(1),
+            if setting.always { "always" } else { "once" }
+        ),
+        _ => setting.describe(),
     }
 }
 
@@ -1179,5 +1398,184 @@ mod tests {
         );
         let v = s.handle("version", Value::Null).unwrap();
         assert_eq!(v["protocol"], PROTOCOL_VERSION);
+    }
+
+    fn wait_until(what: &str, mut ok: impl FnMut() -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while !ok() {
+            assert!(std::time::Instant::now() < deadline, "timed out: {what}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// A job that fails at once: nothing listens on port 9 of localhost.
+    fn submit_failing(s: &Service) -> JobId {
+        let v = s
+            .handle(
+                "submit",
+                json!({"url": "http://127.0.0.1:9/x.bin", "retries": 1, "timeout": 2}),
+            )
+            .unwrap();
+        v["id"].as_u64().unwrap()
+    }
+
+    #[test]
+    fn when_done_set_validates_and_survives_a_restart() {
+        let config = tempfile::tempdir().unwrap();
+        let downloads = tempfile::tempdir().unwrap();
+        let db = config.path().join("jobs.db");
+        let open = || {
+            let m = JobManager::new(crate::Config::default());
+            m.set_record_history(false);
+            Service::with_store(
+                m,
+                PathPolicy::new(downloads.path(), false).unwrap(),
+                JobStore::open(&db).unwrap(),
+                Arc::new(Logger::disabled()),
+            )
+        };
+        let s = open();
+        let st = s.handle("when_done.get", Value::Null).unwrap();
+        assert_eq!(st["setting"]["action"], "off");
+        assert!(st["pending"].is_null());
+        for bad in [
+            json!({}),
+            json!({"action": "reboot"}),
+            json!({"action": "command"}),
+            json!({"action": "command", "command": []}),
+            json!({"action": "shutdown", "command": ["x"]}),
+            json!({"action": "sleep", "x": 1}),
+        ] {
+            let e = s.handle("when_done.set", bad.clone());
+            assert_eq!(e.unwrap_err().code, codes::INVALID_PARAMS, "{bad}");
+        }
+        let st = s
+            .handle(
+                "when_done.set",
+                json!({"action": "command", "command": ["notify-send", "done"], "always": true}),
+            )
+            .unwrap();
+        assert_eq!(st["setting"]["command"], json!(["notify-send", "done"]));
+        let st = s.handle("when_done.cancel", Value::Null).unwrap();
+        assert_eq!(st["cancelled"], false);
+        drop(s);
+
+        let s = open();
+        s.restore_saved();
+        let st = s.handle("when_done.get", Value::Null).unwrap();
+        assert_eq!(st["setting"]["action"], "command");
+        assert_eq!(st["setting"]["always"], true);
+        assert!(protocol::METHODS.contains(&"when_done.set"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_finished_queue_runs_the_command_once() {
+        let (s, dir) = service();
+        let marker = dir.path().join("queue-done");
+        let watch = s.start_when_done().unwrap();
+        s.handle(
+            "when_done.set",
+            json!({"action": "command", "command": ["touch", marker.to_str().unwrap()]}),
+        )
+        .unwrap();
+        submit_failing(&s);
+        wait_until("the command ran", || marker.exists());
+        wait_until("the run was recorded", || {
+            s.when_done().status().last.is_some()
+        });
+        let st = s.when_done().status();
+        assert!(st.last.as_ref().unwrap().ok, "{st:?}");
+        // Once: the setting is back to off and the next queue does nothing.
+        assert_eq!(st.setting.action, WhenDoneAction::Off);
+        std::fs::remove_file(&marker).unwrap();
+        let id = submit_failing(&s);
+        wait_until("the second job failed", || {
+            s.manager().get(id).unwrap().state == DownloadState::Failed
+        });
+        std::thread::sleep(Duration::from_millis(600));
+        assert!(!marker.exists());
+        watch.stop();
+    }
+
+    /// `remove` accepts a paused job and sends only `Removed`: removing
+    /// the last paused job ends the queue too. Removing a job that had
+    /// already finished does not fire.
+    #[cfg(unix)]
+    #[test]
+    fn removing_the_last_paused_job_finishes_the_queue() {
+        let (s, dir) = service();
+        let marker = dir.path().join("queue-done");
+        let watch = s.start_when_done().unwrap();
+        let done = submit_failing(&s);
+        wait_until("the first job failed", || {
+            s.manager().get(done).unwrap().state == DownloadState::Failed
+        });
+        // A job that never starts: scheduled an hour ahead, then paused.
+        let at = super::super::unix_now() + 3600;
+        let v = s
+            .handle(
+                "submit",
+                json!({"url": "http://127.0.0.1:9/y.bin", "scheduled_at": at}),
+            )
+            .unwrap();
+        let held = v["id"].as_u64().unwrap();
+        s.handle("pause", json!({"id": held})).unwrap();
+        s.handle(
+            "when_done.set",
+            json!({"action": "command", "command": ["touch", marker.to_str().unwrap()]}),
+        )
+        .unwrap();
+        // Removing the finished job: the paused one still waits.
+        s.handle("remove", json!({"id": done})).unwrap();
+        std::thread::sleep(Duration::from_millis(600));
+        assert!(!marker.exists());
+        s.handle("remove", json!({"id": held})).unwrap();
+        wait_until("the command ran", || marker.exists());
+        watch.stop();
+    }
+
+    #[test]
+    fn shutdown_counts_down_and_tests_never_power_off() {
+        if std::env::var_os(crate::when_done::POWER_COMMAND_ENV).is_some() {
+            return;
+        }
+        let (s, _dir) = service();
+        s.when_done().set_countdown(Duration::ZERO);
+        let watch = s.start_when_done().unwrap();
+        s.handle("when_done.set", json!({"action": "shutdown"}))
+            .unwrap();
+        submit_failing(&s);
+        wait_until("the shutdown was tried", || {
+            s.when_done().status().last.is_some()
+        });
+        // The test gate refused it; the refusal is recorded, not hidden.
+        let last = s.when_done().status().last.unwrap();
+        assert_eq!(last.action, WhenDoneAction::Shutdown);
+        assert!(!last.ok);
+        assert!(
+            last.message.contains("never shuts down"),
+            "{}",
+            last.message
+        );
+        watch.stop();
+    }
+
+    #[test]
+    fn a_countdown_can_be_cancelled() {
+        let (s, _dir) = service();
+        let watch = s.start_when_done().unwrap();
+        s.handle("when_done.set", json!({"action": "sleep"}))
+            .unwrap();
+        submit_failing(&s);
+        wait_until("the countdown started", || s.when_done().has_pending());
+        let st = s.handle("when_done.get", Value::Null).unwrap();
+        assert_eq!(st["pending"]["action"], "sleep");
+        let st = s.handle("when_done.cancel", Value::Null).unwrap();
+        assert_eq!(st["cancelled"], true);
+        assert!(st["pending"].is_null());
+        assert_eq!(st["setting"]["action"], "off");
+        assert!(s.when_done().status().last.is_none());
+        watch.stop();
     }
 }

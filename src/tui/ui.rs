@@ -120,8 +120,14 @@ fn render_title(f: &mut Frame, app: &App, area: Rect) {
         Layout::horizontal([Constraint::Length(7), Constraint::Min(0)]).areas(tabs_area);
     f.render_widget(Paragraph::new(title), name_area);
     f.render_widget(tabs, rest);
+    let badge = app
+        .when_done
+        .as_ref()
+        .and_then(|w| when_done_badge(w, unix_now()))
+        .map(|b| format!("{b}  "))
+        .unwrap_or_default();
     let mut info = format!(
-        "↓ {}/s  {} active  {} jobs  ({})  ? help ",
+        "{badge}↓ {}/s  {} active  {} jobs  ({})  ? help ",
         size(app.total_speed()),
         app.active_count(),
         app.jobs.len(),
@@ -130,7 +136,7 @@ fn render_title(f: &mut Frame, app: &App, area: Rect) {
     if info.chars().count() > info_area.width as usize {
         // Narrow terminal: drop the source description.
         info = format!(
-            "↓ {}/s  {} active  ? help ",
+            "{badge}↓ {}/s  {} active  ? help ",
             size(app.total_speed()),
             app.active_count()
         );
@@ -139,6 +145,27 @@ fn render_title(f: &mut Frame, app: &App, area: Rect) {
         Paragraph::new(info).alignment(ratatui::layout::Alignment::Right),
         info_area,
     );
+}
+
+/// Short when-done state for the title bar: `shut down in 42 s` during the
+/// countdown, `when done: sleep` while armed, nothing when off.
+pub fn when_done_badge(w: &kget::when_done::WhenDoneStatus, now: u64) -> Option<String> {
+    use kget::when_done::WhenDoneAction;
+    let name = |a: WhenDoneAction| match a {
+        WhenDoneAction::Shutdown => "shut down",
+        WhenDoneAction::Sleep => "sleep",
+        WhenDoneAction::Command => "run command",
+        WhenDoneAction::Off => "nothing",
+    };
+    if let Some(p) = w.pending {
+        return Some(format!(
+            "{} in {} s",
+            name(p.action),
+            p.at.saturating_sub(now)
+        ));
+    }
+    (w.setting.action != WhenDoneAction::Off)
+        .then(|| format!("when done: {}", name(w.setting.action)))
 }
 
 fn render_footer(f: &mut Frame, app: &App, area: Rect) {
@@ -805,5 +832,30 @@ mod tests {
         assert_eq!(eta(3661), "1h 1m");
         assert_eq!(scroll_offset(10, 5), 6);
         assert_eq!(scroll_offset(2, 5), 0);
+    }
+
+    #[test]
+    fn when_done_badge_shows_the_countdown_or_the_setting() {
+        use kget::when_done::{Pending, WhenDone, WhenDoneAction, WhenDoneStatus};
+        let mut st = WhenDoneStatus::default();
+        assert_eq!(when_done_badge(&st, 0), None);
+        st.setting = WhenDone {
+            action: WhenDoneAction::Sleep,
+            command: Vec::new(),
+            always: false,
+        };
+        assert_eq!(when_done_badge(&st, 0).as_deref(), Some("when done: sleep"));
+        st.pending = Some(Pending {
+            action: WhenDoneAction::Shutdown,
+            at: 160,
+        });
+        assert_eq!(
+            when_done_badge(&st, 100).as_deref(),
+            Some("shut down in 60 s")
+        );
+        let mut app = sample_app();
+        app.when_done = Some(st);
+        let text = screen(&app, 140, 20).join("\n");
+        assert!(text.contains("shut down in"), "{text}");
     }
 }

@@ -27,9 +27,14 @@ use crate::daemon::protocol::{RpcError, SubmitParams, SubscribeParams, codes};
 use crate::jobs::{BandwidthStatus, JobEvent, JobId, JobInfo, JobManager};
 use crate::queue::{DownloadHistory, HistoryEntry, HistoryQuery};
 use crate::runner::DownloadJob;
+use crate::when_done::{WhenDone, WhenDoneStatus};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::Duration;
+
+/// Why a queue other than the daemon's has no when-done action.
+const NO_WHEN_DONE: &str =
+    "Only the background daemon's queue can act when it finishes (kget daemon)";
 
 /// Commands and events of a set of download jobs.
 ///
@@ -82,6 +87,26 @@ pub trait JobSource: Send {
     /// Turn metered mode on (with the configured mode and limit) or off.
     fn set_metered(&self, _on: bool) -> Result<BandwidthStatus, String> {
         Err("This queue has no bandwidth control".into())
+    }
+
+    /// What happens when the queue finishes (see [`crate::when_done`]).
+    /// Only the daemon's queue has it.
+    fn when_done(&self) -> Result<WhenDoneStatus, String> {
+        Err(NO_WHEN_DONE.into())
+    }
+
+    /// Choose what happens when the queue finishes: shut down, sleep, run
+    /// a command, or nothing. For the local command line, the TUI and the
+    /// desktop app only; the MCP server and the browser extension never
+    /// offer it.
+    fn set_when_done(&self, _setting: WhenDone) -> Result<WhenDoneStatus, String> {
+        Err(NO_WHEN_DONE.into())
+    }
+
+    /// Stop a shutdown or sleep countdown (`cancelled` says whether one was
+    /// running).
+    fn cancel_when_done(&self) -> Result<WhenDoneStatus, String> {
+        Err(NO_WHEN_DONE.into())
     }
 
     /// Use `config` (rules, folders, limits) for jobs started from now on.
@@ -294,6 +319,16 @@ impl DaemonSource {
             .map(|_| ())
     }
 
+    fn when_done_call(
+        &self,
+        method: &str,
+        params: serde_json::Value,
+    ) -> Result<WhenDoneStatus, String> {
+        let status = self.call(method, params)?;
+        serde_json::from_value(status)
+            .map_err(|e| format!("Unexpected answer from the daemon: {e}"))
+    }
+
     fn throttle(&self, method: &str, params: serde_json::Value) -> Result<BandwidthStatus, String> {
         let status = self.call(method, params)?;
         serde_json::from_value(status)
@@ -436,6 +471,19 @@ impl JobSource for DaemonSource {
     /// is not sent. Its `daemon` section stays as the daemon started.
     fn set_config(&self, _config: Config) -> bool {
         self.call("config.reload", serde_json::Value::Null).is_ok()
+    }
+
+    fn when_done(&self) -> Result<WhenDoneStatus, String> {
+        self.when_done_call("when_done.get", serde_json::Value::Null)
+    }
+
+    fn set_when_done(&self, setting: WhenDone) -> Result<WhenDoneStatus, String> {
+        let params = serde_json::to_value(setting).map_err(|e| e.to_string())?;
+        self.when_done_call("when_done.set", params)
+    }
+
+    fn cancel_when_done(&self) -> Result<WhenDoneStatus, String> {
+        self.when_done_call("when_done.cancel", serde_json::Value::Null)
     }
 
     fn is_daemon(&self) -> bool {
