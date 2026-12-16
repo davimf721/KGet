@@ -101,7 +101,7 @@ private struct FilenameExtractor {
 
 // MARK: - Input Validation
 
-private struct DownloadValidator {
+struct DownloadValidator {
     static func isSupportedMagnet(_ value: String) -> Bool {
         guard value.lowercased().hasPrefix("magnet:?") else { return false }
         let hexPattern = #"(?i)xt=urn:btih:[a-f0-9]{40}($|&)"#
@@ -115,6 +115,9 @@ private struct DownloadValidator {
     static func validate(_ value: String) -> String? {
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "Enter a URL or magnet link." }
+        // kget-bin would read it as an option (it also gets the link after
+        // "--", see buildArguments).
+        guard !trimmed.hasPrefix("-") else { return "A link cannot start with \"-\"." }
         if trimmed.lowercased().hasPrefix("magnet:") && !isSupportedMagnet(trimmed) {
             return "Invalid magnet link. Expected a btih/btmh info hash."
         }
@@ -228,6 +231,10 @@ class DownloadManager: ObservableObject {
     
     @Published var downloads: [Download] = []
     @Published var showNewDownloadSheet = false
+    /// A link that came from outside the app (a kget:// link, a magnet link,
+    /// a file opened in Finder), waiting in the New Download sheet. It never
+    /// starts on its own: any web page can open a kget:// link.
+    @Published var incomingLink: String?
     @Published var isMenuBarOnly = false
     @Published var defaultDownloadPath: URL
     @Published var verifyISOIntegrity = true
@@ -487,6 +494,47 @@ class DownloadManager: ObservableObject {
         historyEntries = entries.sorted { $0.createdAt > $1.createdAt }
     }
 
+    /// The text a link from outside the app stands for: the original URL of a
+    /// kget://download?url=... link (what the Share Extension sends), https for
+    /// the older kget://host/path form, the link itself for magnet and WebDAV,
+    /// the path of a file. Nil for anything else.
+    static func linkText(from url: URL) -> String? {
+        switch url.scheme?.lowercased() {
+        case "kget":
+            if url.host == "download" {
+                return URLComponents(url: url, resolvingAgainstBaseURL: false)?
+                    .queryItems?.first(where: { $0.name == "url" })?.value
+            }
+            var comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
+            comps?.scheme = "https"
+            return comps?.url?.absoluteString
+        case "magnet", "webdav", "webdavs":
+            return url.absoluteString
+        default:
+            return url.isFileURL ? url.path : nil
+        }
+    }
+
+    /// Puts a link from outside the app in the New Download sheet and brings
+    /// the app forward; the download starts only when the person clicks
+    /// Download, as in the Linux and Windows app.
+    func offerLink(_ url: URL) {
+        guard let text = Self.linkText(from: url) else { return }
+        incomingLink = DownloadValidator.normalize(text)
+        showNewDownloadSheet = true
+        // NSApp is nil outside the app (unit tests).
+        guard let app = NSApp else { return }
+        app.activate(ignoringOtherApps: true)
+        app.windows.first(where: { $0.canBecomeMain })?.makeKeyAndOrderFront(nil)
+        // onOpenURL opens the window when there is none; should none show up,
+        // say where the link went rather than keep it out of sight.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+            guard let self, self.incomingLink != nil,
+                  !app.windows.contains(where: { $0.isVisible && $0.canBecomeMain }) else { return }
+            self.sendNotification(title: "Link received", body: "Open KGet to download it.")
+        }
+    }
+
     func dismissClipboardURL() {
         clipboardDetectedURL = nil
     }
@@ -696,16 +744,22 @@ class DownloadManager: ObservableObject {
 
         let process = Process()
         process.executableURL = URL(fileURLWithPath: binaryPath)
-        process.arguments = buildArguments(for: download, advanced: advanced) + extraArgs
+        process.arguments = buildArguments(for: download, advanced: advanced, extraArgs: extraArgs)
         process.environment = buildEnvironment()
         setupOutputHandlers(for: process, downloadId: download.id)
         setupTerminationHandler(for: process, downloadId: download.id)
         runProcess(process, for: download)
     }
 
-    private func buildArguments(for download: Download, advanced: Bool) -> [String] {
+    /// Options first, then "--" and the link, so nothing in the link is ever
+    /// read as an option of kget-bin.
+    func buildArguments(for download: Download, advanced: Bool, extraArgs: [String] = []) -> [String] {
+        options(for: download, advanced: advanced) + extraArgs + ["--", download.url]
+    }
+
+    private func options(for download: Download, advanced: Bool) -> [String] {
         // Machine-readable events; never parse localized text.
-        var args = [download.url, "--jsonl"]
+        var args = ["--jsonl"]
 
         if isVideoURL(download.url) {
             // Route through yt-dlp; output dir is the parent folder
