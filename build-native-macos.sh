@@ -263,11 +263,16 @@ xattr -cr "${TEMP_APP}" 2>/dev/null || true
 CERT_NAME=$(security find-identity -v -p codesigning | grep "Developer ID Application" | head -1 | awk -F'"' '{print $2}') || true
 
 if [ -n "$CERT_NAME" ]; then
-    codesign --force --deep --sign "$CERT_NAME" \
-        --options runtime \
-        --entitlements "$SWIFT_PROJECT_DIR/KGet.entitlements" \
-        "${TEMP_APP}"
-    
+    # Inside out, each piece with the hardened runtime and a secure timestamp,
+    # as notarization requires (release.yml notarizes the DMG afterwards).
+    SIGN=(codesign --force --sign "$CERT_NAME" --options runtime --timestamp)
+    "${SIGN[@]}" "${TEMP_APP}/Contents/MacOS/kget-bin"
+    if [ -d "${TEMP_APP}/Contents/PlugIns/KGetShareExtension.appex" ]; then
+        "${SIGN[@]}" "${TEMP_APP}/Contents/PlugIns/KGetShareExtension.appex"
+    fi
+    "${SIGN[@]}" --entitlements "$SWIFT_PROJECT_DIR/KGet.entitlements" "${TEMP_APP}"
+    codesign --verify --strict --deep --verbose=2 "${TEMP_APP}"
+
     print_success "App signed with: $CERT_NAME"
 else
     # Ad-hoc signing for local use

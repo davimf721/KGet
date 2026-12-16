@@ -2,8 +2,15 @@
 # uploads the DMG as a workflow artifact. Used by release.yml (the release
 # DMG) and ci.yml (a test DMG for pull requests), so both build it the same
 # way. The job must check out the repository first and run on macOS.
+#
+# Signing (release.yml only): when the five apple-* inputs are given, the app
+# is signed with the Developer ID certificate (hardened runtime, secure
+# timestamp), the DMG is signed, notarized by Apple and stapled. When none is
+# given, the app stays ad-hoc signed and nothing else changes. Some but not
+# all of them is an error, so a release is never unsigned by mistake.
+# The secrets behind these inputs are described in packaging/README.md.
 name: macOS app (DMG)
-description: Build KGet.app and its DMG, and upload the DMG as an artifact
+description: Build KGet.app and its DMG, optionally sign and notarize it, and upload the DMG as an artifact
 inputs:
   artifact-name:
     description: Name of the uploaded artifact
@@ -12,9 +19,83 @@ inputs:
     description: Days the artifact is kept; 0 means the repository default
     required: false
     default: "0"
+  apple-certificate-p12:
+    description: Developer ID Application certificate and its private key, a .p12 file in base64
+    required: false
+    default: ""
+  apple-certificate-password:
+    description: Password of the .p12 file
+    required: false
+    default: ""
+  apple-id:
+    description: Apple ID (email) of the Apple Developer account, for notarization
+    required: false
+    default: ""
+  apple-team-id:
+    description: Team ID of the Apple Developer account
+    required: false
+    default: ""
+  apple-app-password:
+    description: App-specific password of that Apple ID, for notarization
+    required: false
+    default: ""
 runs:
   using: composite
   steps:
+    - name: Signing secrets
+      id: signing
+      shell: bash
+      env:
+        P12: ${{ inputs.apple-certificate-p12 }}
+        P12_PASSWORD: ${{ inputs.apple-certificate-password }}
+        APPLE_ID: ${{ inputs.apple-id }}
+        TEAM_ID: ${{ inputs.apple-team-id }}
+        APP_PASSWORD: ${{ inputs.apple-app-password }}
+      run: |
+        missing=()
+        [ -n "$P12" ] || missing+=(APPLE_CERTIFICATE_P12)
+        [ -n "$P12_PASSWORD" ] || missing+=(APPLE_CERTIFICATE_PASSWORD)
+        [ -n "$APPLE_ID" ] || missing+=(APPLE_ID)
+        [ -n "$TEAM_ID" ] || missing+=(APPLE_TEAM_ID)
+        [ -n "$APP_PASSWORD" ] || missing+=(APPLE_APP_PASSWORD)
+        if [ "${#missing[@]}" = 5 ]; then
+          echo "::notice::No APPLE_* secrets: the macOS app is ad-hoc signed and the DMG is not notarized"
+          echo "sign=false" >> "$GITHUB_OUTPUT"
+        elif [ "${#missing[@]}" = 0 ]; then
+          echo "Signing with Developer ID and notarizing the DMG"
+          echo "sign=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "::error::Some APPLE_* secrets are set but these are missing: ${missing[*]} (see packaging/README.md)"
+          exit 1
+        fi
+
+    # A keychain of its own, unlocked and in the search list, so that
+    # `security find-identity` in build-native-macos.sh finds the certificate.
+    - name: Import the Developer ID certificate
+      if: steps.signing.outputs.sign == 'true'
+      shell: bash
+      env:
+        P12: ${{ inputs.apple-certificate-p12 }}
+        P12_PASSWORD: ${{ inputs.apple-certificate-password }}
+      run: |
+        set -euo pipefail
+        KEYCHAIN="$RUNNER_TEMP/kget-signing.keychain-db"
+        KEYCHAIN_PASSWORD=$(openssl rand -hex 24)
+        echo "::add-mask::$KEYCHAIN_PASSWORD"
+        printf '%s' "$P12" | base64 --decode > "$RUNNER_TEMP/kget-signing.p12"
+        security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+        security set-keychain-settings -lut 21600 "$KEYCHAIN"
+        security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+        security import "$RUNNER_TEMP/kget-signing.p12" -k "$KEYCHAIN" -P "$P12_PASSWORD" \
+          -T /usr/bin/codesign -f pkcs12
+        rm -f "$RUNNER_TEMP/kget-signing.p12"
+        security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN" > /dev/null
+        security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
+        if ! security find-identity -v -p codesigning "$KEYCHAIN" | grep -q "Developer ID Application"; then
+          echo "::error::APPLE_CERTIFICATE_P12 has no valid Developer ID Application certificate"
+          exit 1
+        fi
+
     - uses: dtolnay/rust-toolchain@stable
     - uses: Swatinem/rust-cache@v2
     - name: Build native app + DMG
@@ -23,9 +104,41 @@ runs:
         chmod +x build-native-macos.sh
         ./build-native-macos.sh
         ls -la release
+
+    - name: Sign, notarize and staple the DMG
+      if: steps.signing.outputs.sign == 'true'
+      shell: bash
+      env:
+        APPLE_ID: ${{ inputs.apple-id }}
+        TEAM_ID: ${{ inputs.apple-team-id }}
+        APP_PASSWORD: ${{ inputs.apple-app-password }}
+      run: |
+        set -euo pipefail
+        DMG=$(ls release/*.dmg)
+        IDENTITY=$(security find-identity -v -p codesigning | grep "Developer ID Application" | head -1 | awk -F'"' '{print $2}')
+        codesign --force --sign "$IDENTITY" --timestamp "$DMG"
+        xcrun notarytool submit "$DMG" --apple-id "$APPLE_ID" --team-id "$TEAM_ID" --password "$APP_PASSWORD" \
+          --wait --timeout 1h --output-format json > "$RUNNER_TEMP/notary.json"
+        cat "$RUNNER_TEMP/notary.json"
+        STATUS=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("status",""))' "$RUNNER_TEMP/notary.json")
+        if [ "$STATUS" != "Accepted" ]; then
+          ID=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("id",""))' "$RUNNER_TEMP/notary.json")
+          [ -z "$ID" ] || xcrun notarytool log "$ID" --apple-id "$APPLE_ID" --team-id "$TEAM_ID" --password "$APP_PASSWORD" || true
+          echo "::error::Notarization of $DMG ended with status '$STATUS'"
+          exit 1
+        fi
+        xcrun stapler staple "$DMG"
+        xcrun stapler validate "$DMG"
+        spctl --assess --type open --context context:primary-signature --verbose=2 "$DMG"
+
     - uses: actions/upload-artifact@v4
       with:
         name: ${{ inputs.artifact-name }}
         path: release/*.dmg
         if-no-files-found: error
         retention-days: ${{ inputs.retention-days }}
+
+    - name: Remove the signing keychain
+      if: always() && steps.signing.outputs.sign == 'true'
+      shell: bash
+      run: security delete-keychain "$RUNNER_TEMP/kget-signing.keychain-db" || true

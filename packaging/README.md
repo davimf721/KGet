@@ -110,6 +110,35 @@ Not prepared yet. A Flathub app needs more than a manifest:
 - **The submission.** A pull request to `flathub/flathub` with the manifest; after review Flathub
   creates a repository for the app, maintained there.
 
+## macOS signing and notarization
+
+The release DMG is ad-hoc signed and not notarized, so macOS blocks the first open until the user
+right-clicks the app and chooses Open. `release.yml` can sign and notarize it instead: the
+`macOS app (DMG)` job (through `.github/actions/macos-dmg`) signs `KGet.app` with a Developer ID
+Application certificate, with the hardened runtime and a secure timestamp, then signs the DMG,
+sends it to Apple's notary service with `notarytool`, and staples the ticket with `stapler`.
+
+It needs a membership in the Apple Developer Program and these five repository secrets
+(Settings, Secrets and variables, Actions):
+
+| Secret | What it is |
+|--------|------------|
+| `APPLE_CERTIFICATE_P12` | The Developer ID Application certificate with its private key, exported from Keychain Access as a `.p12` file, in base64 (`base64 -i cert.p12 \| pbcopy`) |
+| `APPLE_CERTIFICATE_PASSWORD` | The password chosen when exporting the `.p12` |
+| `APPLE_ID` | The Apple ID (email) of the developer account |
+| `APPLE_TEAM_ID` | The Team ID, shown in the developer account under Membership details |
+| `APPLE_APP_PASSWORD` | An app-specific password for that Apple ID, created at account.apple.com (Sign-In and Security) |
+
+- **None set** (the case today): signing and notarization are skipped without an error, and the
+  run shows a notice. The DMG is the same as before.
+- **All five set:** every release, and every rehearsal (`./release.sh --rehearse`), signs and
+  notarizes. A rehearsal is the way to try the secrets: it sends the DMG to Apple but publishes
+  nothing. If Apple rejects it, the job fails and prints the notary log.
+- **Some set:** the job fails and names the missing ones, so a release never goes out unsigned by
+  mistake.
+
+The test DMG of pull requests (`ci.yml`) never gets these secrets and is never signed.
+
 ## Files
 
 | File | Used by |
@@ -121,5 +150,6 @@ Not prepared yet. A Flathub app needs more than a manifest:
 | `../scripts/msi-product-code.ps1` | reads the MSI ProductCode (Windows) |
 | `../scripts/check-package-manifests.py` | schema check (CI) |
 | `../scripts/fake-release-manifests.sh` | fills the templates from stand-in files (CI) |
+| `../.github/actions/macos-dmg/action.yml` | builds, and with the `APPLE_*` secrets signs and notarizes, the macOS DMG |
 
 When you change a template, keep `PKGBUILD` and `.SRCINFO` in step and run the CI.

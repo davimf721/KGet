@@ -382,10 +382,18 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
-      # Same steps as the test DMG of pull requests (ci.yml)
+      # Same steps as the test DMG of pull requests (ci.yml). With the APPLE_*
+      # secrets the app is signed with Developer ID and the DMG notarized;
+      # without them (the case today) both stay as before, without an error.
+      # See packaging/README.md.
       - uses: ./.github/actions/macos-dmg
         with:
           artifact-name: dist-macos-dmg
+          apple-certificate-p12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
+          apple-certificate-password: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          apple-id: ${{ secrets.APPLE_ID }}
+          apple-team-id: ${{ secrets.APPLE_TEAM_ID }}
+          apple-app-password: ${{ secrets.APPLE_APP_PASSWORD }}
 
   github-release:
     name: ${{ inputs.dry_run && 'Release files (rehearsal, nothing published)' || 'GitHub release' }}
