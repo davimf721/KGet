@@ -138,6 +138,7 @@ pub fn run(config: kget::config::Config, initial_url: Option<String>) -> Result<
 
     let window_open = Arc::new(AtomicBool::new(true));
     let active = Arc::new(AtomicUsize::new(0));
+    let running = active.clone();
     spawn_status_hub(
         status_rx_hub,
         status_tx_gui,
@@ -168,9 +169,13 @@ pub fn run(config: kget::config::Config, initial_url: Option<String>) -> Result<
     let mut url_for_window = initial_url;
     let quit = Rc::new(Cell::new(false));
     let mut told_about_tray = false;
+    // "Quit KGet" in the tray while the window is closed, with downloads to
+    // stop: the window opens again to ask.
+    let mut ask_on_open = false;
 
     loop {
         window_open.store(true, Ordering::Relaxed);
+        let tray_holds = tray.as_ref().is_some_and(Tray::can_hold_app);
         let result = eframe::run_native("KGet Downloader", native_options(), {
             let gui = gui.clone();
             let action_rx = action_rx.clone();
@@ -179,6 +184,8 @@ pub fn run(config: kget::config::Config, initial_url: Option<String>) -> Result<
             let download_tx = download_tx.clone();
             let status_rx = status_rx_gui.take();
             let url = url_for_window.take();
+            let running = running.clone();
+            let asking = std::mem::take(&mut ask_on_open);
             Box::new(move |cc| {
                 egui_extras::install_image_loaders(&cc.egui_ctx);
                 if let Ok(mut slot) = repaint.lock() {
@@ -201,7 +208,13 @@ pub fn run(config: kget::config::Config, initial_url: Option<String>) -> Result<
                 Ok(Box::new(Window {
                     gui,
                     actions: action_rx,
-                    quit,
+                    guard: QuitGuard {
+                        quit,
+                        running,
+                        tray_holds,
+                        asking,
+                        closing: false,
+                    },
                 }))
             })
         });
@@ -232,7 +245,15 @@ pub fn run(config: kget::config::Config, initial_url: Option<String>) -> Result<
                 Ok(AppAction::PauseAll) => {
                     let _ = download_tx.send(DownloadCommand::PauseAll);
                 }
-                Ok(AppAction::Quit) | Err(_) => break false,
+                Ok(AppAction::Quit) => {
+                    let local = gui.borrow().as_ref().is_some_and(|g| g.daemon.is_none());
+                    if local && running.load(Ordering::Relaxed) > 0 {
+                        ask_on_open = true;
+                        break true;
+                    }
+                    break false;
+                }
+                Err(_) => break false,
             }
         };
         if !reopen {
@@ -272,7 +293,109 @@ fn native_options() -> eframe::NativeOptions {
 struct Window {
     gui: Rc<RefCell<Option<KGetGui>>>,
     actions: Rc<mpsc::Receiver<AppAction>>,
+    guard: QuitGuard,
+}
+
+/// Asks "Quit KGet?" before quitting would stop local downloads: on a
+/// window close that the tray does not catch, and on the tray's "Quit KGet".
+/// With the daemon nothing is asked, since its downloads go on without the
+/// app.
+struct QuitGuard {
+    /// Set when the app should end once the window is gone.
     quit: Rc<Cell<bool>>,
+    /// Downloads started and not finished, as the status hub counts them.
+    running: Arc<AtomicUsize>,
+    /// Closing the window leaves KGet in the tray (checked when it opened).
+    tray_holds: bool,
+    /// The "Quit KGet?" dialog is open.
+    asking: bool,
+    /// The user said Quit: let the window close.
+    closing: bool,
+}
+
+impl QuitGuard {
+    /// Downloads that quitting would stop.
+    fn would_stop(&self, uses_daemon: bool) -> usize {
+        if uses_daemon {
+            0
+        } else {
+            self.running.load(Ordering::Relaxed)
+        }
+    }
+
+    fn quit_now(&mut self, ctx: &egui::Context) {
+        self.asking = false;
+        self.closing = true;
+        self.quit.set(true);
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
+    /// The tray's "Quit KGet".
+    fn quit_requested(&mut self, ctx: &egui::Context, uses_daemon: bool) {
+        if self.would_stop(uses_daemon) > 0 {
+            self.asking = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        } else {
+            self.quit_now(ctx);
+        }
+    }
+
+    /// Before the frame: closing the window quits unless the tray keeps
+    /// KGet running, so a close that would stop downloads waits for an answer.
+    fn check_close(&mut self, ctx: &egui::Context, uses_daemon: bool) {
+        if ctx.input(|i| i.viewport().close_requested())
+            && !self.closing
+            && !self.tray_holds
+            && self.would_stop(uses_daemon) > 0
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.asking = true;
+        }
+    }
+
+    /// After the frame: the dialog, while it is open.
+    fn show(&mut self, ctx: &egui::Context, uses_daemon: bool) {
+        if !self.asking {
+            return;
+        }
+        let stopping = self.would_stop(uses_daemon);
+        if stopping == 0 {
+            // They finished while the dialog was open (or before the window
+            // opened to ask): nothing is lost now, so do what was asked.
+            self.quit_now(ctx);
+        } else {
+            self.dialog(ctx, stopping);
+        }
+    }
+
+    /// "Quit KGet?": Quit stops the downloads, Cancel (or Escape, or a click
+    /// outside) keeps the app open.
+    fn dialog(&mut self, ctx: &egui::Context, stopping: usize) {
+        let mut quit = false;
+        let mut cancel = false;
+        let modal = egui::Modal::new(egui::Id::new("quit_kget")).show(ctx, |ui| {
+            ui.set_max_width(380.0);
+            ui.heading("Quit KGet?");
+            ui.add_space(6.0);
+            ui.label(match stopping {
+                // Queued ones count: quitting loses them too.
+                1 => "1 download has not finished. Quitting stops it.".to_string(),
+                n => format!("{n} downloads have not finished. Quitting stops them."),
+            });
+            ui.label("What was downloaded is kept: add the same link again to continue.");
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                quit = ui.button("Quit").clicked();
+                cancel = ui.button("Cancel").clicked();
+            });
+        });
+        if quit {
+            self.quit_now(ctx);
+        } else if cancel || modal.should_close() {
+            self.asking = false;
+        }
+    }
 }
 
 impl eframe::App for Window {
@@ -281,6 +404,7 @@ impl eframe::App for Window {
         let Some(gui) = gui.as_mut() else {
             return;
         };
+        let uses_daemon = gui.daemon.is_some();
         while let Ok(action) = self.actions.try_recv() {
             match action {
                 AppAction::Show(url) => {
@@ -291,14 +415,53 @@ impl eframe::App for Window {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 }
                 AppAction::PauseAll => gui.pause_all(),
-                AppAction::Quit => {
-                    self.quit.set(true);
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                }
+                AppAction::Quit => self.guard.quit_requested(ctx, uses_daemon),
             }
         }
+        self.guard.check_close(ctx, uses_daemon);
         eframe::App::update(gui, ctx, frame);
+        self.guard.show(ctx, uses_daemon);
     }
+}
+
+/// What the form checks before Download. Which links work is the engine's
+/// call (`run_job`), as in the CLI: `hf://`, `ollama://`, video pages and
+/// whatever it learns later all go through, and one it cannot download fails
+/// on its card with the reason.
+fn check_input(url: &str, output_path: &str) -> Result<(), String> {
+    if url.trim().is_empty() {
+        return Err("Enter a URL to download".into());
+    }
+    if output_path.is_empty() {
+        return Err("Select a destination folder".into());
+    }
+    if !std::path::Path::new(output_path).exists() {
+        return Err("Destination folder does not exist".into());
+    }
+    Ok(())
+}
+
+/// The error line of a card: cut to fit, the whole text on hover (servers
+/// and paths make it long) and a button that copies it.
+fn error_row(ui: &mut egui::Ui, error: &str, color: egui::Color32) {
+    ui.horizontal(|ui| {
+        let shown = ui.label(
+            egui::RichText::new(format!("Error: {}", ellipsize(error, 90)))
+                .size(11.0)
+                .color(color),
+        );
+        shown.on_hover_ui(|ui| {
+            ui.set_max_width(480.0);
+            ui.label(error);
+        });
+        if ui
+            .small_button("Copy error")
+            .on_hover_text("Copy the whole error")
+            .clicked()
+        {
+            ui.ctx().copy_text(error.to_string());
+        }
+    });
 }
 
 /// Sits between the download worker and the window. Sends the end-of-download
@@ -1325,32 +1488,7 @@ impl KGetGui {
     // ========================================================================
 
     fn validate_input(&self) -> Result<(), String> {
-        if self.url.is_empty() {
-            return Err("Enter a URL to download".into());
-        }
-        let url_lower = self.url.to_lowercase();
-        let supported = url_lower.starts_with("http://")
-            || url_lower.starts_with("https://")
-            || url_lower.starts_with("ftp://")
-            || url_lower.starts_with("sftp://")
-            || url_lower.starts_with("webdav://")
-            || url_lower.starts_with("webdavs://")
-            || url_lower.starts_with("magnet:?")
-            || url_lower.ends_with(".torrent")
-            || kget::metalink::is_metalink(&url_lower);
-        if !supported {
-            return Err(
-                "Supported: http://, https://, ftp://, sftp://, webdav://, magnet:, .torrent, .meta4"
-                    .into(),
-            );
-        }
-        if self.output_path.is_empty() {
-            return Err("Select a destination folder".into());
-        }
-        if !std::path::Path::new(&self.output_path).exists() {
-            return Err("Destination folder does not exist".into());
-        }
-        Ok(())
+        check_input(&self.url, &self.output_path)
     }
 
     // ========================================================================
@@ -1371,35 +1509,13 @@ impl KGetGui {
             .parent()
             .map(|p| p.to_path_buf())
             .unwrap_or_else(|| PathBuf::from(&self.output_path));
-        use kget::system_open::{Action, allow};
-        if !matches!(allow(Action::Open, folder_path.as_os_str()), Ok(true)) {
-            return;
-        }
-        #[cfg(target_os = "macos")]
-        let _ = std::process::Command::new("open").arg(&folder_path).spawn();
-        #[cfg(target_os = "linux")]
-        let _ = std::process::Command::new("xdg-open")
-            .arg(&folder_path)
-            .spawn();
-        #[cfg(target_os = "windows")]
-        let _ = std::process::Command::new("explorer")
-            .arg(&folder_path)
-            .spawn();
+        use kget::system_open::{Action, open};
+        let _ = open(Action::Open, folder_path.as_os_str());
     }
 
     fn open_download_file(&self, path: &str) {
-        use kget::system_open::{Action, allow};
-        if !matches!(allow(Action::Open, path.as_ref()), Ok(true)) {
-            return;
-        }
-        #[cfg(target_os = "macos")]
-        let _ = std::process::Command::new("open").arg(path).spawn();
-        #[cfg(target_os = "linux")]
-        let _ = std::process::Command::new("xdg-open").arg(path).spawn();
-        #[cfg(target_os = "windows")]
-        let _ = std::process::Command::new("cmd")
-            .args(["/C", "start", "", path])
-            .spawn();
+        use kget::system_open::{Action, open};
+        let _ = open(Action::Open, path.as_ref());
     }
 
     fn copy_to_clipboard(text: &str) {
@@ -1446,6 +1562,12 @@ impl KGetGui {
     }
 
     fn start_download(&mut self) {
+        // The form takes a link with spaces around it; the card, the history
+        // and the rules get it without them.
+        let url = self.url.trim();
+        if url.len() != self.url.len() {
+            self.url = url.to_string();
+        }
         let scheduled_at = match self.start_at.trim() {
             "" => None,
             spec => match kget::runner::parse_start_time(spec) {
@@ -2638,12 +2760,7 @@ impl KGetGui {
                 // Error
                 if let Some(ref error) = download.error {
                     ui.add_space(4.0);
-                    let display = ellipsize(error, 90);
-                    ui.label(
-                        egui::RichText::new(format!("Error: {display}"))
-                            .size(11.0)
-                            .color(c.error),
-                    );
+                    error_row(ui, error, c.error);
                 }
             });
 
@@ -3442,5 +3559,320 @@ mod tests {
         hub.open.store(true, Ordering::Relaxed);
         assert_eq!(text(&hub.next()), "second");
         hub.nothing_more();
+    }
+
+    /// Draws frames with no window: input goes in as events, and what egui
+    /// would show comes back through its accessibility tree.
+    struct Screen {
+        ctx: egui::Context,
+        events: Vec<egui::Event>,
+        /// The next frame carries a close request from the window manager.
+        close: bool,
+        /// The release of a click, sent the frame after its press.
+        pending_release: Option<egui::Event>,
+        /// Seconds on the clock egui reads; each frame moves it 0.1 s, so
+        /// the tooltip delay passes without sleeping.
+        time: f64,
+    }
+
+    impl Screen {
+        fn new() -> Self {
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            Screen {
+                ctx,
+                events: Vec::new(),
+                close: false,
+                pending_release: None,
+                time: 0.0,
+            }
+        }
+
+        fn frame(&mut self, mut ui: impl FnMut(&egui::Context)) -> egui::FullOutput {
+            let mut raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(900.0, 700.0),
+                )),
+                events: std::mem::take(&mut self.events),
+                time: Some(self.time),
+                ..Default::default()
+            };
+            if std::mem::take(&mut self.close) {
+                raw.viewports.insert(
+                    egui::ViewportId::ROOT,
+                    egui::ViewportInfo {
+                        events: vec![egui::ViewportEvent::Close],
+                        ..Default::default()
+                    },
+                );
+            }
+            self.time += 0.1;
+            let output = self.ctx.run(raw, |ctx| ui(ctx));
+            self.events.extend(self.pending_release.take());
+            output
+        }
+
+        /// Where the widget with this text is, if it was drawn.
+        fn find(output: &egui::FullOutput, text: &str) -> Option<egui::Pos2> {
+            let tree = output.platform_output.accesskit_update.as_ref()?;
+            tree.nodes.iter().find_map(|(_, node)| {
+                // Buttons carry their text as the label, labels as the value.
+                if node.label() != Some(text) && node.value() != Some(text) {
+                    return None;
+                }
+                let b = node.bounds()?;
+                Some(egui::pos2(
+                    ((b.x0 + b.x1) / 2.0) as f32,
+                    ((b.y0 + b.y1) / 2.0) as f32,
+                ))
+            })
+        }
+
+        fn shows(output: &egui::FullOutput, text: &str) -> bool {
+            Self::find(output, text).is_some()
+        }
+
+        /// A left click on the widget with this text: press, then release
+        /// on the next frame, where `clicked()` turns true.
+        fn click(&mut self, output: &egui::FullOutput, text: &str) {
+            let pos = Self::find(output, text).unwrap_or_else(|| panic!("no {text:?} drawn"));
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            self.events.push(egui::Event::PointerMoved(pos));
+            self.events.push(button(true));
+            self.pending_release = Some(button(false));
+        }
+    }
+
+    fn commands(output: &egui::FullOutput) -> Vec<egui::ViewportCommand> {
+        output
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .map(|v| v.commands.clone())
+            .unwrap_or_default()
+    }
+
+    fn guard(running: usize, tray_holds: bool) -> QuitGuard {
+        QuitGuard {
+            quit: Rc::new(Cell::new(false)),
+            running: Arc::new(AtomicUsize::new(running)),
+            tray_holds,
+            asking: false,
+            closing: false,
+        }
+    }
+
+    /// One frame of the window, as `Window::update` runs the guard.
+    fn window_frame(
+        screen: &mut Screen,
+        guard: &mut QuitGuard,
+        uses_daemon: bool,
+    ) -> egui::FullOutput {
+        screen.frame(|ctx| {
+            guard.check_close(ctx, uses_daemon);
+            egui::CentralPanel::default().show(ctx, |ui| ui.label("downloads"));
+            guard.show(ctx, uses_daemon);
+        })
+    }
+
+    #[test]
+    fn closing_with_local_downloads_running_asks_first() {
+        let mut screen = Screen::new();
+        let mut guard = guard(2, false);
+
+        // The window manager's close is held back and the question shown.
+        screen.close = true;
+        let out = window_frame(&mut screen, &mut guard, false);
+        assert!(commands(&out).contains(&egui::ViewportCommand::CancelClose));
+        assert!(guard.asking);
+        let out = window_frame(&mut screen, &mut guard, false);
+        assert!(Screen::shows(&out, "Quit KGet?"));
+        assert!(Screen::shows(
+            &out,
+            "2 downloads have not finished. Quitting stops them."
+        ));
+
+        // Cancel keeps the app and its downloads.
+        screen.click(&out, "Cancel");
+        window_frame(&mut screen, &mut guard, false);
+        window_frame(&mut screen, &mut guard, false);
+        assert!(!guard.asking);
+        let out = window_frame(&mut screen, &mut guard, false);
+        assert!(!guard.quit.get());
+        assert!(!Screen::shows(&out, "Quit KGet?"));
+        assert!(!commands(&out).contains(&egui::ViewportCommand::Close));
+
+        // Escape does the same.
+        screen.close = true;
+        window_frame(&mut screen, &mut guard, false);
+        screen.events.push(egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        });
+        window_frame(&mut screen, &mut guard, false);
+        assert!(!guard.asking);
+        assert!(!guard.quit.get());
+
+        // Quit closes the window and ends the app; the close that follows
+        // is let through.
+        screen.close = true;
+        window_frame(&mut screen, &mut guard, false);
+        let out = window_frame(&mut screen, &mut guard, false);
+        screen.click(&out, "Quit");
+        window_frame(&mut screen, &mut guard, false);
+        let out = window_frame(&mut screen, &mut guard, false);
+        assert!(guard.quit.get());
+        assert!(!guard.asking);
+        assert!(commands(&out).contains(&egui::ViewportCommand::Close));
+        screen.close = true;
+        let out = window_frame(&mut screen, &mut guard, false);
+        assert!(!commands(&out).contains(&egui::ViewportCommand::CancelClose));
+    }
+
+    #[test]
+    fn closing_asks_nothing_when_no_local_download_would_stop() {
+        let closes_at_once = |running: usize, tray_holds: bool, uses_daemon: bool| {
+            let mut screen = Screen::new();
+            let mut guard = guard(running, tray_holds);
+            screen.close = true;
+            let out = window_frame(&mut screen, &mut guard, uses_daemon);
+            let out2 = window_frame(&mut screen, &mut guard, uses_daemon);
+            !commands(&out).contains(&egui::ViewportCommand::CancelClose)
+                && !guard.asking
+                && !Screen::shows(&out2, "Quit KGet?")
+        };
+        assert!(closes_at_once(0, false, false), "nothing running");
+        assert!(closes_at_once(3, false, true), "the daemon keeps them");
+        assert!(closes_at_once(3, true, false), "the tray keeps the app");
+    }
+
+    #[test]
+    fn quit_from_the_tray_asks_only_when_downloads_would_stop() {
+        let mut screen = Screen::new();
+        // The tray keeps the app on a close, but Quit ends it: ask.
+        let mut asking = guard(1, true);
+        let out = screen.frame(|ctx| asking.quit_requested(ctx, false));
+        assert!(asking.asking && !asking.quit.get());
+        assert!(!commands(&out).contains(&egui::ViewportCommand::Close));
+        let out = window_frame(&mut screen, &mut asking, false);
+        assert!(Screen::shows(
+            &out,
+            "1 download has not finished. Quitting stops it."
+        ));
+
+        // The download ends while the dialog is open: nothing is lost, so
+        // the app quits as asked.
+        asking.running.store(0, Ordering::Relaxed);
+        let out = window_frame(&mut screen, &mut asking, false);
+        assert!(!asking.asking);
+        assert!(asking.quit.get());
+        assert!(commands(&out).contains(&egui::ViewportCommand::Close));
+        assert!(!Screen::shows(&out, "Quit KGet?"));
+
+        // Quit from the tray with the window closed: the window opens to ask
+        // (`ask_on_open` in `run`). If the downloads ended meanwhile, it
+        // quits on its first frame instead of staying open.
+        let mut reopened = guard(0, true);
+        reopened.asking = true;
+        let mut screen = Screen::new();
+        let out = window_frame(&mut screen, &mut reopened, false);
+        assert!(reopened.quit.get() && !reopened.asking);
+        assert!(commands(&out).contains(&egui::ViewportCommand::Close));
+        assert!(!Screen::shows(&out, "Quit KGet?"));
+        // Still running: it asks.
+        let mut reopened = guard(1, true);
+        reopened.asking = true;
+        let out = window_frame(&mut Screen::new(), &mut reopened, false);
+        assert!(reopened.asking && !reopened.quit.get());
+        assert!(Screen::shows(&out, "Quit KGet?"));
+
+        // With the daemon, or nothing running, Quit is immediate.
+        for (running, uses_daemon) in [(4, true), (0, false)] {
+            let mut screen = Screen::new();
+            let mut g = guard(running, true);
+            let out = screen.frame(|ctx| g.quit_requested(ctx, uses_daemon));
+            assert!(g.quit.get() && !g.asking);
+            assert!(commands(&out).contains(&egui::ViewportCommand::Close));
+        }
+    }
+
+    #[test]
+    fn the_whole_error_can_be_read_and_copied() {
+        let error = format!(
+            "HTTP 403 Forbidden from https://cdn.example/{}/model.safetensors: token lacks access",
+            "deep/path".repeat(12)
+        );
+        let mut screen = Screen::new();
+        let draw = |ctx: &egui::Context| {
+            egui::CentralPanel::default().show(ctx, |ui| error_row(ui, &error, egui::Color32::RED));
+        };
+        let out = screen.frame(draw);
+        // The card shows a cut line, not the whole text.
+        let line = format!("Error: {}", ellipsize(&error, 90));
+        assert!(line.ends_with('…'));
+        assert!(Screen::shows(&out, &line));
+
+        // The whole text shows on hover.
+        let pos = Screen::find(&out, &line).unwrap();
+        screen.events.push(egui::Event::PointerMoved(pos));
+        let shown = (0..30).any(|_| Screen::shows(&screen.frame(draw), &error));
+        assert!(shown, "the hover never showed the whole error");
+
+        // The button copies all of it.
+        let out = screen.frame(draw);
+        screen.click(&out, "Copy error");
+        screen.frame(draw);
+        let out = screen.frame(draw);
+        let copied: Vec<_> = out
+            .platform_output
+            .commands
+            .iter()
+            .filter_map(|c| match c {
+                egui::OutputCommand::CopyText(t) => Some(t.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(copied, vec![error.clone()]);
+    }
+
+    #[test]
+    fn the_form_takes_every_link_the_engine_takes() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().to_str().unwrap();
+        for url in [
+            "hf://meta-llama/Llama-3.2-1B",
+            "hf://datasets/squad",
+            "ollama://llama3.2:1b",
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            "https://vimeo.com/76979871",
+            "https://example.com/a.iso",
+            "ftp://h/f.bin",
+            "magnet:?xt=urn:btih:abc",
+            "/home/me/a.torrent",
+            "  hf://org/model  ",
+        ] {
+            assert_eq!(check_input(url, out), Ok(()), "{url}");
+        }
+        assert_eq!(
+            check_input("   ", out),
+            Err("Enter a URL to download".into())
+        );
+        assert_eq!(
+            check_input("hf://org/model", ""),
+            Err("Select a destination folder".into())
+        );
+        let gone = dir.path().join("gone");
+        assert_eq!(
+            check_input("hf://org/model", gone.to_str().unwrap()),
+            Err("Destination folder does not exist".into())
+        );
     }
 }
