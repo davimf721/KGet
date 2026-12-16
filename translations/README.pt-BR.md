@@ -444,6 +444,7 @@ Rode `kget --help` para a lista completa.
 | `--dedupe` | Cria hard link para conteúdo idêntico já presente no histórico |
 | `--via-daemon` | Roda o download pelo daemon em segundo plano |
 | `--doctor` | Imprime diagnósticos e sai |
+| `--check-update` | Diz se há uma versão nova do KGet (consulta o GitHub, no máximo 3 s; com `--jsonl`, um evento `update`) |
 | `--ftp`, `--sftp`, `--webdav` | Força FTP / SFTP / WebDAV |
 | `--ytdlp` | Rotear pelo yt-dlp (auto-detectado para sites de vídeo) |
 | `--quality <q>` | Qualidade yt-dlp: `best`, `1080p`, `720p`, `480p`, `360p`, `audio` |

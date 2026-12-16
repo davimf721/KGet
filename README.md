@@ -191,6 +191,9 @@ kget --checksum-url https://releases.ubuntu.com/24.04/SHA256SUMS https://release
 
 # Check your environment (paths, yt-dlp, tools, features)
 kget --doctor
+
+# Is there a newer KGet? (the desktop app checks once a day; turn it off with gui.check_updates)
+kget --check-update
 ```
 
 ### Protocols
@@ -565,6 +568,7 @@ Run `kget --help` for the full list.
 | `--dedupe` | Hard-link identical content already in the history |
 | `--via-daemon` | Run the download through the background daemon |
 | `--doctor` | Print diagnostics and exit |
+| `--check-update` | Say whether a newer KGet is available (asks GitHub, 3 s at most; with `--jsonl`, one `update` event) |
 | `--ftp`, `--sftp`, `--webdav` | Force FTP / SFTP / WebDAV |
 | `--ytdlp` | Route through yt-dlp (auto-detected for video sites) |
 | `--quality <q>` | yt-dlp quality: `best`, `1080p`, `720p`, `480p`, `360p`, `audio` |
