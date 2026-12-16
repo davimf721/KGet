@@ -455,3 +455,50 @@ jobs:
         run: cd macos-app && swift build -c release
       - name: Test SwiftUI app
         run: cd macos-app && swift test
+
+  # Test DMG for pull requests: the same build as the release DMG
+  # (.github/actions/macos-dmg), uploaded as an artifact of the run and kept
+  # 7 days. Nothing is released or tagged. To try a change to the app, download
+  # "macos-dmg-test" from the run's Summary page. The DMG is not notarized:
+  # the first time, open KGet with right-click, Open.
+  # It runs on pull requests that change the app or what goes into it, and on
+  # manual runs; never on pushes to main, which the release builds anyway.
+  macos-dmg-changes:
+    name: macOS app changed?
+    runs-on: ubuntu-latest
+    outputs:
+      changed: ${{ steps.diff.outputs.changed }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: diff
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          case "$EVENT" in
+            workflow_dispatch) echo "changed=true" >> "$GITHUB_OUTPUT"; exit 0 ;;
+            pull_request) ;;
+            *) echo "changed=false" >> "$GITHUB_OUTPUT"; exit 0 ;;
+          esac
+          # HEAD is the merge of the pull request into its base.
+          git diff --name-only "$BASE" HEAD > changed.txt
+          cat changed.txt
+          if grep -E '^(macos-app/|src/|dmg_assets/|\.github/actions/macos-dmg/|(Cargo\.toml|Cargo\.lock|build\.rs|build-native-macos\.sh|generate-dmg-background\.swift|logo\.png|\.github/workflows/ci\.yml)$)' changed.txt > /dev/null; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  macos-dmg:
+    name: macOS app (test DMG)
+    needs: macos-dmg-changes
+    if: needs.macos-dmg-changes.outputs.changed == 'true'
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/macos-dmg
+        with:
+          artifact-name: macos-dmg-test
+          retention-days: 7
