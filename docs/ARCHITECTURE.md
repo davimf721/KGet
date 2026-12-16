@@ -92,6 +92,12 @@ the browser extension's native host.
   The same timer thread applies the time-of-day profile in force
   (`config.bandwidth.profiles`); metered mode (`throttle.set`, saved in the
   `settings` table of `jobs.db`) overrides it or pauses the queue.
+- **Config:** `config.reload` rereads `config.json` and hands it to
+  `JobManager::set_config` (rules, tags, bandwidth and profiles for jobs
+  started from then on); `kget daemon reload`, `kget --rules ...` and the
+  desktop app call it after saving. The `daemon` section (download folder,
+  path policy, concurrency) stays as the daemon started, and a file that does
+  not parse changes nothing (`Config::load_strict`).
 - **Limits:** outputs stay inside `daemon.download_dir` unless
   `daemon.allow_outside_download_dir` is set. Secrets are redacted from
   responses and from `daemon.log`.

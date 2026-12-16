@@ -85,8 +85,9 @@ pub trait JobSource: Send {
     }
 
     /// Use `config` (rules, folders, limits) for jobs started from now on.
-    /// `false` when the source keeps its own: the daemon reads
-    /// `config.json` when it starts.
+    /// `false` when the source keeps its own, or could not take it. A
+    /// daemon rereads `config.json` instead (`config.reload`), so save the
+    /// file before calling this.
     fn set_config(&self, _config: Config) -> bool {
         false
     }
@@ -429,6 +430,12 @@ impl JobSource for DaemonSource {
     /// Saved by the daemon: it survives a restart.
     fn set_metered(&self, on: bool) -> Result<BandwidthStatus, String> {
         self.throttle("throttle.set", serde_json::json!({ "on": on }))
+    }
+
+    /// The daemon rereads `config.json` (`config.reload`); `config` itself
+    /// is not sent. Its `daemon` section stays as the daemon started.
+    fn set_config(&self, _config: Config) -> bool {
+        self.call("config.reload", serde_json::Value::Null).is_ok()
     }
 
     fn is_daemon(&self) -> bool {

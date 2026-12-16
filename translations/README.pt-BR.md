@@ -311,6 +311,7 @@ kget queue list                      # também: status <id>, pause, resume, canc
 kget https://example.com/arquivo.zip --via-daemon         # qualquer download pelo daemon (Ctrl+C o deixa rodando)
 kget daemon status                   # código de saída 3 se não estiver rodando
 kget daemon stop                     # jobs não terminados continuam no próximo início
+kget daemon reload                   # relê o config.json (regras, banda); o `kget --rules add/remove/...` já faz isso
 ```
 
 O daemon mantém uma fila persistente (`jobs.db`), roda `daemon.max_concurrent` jobs por vez (`-j`) e salva em

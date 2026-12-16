@@ -541,6 +541,23 @@ impl Config {
         }
     }
 
+    /// Like [`load`](Self::load), but a file that cannot be parsed is an
+    /// error instead of the defaults, and nothing is written. For reloading a
+    /// running daemon: a half-edited file must not wipe its rules.
+    pub fn load_strict() -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        let config_path = Self::path()?;
+        let config_str = match fs::read_to_string(&config_path) {
+            Ok(s) => s,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(format!("cannot read {}: {e}", config_path.display()).into()),
+        };
+        if config_str.trim().is_empty() {
+            return Ok(Self::default());
+        }
+        serde_json::from_str(&config_str)
+            .map_err(|e| format!("invalid config {}: {e}", config_path.display()).into())
+    }
+
     /// Save the current configuration to the standard config file location.
     ///
     /// The write is atomic and, on Unix, the file is only readable by the owner

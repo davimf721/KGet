@@ -73,8 +73,8 @@ pub enum DownloadCommand {
     /// With a daemon, it leaves the daemon's queue too.
     Remove { id: JobId },
     /// `config.json` changed (rules, tags, folders): jobs started from now
-    /// on use `config`. A daemon reads it when it starts, so this changes
-    /// only downloads that run in this process.
+    /// on use `config`. A daemon rereads the saved file instead; if it
+    /// cannot, the worker answers [`WorkerToGuiMessage::Notice`].
     ConfigChanged { config: Box<Config> },
     /// Turn metered mode on or off; answered with
     /// [`WorkerToGuiMessage::Bandwidth`] (or a [`WorkerToGuiMessage::Notice`]).
@@ -557,7 +557,13 @@ impl Worker {
             DownloadCommand::ConfigChanged { config } => {
                 // Also for the queue this process starts if the daemon stops.
                 self.fallback = (*config).clone();
-                self.source.set_config(*config);
+                if !self.source.set_config(*config) && self.source.is_daemon() {
+                    self.send(WorkerToGuiMessage::Notice {
+                        text: "The KGet daemon did not reload config.json (an older daemon, or \
+                               the file cannot be read); restart it to use the changes."
+                            .into(),
+                    });
+                }
             }
             DownloadCommand::SetMetered { on } => match self.source.set_metered(on) {
                 Ok(status) => {
@@ -1285,6 +1291,22 @@ mod tests {
             assert!(Instant::now() < deadline, "config not applied");
             thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    /// A daemon that cannot reload `config.json` (older than KGet 1.9, or a
+    /// file it cannot read): the frontend is told, so it does not say the
+    /// change is in use.
+    #[test]
+    fn a_daemon_that_does_not_reload_the_config_is_reported() {
+        let (_daemon, _alive, tx, rx) = flaky_worker();
+        tx.send(DownloadCommand::ConfigChanged {
+            config: Box::new(Config::default()),
+        })
+        .unwrap();
+        wait_for(
+            &rx,
+            |m| matches!(m, WorkerToGuiMessage::Notice { text } if text.contains("did not reload")),
+        );
     }
 
     #[test]

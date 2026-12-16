@@ -316,6 +316,7 @@ impl Service {
                 Ok(json!({ "entries": entries, "total": total }))
             }
             "config.get" => Ok(self.config_json()),
+            "config.reload" => self.reload_config(),
             "throttle.get" => Ok(self.throttle_json()),
             "throttle.set" => {
                 let p: ThrottleParams = parse_params_required(params)?;
@@ -392,6 +393,28 @@ impl Service {
                 .map_err(RpcError::internal)?;
         }
         Ok(())
+    }
+
+    /// `config.reload`: reread `config.json` and use it for jobs started from
+    /// now on (rules, tags, bandwidth and the profile timer through
+    /// [`JobManager::set_config`]); running jobs go on. The `daemon` section
+    /// (download directory, writes outside it, concurrency) stays as the
+    /// daemon started, with its command-line overrides: it decides the path
+    /// policy, which does not change while running. A file that cannot be
+    /// read or parsed changes nothing.
+    fn reload_config(&self) -> Result<Value, RpcError> {
+        let mut fresh = crate::config::Config::load_strict().map_err(|e| {
+            RpcError::new(
+                codes::INVALID_STATE,
+                format!("{e}; the daemon keeps its current configuration"),
+            )
+        })?;
+        fresh.daemon = self.inner.manager.config().daemon;
+        let rules = fresh.rules.len();
+        self.inner.manager.set_config(fresh);
+        self.logger()
+            .info(&format!("config.json reloaded ({rules} rule(s))"));
+        Ok(self.config_json())
     }
 
     fn config_json(&self) -> Value {

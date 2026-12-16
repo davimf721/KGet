@@ -1371,3 +1371,67 @@ async fn gui_worker_uses_the_daemon_queue_across_sessions() {
     .await
     .unwrap();
 }
+
+/// KGE-97: a rule added with `kget --rules add` applies to the daemon's next
+/// job without a restart (the CLI tells the running daemon to reload), and a
+/// broken config.json does not wipe what the daemon has.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rules_added_by_the_cli_apply_to_the_next_job_without_restart() {
+    let server = MockServer::start().await;
+    mount(&server, "data.bin", &[1u8; 4096]).await;
+    let url = format!("{}/data.bin", server.uri());
+
+    tokio::task::spawn_blocking(move || {
+        let dirs = Dirs::new();
+        let daemon = Daemon::start(&dirs, &[], &[]);
+        let c = client(&dirs);
+        assert!(
+            c.call("version", Value::Null).unwrap()["methods"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("config.reload"))
+        );
+
+        for args in [
+            &["--rules", "add", "name=bins", "ext=bin", "folder=Bins"][..],
+            &["--rules", "enable"][..],
+        ] {
+            let out = dirs.command().args(args).output().unwrap();
+            assert!(out.status.success(), "{args:?}: {out:?}");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                stdout.contains("running KGet daemon now uses"),
+                "{args:?}: {stdout}"
+            );
+        }
+
+        let job = c.submit(&SubmitParams::new(url)).unwrap();
+        let id = job["id"].as_u64().unwrap();
+        let done = wait_state(&c, id, &["completed", "failed"]);
+        assert_eq!(done["state"], "completed", "{done}");
+        assert!(
+            dirs.downloads.join("Bins").join("data.bin").is_file(),
+            "the rule did not apply: {done}"
+        );
+
+        // A broken file: reload fails and the daemon keeps its rules.
+        std::fs::write(dirs.config.join("config.json"), "{ not json").unwrap();
+        let out = dirs.command().args(["daemon", "reload"]).output().unwrap();
+        assert!(!out.status.success(), "{out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("keeps its current configuration"),
+            "{out:?}"
+        );
+        let cfg = c.call("config.get", Value::Null).unwrap();
+        assert_eq!(cfg["config"]["rules"][0]["name"], "bins", "{cfg}");
+        assert_eq!(cfg["config"]["rules_enabled"], true, "{cfg}");
+
+        daemon.shutdown(&dirs);
+
+        // No daemon: `daemon reload` says so with exit code 3.
+        let out = dirs.command().args(["daemon", "reload"]).output().unwrap();
+        assert_eq!(out.status.code(), Some(3), "{out:?}");
+    })
+    .await
+    .unwrap();
+}

@@ -92,6 +92,54 @@ pub fn status(json_out: bool) -> Result<i32, BoxError> {
     }
 }
 
+/// `kget daemon reload`: the running daemon rereads `config.json`.
+/// Exit code 3 if no daemon is running.
+pub fn reload() -> Result<i32, BoxError> {
+    let paths = DaemonPaths::resolve()?;
+    let Ok(c) = DaemonClient::connect(&paths) else {
+        println!("The KGet daemon is not running.");
+        return Ok(3);
+    };
+    let v = call_reload(&c)?;
+    let rules = v["config"]["rules"].as_array().map_or(0, Vec::len);
+    println!("KGet daemon reloaded config.json ({rules} rule(s)); running jobs go on.");
+    Ok(0)
+}
+
+/// `config.reload`; a daemon older than KGet 1.9 does not know it.
+fn call_reload(c: &DaemonClient) -> Result<Value, RpcError> {
+    c.call("config.reload", Value::Null).map_err(|e| {
+        if e.code == super::protocol::codes::METHOD_NOT_FOUND {
+            RpcError::new(
+                e.code,
+                "The running KGet daemon is older than this kget and cannot reload config.json. \
+                 Restart it (`kget daemon stop`, then `kget daemon`).",
+            )
+        } else {
+            e
+        }
+    })
+}
+
+/// After a command saved `config.json`: tell a running daemon to reload it.
+/// Silent when no daemon runs; a failure is a warning, never an error (the
+/// file is saved either way).
+pub fn notify_config_changed() {
+    let Ok(paths) = DaemonPaths::resolve() else {
+        return;
+    };
+    let Ok(c) = DaemonClient::connect(&paths) else {
+        return;
+    };
+    match call_reload(&c) {
+        Ok(_) => println!("The running KGet daemon now uses this configuration."),
+        Err(e) => eprintln!(
+            "Warning: the running KGet daemon did not reload config.json ({}); run `kget daemon reload`",
+            e.message
+        ),
+    }
+}
+
 /// `kget daemon stop`.
 pub fn stop() -> Result<i32, BoxError> {
     let paths = DaemonPaths::resolve()?;

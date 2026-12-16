@@ -9,8 +9,8 @@
   seeding time, files selected and the trackers, as far as the torrent client reports them.
 - **Rules and tags in the desktop app:** a "Rules & Tags" tab turns organizing and the built-in rules on and off, lists
   the smart rules in order, and adds, edits, moves, disables and deletes them, with the same keys and checks as
-  `kget --rules add`. It also tests where a URL would go, like `kget --rules test`. Changes are saved in
-  `config.json`; the daemon uses them after it restarts. A "Tags" field adds tags to a download, like `--tag`.
+  `kget --rules add`. It also tests where a URL would go, like `kget --rules test`. Changes are saved in `config.json`,
+  and a running daemon uses them for its next downloads. A "Tags" field adds tags to a download, like `--tag`.
 
 ### pt-BR
 - **Arquivos de torrent no app de desktop:** "Choose files..." sob o campo de URL de um link magnet ou `.torrent`
@@ -19,11 +19,11 @@
 - **Estatísticas do enxame no app de desktop:** o botão "Swarm" no card de um torrent mostra os peers (conectados,
   conectando, conhecidos), seeders e leechers, velocidade de download e upload, bytes baixados e enviados, razão e
   limites de seed, tempo de seed, arquivos selecionados e os trackers, até onde o cliente de torrent os informa.
-- **Regras e tags no app de desktop:** uma aba "Rules & Tags" liga e desliga a organização e as regras embutidas,
-  lista as regras inteligentes em ordem e as adiciona, edita, move, desativa e apaga, com as mesmas chaves e
-  verificações do `kget --rules add`. Ela também testa para onde uma URL iria, como o `kget --rules test`. As mudanças
-  são salvas no `config.json`; o daemon as usa depois de reiniciar. Um campo "Tags" adiciona tags a um download, como
-  `--tag`.
+- **Regras e tags no app de desktop:** uma aba "Rules & Tags" liga e desliga a organização e as regras embutidas, lista
+  as regras inteligentes em ordem e as adiciona, edita, move, desativa e apaga, com as mesmas chaves e verificações do
+  `kget --rules add`. Ela também testa para onde uma URL iria, como o `kget --rules test`. As mudanças são salvas no
+  `config.json`, e um daemon em execução as usa nos próximos downloads. Um campo "Tags" adiciona tags a um download,
+  como `--tag`.
 
 ### es
 - **Archivos de torrent en la app de escritorio:** "Choose files..." bajo el campo de URL de un enlace magnet o
@@ -36,8 +36,8 @@
 - **Reglas y etiquetas en la app de escritorio:** una pestaña "Rules & Tags" activa y desactiva la organización y las
   reglas incluidas, lista las reglas inteligentes en orden y las añade, edita, mueve, desactiva y borra, con las mismas
   claves y comprobaciones que `kget --rules add`. También prueba adónde iría una URL, como `kget --rules test`. Los
-  cambios se guardan en `config.json`; el daemon los usa después de reiniciarse. Un campo "Tags" añade etiquetas a una
-  descarga, como `--tag`.
+  cambios se guardan en `config.json`, y un daemon en ejecución los usa en las próximas descargas. Un campo "Tags" añade
+  etiquetas a una descarga, como `--tag`.
 
 ## Fixed
 
