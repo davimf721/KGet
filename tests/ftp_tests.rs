@@ -35,6 +35,10 @@ enum Account {
 /// anything that looks like a real password.
 const FTP_FIXTURE: &str = "kge-100-ftp-fixture";
 
+/// A user name and secret with characters a URL must encode.
+const ODD_USER: &str = "al%41ce@corp";
+const ODD_FIXTURE: &str = "kge%41-100@:/fixture";
+
 /// A one-file FTP server: login, SIZE, REST, PASV and RETR.
 struct FtpServer {
     addr: SocketAddr,
@@ -472,7 +476,7 @@ fn the_app_asks_for_a_login_and_downloads_with_it() {
     use kget::app::{DownloadCommand, Login, StartOptions, WorkerToGuiMessage as M};
     let data = Arc::new(b"through the app".to_vec());
     let server =
-        FtpServer::start_with_login(data.clone(), None, Account::Only("alice", FTP_FIXTURE));
+        FtpServer::start_with_login(data.clone(), None, Account::Only(ODD_USER, ODD_FIXTURE));
     let dir = TempDir::new().unwrap();
     let out = dir.path().join("app.bin");
     let (tx, rx_worker) = std::sync::mpsc::channel();
@@ -511,8 +515,8 @@ fn the_app_asks_for_a_login_and_downloads_with_it() {
     assert!(matches!(m, M::Error { id: 1, .. }), "{m}");
 
     let login = Login {
-        user: "alice".into(),
-        password: FTP_FIXTURE.into(),
+        user: ODD_USER.into(),
+        password: ODD_FIXTURE.into(),
     };
     tx.send(start(2, Some(login))).unwrap();
     let m = next(&|m| {

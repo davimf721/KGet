@@ -235,6 +235,11 @@ pub fn run(config: kget::config::Config, initial_url: Option<String>) -> Result<
         if let Ok(mut slot) = repaint.lock() {
             *slot = None;
         }
+        // The latest progress of the unfinished downloads, before the app
+        // may quit.
+        if let Some(app) = gui.borrow_mut().as_mut() {
+            app.persist_saved(true);
+        }
         result?;
 
         let stay_in_tray = !quit.get() && tray.as_ref().is_some_and(Tray::can_hold_app);
@@ -1023,6 +1028,22 @@ impl DownloadItem {
         }
     }
 
+    /// The password to save now that the server took the login: once data
+    /// flows (`data_flows`) or the download completed. Given once.
+    fn accepted_login(&mut self, data_flows: bool) -> Option<login::PendingSave> {
+        if data_flows {
+            self.save_login.take()
+        } else {
+            None
+        }
+    }
+
+    /// The server refused the login: ask for another, save nothing.
+    fn login_refused(&mut self) {
+        self.needs_login = true;
+        self.save_login = None;
+    }
+
     /// How it is kept in the app's list across restarts; `None` when it is
     /// not kept (finished, or a job of the daemon).
     fn saved(&self) -> Option<saved::SavedDownload> {
@@ -1155,6 +1176,23 @@ struct SavedList {
     broken: bool,
     /// What the file holds now, to write only changes
     written: Option<Vec<saved::SavedDownload>>,
+    /// When it was last written
+    written_at: Option<Instant>,
+}
+
+/// A change of progress alone is written at most this often (each write
+/// is flushed to disk); other changes are written at once.
+const SAVED_PROGRESS_EVERY: Duration = Duration::from_secs(5);
+
+/// The two lists differ only in their percentages.
+fn same_but_progress(a: &[saved::SavedDownload], b: &[saved::SavedDownload]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(x, y)| {
+            saved::SavedDownload {
+                percent: y.percent,
+                ..x.clone()
+            } == *y
+        })
 }
 
 impl SavedList {
@@ -1164,6 +1202,7 @@ impl SavedList {
             loaded: false,
             broken: false,
             written: None,
+            written_at: None,
         }
     }
 
@@ -1187,12 +1226,28 @@ impl SavedList {
         }
     }
 
-    /// Write `now` if it differs from the file; the error, if writing failed.
-    fn update(&mut self, now: Vec<saved::SavedDownload>) -> Option<String> {
+    /// Write `now` if it differs from the file: at once when a download
+    /// was added, removed or changed state, else (progress only) at most
+    /// every [`SAVED_PROGRESS_EVERY`]; with `always`, whenever it differs.
+    /// Returns the error, if writing failed.
+    fn update(&mut self, now: Vec<saved::SavedDownload>, always: bool) -> Option<String> {
         let path = self.path.as_ref()?;
         if !self.loaded || self.broken || self.written.as_ref() == Some(&now) {
             return None;
         }
+        let recent = self
+            .written_at
+            .is_some_and(|at| at.elapsed() < SAVED_PROGRESS_EVERY);
+        if !always
+            && recent
+            && self
+                .written
+                .as_deref()
+                .is_some_and(|old| same_but_progress(old, &now))
+        {
+            return None;
+        }
+        self.written_at = Some(Instant::now());
         let result = saved::save(path, &now);
         // Not tried again every frame: only when the list changes again.
         self.written = Some(now);
@@ -1431,9 +1486,7 @@ impl KGetGui {
                         download.total_size = format_bytes(t);
                         download.total_bytes = Some(t);
                     }
-                    // Data flows, so the server took the login: save it.
-                    if (bytes > 0 || fraction > 0.0)
-                        && let Some(pending) = download.save_login.take()
+                    if let Some(pending) = download.accepted_login(bytes > 0 || fraction > 0.0)
                         && let Some(e) = store_login(&pending)
                     {
                         self.status_text = e;
@@ -1499,7 +1552,7 @@ impl KGetGui {
                     download.status = DownloadStatus::Completed;
                     download.progress = 1.0;
                     download.needs_login = false;
-                    if let Some(pending) = download.save_login.take()
+                    if let Some(pending) = download.accepted_login(true)
                         && let Some(e) = store_login(&pending)
                     {
                         self.status_text = e;
@@ -1521,9 +1574,7 @@ impl KGetGui {
                     self.history.invalidate();
                 }
                 WorkerToGuiMessage::LoginRequired { .. } => {
-                    download.needs_login = true;
-                    // The login it was to save was refused.
-                    download.save_login = None;
+                    download.login_refused();
                     if self.login_dialog.is_none() {
                         self.login_dialog = Some(login::LoginDialog::open(
                             id,
@@ -2003,14 +2054,16 @@ impl KGetGui {
         }
     }
 
-    /// Keep the list of unfinished local downloads up to date on disk.
-    fn persist_saved(&mut self) {
+    /// Keep the list of unfinished local downloads up to date on disk;
+    /// `always` also writes a change of progress alone (when the window
+    /// closes).
+    fn persist_saved(&mut self, always: bool) {
         let now = self
             .downloads
             .iter()
             .filter_map(DownloadItem::saved)
             .collect();
-        if let Some(e) = self.saved.update(now) {
+        if let Some(e) = self.saved.update(now, always) {
             self.status_text = format!("Could not keep the unfinished downloads ({e})");
         }
     }
@@ -3278,7 +3331,7 @@ fn format_bytes(bytes: u64) -> String {
 impl eframe::App for KGetGui {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.process_status_updates();
-        self.persist_saved();
+        self.persist_saved(false);
         self.animation_phase = (self.animation_phase + 0.018) % 1.0;
 
         // Reads history.db only when a filter changed or a download ended.
@@ -3817,6 +3870,39 @@ mod tests {
     }
 
     #[test]
+    fn a_new_password_is_saved_only_after_the_server_takes_it() {
+        let target = kget::credentials::Target::parse("ftp://alice@files.example.com").unwrap();
+        let pending = || Some(login::PendingSave::new(target.clone(), GUI_FIXTURE.into()));
+        let mut item = DownloadItem::new(
+            1,
+            "ftp://files.example.com/a".into(),
+            "/d/a".into(),
+            false,
+            false,
+            None,
+        );
+
+        // No data yet: kept for later.
+        item.save_login = pending();
+        assert!(item.accepted_login(false).is_none());
+        assert!(item.save_login.is_some());
+        // Refused: never saved.
+        item.login_refused();
+        assert!(item.needs_login);
+        assert!(item.accepted_login(true).is_none());
+
+        // Data flows: given once.
+        item.save_login = pending();
+        let saved = item.accepted_login(true).expect("saved once data flows");
+        assert_eq!(saved.target, target);
+        assert!(item.accepted_login(true).is_none());
+        let keychain = kget::credentials::Keychain::mock();
+        saved.store(&keychain).unwrap();
+        assert_eq!(keychain.get(&target).unwrap().as_deref(), Some(GUI_FIXTURE));
+        assert!(!format!("{saved:?}").contains(GUI_FIXTURE));
+    }
+
+    #[test]
     fn the_kept_list_is_read_once_and_written_only_when_it_changes() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(saved::FILE_NAME);
@@ -3833,14 +3919,14 @@ mod tests {
 
         let mut list = SavedList::new(Some(path.clone()));
         // Nothing is written before the list was read.
-        assert_eq!(list.update(kept.clone()), None);
+        assert_eq!(list.update(kept.clone(), false), None);
         assert!(!path.exists());
         assert!(list.take_kept().unwrap().is_empty());
-        assert_eq!(list.update(kept.clone()), None);
+        assert_eq!(list.update(kept.clone(), false), None);
         assert_eq!(saved::load(&path).unwrap(), kept);
         // Unchanged: not written again.
         std::fs::remove_file(&path).unwrap();
-        assert_eq!(list.update(kept.clone()), None);
+        assert_eq!(list.update(kept.clone(), false), None);
         assert!(!path.exists());
 
         // A new session reads it back, once.
@@ -3848,14 +3934,30 @@ mod tests {
         let mut next = SavedList::new(Some(path.clone()));
         assert_eq!(next.take_kept().unwrap(), kept);
         assert!(next.take_kept().unwrap().is_empty());
-        assert_eq!(next.update(Vec::new()), None);
+        assert_eq!(next.update(Vec::new(), false), None);
         assert!(!path.exists(), "an empty list removes the file");
+
+        // Progress alone is written at most every few seconds, unless asked.
+        let mut list = SavedList::new(Some(path.clone()));
+        assert!(list.take_kept().unwrap().is_empty());
+        assert_eq!(list.update(kept.clone(), false), None);
+        let mut further = kept.clone();
+        further[0].percent = 50;
+        assert_eq!(list.update(further.clone(), false), None);
+        assert_eq!(saved::load(&path).unwrap(), kept);
+        assert_eq!(list.update(further.clone(), true), None);
+        assert_eq!(saved::load(&path).unwrap(), further);
+        // A change of state is written at once.
+        further[0].state = saved::SavedState::Failed;
+        assert_eq!(list.update(further.clone(), false), None);
+        assert_eq!(saved::load(&path).unwrap(), further);
+        saved::save(&path, &[]).unwrap();
 
         // A file it cannot read is reported and never overwritten.
         std::fs::write(&path, "{broken").unwrap();
         let mut broken = SavedList::new(Some(path.clone()));
         assert!(broken.take_kept().is_err());
-        assert_eq!(broken.update(kept), None);
+        assert_eq!(broken.update(kept, false), None);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "{broken");
     }
 

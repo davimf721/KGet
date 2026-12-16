@@ -324,10 +324,13 @@ impl Login {
         };
         match job.protocol() {
             Protocol::Ftp | Protocol::Sftp | Protocol::WebDav => {
-                if url.set_username(&self.user).is_err() {
+                // The url crate leaves '%' as it is and the engine decodes
+                // the user and password: encode them whole.
+                if url.set_username(&urlencoding::encode(&self.user)).is_err() {
                     return false;
                 }
-                let password = (!self.password.is_empty()).then_some(self.password.as_str());
+                let password = urlencoding::encode(&self.password);
+                let password = (!self.password.is_empty()).then_some(password.as_ref());
                 if url.set_password(password).is_err() {
                     return false;
                 }
@@ -989,6 +992,21 @@ mod tests {
         assert_eq!(
             ftp.url,
             format!("ftp://alice:{LOGIN_FIXTURE}@files.example.com/a.iso")
+        );
+
+        // '%', '@', ':' and '/' reach the engine as typed (it decodes).
+        let odd = Login {
+            user: "al%41ce@corp".into(),
+            password: format!("{LOGIN_FIXTURE}%41@:/"),
+        };
+        let mut job = DownloadJob::new("ftp://files.example.com/a.iso");
+        assert!(odd.apply(&mut job));
+        let url = url::Url::parse(&job.url).unwrap();
+        assert_eq!(url.host_str(), Some("files.example.com"));
+        assert_eq!(urlencoding::decode(url.username()).unwrap(), odd.user);
+        assert_eq!(
+            urlencoding::decode(url.password().unwrap()).unwrap(),
+            odd.password
         );
 
         // An empty password leaves the keychain to the engine.

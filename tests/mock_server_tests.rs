@@ -1163,9 +1163,10 @@ mod turbo {
 /// Neutral stand-in for a password typed in the app.
 const HTTP_FIXTURE: &str = "kge-100-http-fixture";
 
-/// An HTTP server that answers 401 asks the app for a login
+/// An HTTP or WebDAV server that answers 401 asks the app for a login
 /// (`LoginRequired`); the login typed there goes out as an
-/// `Authorization: Basic` header and the download works, simple and turbo.
+/// `Authorization: Basic` header and the download works (HTTP simple and
+/// turbo, WebDAV).
 #[tokio::test(flavor = "multi_thread")]
 async fn the_app_logs_in_to_an_http_server_that_answers_401() {
     use kget::app::{DownloadCommand, Login, StartOptions, WorkerToGuiMessage as M};
@@ -1215,8 +1216,10 @@ async fn the_app_logs_in_to_an_http_server_that_answers_401() {
                 return m;
             }
         };
+        // WebDAV runs over the same server (webdav:// is plain HTTP).
+        let webdav = url.replacen("http://", "webdav://", 1);
         let mut id = 0;
-        for advanced in [false, true] {
+        for (url, advanced) in [(&url, false), (&url, true), (&webdav, false)] {
             for with_login in [false, true] {
                 id += 1;
                 let out = dir.path().join(format!("secret-{id}.bin"));
@@ -1235,7 +1238,10 @@ async fn the_app_logs_in_to_an_http_server_that_answers_401() {
                 .unwrap();
                 let m = ends(id);
                 if with_login {
-                    assert!(matches!(m, M::Completed { .. }), "turbo {advanced}: {m}");
+                    assert!(
+                        matches!(m, M::Completed { .. }),
+                        "{url} turbo {advanced}: {m}"
+                    );
                     assert_eq!(fs::read(&out).unwrap(), body);
                 } else {
                     assert!(

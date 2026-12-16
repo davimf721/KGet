@@ -117,7 +117,8 @@ impl LoginDialog {
     /// Keychain target of `user` on this server (`ftp://user@host`).
     fn target_for(&self, user: &str) -> Option<Target> {
         let mut url = url::Url::parse(&self.url).ok()?;
-        url.set_username(user).ok()?;
+        // As `Login::apply` puts it in the job's URL.
+        url.set_username(&urlencoding::encode(user)).ok()?;
         Target::from_url(url.as_str())
     }
 
@@ -322,6 +323,15 @@ mod tests {
         let (target, secret) = save.unwrap();
         assert_eq!(target.as_str(), "https://dave@example.com");
         assert_eq!(secret, TYPED_FIXTURE);
+
+        // A user name a URL must encode gets the target the job's URL gives.
+        dialog.user = "al%41ce@corp".into();
+        let (login, save) = submitted(dialog.submit());
+        assert_eq!(login.user, "al%41ce@corp");
+        assert_eq!(
+            save.unwrap().0.as_str(),
+            "https://al%2541ce%40corp@example.com"
+        );
 
         // Without a keychain nothing is saved, whatever the box says.
         let mut dialog = LoginDialog::open(1, "sftp://erin@host.example.com/a", None);
