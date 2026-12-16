@@ -2048,20 +2048,22 @@ impl KGetGui {
     }
 
     /// Turns metered mode on or off in the queue (the daemon saves it).
+    fn set_metered(&mut self, on: bool) {
+        self.download_tx
+            .send(DownloadCommand::SetMetered { on })
+            .ok();
+    }
+
+    /// What the daemon does when its queue finishes (the daemon saves it).
     fn set_when_done(&mut self, setting: kget::when_done::WhenDone) {
         self.download_tx
             .send(DownloadCommand::SetWhenDone { setting })
             .ok();
     }
 
+    /// Stops a shutdown or sleep counting down.
     fn cancel_when_done(&mut self) {
         self.download_tx.send(DownloadCommand::CancelWhenDone).ok();
-    }
-
-    fn set_metered(&mut self, on: bool) {
-        self.download_tx
-            .send(DownloadCommand::SetMetered { on })
-            .ok();
     }
 
     /// Resume (Paused) or Retry (Failed, Cancelled): the queue continues

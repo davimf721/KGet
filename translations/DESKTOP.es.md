@@ -309,9 +309,9 @@ daemon no aparece esa línea: las descargas que se ejecutan en la app se detiene
 
 Apagar y suspender esperan 60 segundos antes (por defecto). Mientras tanto, una barra encima de todas las pestañas dice
 "Shutting down in 42 s" (o "Going to sleep") con **Cancel**, y la app pide al sistema que llame la atención sobre su
-ventana. `kget queue when-done cancel` también la detiene. Cuando la acción falló la última vez (el sistema la rechazó,
-el comando falló), pasar el puntero sobre la línea de la barra lateral muestra el motivo; el daemon también lo escribe
-en `daemon.log`.
+ventana. `kget queue when-done cancel` también la detiene, igual que guardar una nueva elección. Cuando la acción falló
+la última vez (el sistema la rechazó, el comando falló), pasar el puntero sobre la línea de la barra lateral muestra el
+motivo; el daemon también lo escribe en `daemon.log`.
 
 ## Enlaces kget://
 

@@ -468,6 +468,9 @@ struct Worker {
     /// Last when-done status sent (daemon only)
     when_done: Option<WhenDoneStatus>,
     when_done_at: Instant,
+    /// The daemon of this connection has no when-done (its first answer was
+    /// an error): not asked again until the next connection.
+    when_done_missing: bool,
     /// Jobs of a daemon that stopped answering, by frontend id. They may
     /// still run there, so they are never started again in this process
     /// while that daemon could still be writing their files.
@@ -491,6 +494,7 @@ impl Worker {
             bandwidth_at: Instant::now(),
             when_done: None,
             when_done_at: Instant::now(),
+            when_done_missing: false,
             lost: HashMap::new(),
             reconnect: reconnect_to_daemon(),
         }
@@ -541,6 +545,9 @@ impl Worker {
             download_dir: self.source.download_dir(),
         });
         self.refresh_bandwidth(true);
+        // A new connection: maybe another daemon.
+        self.when_done = None;
+        self.when_done_missing = false;
         self.refresh_when_done(true);
         let mut infos = self.source.snapshot();
         infos.sort_by_key(|info| info.id);
@@ -586,19 +593,29 @@ impl Worker {
         }
     }
 
-    /// Only a daemon has a when-done action; an older daemon without it
-    /// answers an error, and nothing is sent.
+    /// Only a daemon has a when-done action. An older daemon without it
+    /// answers its first question with an error: nothing is sent, and it is
+    /// not asked again until the next connection ([`Self::announce`]).
     fn refresh_when_done(&mut self, always: bool) {
         self.when_done_at = Instant::now();
         if !self.source.is_daemon() {
             self.when_done = None;
             return;
         }
-        if let Ok(status) = self.source.when_done()
-            && (always || self.when_done.as_ref() != Some(&status))
-        {
-            self.when_done = Some(status.clone());
-            self.send(WorkerToGuiMessage::WhenDone { status });
+        if self.when_done_missing {
+            return;
+        }
+        match self.source.when_done() {
+            Ok(status) => {
+                if always || self.when_done.as_ref() != Some(&status) {
+                    self.when_done = Some(status.clone());
+                    self.send(WorkerToGuiMessage::WhenDone { status });
+                }
+            }
+            // Never answered on this connection: it does not have it.
+            Err(_) if self.when_done.is_none() => self.when_done_missing = true,
+            // It did answer before: a passing failure, ask again later.
+            Err(_) => {}
         }
     }
 
@@ -1581,6 +1598,10 @@ mod tests {
     struct WhenDoneDaemon {
         inner: LocalSource,
         status: std::sync::Arc<std::sync::Mutex<WhenDoneStatus>>,
+        /// An older daemon: `when_done.get` is an unknown method
+        missing: bool,
+        /// Questions asked
+        asked: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     }
 
     impl JobSource for WhenDoneDaemon {
@@ -1625,6 +1646,11 @@ mod tests {
             true
         }
         fn when_done(&self) -> Result<WhenDoneStatus, String> {
+            self.asked
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if self.missing {
+                return Err("Method not found".into());
+            }
             Ok(self.status.lock().unwrap().clone())
         }
         fn set_when_done(&self, setting: WhenDone) -> Result<WhenDoneStatus, String> {
@@ -1652,6 +1678,8 @@ mod tests {
         let daemon = WhenDoneDaemon {
             inner: LocalSource::new(manager),
             status: status.clone(),
+            missing: false,
+            asked: Default::default(),
         };
         let (tx, cmd_rx) = std::sync::mpsc::channel();
         let (msg_tx, rx) = std::sync::mpsc::channel();
@@ -1719,6 +1747,32 @@ mod tests {
             "{refused}"
         );
         assert_eq!(status.lock().unwrap().setting, shutdown);
+    }
+
+    #[test]
+    fn an_older_daemon_without_when_done_is_asked_once() {
+        let manager = JobManager::with_concurrency(Config::default(), 1);
+        manager.set_record_history(false);
+        let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let daemon = WhenDoneDaemon {
+            inner: LocalSource::new(manager),
+            status: Default::default(),
+            missing: true,
+            asked: asked.clone(),
+        };
+        let (_tx, cmd_rx) = std::sync::mpsc::channel::<DownloadCommand>();
+        let (msg_tx, rx) = std::sync::mpsc::channel();
+        let worker = Worker::new(Box::new(daemon), Config::default(), msg_tx);
+        let _worker = thread::spawn(move || worker.run(cmd_rx));
+        // Several polls go by: no message, and a single question.
+        let deadline = Instant::now() + WHEN_DONE_POLL * 2 + Duration::from_millis(500);
+        while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+            match rx.recv_timeout(left) {
+                Ok(m) => assert!(!matches!(m, WorkerToGuiMessage::WhenDone { .. }), "{m}"),
+                Err(_) => break,
+            }
+        }
+        assert_eq!(asked.load(std::sync::atomic::Ordering::Relaxed), 1);
     }
 
     #[test]
