@@ -821,6 +821,9 @@ pub(crate) fn open_with_system(path: &Path, reveal: bool) -> Result<(), BoxError
     if !path.exists() {
         return Err(format!("{} does not exist", path.display()).into());
     }
+    // Absolute, so a name that starts with `-` is never read as an option
+    // and a bare name is never looked up in a search path.
+    let path = &std::path::absolute(path)?;
     #[cfg(target_os = "macos")]
     {
         let mut cmd = std::process::Command::new("open");

@@ -3,9 +3,35 @@
 //! `cmd /C start` must never be used for this: cmd treats `& | < > ^ %` in
 //! a file name as syntax. `ShellExecuteW` takes the target as one UTF-16
 //! string; there is no command line and no environment expansion.
+//!
+//! Paths are made absolute first ([`absolute_target`]), so that no opener
+//! looks a bare name up in a search path (`ShellExecuteW`) or reads a
+//! leading `-` as an option (macOS `open`).
 
+use std::borrow::Cow;
 use std::ffi::OsStr;
 use std::io;
+
+/// Whether `target` is a link (`magnet:`, `http:`, ...) rather than a path.
+/// A one-letter scheme is a Windows drive (`C:`), so it is a path.
+fn is_link(target: &OsStr) -> bool {
+    let Some((scheme, _)) = target.to_str().and_then(|t| t.split_once(':')) else {
+        return false;
+    };
+    scheme.len() >= 2
+        && scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+        && scheme
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c))
+}
+
+/// A path made absolute; links are returned as they are.
+pub fn absolute_target(target: &OsStr) -> io::Result<Cow<'_, OsStr>> {
+    if is_link(target) {
+        return Ok(Cow::Borrowed(target));
+    }
+    Ok(Cow::Owned(std::path::absolute(target)?.into_os_string()))
+}
 
 /// The target as a NUL-terminated UTF-16 string, exactly as given.
 #[cfg(windows)]
@@ -23,11 +49,14 @@ fn to_wide(target: &OsStr) -> io::Result<Vec<u16>> {
 }
 
 /// Open `target` with the default handler (`ShellExecuteW`, default verb).
+/// A path is made absolute first.
 #[cfg(windows)]
 pub fn open(target: &OsStr) -> io::Result<()> {
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
+    let target = absolute_target(target)?;
+    let target: &OsStr = &target;
     let file = to_wide(target)?;
     // SAFETY: `file` is a NUL-terminated UTF-16 string that outlives the
     // call; a null window, verb (the default one), parameters and directory
@@ -65,6 +94,31 @@ pub fn open(_target: &OsStr) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    /// Paths reach the opener absolute (no search-path lookup, no leading
+    /// `-` read as an option); links and absolute paths are unchanged.
+    #[test]
+    fn paths_are_made_absolute_and_links_are_not() {
+        use super::{absolute_target, is_link};
+        use std::ffi::OsStr;
+        let cwd = std::env::current_dir().unwrap();
+        for rel in ["-aCalculator", "calc", "sub/report&calc ^x %PATH%.txt"] {
+            let abs = absolute_target(OsStr::new(rel)).unwrap();
+            assert!(std::path::Path::new(&*abs).is_absolute(), "{rel}");
+            assert_eq!(std::path::Path::new(&*abs), cwd.join(rel), "{rel}");
+        }
+        for link in [
+            "magnet:?xt=urn:btih:a&dn=-x",
+            "http://127.0.0.1:9091/transmission/web/",
+            "https://e.com/a b",
+        ] {
+            assert_eq!(absolute_target(OsStr::new(link)).unwrap(), OsStr::new(link));
+        }
+        let abs = cwd.join("x.iso");
+        assert_eq!(absolute_target(abs.as_os_str()).unwrap(), abs.as_os_str());
+        assert!(!is_link(OsStr::new("C:\\d\\x.iso")));
+        assert!(!is_link(OsStr::new("-a:b")));
+    }
+
     /// Characters that are syntax for cmd.exe reach ShellExecuteW unchanged,
     /// with no quoting added.
     #[cfg(windows)]
