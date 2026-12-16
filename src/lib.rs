@@ -125,6 +125,7 @@ pub mod source;
 pub mod system_open;
 pub mod update;
 pub mod utils;
+pub mod when_done;
 
 // Protocol modules
 pub mod ftp;

@@ -55,6 +55,7 @@ pub mod server;
 pub mod service;
 pub mod store;
 pub mod transport;
+pub mod when_done;
 
 pub use log::Logger;
 pub use paths::{PathError, PathPolicy};

@@ -130,7 +130,12 @@ fn print_bandwidth_doctor(config: &Config) {
     );
     match crate::daemon::client::DaemonClient::connect_default() {
         Ok(c) => match c.call("throttle.get", serde_json::Value::Null) {
-            Ok(status) => println!("Daemon:   {}", crate::daemon::cli::bandwidth_line(&status)),
+            Ok(status) => {
+                println!("Daemon:   {}", crate::daemon::cli::bandwidth_line(&status));
+                if let Some(line) = crate::daemon::cli::when_done_line(&c) {
+                    println!("Daemon:   {line}");
+                }
+            }
             Err(e) => println!(
                 "Daemon:   running, bandwidth state unavailable ({})",
                 e.message

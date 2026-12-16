@@ -22,6 +22,9 @@
 //! | `config.reload` | – | same as `config.get`, after rereading `config.json` (rules, tags, bandwidth, profiles; the `daemon` section stays as started); running jobs go on. `INVALID_STATE` if the file is empty or does not parse, or if the daemon was started with a configuration other than `config.json` |
 //! | `throttle.get` | – | bandwidth status (below) |
 //! | `throttle.set` | [`ThrottleParams`] | bandwidth status |
+//! | `when_done.get` | – | [`WhenDoneStatus`](crate::when_done::WhenDoneStatus) |
+//! | `when_done.set` | [`WhenDone`](crate::when_done::WhenDone) | same as `when_done.get` |
+//! | `when_done.cancel` | – | same, with `cancelled: true` if a countdown was stopped |
 //! | `shutdown` | – | `{ok: true}`; running jobs are saved and resumed on the next start |
 //!
 //! A job snapshot is a [`JobInfo`](crate::jobs::JobInfo) with credentials
@@ -59,6 +62,18 @@
 //! `throttle.set` switches metered mode; it is saved and survives a restart.
 //! A job paused by metered mode in `pause` mode has `metered_pause: true` in
 //! its snapshot, and turning metered mode off resumes it.
+//!
+//! **When the queue finishes** (KGet 1.9): `when_done.set` chooses what the
+//! daemon does once no job is left queued, scheduled, running or paused
+//! after one finished: `shutdown` or `sleep` (after a countdown that
+//! `when_done.cancel` stops), or `command` (a program and its arguments, no
+//! shell). It fires once unless `always` is true, and survives a restart.
+//! See [`crate::when_done`]. The MCP server and the browser extension do
+//! not offer these methods.
+//!
+//! ```json
+//! {"jsonrpc":"2.0","id":1,"method":"when_done.set","params":{"action":"command","command":["notify-send","KGet","done"]}}
+//! ```
 //!
 //! Events are notifications on the subscribed connection; `params` is a
 //! [`JobEvent`](crate::jobs::JobEvent):
@@ -111,6 +126,9 @@ pub const METHODS: &[&str] = &[
     "config.reload",
     "throttle.get",
     "throttle.set",
+    "when_done.get",
+    "when_done.set",
+    "when_done.cancel",
     "shutdown",
 ];
 
