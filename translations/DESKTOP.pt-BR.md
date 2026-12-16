@@ -3,8 +3,8 @@
 [English](../docs/DESKTOP.md) | **Português (Brasil)** | [Español](DESKTOP.es.md)
 
 O app de desktop é uma janela para o motor de download do KGet: os mesmos protocolos, histórico, regras e
-configurações da linha de comando `kget`, com quem divide o `config.json` e o `history.db`. Ele roda no Linux e no
-Windows. No macOS, use o app nativo (`KGet-<versão>-macOS-Native.dmg`).
+configurações da linha de comando `kget`, com a qual ele divide o `config.json` e o `history.db`. Ele roda no Linux e
+no Windows. No macOS, use o app nativo (`KGet-<versão>-macOS-Native.dmg`).
 
 O app está em inglês; os nomes de botões e campos aparecem aqui como na tela.
 
@@ -39,8 +39,8 @@ Cada versão na [página de Releases](https://github.com/davimf721/KGet/releases
 | Linux (qualquer) | `KGet-<versão>-x86_64.AppImage` | O app num arquivo só: dê `chmod +x` e rode |
 | Linux (qualquer) | `kget-<versão>-linux-x64-gui` (ou `.tar.gz`) | Só o app, como executável simples |
 
-O executável é o `kget-gui`. Um `kget` compilado a partir do código com `--features gui` abre a mesma janela com
-`kget --gui`. `kget-gui --doctor` mostra a versão, o sistema, a pasta de configuração e as ferramentas auxiliares
+O executável é o `kget-gui`. Um `kget` compilado a partir do código-fonte com `--features gui` abre a mesma janela
+com `kget --gui`. `kget-gui --doctor` mostra a versão, o sistema, a pasta de configuração e as ferramentas auxiliares
 encontradas, como o `kget --doctor`.
 
 No Linux, o `.deb` recomenda `zenity` e `xdg-desktop-portal` (usados pelo seletor de pasta e pelas janelas de erro)
@@ -52,45 +52,54 @@ e `xdg-utils` (para abrir arquivos e pastas).
 
 A barra lateral, à esquerda, tem:
 
-- **Library**: All Downloads, Active, Completed e Failed, cada um com a contagem. Filtram os cards desta sessão.
+- **Library**: All Downloads, Active, Completed e Failed, cada um com a contagem. Filtram os cards de download,
+  inclusive os [guardados da sessão anterior](#downloads-inacabados-depois-de-reiniciar) e os jobs do daemon. Active
+  também conta os downloads na fila e pausados; Failed também conta os cancelados.
 - **History**: All Downloads, o [histórico](#histórico) de todos os downloads que o KGet registrou, pelo app ou
   pela linha de comando.
 - **Organize**: [Rules & Tags](#regras-e-tags) e [Settings](#settings).
 - Embaixo: onde os downloads rodam ("Downloads run in this app" ou "Downloads run in the KGet daemon"), o limite de
-  velocidade em vigor, a chave **Metered network**, **Suggest copied links** e o botão de tema claro ou escuro.
+  velocidade em vigor (veja [Agendamento e banda](#agendamento-e-banda)), a chave **Metered network**, **Suggest
+  copied links** e o botão de tema Light/Dark.
 
-A barra de status, no rodapé, conta os downloads em andamento e os concluídos e tem **Clear Completed**, que tira da
-lista os downloads terminados (o histórico os mantém).
+A barra de status, no rodapé, conta os downloads em andamento e os concluídos. Depois que um download termina, ela
+também tem **Clear Completed**, que tira da lista todos os cards terminados: concluídos, com falha e cancelados (o
+histórico os mantém).
 
-O KGet abre uma vez só: abrir de novo (ou abrir um link `kget://`, ou um arquivo com ele) traz a janela aberta para
-a frente e põe o link no campo de URL.
+O KGet abre uma vez só: abrir de novo (ou abrir um link `kget://`, ou um arquivo que você abre com ele) traz a janela
+aberta para a frente, mostra a aba Downloads e põe o link no campo de URL.
 
 ## Adicionar um download
 
 Ponha um link no campo de URL, no alto, e aperte **Download** (ou Enter). O campo aceita links `http://`,
-`https://`, `ftp://`, `sftp://`, `webdav://`, `webdavs://` e `magnet:`, páginas de vídeo (pelo yt-dlp), modelos do
-Hugging Face e do Ollama (`hf://`, `ollama://`) e o caminho de um arquivo `.torrent` ou Metalink.
+`https://`, `ftp://`, `sftp://`, `webdav://`, `webdavs://` e `magnet:`, páginas de vídeo, modelos do Hugging Face e do
+Ollama (`hf://`, `ollama://`) e o caminho de um arquivo `.torrent` ou Metalink. As páginas de vídeo precisam do
+[yt-dlp](https://github.com/yt-dlp/yt-dlp) instalado (o `.deb` só o sugere).
 
 Outras formas de preencher o campo:
 
-- **Paste**, ao lado do campo, ou Ctrl+V quando nenhum campo de texto está em foco.
-- Arrastar para a janela um arquivo `.torrent` ou Metalink, ou um arquivo pequeno com um link dentro (um atalho
-  `.url` do Windows ou `.desktop` do Linux).
-- **Suggest copied links** (barra lateral): com o app aberto, um link copiado em qualquer lugar mostra a barra "Link
-  copied to the clipboard" com um botão **Download**. A escolha fica salva no `config.json`
-  (`gui.clipboard_monitor`).
+- **Paste**, ao lado do campo, põe o texto que estiver na área de transferência.
+- Ctrl+V, quando nenhum campo de texto está em foco, pega um link `http(s)://`, `ftp://`, `sftp://`,
+  `webdav(s)://` ou `magnet:?`.
+- Arrastar para a janela um arquivo `.torrent`, `.meta4` ou `.metalink`: o caminho dele vai para o campo. Qualquer
+  outro arquivo de texto de até 64 KiB é lido em busca do primeiro desses links (um atalho `.url` do Windows,
+  `.desktop` do Linux ou `.webloc` do macOS, uma lista simples).
+- **Suggest copied links** (barra lateral): com o app aberto, um link `http(s)://`, `ftp://`, `sftp://`,
+  `webdav(s)://` ou `magnet:?` copiado em qualquer lugar mostra a barra "Link copied to the clipboard" com um botão
+  **Download**. A escolha fica salva no `config.json` (`gui.clipboard_monitor`).
 
 Um link que chega de fora só vai para o campo: o download começa quando você aperta Download.
 
 A linha abaixo do campo define o download:
 
 - **Save to**: a pasta. Clique para escolher outra; o app se lembra dela (`gui.download_dir`). Sem ela, começa na
-  pasta do daemon (`daemon.download_dir`), senão na pasta Downloads do sistema.
+  pasta do daemon (`daemon.download_dir`), se estiver definida, senão na pasta Downloads do sistema.
 - **Turbo**: várias conexões ao mesmo tempo, com retomada (`kget -a`). Ligado por padrão.
-- **Verify**: calcula o SHA-256 do arquivo no fim. Ligado, mostra um campo **SHA256** para o checksum esperado, e
-  uma diferença faz o download falhar.
-- **Start**: vazio começa agora; `03:00` começa no próximo 03:00; `2026-12-20 03:00` nesse dia (veja
-  [Agendamento](#agendamento-e-banda)).
+- **Verify** (ligado por padrão): confere o SHA-256 do arquivo no fim. Sem um checksum esperado, só arquivos ISO são
+  calculados. Ligado, mostra um campo **SHA256** para o checksum esperado, e uma diferença faz falhar os downloads
+  HTTP(S), WebDAV e `hf://`; os downloads FTP e SFTP ainda não são conferidos.
+- **Start**: vazio começa agora; `03:00` começa na próxima vez que o relógio marcar 03:00; `2026-12-20 03:00` nesse
+  dia (veja [Agendamento](#agendamento-e-banda)).
 - **Tags**: separadas por vírgula, gravadas no histórico como o `--tag`.
 - Para um torrent, **Choose files...** (veja [Torrents](#torrents)).
 
@@ -117,16 +126,19 @@ estado `.kget` de um download turbo) em vez de começar de novo.
 
 ## Agendamento e banda
 
-O **Start** da linha de adicionar adia um download: o card diz "Starts 03:00" e o download espera na fila até lá.
+O **Start** da linha de adicionar adia um download: o card diz "Starts 03:00" (Queued) e o download espera na fila
+até lá. Um download agendado que volta [depois de reiniciar](#downloads-inacabados-depois-de-reiniciar) aparece como
+Paused: o Resume mantém o horário se ele ainda não chegou.
 
 <!-- SCREENSHOT: desktop-bandwidth.png: the bottom of the sidebar with a limit, its profile and the Metered network switch -->
 
-O pé da barra lateral mostra o limite de velocidade em vigor: "No speed limit", "Limit 2.0 MB/s", o perfil por
-horário em vigor e quando ele muda. Os perfis e as configurações de rede tarifada ficam na seção `bandwidth` do
-`config.json`, as mesmas que o daemon e o `kget queue throttle` usam (veja o
-[README](README.pt-BR.md)).
+O pé da barra lateral mostra o limite de velocidade em vigor: "No speed limit", "Limit 2.0 MB/s" com o perfil por
+horário em vigor, e quando ele muda da próxima vez. No modo de rede limitada, mostra "Metered network: 256 KB/s" ou
+"Metered network: downloads paused". Os perfis e as configurações de rede limitada ficam na seção `bandwidth` do
+`config.json`, as mesmas que o daemon e o `kget queue throttle` usam (veja
+[Daemon e fila](README.pt-BR.md#daemon-e-fila) no README).
 
-**Metered network** liga e desliga o modo de rede tarifada: os downloads caem para o limite desse modo, ou pausam,
+**Metered network** liga e desliga o modo de rede limitada: os downloads caem para o limite desse modo, ou pausam,
 como diz o `bandwidth.metered`. O limite de velocidade por download fica em [Settings](#settings).
 
 ## Bandeja e notificações
@@ -138,8 +150,9 @@ janela.
 <!-- SCREENSHOT: desktop-tray.png: the tray menu with the active count, Open KGet, Pause All and Quit KGet -->
 
 Fechar a janela então mantém o KGet rodando na bandeja, e os downloads continuam (uma notificação avisa na primeira
-vez). **Quit KGet** encerra o app. Quando os downloads rodam no app e algum não terminou, o app pergunta antes,
-porque sair os interrompe; o que foi baixado fica guardado.
+vez). **Quit KGet** encerra o app. Quando os downloads rodam no app e algum está em andamento ou na fila, o app
+pergunta antes, porque sair os interrompe; o que foi baixado fica guardado, e eles voltam à lista na próxima vez que
+você abrir o KGet. Com o daemon ele não pergunta: os downloads continuam lá.
 
 Sem bandeja (veja [Limites conhecidos](#limites-conhecidos)), fechar a janela encerra o app, com a mesma pergunta.
 
@@ -149,11 +162,11 @@ O app mostra uma notificação do sistema quando um download termina ou falha.
 
 <!-- SCREENSHOT: desktop-history.png: the history with the search field and More filters open -->
 
-**History > All Downloads** lista todo download registrado, do mais novo ao mais antigo, com os filtros do
-`kget --history`:
+**History > All Downloads** lista os downloads registrados, do mais novo ao mais antigo, com os filtros do
+`kget --history`. Mostra no máximo 500 de cada vez e avisa "(first 500 shown)" quando há mais.
 
 - um campo de busca (URL ou nome do arquivo) e o estado (Completed, Failed, Cancelled, Handed off);
-- a ordem: mais novos, mais antigos, maiores, menores, nome;
+- a ordem: mais novos, mais antigos, maiores, menores, nome, mais rápidos;
 - **More filters**: tipo (`video`, `iso,zip`...), domínio, protocolo, tags e desde/até (`7d`, uma data...).
 
 Cada item tem **Download again** (começa de novo na pasta atual), **Copy URL**, **Show in folder** e **Open** quando
@@ -168,8 +181,9 @@ o `--select`; **All** e **None** marcam tudo ou nada.
 
 <!-- SCREENSHOT: desktop-torrent-files.png: the Choose files window with some files ticked -->
 
-O card de um torrent em andamento mostra os peers, a velocidade de envio e a razão. **Swarm** abre os detalhes:
-peers, seeders e leechers, velocidades, baixado e enviado, razão, tempo semeando, arquivos e tracker.
+O card de um torrent em andamento mostra os peers, a velocidade de envio e a proporção. **Swarm** abre os detalhes
+(**Hide swarm** os fecha): peers, seeders e leechers, velocidades, baixado e enviado, proporção, tempo semeando,
+arquivos e tracker.
 
 ## Regras e tags
 
@@ -178,31 +192,36 @@ põem tags por domínio, extensão, categoria, protocolo, tipo MIME, padrão de 
 
 <!-- SCREENSHOT: desktop-rules.png: the rules list and the New rule form -->
 
-- **Organize downloads** liga ou desliga as regras; **Built-in rules** liga as regras que vêm com o KGet.
+- **Organize downloads** liga ou desliga as regras; **Built-in rules** liga as regras que vêm com o KGet, listadas
+  abaixo das suas e aplicadas depois delas.
 - **Add rule** abre o formulário: **When** (domínios, extensões, categorias, protocolos, tipos MIME, glob ou regex de
   URL, tamanho mínimo e máximo) e **Then** (pasta, como `ISOs/{domain}/{date:%Y-%m}`, tags, conexões, limite de
   velocidade, extrair, recusar sem checksum).
 - Cada regra pode ser desligada, editada, movida para cima ou para baixo (vale a primeira que bater) ou apagada.
-- **Test a URL** mostra qual regra um link atende e o que ela faria.
+- **Test a URL** mostra qual regra um link atende e para onde o arquivo iria, como o `kget --rules test`. Ele não
+  consulta o servidor, então regras por tipo MIME ou tamanho nunca batem no teste.
 
-As mudanças vão para o `config.json` na hora. As tags digitadas na linha de adicionar são gravadas junto com as da
-regra que bater.
+As mudanças vão para o `config.json` na hora. Se as regras mudaram fora do app desde que a aba as leu, a mudança é
+recusada e a aba as recarrega. As tags digitadas na linha de adicionar são gravadas junto com as da regra que bater.
 
 ## Settings
 
 <!-- SCREENSHOT: desktop-settings.png: the Settings tab -->
 
-**Settings** reúne as configurações que a linha de comando salva com `kget --save-config`:
+**Settings** reúne configurações que a linha de comando salva com `kget --save-config`, e a pasta de downloads do
+app:
 
 - **Proxy**: ligado ou desligado, tipo (HTTP, HTTPS, SOCKS5), host, porta, usuário e senha. A senha vai para o
   keychain do sistema, nunca para o `config.json`.
 - **Speed**: o limite de velocidade de cada download (`500K`, `2MB`, `1.5G`; vazio para nenhum) e as conexões de um
   download turbo (de 1 a 32).
 - **Torrent**: a porta de escuta.
-- **Downloads folder**, com **Browse…**.
+- **Downloads folder**, com **Browse…**: a pasta do **Save to** do app (`gui.download_dir`, que o `--save-config`
+  não grava).
 
-**Save** grava no `config.json`; **Revert** descarta as mudanças. Se o arquivo mudou fora do app desde que a aba o
-leu, salvar é recusado e a aba recarrega. Os downloads iniciados depois de salvar usam as novas configurações.
+**Save** grava no `config.json`; **Revert** descarta as mudanças. Se alguma dessas configurações mudou fora do app
+desde que a aba a leu, salvar é recusado e a aba recarrega. Os downloads iniciados depois de salvar usam as novas
+configurações; com o daemon, veja [Usar o app com o daemon](#usar-o-app-com-o-daemon).
 
 ## Login em servidores FTP, SFTP, WebDAV e HTTP
 
@@ -216,13 +235,16 @@ e aperte **Log In**, e o download começa de novo com eles. O botão **Log In** 
   `ftp://alice@files.example.com`.
 - Quando o keychain já tem uma senha para aquele servidor, a janela preenche o usuário; deixe a senha vazia para usar
   a salva.
-- Um link com o usuário (`ftp://alice@host/arquivo`) acha sozinho a senha salva, como na linha de comando.
+- Um link FTP, SFTP ou WebDAV com o usuário (`ftp://alice@host/arquivo`) acha sozinho a senha salva, como na linha de
+  comando. O HTTP não lê o keychain sozinho: a janela abre quando o servidor responde 401, com a senha salva
+  oferecida.
 - O SFTP também tenta o agente SSH e as suas chaves antes de pedir senha. Na primeira conexão com um servidor, a
   chave dele entra no `~/.ssh/known_hosts`; uma chave que mudar depois é recusada.
 
-Uma senha digitada sem salvar fica só na memória, para aquele download. Ela nunca vai para a lista de
-[downloads inacabados](#downloads-inacabados-depois-de-reiniciar), então depois de reiniciar você faz login de novo
-(ou salva a senha da primeira vez).
+Uma senha digitada sem salvar fica na memória, para aquele download (com o daemon, no arquivo de fila privado do
+daemon até o job ser removido). Ela nunca vai para a lista de
+[downloads inacabados](#downloads-inacabados-depois-de-reiniciar) do app, então depois de reiniciar você faz login
+de novo (ou salva a senha da primeira vez).
 
 ## Downloads inacabados depois de reiniciar
 
@@ -240,13 +262,15 @@ Se o `kget daemon` estiver rodando quando o app abre, os downloads vão para a f
 fila, em andamento e terminados aparecem como cards, inclusive os adicionados por outros clientes, como o
 `kget queue add`.
 
-- O app nunca inicia o daemon. Inicie com `kget daemon` antes de abrir o app (veja o
-  [README](README.pt-BR.md)).
-- O daemon só salva dentro da pasta dele (`daemon.download_dir`, `~/Downloads` por padrão): o app avisa quando o
-  **Save to** está fora dela.
-- O daemon lê o `config.json` quando inicia: depois de mudar algo em Settings, reinicie-o para usar as novas
-  configurações. Regras novas valem para os downloads que ele iniciar depois.
-- Se o daemon parar, o app avisa e passa a rodar os novos downloads ele mesmo.
+- O app nunca inicia o daemon. Inicie com `kget daemon` antes de abrir o app (veja
+  [Daemon e fila](README.pt-BR.md#daemon-e-fila) no README).
+- O daemon só salva dentro da pasta dele (`daemon.download_dir`, a pasta Downloads do sistema por padrão), a menos
+  que tenha sido iniciado com `--allow-outside-download-dir`: aí o app avisa quando o **Save to** está fora dela.
+- Salvar em Settings ou em Rules & Tags faz o daemon reler o `config.json` (como o `kget daemon reload`): os
+  downloads que ele iniciar depois usam as novas regras, tags, banda e configurações. Só a seção `daemon` dele
+  (pasta, concorrência) espera uma reinicialização. Se o daemon não conseguir reler o arquivo, o app avisa.
+- Se o daemon parar, o app avisa e passa a rodar os novos downloads ele mesmo. Retry ou Resume num card do daemon
+  pergunta ao daemon de novo: quando ele responde, o app volta a usá-lo (um download nunca é iniciado duas vezes).
 
 Sem o daemon, os downloads rodam no app ("Downloads run in this app") e param quando você o fecha.
 

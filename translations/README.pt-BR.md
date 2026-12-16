@@ -338,7 +338,7 @@ de downloads do daemon). Usa o daemon em execução, então os downloads sobrevi
 O `kget-gui` é uma janela para o mesmo motor: adicione links colando, arrastando ou copiando, agende, acompanhe em
 cards e veja o histórico, as regras e as configurações. Ele faz login em servidores FTP, SFTP, WebDAV e HTTP (com o
 keychain do sistema), lista de novo os downloads inacabados depois de reiniciar e usa o daemon quando ele está
-rodando. Instale pelo `.msi` do Windows, pelo `.deb` ou AppImage do Linux, ou pelos executáveis `-gui` simples da
+rodando. Instale pelo `.msi` do Windows, pelo `.deb` ou AppImage do Linux, ou pelos executáveis `-gui` simples do
 release. O [guia do app de desktop](DESKTOP.pt-BR.md) explica cada parte dele.
 
 ### Interface de terminal
