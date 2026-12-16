@@ -1,6 +1,6 @@
 <img width="1000" height="500" alt="KGet Banner" src="https://github.com/user-attachments/assets/d0888e3f-90a2-42d6-a9aa-b216dc36f1f4" />
 
-# KGet v1.8.1
+# KGet v1.8.2
 
 **A fast, modern download manager written in Rust.**  
 HTTP/HTTPS · FTP/SFTP · WebDAV · BitTorrent · Metalink · yt-dlp · Hugging Face · Ollama · CLI · TUI · GUI · MCP · Library
@@ -14,7 +14,8 @@ HTTP/HTTPS · FTP/SFTP · WebDAV · BitTorrent · Metalink · yt-dlp · Hugging 
 > **1.8** brings KGet to the agent era: a persistent daemon, MCP server,
 > browser extension, terminal UI, AI-model sources, HTTP/2 turbo downloads and
 > SQLite history — with hardened archive extraction and OS-backed credentials.
-> **1.8.1** updates dependencies that had published security advisories. See the [CHANGELOG](CHANGELOG.md).
+> **1.8.2** fixes opening files, folders and links on Windows: it no longer goes through `cmd.exe`, so names with `&`,
+> `^` or `%` open correctly. See the [CHANGELOG](CHANGELOG.md).
 
 ---
 
@@ -132,11 +133,11 @@ brew trust davimf721/kget
 ### Pre-built binaries
 
 Download the latest release from [Releases](https://github.com/davimf721/KGet/releases):
-- **macOS** — `KGet-1.8.1-macOS-Native.dmg` (native SwiftUI app, no Rust needed)
-- **macOS CLI** — `kget-1.8.1-macos-arm64` (Apple Silicon) / `kget-1.8.1-macos-x64` (Intel)
-- **Linux** — `kget-1.8.1-linux-x64`, `kget-1.8.1-linux-x64-static` (musl), `kget-1.8.1-linux-arm64`
-- **Windows** — `kget-1.8.1-windows-x64.exe` / `.zip`
-- Verify with `SHA256SUMS-1.8.1.txt`
+- **macOS** — `KGet-1.8.2-macOS-Native.dmg` (native SwiftUI app, no Rust needed)
+- **macOS CLI** — `kget-1.8.2-macos-arm64` (Apple Silicon) / `kget-1.8.2-macos-x64` (Intel)
+- **Linux** — `kget-1.8.2-linux-x64`, `kget-1.8.2-linux-x64-static` (musl), `kget-1.8.2-linux-arm64`
+- **Windows** — `kget-1.8.2-windows-x64.exe` / `.zip`
+- Verify with `SHA256SUMS-1.8.2.txt`
 
 ### From crates.io
 
@@ -536,13 +537,13 @@ KGet is also a reusable Rust library. Add it to your project:
 
 ```toml
 [dependencies]
-Kget = "1.8.1"
+Kget = "1.8.2"
 
 # Optional: torrent client
-Kget = { version = "1.8.1", features = ["torrent-native"] }
+Kget = { version = "1.8.2", features = ["torrent-native"] }
 
 # Optional: async API
-Kget = { version = "1.8.1", features = ["async"] }
+Kget = { version = "1.8.2", features = ["async"] }
 ```
 
 ### Builder API (recommended)

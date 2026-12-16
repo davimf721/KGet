@@ -7,6 +7,13 @@ Todas as mudanças notáveis neste projeto serão documentadas neste arquivo.
 O formato é baseado em [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 e este projeto adere ao [Versionamento Semântico](https://semver.org/spec/v2.0.0.html).
 
+## [1.8.2] - 2026-12-15
+
+### Corrigido
+- No Windows, abrir um arquivo, pasta ou link (o comando `open` do REPL, o app de desktop, links magnet sem backend de
+  torrent, a página web do Transmission) agora usa diretamente a API do shell do Windows em vez do `cmd.exe`, então
+  nomes de arquivo com caracteres como `&`, `^` ou `%` abrem corretamente.
+
 ## [1.8.1] - 2026-12-14
 
 Versão de manutenção: dependências atualizadas e um novo processo de release. Os recursos e o comportamento dos
