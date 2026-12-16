@@ -427,6 +427,14 @@ claude mcp add kget -- kget mcp --root ~/Downloads/agent  # restrict the agent t
 download directory). It uses a running daemon, so downloads outlive the agent session (`--start-daemon` starts
 one; `--no-daemon` keeps everything in-process).
 
+### Desktop app (Linux and Windows)
+
+`kget-gui` is a window for the same engine: add links by pasting, dropping or copying them, schedule them, follow
+them in cards, and browse the history, rules and settings. It logs in to FTP, SFTP, WebDAV and HTTP servers (with
+the system keychain), lists unfinished downloads again after a restart, and uses the daemon when it runs. Install it
+with the Windows `.msi`, the Linux `.deb` or AppImage, or the plain `-gui` executables from the release. The
+[desktop app guide](docs/DESKTOP.md) explains every part of it.
+
 ### Terminal UI
 
 ```bash

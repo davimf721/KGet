@@ -1,0 +1,274 @@
+# App de escritorio de KGet (Linux y Windows)
+
+[English](../docs/DESKTOP.md) | [Português (Brasil)](DESKTOP.pt-BR.md) | **Español**
+
+La app de escritorio es una ventana para el motor de descargas de KGet: los mismos protocolos, historial, reglas y
+configuración que la línea de comandos `kget`, con la que comparte `config.json` y `history.db`. Funciona en Linux y
+Windows. En macOS, use la app nativa (`KGet-<versión>-macOS-Native.dmg`).
+
+La app está en inglés; los nombres de botones y campos aparecen aquí como en la pantalla.
+
+<!-- SCREENSHOT: desktop-main.png: the main window with a few downloads (one running, one completed) -->
+
+- [Instalación](#instalación)
+- [La ventana principal](#la-ventana-principal)
+- [Agregar una descarga](#agregar-una-descarga)
+- [Las tarjetas de descarga](#las-tarjetas-de-descarga)
+- [Programación y ancho de banda](#programación-y-ancho-de-banda)
+- [Bandeja y notificaciones](#bandeja-y-notificaciones)
+- [Historial](#historial)
+- [Torrents](#torrents)
+- [Reglas y etiquetas](#reglas-y-etiquetas)
+- [Settings](#settings)
+- [Inicio de sesión en servidores FTP, SFTP, WebDAV y HTTP](#inicio-de-sesión-en-servidores-ftp-sftp-webdav-y-http)
+- [Descargas sin terminar después de reiniciar](#descargas-sin-terminar-después-de-reiniciar)
+- [Usar la app con el daemon](#usar-la-app-con-el-daemon)
+- [Enlaces kget://](#enlaces-kget)
+- [Límites conocidos](#límites-conocidos)
+
+## Instalación
+
+Cada versión en la [página de Releases](https://github.com/davimf721/KGet/releases) trae estos archivos de la app
+(`<versión>` es el número de la versión):
+
+| Sistema | Archivo | Qué hace |
+|---------|---------|----------|
+| Windows | `KGet-<versión>-windows-x64.msi` | Instalador: la app (`kget-gui.exe`) y el comando `kget`, un acceso directo en el menú Inicio, el manejo de los enlaces `kget://` y, si quiere, `kget` en el PATH |
+| Windows | `kget-<versión>-windows-x64-gui.exe` (o `.zip`) | Solo la app, sin instalar nada |
+| Linux (Debian, Ubuntu) | `kget_<versión>_amd64.deb` | Los dos programas, la entrada en el menú y el manejo de los enlaces `kget://`: `sudo apt install ./kget_<versión>_amd64.deb` |
+| Linux (cualquiera) | `KGet-<versión>-x86_64.AppImage` | La app en un solo archivo: hágalo ejecutable con `chmod +x` y ejecútelo |
+| Linux (cualquiera) | `kget-<versión>-linux-x64-gui` (o `.tar.gz`) | Solo la app, como ejecutable simple |
+
+El ejecutable es `kget-gui`. Un `kget` compilado desde el código con `--features gui` abre la misma ventana con
+`kget --gui`. `kget-gui --doctor` muestra la versión, el sistema, la carpeta de configuración y las herramientas
+auxiliares encontradas, como `kget --doctor`.
+
+En Linux, el `.deb` recomienda `zenity` y `xdg-desktop-portal` (los usan el selector de carpeta y los diálogos de
+error) y `xdg-utils` (para abrir archivos y carpetas).
+
+## La ventana principal
+
+<!-- SCREENSHOT: desktop-sidebar.png: the sidebar with the filters, Rules & Tags, Settings and the queue status at the bottom -->
+
+La barra lateral, a la izquierda, tiene:
+
+- **Library**: All Downloads, Active, Completed y Failed, cada uno con su cuenta. Filtran las tarjetas de esta
+  sesión.
+- **History**: All Downloads, el [historial](#historial) de todas las descargas que KGet registró, desde la app o la
+  línea de comandos.
+- **Organize**: [Rules & Tags](#reglas-y-etiquetas) y [Settings](#settings).
+- Abajo: dónde se ejecutan las descargas ("Downloads run in this app" o "Downloads run in the KGet daemon"), el
+  límite de velocidad vigente, el interruptor **Metered network**, **Suggest copied links** y el botón de tema claro
+  u oscuro.
+
+La barra de estado, al pie, cuenta las descargas en curso y las completadas y tiene **Clear Completed**, que quita de
+la lista las descargas terminadas (el historial las conserva).
+
+KGet se abre una sola vez: abrirlo de nuevo (o abrir un enlace `kget://`, o un archivo con él) trae al frente la
+ventana abierta y pone el enlace en su campo de URL.
+
+## Agregar una descarga
+
+Ponga un enlace en el campo de URL, arriba, y pulse **Download** (o Enter). El campo acepta enlaces `http://`,
+`https://`, `ftp://`, `sftp://`, `webdav://`, `webdavs://` y `magnet:`, páginas de video (con yt-dlp), modelos de
+Hugging Face y de Ollama (`hf://`, `ollama://`) y la ruta de un archivo `.torrent` o Metalink.
+
+Otras formas de llenar el campo:
+
+- **Paste**, junto al campo, o Ctrl+V cuando ningún campo de texto tiene el foco.
+- Arrastrar a la ventana un archivo `.torrent` o Metalink, o un archivo pequeño con un enlace dentro (un acceso
+  directo `.url` de Windows o `.desktop` de Linux).
+- **Suggest copied links** (barra lateral): con la app abierta, un enlace copiado en cualquier lugar muestra la barra
+  "Link copied to the clipboard" con un botón **Download**. La elección se guarda en `config.json`
+  (`gui.clipboard_monitor`).
+
+Un enlace que llega de afuera solo va al campo: la descarga empieza cuando usted pulsa Download.
+
+La fila bajo el campo define la descarga:
+
+- **Save to**: la carpeta. Haga clic para elegir otra; la app la recuerda (`gui.download_dir`). Sin ella, empieza en
+  la carpeta del daemon (`daemon.download_dir`), si no en la carpeta Descargas del sistema.
+- **Turbo**: varias conexiones a la vez, reanudable (`kget -a`). Activado por defecto.
+- **Verify**: calcula el SHA-256 del archivo al terminar. Activado, muestra un campo **SHA256** para el checksum
+  esperado, y una diferencia hace fallar la descarga.
+- **Start**: vacío empieza ahora; `03:00` empieza en el próximo 03:00; `2026-12-20 03:00` ese día (vea
+  [Programación](#programación-y-ancho-de-banda)).
+- **Tags**: separadas por comas, se guardan en el historial como `--tag`.
+- Para un torrent, **Choose files...** (vea [Torrents](#torrents)).
+
+## Las tarjetas de descarga
+
+<!-- SCREENSHOT: desktop-cards.png: cards in several states (downloading with the speed graph, completed with SHA256, failed with its error) -->
+
+Cada descarga es una tarjeta con su nombre, su tipo (TORRENT, ISO, TURBO), su estado y su enlace. Una descarga en
+curso muestra la barra de progreso, el porcentaje, un pequeño gráfico de velocidad, la velocidad y el tiempo
+restante. Los botones dependen del estado:
+
+| Estado | Botones |
+|--------|---------|
+| Downloading, Verifying | Cancel |
+| Queued | Remove |
+| Completed | Open, Folder, Remove; Copy SHA256 cuando se verificó |
+| Failed, Cancelled | Retry, Remove (Log In en lugar de Retry cuando el servidor rechazó el inicio de sesión) |
+| Paused | Resume, Remove |
+
+Toda tarjeta tiene **Copy URL**. Una tarjeta con fallo muestra su error, con **Copy error** para copiar el texto
+entero.
+
+Cancel, Pause All y Quit conservan lo descargado: Retry y Resume continúan desde el archivo parcial (`.part`, y el
+estado `.kget` de una descarga turbo) en lugar de empezar de nuevo.
+
+## Programación y ancho de banda
+
+**Start** en la fila de agregar retrasa una descarga: la tarjeta dice "Starts 03:00" y la descarga espera en la cola
+hasta esa hora.
+
+<!-- SCREENSHOT: desktop-bandwidth.png: the bottom of the sidebar with a limit, its profile and the Metered network switch -->
+
+El pie de la barra lateral muestra el límite de velocidad vigente: "No speed limit", "Limit 2.0 MB/s", el perfil
+horario vigente y cuándo cambia. Los perfiles y la configuración de red medida están en la sección `bandwidth` de
+`config.json`, la misma que usan el daemon y `kget queue throttle` (vea el [README](README.es.md)).
+
+**Metered network** activa y desactiva el modo de red medida: las descargas bajan al límite de ese modo, o se pausan,
+según diga `bandwidth.metered`. El límite de velocidad por descarga está en [Settings](#settings).
+
+## Bandeja y notificaciones
+
+En Windows, y en los escritorios Linux con bandeja, KGet pone un icono en la bandeja del sistema. Su menú muestra
+cuántas descargas están activas y tiene **Open KGet**, **Pause All** y **Quit KGet**; un clic izquierdo abre la
+ventana.
+
+<!-- SCREENSHOT: desktop-tray.png: the tray menu with the active count, Open KGet, Pause All and Quit KGet -->
+
+Cerrar la ventana entonces mantiene KGet en la bandeja, y las descargas siguen (una notificación lo avisa la primera
+vez). **Quit KGet** cierra la app. Cuando las descargas se ejecutan en la app y alguna no terminó, la app pregunta
+antes, porque salir las detiene; lo descargado se conserva.
+
+Sin bandeja (vea [Límites conocidos](#límites-conocidos)), cerrar la ventana cierra la app, con la misma pregunta.
+
+La app muestra una notificación del sistema cuando una descarga termina o falla.
+
+## Historial
+
+<!-- SCREENSHOT: desktop-history.png: the history with the search field and More filters open -->
+
+**History > All Downloads** lista toda descarga registrada, de la más nueva a la más antigua, con los filtros de
+`kget --history`:
+
+- un campo de búsqueda (URL o nombre del archivo) y el estado (Completed, Failed, Cancelled, Handed off);
+- el orden: más nuevas, más antiguas, más grandes, más pequeñas, nombre;
+- **More filters**: tipo (`video`, `iso,zip`...), dominio, protocolo, etiquetas y desde/hasta (`7d`, una fecha...).
+
+Cada entrada tiene **Download again** (la empieza de nuevo en la carpeta actual), **Copy URL**, **Show in folder** y
+**Open** cuando el archivo está, y **Remove**, que la quita del historial y deja el archivo. **Reload** vuelve a leer
+el historial; también aparecen las descargas de la línea de comandos.
+
+## Torrents
+
+Los torrents se descargan en la propia app (el cliente BitTorrent integrado). Para un enlace magnet o un archivo
+`.torrent`, **Choose files...** lee la lista de archivos (del swarm, en el caso de un magnet) y deja marcar los
+archivos a descargar, como `--select`; **All** y **None** marcan todo o nada.
+
+<!-- SCREENSHOT: desktop-torrent-files.png: the Choose files window with some files ticked -->
+
+La tarjeta de un torrent en curso muestra los peers, la velocidad de subida y la proporción. **Swarm** abre los
+detalles: peers, seeders y leechers, velocidades, bajado y subido, proporción, tiempo compartiendo, archivos y
+tracker.
+
+## Reglas y etiquetas
+
+**Rules & Tags** muestra y cambia las reglas inteligentes, como `kget --rules`. Ordenan las descargas en carpetas y
+les ponen etiquetas por dominio, extensión, categoría, protocolo, tipo MIME, patrón de URL o tamaño.
+
+<!-- SCREENSHOT: desktop-rules.png: the rules list and the New rule form -->
+
+- **Organize downloads** activa o desactiva las reglas; **Built-in rules** activa las reglas que trae KGet.
+- **Add rule** abre el formulario: **When** (dominios, extensiones, categorías, protocolos, tipos MIME, glob o regex
+  de URL, tamaño mínimo y máximo) y **Then** (carpeta, como `ISOs/{domain}/{date:%Y-%m}`, etiquetas, conexiones,
+  límite de velocidad, extraer, rechazar sin checksum).
+- Cada regla se puede desactivar, editar, mover arriba o abajo (vale la primera que coincida) o borrar.
+- **Test a URL** muestra qué regla cumple un enlace y qué haría.
+
+Los cambios se guardan en `config.json` al momento. Las etiquetas escritas en la fila de agregar se guardan junto con
+las de la regla que coincida.
+
+## Settings
+
+<!-- SCREENSHOT: desktop-settings.png: the Settings tab -->
+
+**Settings** reúne la configuración que la línea de comandos guarda con `kget --save-config`:
+
+- **Proxy**: activado o no, tipo (HTTP, HTTPS, SOCKS5), host, puerto, usuario y contraseña. La contraseña va al
+  llavero del sistema, nunca a `config.json`.
+- **Speed**: el límite de velocidad de cada descarga (`500K`, `2MB`, `1.5G`; vacío para ninguno) y las conexiones de
+  una descarga turbo (de 1 a 32).
+- **Torrent**: el puerto de escucha.
+- **Downloads folder**, con **Browse…**.
+
+**Save** la escribe en `config.json`; **Revert** descarta los cambios. Si el archivo cambió fuera de la app desde que
+la pestaña lo leyó, guardar se rechaza y la pestaña se recarga. Las descargas iniciadas después de guardar usan la
+nueva configuración.
+
+## Inicio de sesión en servidores FTP, SFTP, WebDAV y HTTP
+
+Cuando un servidor rechaza el inicio de sesión (o pide uno), la descarga falla y se abre la ventana **Log in**:
+escriba usuario y contraseña y pulse **Log In**, y la descarga vuelve a empezar con ellos. El botón **Log In** de la
+tarjeta abre la ventana otra vez.
+
+<!-- SCREENSHOT: desktop-login.png: the Log in window with a user name filled in and the keychain box -->
+
+- **Save the password in the system keychain** guarda la contraseña (en el Administrador de credenciales de Windows,
+  o en el Secret Service en Linux) cuando el servidor la acepta. Usa la misma entrada que `kget --credentials add`,
+  como `ftp://alice@files.example.com`.
+- Cuando el llavero ya tiene una contraseña para ese servidor, la ventana llena el usuario; deje la contraseña vacía
+  para usar la guardada.
+- Un enlace con el usuario (`ftp://alice@host/archivo`) encuentra solo la contraseña guardada, como en la línea de
+  comandos.
+- SFTP también prueba el agente SSH y sus claves antes de pedir contraseña. La primera vez que se conecta a un
+  servidor, su clave se agrega a `~/.ssh/known_hosts`; una clave que cambie después se rechaza.
+
+Una contraseña escrita sin guardar queda solo en memoria, para esa descarga. Nunca va a la lista de
+[descargas sin terminar](#descargas-sin-terminar-después-de-reiniciar), así que después de reiniciar inicia sesión
+de nuevo (o guarda la contraseña la primera vez).
+
+## Descargas sin terminar después de reiniciar
+
+Cuando las descargas se ejecutan en la app, las que no terminaron (en cola, en curso, pausadas, con fallo o
+canceladas) vuelven cuando abre KGet de nuevo: aparecen como Paused (las Failed y Cancelled conservan su estado), y
+**Resume** o **Retry** continúa cada una desde su archivo parcial.
+
+La lista se guarda en `gui-downloads.json` en la carpeta de configuración (`%APPDATA%\kget` en Windows,
+`~/.config/kget` en Linux). No guarda contraseñas. Las descargas del daemon no se guardan ahí; el daemon tiene su
+propia cola.
+
+## Usar la app con el daemon
+
+Si `kget daemon` está en ejecución cuando se abre la app, las descargas van a la cola del daemon: la barra lateral
+dice "Downloads run in the KGet daemon", y las descargas siguen con la ventana y la app cerradas. Los trabajos del
+daemon en cola, en curso y terminados aparecen como tarjetas, incluidos los agregados por otros clientes, como
+`kget queue add`.
+
+- La app nunca inicia el daemon. Inícielo con `kget daemon` antes de abrir la app (vea el [README](README.es.md)).
+- El daemon solo guarda dentro de su carpeta (`daemon.download_dir`, `~/Downloads` por defecto): la app avisa cuando
+  **Save to** está fuera de ella.
+- El daemon lee `config.json` al iniciar: después de cambiar algo en Settings, reinícielo para usar la nueva
+  configuración. Las reglas nuevas valen para las descargas que inicie después.
+- Si el daemon se detiene, la app lo avisa y ejecuta ella misma las descargas nuevas.
+
+Sin el daemon, las descargas se ejecutan en la app ("Downloads run in this app") y se detienen cuando la cierra.
+
+## Enlaces kget://
+
+El instalador de Windows y el `.deb` registran el esquema `kget://`, así que enlaces como
+`kget://download?url=<enlace con percent-encoding>` (y la forma antigua `kget://host/ruta`, leída como
+`https://host/ruta`) abren KGet con el enlace en el campo de URL. La descarga solo empieza cuando usted pulsa
+Download.
+
+## Límites conocidos
+
+- **Bandeja en Linux**: el icono necesita un escritorio con bandeja del sistema (KDE, Xfce, Cinnamon, MATE, el GNOME
+  de Ubuntu). El GNOME estándar necesita la extensión AppIndicator. Sin bandeja, cerrar la ventana cierra KGet.
+- **Arrastrar enlaces desde el navegador**: la ventana solo recibe archivos. Arrastrar un enlace de una página no hace
+  nada, y en Wayland nada de lo que se suelta llega a la app. Copie el enlace (con **Suggest copied links** activado,
+  la app lo ofrece) o péguelo con Ctrl+V.
+- El AppImage y los ejecutables simples no registran los enlaces `kget://`; el `.deb` y el instalador de Windows sí.
