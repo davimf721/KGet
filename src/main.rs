@@ -1251,7 +1251,10 @@ fn launch_gui(_args: &Args, config: Config) -> Result<i32, BoxError> {
     #[cfg(windows)]
     detach_owned_console();
 
-    if let Err(e) = gui::run(config, None) {
+    let result = gui::run(config, None);
+    // A rule's command started by the app does not outlive it.
+    kget::process::kill_running();
+    if let Err(e) = result {
         eprintln!("Failed to launch GUI: {e}");
         return Err("Failed to launch GUI".into());
     }

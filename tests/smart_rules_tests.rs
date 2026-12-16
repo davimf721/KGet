@@ -1199,3 +1199,79 @@ fn ai_rules_never_bring_a_command() {
     assert_eq!(a.connections, None);
     assert_eq!(a.folder.as_deref(), Some("ISOs"));
 }
+
+/// Ctrl+C while a rule's command runs stops the command and what it
+/// started, and kget exits (KGE-106). The command runs in a process group
+/// of its own, so the terminal's Ctrl+C reaches only kget.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ctrl_c_during_the_command_stops_it_and_its_children() {
+    use std::time::{Duration, Instant};
+    let server = MockServer::start().await;
+    serve(&server, "file.bin", b"data").await;
+    let cfg = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    config_with_run(
+        cfg.path(),
+        vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            "touch \"$1.started\"; (sleep 3; touch \"$1.late\") & sleep 60".into(),
+            "sh".into(),
+            "{path}".into(),
+        ],
+    );
+    let url = format!("{}/file.bin", server.uri());
+    let mut kget = std::process::Command::new(assert_cmd::cargo::cargo_bin!("kget"))
+        .env("KGET_CONFIG_DIR", cfg.path())
+        .env("KGET_KEYCHAIN", "off")
+        .current_dir(work.path())
+        .args(["--jsonl", &url])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let started = work.path().join("file.bin.started");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !started.exists() {
+        assert!(Instant::now() < deadline, "the command never started");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let t0 = Instant::now();
+    let sent = std::process::Command::new("kill")
+        .args(["-INT", &kget.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(sent.success());
+    let status = loop {
+        if let Some(s) = kget.try_wait().unwrap() {
+            break s;
+        }
+        if t0.elapsed() > Duration::from_secs(15) {
+            let _ = kget.kill();
+            panic!("kget did not stop after Ctrl+C");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let mut stdout = String::new();
+    std::io::Read::read_to_string(&mut kget.stdout.take().unwrap(), &mut stdout).unwrap();
+    assert!(
+        t0.elapsed() < Duration::from_secs(5),
+        "took {:?}",
+        t0.elapsed()
+    );
+    let events = jsonl_events(stdout.as_bytes());
+    let ev = events.iter().find(|e| e["event"] == "rule_command");
+    assert!(
+        ev.is_some_and(
+            |e| e["ok"] == false && e["message"].as_str().unwrap_or("").contains("cancelled")
+        ),
+        "{status:?} {stdout}"
+    );
+    std::thread::sleep(Duration::from_secs(4));
+    assert!(
+        !work.path().join("file.bin.late").exists(),
+        "a child of the command outlived the Ctrl+C"
+    );
+}

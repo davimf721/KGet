@@ -115,6 +115,7 @@ pub mod metalink;
 pub mod native_host;
 pub mod optimization;
 pub mod organize;
+pub mod process;
 pub mod progress;
 pub mod protocol;
 pub mod queue;
