@@ -344,7 +344,8 @@ with no shell, no stdin and a time limit (`run_timeout`, 600 seconds by default)
 failed download or a file `--no-clobber` kept. A non-zero exit is a warning (and a `rule_command` event in `--jsonl`,
 and a line in the daemon's log); the download still succeeds. Only `config.json` sets it: jobs sent through the MCP
 server, the browser extension or the daemon cannot. On Windows a `.bat` or `.cmd` runs through `cmd.exe`; name an
-`.exe` to avoid that.
+`.exe` to avoid that. The command runs in the file's folder. `{name}` comes from the server and may start with `-`,
+which a program can take for an option: prefer `{path}`, which is absolute.
 
 ### Saved passwords (keychain)
 

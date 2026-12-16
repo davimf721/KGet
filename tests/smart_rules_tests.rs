@@ -1181,3 +1181,21 @@ async fn the_job_manager_runs_the_command_too() {
         vec!["queued.bin".to_string(), "3".to_string()]
     );
 }
+
+/// A model cannot add a command: only folders and tags are kept from the
+/// rules it suggests (KGE-103).
+#[test]
+fn ai_rules_never_bring_a_command() {
+    let text = r#"[{"name": "isos", "match": {"extensions": ["iso"]},
+        "action": {"folder": "ISOs", "tags": ["linux"],
+                   "run": ["touch", "{path}.x"], "run_timeout": 5,
+                   "connections": 32}}]"#;
+    let (rules, rejected) = suggest::parse_ai_rules(text);
+    assert_eq!(rejected, 0);
+    assert_eq!(rules.len(), 1);
+    let a = &rules[0].rule.action;
+    assert!(a.run.is_empty(), "{a:?}");
+    assert_eq!(a.run_timeout, None);
+    assert_eq!(a.connections, None);
+    assert_eq!(a.folder.as_deref(), Some("ISOs"));
+}

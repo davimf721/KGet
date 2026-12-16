@@ -280,7 +280,9 @@ stdin e com tempo limite (`run_timeout`, 600 segundos por padrão), para um arqu
 download que falhou nem para um arquivo mantido pelo `--no-clobber`. Um código de saída diferente de zero é um aviso
 (e um evento `rule_command` no `--jsonl`, e uma linha no log do daemon); o download continua bem-sucedido. Só o
 `config.json` define o comando: jobs enviados pelo servidor MCP, pela extensão do navegador ou pelo daemon não podem.
-No Windows, um `.bat` ou `.cmd` roda pelo `cmd.exe`; aponte para um `.exe` para evitar isso.
+No Windows, um `.bat` ou `.cmd` roda pelo `cmd.exe`; aponte para um `.exe` para evitar isso. O comando roda na pasta
+do arquivo. O `{name}` vem do servidor e pode começar com `-`, que um programa pode tomar por opção: prefira o
+`{path}`, que é absoluto.
 
 ### Senhas salvas (chaveiro)
 

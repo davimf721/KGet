@@ -24,6 +24,7 @@ dependencies = [
  "image",
  "indicatif",
  "keyring-core",
+ "libc",
  "librqbit",
  "md-5",
  "mime",

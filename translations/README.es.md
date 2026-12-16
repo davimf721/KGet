@@ -281,7 +281,8 @@ archivo que el trabajo guardó: no para una descarga fallida ni para un archivo 
 de salida distinto de cero es un aviso (y un evento `rule_command` en `--jsonl`, y una línea en el registro del
 daemon); la descarga sigue siendo correcta. Solo `config.json` define el comando: los trabajos enviados por el
 servidor MCP, la extensión del navegador o el daemon no pueden. En Windows, un `.bat` o `.cmd` se ejecuta con
-`cmd.exe`; indica un `.exe` para evitarlo.
+`cmd.exe`; indica un `.exe` para evitarlo. El comando se ejecuta en la carpeta del archivo. `{name}` viene del
+servidor y puede empezar por `-`, que un programa puede tomar por una opción: prefiere `{path}`, que es absoluto.
 
 ### Contraseñas guardadas (llavero)
 

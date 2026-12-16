@@ -391,7 +391,7 @@ pub fn run_argv(argv: &[OsString], timeout: Duration) -> Result<String, String> 
     if argv.is_empty() {
         return windows_sleep();
     }
-    let done = run_program(argv, timeout, false)?;
+    let done = run_program(argv, timeout, false, None)?;
     let (shown, status, err) = (done.program, done.status, done.stderr);
     if status.success() {
         Ok(format!("{shown} exited with {status}"))
@@ -414,39 +414,79 @@ pub(crate) struct Finished {
     pub stderr: String,
 }
 
-/// Run `argv` (program first, never empty) with no shell and no stdin,
-/// keeping the end of its stderr (and of its stdout with `keep_stdout`);
-/// wait at most `timeout`, then kill it. `Err`: could not start, or timeout.
+/// How long the end of a program's output is waited for once it exited:
+/// something it left running in the background may hold the pipes open
+/// (a viewer started by `xdg-open`), and must not hold the job.
+const PIPE_GRACE: Duration = Duration::from_secs(2);
+
+/// Run `argv` (program first, never empty) with no shell and no stdin, in
+/// `cwd` when given, keeping the end of its stderr (and of its stdout with
+/// `keep_stdout`); wait at most `timeout`, then kill it and, on Unix,
+/// everything it started (its own process group). Returns at most
+/// [`PIPE_GRACE`] after the program exits, even when a process it left in
+/// the background keeps the pipes open. `Err`: could not start, or timeout.
 pub(crate) fn run_program(
     argv: &[OsString],
     timeout: Duration,
     keep_stdout: bool,
+    cwd: Option<&std::path::Path>,
 ) -> Result<Finished, String> {
     let Some((program, args)) = argv.split_first() else {
         return Err("no program to run".into());
     };
     let shown = program.to_string_lossy().into_owned();
-    let mut child = Command::new(program)
-        .args(args)
+    let mut cmd = Command::new(program);
+    cmd.args(args)
         .stdin(Stdio::null())
         .stdout(if keep_stdout {
             Stdio::piped()
         } else {
             Stdio::null()
         })
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let mut child = cmd
         .spawn()
         .map_err(|e| format!("cannot start {shown}: {e}"))?;
     // Read the pipes on their own threads, so a chatty program never blocks
-    // on a full pipe while we wait for it.
-    fn drain<R: Read + Send + 'static>(r: Option<R>) -> Option<std::thread::JoinHandle<Vec<u8>>> {
-        r.map(|mut s| {
+    // on a full pipe while we wait for it; only the end is kept, in a buffer
+    // shared with this thread so what was read is there even when the pipe
+    // never closes.
+    type Tail = (
+        std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+        std::sync::mpsc::Receiver<()>,
+    );
+    fn drain<R: Read + Send + 'static>(r: Option<R>) -> Tail {
+        let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (tx, rx) = std::sync::mpsc::channel();
+        if let Some(mut s) = r {
+            let shared = buf.clone();
             std::thread::spawn(move || {
-                let mut buf = Vec::new();
-                let _ = s.read_to_end(&mut buf);
-                buf
-            })
-        })
+                let mut chunk = [0u8; 8192];
+                while let Ok(n) = s.read(&mut chunk) {
+                    if n == 0 {
+                        break;
+                    }
+                    let mut tail = crate::guard::lock(&shared);
+                    tail.extend_from_slice(&chunk[..n]);
+                    if tail.len() > 2 * STDERR_TAIL {
+                        let cut = tail.len() - STDERR_TAIL;
+                        tail.drain(..cut);
+                    }
+                }
+                let _ = tx.send(());
+            });
+        } else {
+            let _ = tx.send(());
+        }
+        (buf, rx)
     }
     let stdout = drain(child.stdout.take());
     let stderr = drain(child.stderr.take());
@@ -455,7 +495,7 @@ pub(crate) fn run_program(
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) if started.elapsed() >= timeout => {
-                let _ = child.kill();
+                kill_tree(&mut child);
                 let _ = child.wait();
                 return Err(format!(
                     "{shown} did not finish in {} s and was stopped",
@@ -463,20 +503,22 @@ pub(crate) fn run_program(
                 ));
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(50)),
-            Err(e) => return Err(format!("cannot wait for {shown}: {e}")),
+            Err(e) => {
+                kill_tree(&mut child);
+                return Err(format!("cannot wait for {shown}: {e}"));
+            }
         }
     };
-    let tail = |t: Option<std::thread::JoinHandle<Vec<u8>>>| {
-        t.and_then(|t| t.join().ok())
-            .map(|b| {
-                let text = String::from_utf8_lossy(&b).trim().to_string();
-                let start = text.len().saturating_sub(STDERR_TAIL);
-                let start = (start..=text.len())
-                    .find(|i| text.is_char_boundary(*i))
-                    .unwrap_or(text.len());
-                text[start..].to_string()
-            })
-            .unwrap_or_default()
+    let grace = Instant::now() + PIPE_GRACE.min(timeout.saturating_sub(started.elapsed()));
+    let tail = |(buf, done): Tail| {
+        let _ = done.recv_timeout(grace.saturating_duration_since(Instant::now()));
+        let b = crate::guard::lock(&buf).clone();
+        let text = String::from_utf8_lossy(&b).trim().to_string();
+        let start = text.len().saturating_sub(STDERR_TAIL);
+        let start = (start..=text.len())
+            .find(|i| text.is_char_boundary(*i))
+            .unwrap_or(text.len());
+        text[start..].to_string()
     };
     Ok(Finished {
         program: shown,
@@ -484,6 +526,19 @@ pub(crate) fn run_program(
         stdout: tail(stdout),
         stderr: tail(stderr),
     })
+}
+
+/// Kill `child` and, on Unix, its whole process group.
+fn kill_tree(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    if let Ok(pid) = libc::pid_t::try_from(child.id()) {
+        // SAFETY: plain syscall on the group this function's caller created
+        // (process_group(0) makes the child its leader).
+        unsafe {
+            libc::killpg(pid, libc::SIGKILL);
+        }
+    }
+    let _ = child.kill();
 }
 
 /// Run the `command` of `setting` ([`run_argv`] with [`COMMAND_TIMEOUT`]).

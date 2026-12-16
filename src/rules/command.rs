@@ -10,7 +10,12 @@
 //! ```
 //!
 //! The program and its arguments are a list and run with no shell, no
-//! stdin and a time limit ([`DEFAULT_TIMEOUT`], or `run_timeout` seconds).
+//! stdin and a time limit ([`DEFAULT_TIMEOUT`], or `run_timeout` seconds),
+//! in the saved file's folder. At the limit the command is stopped with
+//! everything it started (on Unix, its process group); something it leaves
+//! running in the background after it exits (a viewer) does not hold the
+//! job. `{name}` comes from the server and may start with `-`: prefer the
+//! absolute `{path}` where a program could read it as an option.
 //! In each argument `{path}` (absolute path of the saved file or folder),
 //! `{name}` (its file name), `{url}` (the URL, credentials removed) and
 //! `{size}` (bytes) are replaced; any other `{word}` is refused when the
@@ -157,12 +162,36 @@ pub fn render(argv: &[String], v: &Values) -> Vec<OsString> {
             if i == 0 {
                 return OsString::from(a);
             }
-            OsString::from(
-                a.replace("{path}", &path_text)
-                    .replace("{name}", &name)
-                    .replace("{url}", &url)
-                    .replace("{size}", &size),
-            )
+            // One pass: a value that contains `{url}` (a server's file
+            // name) is never replaced again.
+            let mut out = String::with_capacity(a.len());
+            let mut rest = a.as_str();
+            while let Some(open) = rest.find('{') {
+                out.push_str(&rest[..open]);
+                let after = &rest[open + 1..];
+                let value = after.find('}').and_then(|close| {
+                    let v = match &after[..close] {
+                        "path" => path_text.as_ref(),
+                        "name" => name.as_str(),
+                        "url" => url.as_str(),
+                        "size" => size.as_str(),
+                        _ => return None,
+                    };
+                    Some((v, close))
+                });
+                match value {
+                    Some((v, close)) => {
+                        out.push_str(v);
+                        rest = &after[close + 1..];
+                    }
+                    None => {
+                        out.push('{');
+                        rest = after;
+                    }
+                }
+            }
+            out.push_str(rest);
+            OsString::from(out)
         })
         .collect()
 }
@@ -178,7 +207,7 @@ pub fn run_after(cmd: &RuleCommand, v: &Values, reporter: &Reporter) {
     let argv = render(&cmd.argv, v);
     let program = cmd.argv.first().cloned().unwrap_or_default();
     let (ok, exit_code, message, output) =
-        match crate::when_done::run_program(&argv, cmd.timeout, true) {
+        match crate::when_done::run_program(&argv, cmd.timeout, true, v.path.parent()) {
             Ok(done) => {
                 let output = [done.stdout, done.stderr]
                     .into_iter()
@@ -345,6 +374,7 @@ mod tests {
             &["sleep".into(), "5".into()],
             Duration::from_millis(300),
             true,
+            None,
         );
         assert!(r.unwrap_err().contains("was stopped"));
         let done = crate::when_done::run_program(
@@ -355,10 +385,100 @@ mod tests {
             ],
             Duration::from_secs(10),
             true,
+            None,
         )
         .unwrap();
         assert_eq!(done.status.code(), Some(3));
         assert_eq!(done.stdout, "out");
         assert_eq!(done.stderr, "err");
+    }
+
+    /// Something the command leaves in the background (a viewer opened by
+    /// `xdg-open`) keeps the pipes open: the job goes on shortly after the
+    /// command itself exits, and a command that runs out of time is stopped
+    /// with everything it started (KGE-103 review).
+    #[cfg(unix)]
+    #[test]
+    fn background_children_never_hold_the_job() {
+        let sh = |script: &str, timeout: Duration| {
+            let started = std::time::Instant::now();
+            let r = crate::when_done::run_program(
+                &["/bin/sh".into(), "-c".into(), script.into()],
+                timeout,
+                true,
+                None,
+            );
+            (r, started.elapsed())
+        };
+        let (r, took) = sh("echo started; sleep 30 & exit 0", Duration::from_secs(60));
+        let done = r.unwrap();
+        assert!(done.status.success());
+        assert_eq!(done.stdout, "started");
+        assert!(
+            took < Duration::from_secs(5),
+            "waited {took:?} for a background child"
+        );
+
+        // At the time limit the whole group is killed: the background
+        // `sleep` (which would touch the marker) dies with the shell.
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("late");
+        let script = format!("(sleep 2; touch '{}') & sleep 30", marker.display());
+        let (r, took) = sh(&script, Duration::from_millis(500));
+        assert!(r.unwrap_err().contains("was stopped"));
+        assert!(took < Duration::from_secs(4), "timeout took {took:?}");
+        std::thread::sleep(Duration::from_secs(3));
+        assert!(!marker.exists(), "a child outlived the time limit");
+    }
+
+    /// The command runs in the saved file's folder.
+    #[cfg(unix)]
+    #[test]
+    fn the_command_runs_in_the_files_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let done = crate::when_done::run_program(
+            &["/bin/pwd".into(), "-P".into()],
+            Duration::from_secs(10),
+            true,
+            Some(dir.path()),
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::canonicalize(done.stdout).unwrap(),
+            std::fs::canonicalize(dir.path()).unwrap()
+        );
+    }
+
+    /// Only the end of a long output is kept, while it is read.
+    #[cfg(unix)]
+    #[test]
+    fn only_the_end_of_the_output_is_kept() {
+        let done = crate::when_done::run_program(
+            &[
+                "/bin/sh".into(),
+                "-c".into(),
+                "i=0; while [ $i -lt 20000 ]; do echo line$i; i=$((i+1)); done; echo last".into(),
+            ],
+            Duration::from_secs(30),
+            true,
+            None,
+        )
+        .unwrap();
+        assert!(done.stdout.len() <= 2048, "{}", done.stdout.len());
+        assert!(done.stdout.ends_with("last"));
+    }
+
+    #[test]
+    fn values_are_never_replaced_twice() {
+        let v = Values {
+            path: Path::new("/d/{url}{size}.iso"),
+            url: "https://example.com/x",
+            size: 7,
+        };
+        let out = render(&s(&["p", "{name}", "{name}-{size}", "{nope}{size}{"]), &v);
+        let out: Vec<String> = out.iter().map(|o| o.to_string_lossy().into()).collect();
+        assert_eq!(out[1], "{url}{size}.iso");
+        assert_eq!(out[2], "{url}{size}.iso-7");
+        assert_eq!(out[3], "{nope}7{");
     }
 }

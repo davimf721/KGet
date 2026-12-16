@@ -46,6 +46,10 @@ struct RuleForm {
     require_checksum: bool,
     connections: String,
     speed_limit: String,
+    /// The rule's `run` command and its time limit: kept as they are (the
+    /// form has no field for them yet), so editing a rule never drops them
+    run: Vec<String>,
+    run_timeout: Option<u64>,
 }
 
 impl Default for RuleForm {
@@ -69,6 +73,8 @@ impl Default for RuleForm {
             require_checksum: false,
             connections: String::new(),
             speed_limit: String::new(),
+            run: Vec::new(),
+            run_timeout: None,
         }
     }
 }
@@ -101,6 +107,8 @@ impl RuleForm {
             require_checksum: a.require_checksum,
             connections: a.connections.map(|n| n.to_string()).unwrap_or_default(),
             speed_limit: num(a.speed_limit),
+            run: a.run.clone(),
+            run_timeout: a.run_timeout,
         }
     }
 
@@ -137,9 +145,11 @@ impl RuleForm {
         }
         items.push(format!("enabled={}", self.enabled));
         let items: Vec<&str> = items.iter().map(String::as_str).collect();
-        rules::parse_rule_spec(&items)
-            .map(|(rule, _)| rule)
-            .map_err(|e| e.to_string())
+        let (mut rule, _) = rules::parse_rule_spec(&items).map_err(|e| e.to_string())?;
+        rule.action.run = self.run.clone();
+        rule.action.run_timeout = self.run_timeout;
+        rule.validate()?;
+        Ok(rule)
     }
 }
 
@@ -660,6 +670,23 @@ mod tests {
             name: name.into(),
             ..Default::default()
         }
+    }
+
+    /// Editing a rule in the app keeps its `run` command (KGE-103 review).
+    #[test]
+    fn editing_a_rule_keeps_its_command() {
+        let mut original = rule("Notify");
+        original.when.extensions = vec!["iso".into()];
+        original.action.run = vec!["notify".into(), "--file".into(), "{path}".into()];
+        original.action.run_timeout = Some(30);
+        let mut form = RuleForm::of(0, &original);
+        form.folder = "ISOs".into();
+        let edited = form.to_rule().unwrap();
+        assert_eq!(edited.action.run, original.action.run);
+        assert_eq!(edited.action.run_timeout, Some(30));
+        assert_eq!(edited.action.folder.as_deref(), Some("ISOs"));
+        let rules = with_rule(&[original], Some(0), edited).unwrap();
+        assert_eq!(rules[0].action.run.len(), 3);
     }
 
     #[test]
