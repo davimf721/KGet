@@ -290,8 +290,9 @@ daemon there is no such line: downloads that run in the app stop when it closes.
 
 Shutdown and sleep wait 60 seconds first (by default). Meanwhile a bar on top of every tab says "Shutting down in 42 s"
 (or "Going to sleep") with **Cancel**, and the app asks the system to draw attention to its window.
-`kget queue when-done cancel` stops it too. When the action failed the last time (the system refused, the command
-failed), pointing at the line in the sidebar says why; the daemon also writes it to `daemon.log`.
+`kget queue when-done cancel` stops it too, and so does saving a new choice. When the action failed the last time (the
+system refused, the command failed), pointing at the line in the sidebar says why; the daemon also writes it to
+`daemon.log`.
 
 ## kget:// links
 

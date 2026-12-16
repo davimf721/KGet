@@ -295,8 +295,9 @@ essa linha não aparece: os downloads que rodam no app param quando ele fecha.
 
 Desligar e suspender esperam 60 segundos antes (por padrão). Enquanto isso, uma barra por cima de todas as abas diz
 "Shutting down in 42 s" (ou "Going to sleep") com **Cancel**, e o app pede ao sistema para chamar a atenção para a
-janela. O `kget queue when-done cancel` também interrompe. Quando a ação falhou da última vez (o sistema recusou, o
-comando falhou), passar o mouse sobre a linha da barra lateral mostra o motivo; o daemon também o grava no `daemon.log`.
+janela. O `kget queue when-done cancel` também interrompe, assim como salvar uma nova escolha. Quando a ação falhou da
+última vez (o sistema recusou, o comando falhou), passar o mouse sobre a linha da barra lateral mostra o motivo; o
+daemon também o grava no `daemon.log`.
 
 ## Links kget://
 
