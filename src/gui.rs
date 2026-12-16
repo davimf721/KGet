@@ -745,8 +745,8 @@ fn spawn_update_check(ctx: egui::Context) -> mpsc::Receiver<kget::update::Update
 /// KGet's pages, else the release page of its tag. The answer may come from
 /// `update-check.json`, so it is checked again here.
 fn release_link(info: &kget::update::UpdateInfo) -> String {
-    use kget::update::{RELEASE_LINK_PREFIX, RELEASE_PAGE};
-    if info.url.starts_with(RELEASE_LINK_PREFIX) && !info.url.chars().any(char::is_whitespace) {
+    use kget::update::{RELEASE_PAGE, is_release_link};
+    if is_release_link(&info.url) {
         info.url.clone()
     } else {
         format!("{RELEASE_PAGE}v{}", info.latest)
@@ -3767,6 +3767,8 @@ mod tests {
             "file:///etc/passwd",
             "https://evil.example/davimf721/KGet/",
             "https://github.com/davimf721/KGet/ x",
+            "https://github.com/davimf721/KGet/../../outro/repo",
+            "https://github.com/davimf721/KGet/%2e%2e/%2e%2e/outro/repo",
             "",
         ] {
             assert_eq!(release_link(&info(bad)), page, "{bad}");
