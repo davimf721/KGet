@@ -1143,3 +1143,69 @@ fn jsonl_extract_emits_extracting_phase() {
     let saved = event_index(&events, |e| e["event"] == "saved");
     assert!(phase < saved);
 }
+
+/// yt-dlp never replaces a video that is already there and reports the old
+/// file as saved: a wrong `--sha256` must not remove it, with or without
+/// `--no-clobber`. A video it does write is still checked (KGE-105).
+#[cfg(unix)]
+#[test]
+fn a_video_ytdlp_kept_is_never_removed_by_the_checksum() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::TempDir::new().unwrap();
+    let fake = dir.path().join("yt-dlp");
+    std::fs::write(
+        &fake,
+        "#!/bin/sh\n\
+         if [ -n \"$KGET_FAKE_WRITE\" ]; then printf 'fresh' > \"$KGET_FAKE_VIDEO\"; fi\n\
+         echo \"KGETSAVED $KGET_FAKE_VIDEO\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let videos = dir.path().join("videos");
+    std::fs::create_dir_all(&videos).unwrap();
+    let video = videos.join("clip.mp4");
+    let wrong = "0".repeat(64);
+    let run = |extra: &[&str], write: bool| {
+        let mut cmd = kget_in(&dir.path().join("config"));
+        cmd.env("KGET_YTDLP_PATH", &fake)
+            .env("KGET_FAKE_VIDEO", &video)
+            .args(["--ytdlp", "https://video.invalid/watch?v=1", "-O"])
+            .arg(&videos)
+            .args(["--sha256", &wrong, "--jsonl"])
+            .args(extra);
+        if write {
+            cmd.env("KGET_FAKE_WRITE", "1");
+        }
+        let out = cmd.output().unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+        )
+    };
+
+    for extra in [&[][..], &["--no-clobber"][..]] {
+        std::fs::write(&video, b"the user's video").unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        std::fs::File::options()
+            .write(true)
+            .open(&video)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        let (ok, stdout) = run(extra, false);
+        assert!(ok, "{extra:?}: {stdout}");
+        assert_eq!(
+            std::fs::read(&video).unwrap(),
+            b"the user's video",
+            "{extra:?}"
+        );
+        assert!(!stdout.contains("\"verified\""), "{extra:?}: {stdout}");
+    }
+
+    // A video yt-dlp wrote now is checked: the wrong hash fails and removes it.
+    std::fs::remove_file(&video).unwrap();
+    let (ok, stdout) = run(&[], true);
+    assert!(!ok, "{stdout}");
+    assert!(stdout.contains("checksum_mismatch"), "{stdout}");
+    assert!(!video.exists());
+}

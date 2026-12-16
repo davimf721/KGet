@@ -423,12 +423,12 @@ pub fn run_job(
                     && path.is_file()
                 {
                     // The HTTP engine (also WebDAV) skips an existing file
-                    // without saying so: it is the file that existed before
-                    // the job, or (for a name the server chose) one not
-                    // modified since well before it started.
+                    // under --no-clobber without saying so, and yt-dlp never
+                    // replaces one: it is the file that existed before the
+                    // job, or (for a name the server or yt-dlp chose) one
+                    // not modified since well before it started.
                     kept = kept
-                        || (job.overwrite == OverwritePolicy::Skip
-                            && engine_checks_sha256(proto)
+                        || ((job.overwrite == OverwritePolicy::Skip || proto == Protocol::Video)
                             && (existing.as_deref() == Some(path.as_path())
                                 || untouched_since(path, job_started)));
                     if kept {
