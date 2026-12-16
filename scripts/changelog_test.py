@@ -64,9 +64,12 @@ class AssembleMatchesTodaysFormat(unittest.TestCase):
             parts = {"a": {}, "b": {}}
             for lang, rel in cl.LANGUAGES.items():
                 text = (cl.ROOT / rel).read_text(encoding="utf-8")
-                if re.search(rf"^## \[{re.escape(cl.UNRELEASED[lang])}\]", text, re.M):
-                    s, e = version_block(text, cl.UNRELEASED[lang])
-                    text = text[:s] + text[e:]
+                # Only 1.8.1 and older: drop what is above it (the unreleased
+                # section, 1.8.2 and later releases), so 1.8.1 is the newest
+                # section and assemble puts it back in the same place.
+                s, _ = version_block(text, "1.8.1")
+                first = re.search(r"^## \[", text, re.M).start()
+                text = text[:first] + text[s:]
                 s, e = version_block(text, "1.8.1")
                 expected[lang] = text
                 (tmp / rel).parent.mkdir(parents=True, exist_ok=True)
