@@ -155,6 +155,18 @@ pub enum WorkerToGuiMessage {
     /// the job's [`Error`](Self::Error): ask for a user name and password
     /// and start it again with [`StartOptions::login`].
     LoginRequired { id: JobId },
+    /// A matching rule's `run` command finished (after the file was saved,
+    /// before [`Completed`](Self::Completed)). `ok` is false when it could
+    /// not start, exited with a non-zero status or ran out of time; the
+    /// download still succeeded. `output` is the end of what it printed.
+    RuleCommand {
+        id: JobId,
+        rule: String,
+        program: String,
+        ok: bool,
+        message: String,
+        output: String,
+    },
     /// Where downloads run: the daemon (they outlive the app) or this
     /// process. Sent first, and again if the daemon stops. `download_dir`
     /// is the only folder the queue saves into, when it has one.
@@ -198,7 +210,8 @@ impl WorkerToGuiMessage {
             | WorkerToGuiMessage::Attached { id, .. }
             | WorkerToGuiMessage::Removed { id }
             | WorkerToGuiMessage::Forgotten { id }
-            | WorkerToGuiMessage::LoginRequired { id } => Some(*id),
+            | WorkerToGuiMessage::LoginRequired { id }
+            | WorkerToGuiMessage::RuleCommand { id, .. } => Some(*id),
             WorkerToGuiMessage::Backend { .. }
             | WorkerToGuiMessage::Bandwidth { .. }
             | WorkerToGuiMessage::WhenDone { .. }
@@ -234,6 +247,9 @@ impl fmt::Display for WorkerToGuiMessage {
             WorkerToGuiMessage::Removed { id } => write!(f, "[{id}] Removed"),
             WorkerToGuiMessage::Forgotten { id } => write!(f, "[{id}] Not in the queue"),
             WorkerToGuiMessage::LoginRequired { id } => write!(f, "[{id}] Login required"),
+            WorkerToGuiMessage::RuleCommand {
+                id, rule, message, ..
+            } => write!(f, "[{id}] Rule '{rule}': {message}"),
             WorkerToGuiMessage::Backend { label, .. } => write!(f, "Backend: {label}"),
             WorkerToGuiMessage::Bandwidth { status } => match status.limit {
                 Some(limit) => write!(f, "Bandwidth: {limit} B/s"),
@@ -960,6 +976,21 @@ fn translate(
                 JsonEvent::TorrentStats(stats) => {
                     Some(WorkerToGuiMessage::TorrentStats { id, stats: *stats })
                 }
+                JsonEvent::RuleCommand {
+                    rule,
+                    program,
+                    ok,
+                    message,
+                    output,
+                    ..
+                } => Some(WorkerToGuiMessage::RuleCommand {
+                    id,
+                    rule,
+                    program,
+                    ok,
+                    message,
+                    output,
+                }),
                 // Comes before the job's `Failed` state, so the frontend
                 // knows why the Error that follows happened.
                 JsonEvent::Error { code, .. }
@@ -1168,6 +1199,35 @@ mod tests {
         assert!(m.is_none());
         assert!(!wants_login(Protocol::Torrent, "http_401"));
         assert!(!wants_login(Protocol::Ftp, "http_401"));
+    }
+
+    #[test]
+    fn a_rules_command_reaches_the_card_without_stopping_the_job() {
+        let event = JobEvent::Download {
+            id: 1,
+            event: JsonEvent::RuleCommand {
+                rule: "Notify".into(),
+                program: "notify".into(),
+                ok: false,
+                exit_code: Some(2),
+                message: "notify exited with exit status: 2".into(),
+                output: "no display".into(),
+            },
+        };
+        let (m, stopped) = translate(|_| None, &mut tracked(), event);
+        assert!(!stopped);
+        let Some(m) = m else { panic!("no message") };
+        assert_eq!(m.job_id(), Some(7));
+        assert!(matches!(
+            &m,
+            WorkerToGuiMessage::RuleCommand { rule, program, ok: false, message, output, .. }
+                if rule == "Notify" && program == "notify" && message.ends_with("2")
+                    && output == "no display"
+        ));
+        assert_eq!(
+            m.to_string(),
+            "[7] Rule 'Notify': notify exited with exit status: 2"
+        );
     }
 
     #[test]

@@ -258,6 +258,9 @@ fn stop(service: &Service, persist: Option<PersistHandle>) {
             .logger()
             .warn("some jobs did not stop in time; they will resume on the next start");
     }
+    // A rule's or the when-done command (and what it started) does not
+    // outlive the daemon, even when its job did not stop in time.
+    crate::process::kill_running();
     service.save_for_restart(&active);
 }
 

@@ -507,6 +507,8 @@ pub(crate) fn write_atomic(
 /// starts in the meantime. For signal handlers that quit at once, such as a
 /// second Ctrl+C.
 pub fn exit_after_pending_writes(code: i32, max: std::time::Duration) -> ! {
+    // A rule's command (and what it started) does not outlive KGet.
+    crate::process::kill_running();
     let _hold = hold_pending_writes(max);
     std::process::exit(code)
 }
