@@ -70,15 +70,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
         return false // Keep running in menu bar
     }
     
-    func application(_ application: NSApplication, open urls: [URL]) {
-        // .torrent files and magnet links go to the native torrent client,
-        // once the person confirms them in the New Download sheet.
-        for url in urls where url.scheme == "magnet"
-            || (url.isFileURL && url.pathExtension.lowercased() == "torrent") {
-            DownloadManager.shared.offerLink(url)
-        }
-    }
-    
+    // No application(_:open:) here: with it, SwiftUI hands the links to the
+    // delegate instead of the window group's onOpenURL, which also opens the
+    // window when the app runs only in the menu bar (KGE-108).
+
     // Handle notifications when app is in foreground
     func userNotificationCenter(_ center: UNUserNotificationCenter, 
                                 willPresent notification: UNNotification,

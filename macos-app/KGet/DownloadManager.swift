@@ -523,8 +523,16 @@ class DownloadManager: ObservableObject {
         incomingLink = DownloadValidator.normalize(text)
         showNewDownloadSheet = true
         // NSApp is nil outside the app (unit tests).
-        NSApp?.activate(ignoringOtherApps: true)
-        NSApp?.windows.first(where: { $0.canBecomeMain })?.makeKeyAndOrderFront(nil)
+        guard let app = NSApp else { return }
+        app.activate(ignoringOtherApps: true)
+        app.windows.first(where: { $0.canBecomeMain })?.makeKeyAndOrderFront(nil)
+        // onOpenURL opens the window when there is none; should none show up,
+        // say where the link went rather than keep it out of sight.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+            guard let self, self.incomingLink != nil,
+                  !app.windows.contains(where: { $0.isVisible && $0.canBecomeMain }) else { return }
+            self.sendNotification(title: "Link received", body: "Open KGet to download it.")
+        }
     }
 
     func dismissClipboardURL() {
