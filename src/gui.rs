@@ -11,6 +11,10 @@ use std::time::Instant;
 
 #[path = "gui_history.rs"]
 mod history;
+#[path = "gui_login.rs"]
+mod login;
+#[path = "gui_saved.rs"]
+mod saved;
 
 /// `set_config_dir_override` is process-wide: tests that use it (history,
 /// rules) hold this lock so they never see each other's files.
@@ -538,7 +542,9 @@ fn spawn_status_hub(
                 WorkerToGuiMessage::Cancelled { .. }
                 | WorkerToGuiMessage::Paused { .. }
                 | WorkerToGuiMessage::Removed { .. }
-                | WorkerToGuiMessage::Forgotten { .. } => true,
+                | WorkerToGuiMessage::Forgotten { .. }
+                // Its Error follows: the job stopped.
+                | WorkerToGuiMessage::LoginRequired { .. } => true,
                 // Waiting for its start time is not active.
                 WorkerToGuiMessage::Queued { scheduled_at, .. } => {
                     scheduled_at.is_some_and(|at| at > unix_now())
@@ -944,8 +950,18 @@ pub struct DownloadItem {
     pub show_swarm: bool,
     /// Does not start before this time (Unix seconds)
     pub scheduled_at: Option<u64>,
-    /// Tags and torrent files, kept to start it again
+    /// Tags, torrent files and a login typed in the app, kept to start it
+    /// again (the login is never written to disk)
     pub options: kget::app::StartOptions,
+    /// Started in this process (not by the daemon): kept across restarts
+    /// in the app's own list ([`saved`])
+    pub local: bool,
+    /// Size of the whole file, when known
+    pub total_bytes: Option<u64>,
+    /// The server refused the login: offer "Log In"
+    pub needs_login: bool,
+    /// Password to save in the keychain once the server accepts it
+    pub save_login: Option<login::PendingSave>,
 }
 
 impl DownloadItem {
@@ -1000,7 +1016,70 @@ impl DownloadItem {
             show_swarm: false,
             scheduled_at: None,
             options: kget::app::StartOptions::default(),
+            local: false,
+            total_bytes: None,
+            needs_login: false,
+            save_login: None,
         }
+    }
+
+    /// How it is kept in the app's list across restarts; `None` when it is
+    /// not kept (finished, or a job of the daemon).
+    fn saved(&self) -> Option<saved::SavedDownload> {
+        let state = match self.status {
+            DownloadStatus::Completed => return None,
+            DownloadStatus::Failed => saved::SavedState::Failed,
+            DownloadStatus::Cancelled => saved::SavedState::Cancelled,
+            _ => saved::SavedState::Interrupted,
+        };
+        if !self.local {
+            return None;
+        }
+        Some(saved::SavedDownload {
+            url: saved::without_password(&self.url),
+            output_path: self.output_path.clone(),
+            filename: self.filename.clone(),
+            is_advanced: self.is_advanced,
+            verify_integrity: self.verify_integrity,
+            expected_sha256: self.expected_sha256.clone(),
+            tags: self.options.tags.clone(),
+            torrent: self.options.torrent.clone(),
+            scheduled_at: self.scheduled_at,
+            state,
+            error: self.error.clone(),
+            total: self.total_bytes,
+            percent: (self.progress.clamp(0.0, 1.0) * 100.0).floor() as u8,
+        })
+    }
+
+    /// A download kept from an earlier run. Resume (or Retry) starts it
+    /// again, and it continues its partial file.
+    fn restored(id: u64, kept: saved::SavedDownload) -> Self {
+        let mut item = Self::new(
+            id,
+            kept.url,
+            kept.output_path,
+            kept.is_advanced,
+            kept.verify_integrity,
+            kept.expected_sha256,
+        );
+        item.filename = kept.filename;
+        item.options.tags = kept.tags;
+        item.options.torrent = kept.torrent;
+        item.scheduled_at = kept.scheduled_at;
+        item.status = match kept.state {
+            saved::SavedState::Interrupted => DownloadStatus::Paused,
+            saved::SavedState::Failed => DownloadStatus::Failed,
+            saved::SavedState::Cancelled => DownloadStatus::Cancelled,
+        };
+        item.error = kept.error;
+        item.total_bytes = kept.total;
+        if let Some(total) = kept.total {
+            item.total_size = format_bytes(total);
+        }
+        item.progress = f32::from(kept.percent.min(100)) / 100.0;
+        item.local = true;
+        item
     }
 
     /// A job of the daemon's queue the app did not start.
@@ -1066,6 +1145,61 @@ impl DownloadItem {
     }
 }
 
+/// The app's list of unfinished local downloads, kept across restarts
+/// ([`saved`]).
+struct SavedList {
+    path: Option<PathBuf>,
+    /// Read once the app knows downloads run here; nothing is written before
+    loaded: bool,
+    /// The file could not be read: it is left alone for this session
+    broken: bool,
+    /// What the file holds now, to write only changes
+    written: Option<Vec<saved::SavedDownload>>,
+}
+
+impl SavedList {
+    fn new(path: Option<PathBuf>) -> Self {
+        Self {
+            path,
+            loaded: false,
+            broken: false,
+            written: None,
+        }
+    }
+
+    /// The kept downloads, the first time only (later calls get none).
+    fn take_kept(&mut self) -> Result<Vec<saved::SavedDownload>, String> {
+        if std::mem::replace(&mut self.loaded, true) {
+            return Ok(Vec::new());
+        }
+        let Some(path) = &self.path else {
+            return Ok(Vec::new());
+        };
+        match saved::load(path) {
+            Ok(kept) => {
+                self.written = Some(kept.clone());
+                Ok(kept)
+            }
+            Err(e) => {
+                self.broken = true;
+                Err(format!("{}: {e}", path.display()))
+            }
+        }
+    }
+
+    /// Write `now` if it differs from the file; the error, if writing failed.
+    fn update(&mut self, now: Vec<saved::SavedDownload>) -> Option<String> {
+        let path = self.path.as_ref()?;
+        if !self.loaded || self.broken || self.written.as_ref() == Some(&now) {
+            return None;
+        }
+        let result = saved::save(path, &now);
+        // Not tried again every frame: only when the list changes again.
+        self.written = Some(now);
+        result.err().map(|e| format!("{}: {e}", path.display()))
+    }
+}
+
 // ============================================================================
 // Main GUI Application
 // ============================================================================
@@ -1124,6 +1258,11 @@ pub struct KGetGui {
     rules: rules_tab::RulesView,
     settings: settings_tab::SettingsView,
 
+    /// The "Log In" window, while open
+    login_dialog: Option<login::LoginDialog>,
+    /// The app's list of unfinished local downloads ([`saved`])
+    saved: SavedList,
+
     // Resources
     logo_texture: Option<egui::TextureHandle>,
 
@@ -1179,6 +1318,8 @@ impl KGetGui {
             history: history::HistoryView::new(),
             rules: rules_tab::RulesView::new(),
             settings: settings_tab::SettingsView::new(),
+            login_dialog: None,
+            saved: SavedList::new(saved::default_path()),
             logo_texture,
             download_tx,
             status_rx,
@@ -1235,6 +1376,9 @@ impl KGetGui {
                     self.daemon = daemon.then_some(label);
                     self.daemon_dir = download_dir;
                     self.folder_check = None;
+                    if !daemon {
+                        self.restore_saved();
+                    }
                     continue;
                 }
                 WorkerToGuiMessage::Bandwidth { status } => {
@@ -1271,6 +1415,7 @@ impl KGetGui {
             match msg {
                 WorkerToGuiMessage::Progress {
                     fraction,
+                    bytes,
                     total,
                     speed_bps,
                     eta_secs,
@@ -1284,6 +1429,14 @@ impl KGetGui {
                     }
                     if let Some(t) = total {
                         download.total_size = format_bytes(t);
+                        download.total_bytes = Some(t);
+                    }
+                    // Data flows, so the server took the login: save it.
+                    if (bytes > 0 || fraction > 0.0)
+                        && let Some(pending) = download.save_login.take()
+                        && let Some(e) = store_login(&pending)
+                    {
+                        self.status_text = e;
                     }
                     if speed_bps > 0 {
                         download.speed = format!("{}/s", format_bytes(speed_bps));
@@ -1345,6 +1498,12 @@ impl KGetGui {
                 WorkerToGuiMessage::Completed { path, .. } => {
                     download.status = DownloadStatus::Completed;
                     download.progress = 1.0;
+                    download.needs_login = false;
+                    if let Some(pending) = download.save_login.take()
+                        && let Some(e) = store_login(&pending)
+                    {
+                        self.status_text = e;
+                    }
                     if !path.is_empty() {
                         download.output_path = path;
                     }
@@ -1354,8 +1513,24 @@ impl KGetGui {
                 WorkerToGuiMessage::Error { message, .. } => {
                     download.status = DownloadStatus::Failed;
                     download.error = Some(message.clone());
-                    self.status_text = format!("Error: {message}");
+                    self.status_text = if download.needs_login {
+                        format!("Log in to download {}", download.filename)
+                    } else {
+                        format!("Error: {message}")
+                    };
                     self.history.invalidate();
+                }
+                WorkerToGuiMessage::LoginRequired { .. } => {
+                    download.needs_login = true;
+                    // The login it was to save was refused.
+                    download.save_login = None;
+                    if self.login_dialog.is_none() {
+                        self.login_dialog = Some(login::LoginDialog::open(
+                            id,
+                            &download.url,
+                            kget::credentials::Keychain::system().ok(),
+                        ));
+                    }
                 }
                 WorkerToGuiMessage::Cancelled { .. } => {
                     download.status = DownloadStatus::Cancelled;
@@ -1652,6 +1827,7 @@ impl KGetGui {
                 let id = download.id;
                 self.downloads.insert(0, download);
                 self.downloads[0].options = options.clone();
+                self.downloads[0].local = self.daemon.is_none();
                 if let Some(at) = scheduled_at {
                     self.downloads[0].scheduled_at = Some(at);
                     self.status_text = format!("Scheduled for {}", local_clock(at, unix_now()));
@@ -1777,6 +1953,8 @@ impl KGetGui {
         );
         new_download.scheduled_at = scheduled_at;
         new_download.options = download.options.clone();
+        new_download.save_login = download.save_login.clone();
+        new_download.local = self.daemon.is_none();
         if scheduled_at.is_none() {
             new_download.status = DownloadStatus::Downloading;
             new_download.start_time = Some(Instant::now());
@@ -1797,6 +1975,73 @@ impl KGetGui {
                 options: download.options,
             })
             .ok();
+    }
+
+    /// List the unfinished downloads kept from the last session (once,
+    /// when the app learns downloads run here).
+    fn restore_saved(&mut self) {
+        match self.saved.take_kept() {
+            Ok(kept) if !kept.is_empty() => {
+                let n = kept.len();
+                for k in kept {
+                    let item = DownloadItem::restored(self.next_download_id, k);
+                    self.next_download_id += 1;
+                    self.downloads.push(item);
+                }
+                self.status_text = if n == 1 {
+                    "1 unfinished download from the last session; Resume continues it.".into()
+                } else {
+                    format!(
+                        "{n} unfinished downloads from the last session; Resume continues them."
+                    )
+                };
+            }
+            Ok(_) => {}
+            Err(e) => {
+                self.status_text = format!("Could not read the unfinished downloads ({e})");
+            }
+        }
+    }
+
+    /// Keep the list of unfinished local downloads up to date on disk.
+    fn persist_saved(&mut self) {
+        let now = self
+            .downloads
+            .iter()
+            .filter_map(DownloadItem::saved)
+            .collect();
+        if let Some(e) = self.saved.update(now) {
+            self.status_text = format!("Could not keep the unfinished downloads ({e})");
+        }
+    }
+
+    /// Open the "Log In" window for a download.
+    fn open_login(&mut self, id: u64) {
+        if let Some(d) = self.downloads.iter().find(|d| d.id == id) {
+            self.login_dialog = Some(login::LoginDialog::open(
+                id,
+                &d.url,
+                kget::credentials::Keychain::system().ok(),
+            ));
+        }
+    }
+
+    /// Start the download again with the login typed in the window. The
+    /// refused job leaves the queue; a new one continues its partial file.
+    fn log_in(
+        &mut self,
+        id: u64,
+        login: kget::app::Login,
+        save: Option<(kget::credentials::Target, String)>,
+    ) {
+        let Some(d) = self.downloads.iter_mut().find(|d| d.id == id) else {
+            return;
+        };
+        d.options.login = Some(login);
+        d.save_login = save.map(|(target, secret)| login::PendingSave::new(target, secret));
+        d.needs_login = false;
+        self.download_tx.send(DownloadCommand::Remove { id }).ok();
+        self.restart_download(id);
     }
 
     fn filtered_downloads(&self) -> Vec<DownloadItem> {
@@ -2630,7 +2875,11 @@ impl KGetGui {
                                 if ui.small_button("Remove").clicked() {
                                     action = Some((download.id, "remove"));
                                 }
-                                if ui.small_button("Retry").clicked() {
+                                if download.needs_login {
+                                    if ui.small_button("Log In").clicked() {
+                                        action = Some((download.id, "login"));
+                                    }
+                                } else if ui.small_button("Retry").clicked() {
                                     action = Some((download.id, "retry"));
                                 }
                             }
@@ -3000,6 +3249,16 @@ fn parse_tags(text: &str) -> Result<Vec<String>, String> {
         .map_err(|e| format!("Tags: {e}"))
 }
 
+/// Save a password the server accepted; the message to show if that failed.
+fn store_login(pending: &login::PendingSave) -> Option<String> {
+    let result = kget::credentials::Keychain::system()
+        .map_err(|e| e.to_string())
+        .and_then(|k| pending.store(&k));
+    result
+        .err()
+        .map(|e| format!("The password for {} was not saved: {e}", pending.target))
+}
+
 fn format_bytes(bytes: u64) -> String {
     if bytes >= 1_073_741_824 {
         format!("{:.1} GB", bytes as f64 / 1_073_741_824.0)
@@ -3019,6 +3278,7 @@ fn format_bytes(bytes: u64) -> String {
 impl eframe::App for KGetGui {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.process_status_updates();
+        self.persist_saved();
         self.animation_phase = (self.animation_phase + 0.018) % 1.0;
 
         // Reads history.db only when a filter changed or a download ended.
@@ -3071,6 +3331,16 @@ impl eframe::App for KGetGui {
                 }
                 Some(torrents::PickerOutcome::Closed) => self.file_picker = None,
                 None => {}
+            }
+        }
+
+        // "Log In" window of a download whose server refused the login
+        if let Some(dialog) = &mut self.login_dialog
+            && let Some(outcome) = dialog.show(ctx, &c)
+        {
+            self.login_dialog = None;
+            if let login::LoginOutcome::Submit { id, login, save } = outcome {
+                self.log_in(id, login, save);
             }
         }
 
@@ -3200,6 +3470,7 @@ impl eframe::App for KGetGui {
                                             }
                                         }
                                         "retry" => self.resume_download(id),
+                                        "login" => self.open_login(id),
                                         _ => {}
                                     }
                                 }
@@ -3491,6 +3762,101 @@ mod tests {
             None,
         );
         assert_eq!(job.output.as_deref(), Some("/data/videos"));
+    }
+
+    /// Neutral stand-in for a password in these tests.
+    const GUI_FIXTURE: &str = "kge-100-gui-fixture";
+
+    #[test]
+    fn unfinished_local_downloads_are_kept_without_passwords_and_come_back() {
+        let url = format!("ftp://alice:{GUI_FIXTURE}@files.example.com/a.iso");
+        let mut item = DownloadItem::new(5, url, "/data/a.iso".into(), true, false, None);
+        item.local = true;
+        item.status = DownloadStatus::Downloading;
+        item.progress = 0.427;
+        item.total_bytes = Some(4096);
+        item.options.tags = vec!["iso".into()];
+        item.options.login = Some(kget::app::Login {
+            user: "alice".into(),
+            password: GUI_FIXTURE.into(),
+        });
+
+        let kept = item.saved().expect("an unfinished local download is kept");
+        assert_eq!(kept.url, "ftp://alice@files.example.com/a.iso");
+        assert_eq!(kept.state, saved::SavedState::Interrupted);
+        assert_eq!(kept.percent, 42);
+        let text = serde_json::to_string(&kept).unwrap();
+        assert!(!text.contains(GUI_FIXTURE), "no password on disk: {text}");
+
+        // It comes back paused, so Resume starts it again (and it continues
+        // its .part); no login comes back.
+        let back = DownloadItem::restored(9, kept);
+        assert_eq!(back.id, 9);
+        assert_eq!(back.status, DownloadStatus::Paused);
+        assert_eq!(back.url, "ftp://alice@files.example.com/a.iso");
+        assert_eq!(back.output_path, "/data/a.iso");
+        assert!(back.is_advanced && back.local);
+        assert_eq!(back.options.tags, vec!["iso".to_string()]);
+        assert!(back.options.login.is_none());
+        assert_eq!(back.total_size, format_bytes(4096));
+        assert!((back.progress - 0.42).abs() < 1e-6);
+
+        // Failed ones stay failed with their error, to Retry.
+        item.status = DownloadStatus::Failed;
+        item.error = Some("timed out".into());
+        let failed = DownloadItem::restored(10, item.saved().unwrap());
+        assert_eq!(failed.status, DownloadStatus::Failed);
+        assert_eq!(failed.error.as_deref(), Some("timed out"));
+
+        // Finished downloads and the daemon's jobs are not kept.
+        item.status = DownloadStatus::Completed;
+        assert!(item.saved().is_none());
+        item.status = DownloadStatus::Paused;
+        item.local = false;
+        assert!(item.saved().is_none());
+    }
+
+    #[test]
+    fn the_kept_list_is_read_once_and_written_only_when_it_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(saved::FILE_NAME);
+        let mut item = DownloadItem::new(
+            1,
+            "https://example.com/a.iso".into(),
+            "/d/a.iso".into(),
+            false,
+            false,
+            None,
+        );
+        item.local = true;
+        let kept = vec![item.saved().unwrap()];
+
+        let mut list = SavedList::new(Some(path.clone()));
+        // Nothing is written before the list was read.
+        assert_eq!(list.update(kept.clone()), None);
+        assert!(!path.exists());
+        assert!(list.take_kept().unwrap().is_empty());
+        assert_eq!(list.update(kept.clone()), None);
+        assert_eq!(saved::load(&path).unwrap(), kept);
+        // Unchanged: not written again.
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(list.update(kept.clone()), None);
+        assert!(!path.exists());
+
+        // A new session reads it back, once.
+        saved::save(&path, &kept).unwrap();
+        let mut next = SavedList::new(Some(path.clone()));
+        assert_eq!(next.take_kept().unwrap(), kept);
+        assert!(next.take_kept().unwrap().is_empty());
+        assert_eq!(next.update(Vec::new()), None);
+        assert!(!path.exists(), "an empty list removes the file");
+
+        // A file it cannot read is reported and never overwritten.
+        std::fs::write(&path, "{broken").unwrap();
+        let mut broken = SavedList::new(Some(path.clone()));
+        assert!(broken.take_kept().is_err());
+        assert_eq!(broken.update(kept), None);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{broken");
     }
 
     #[test]

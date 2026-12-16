@@ -22,7 +22,20 @@ fn payload() -> Arc<Vec<u8>> {
     Arc::new((0..SIZE).map(|i| (i * 31 % 251) as u8).collect())
 }
 
-/// A one-file FTP server: anonymous login, SIZE, REST, PASV and RETR.
+/// Who may log in.
+#[derive(Clone)]
+enum Account {
+    /// Any user and password
+    Any,
+    /// Only this user with this password; anything else gets reply 530
+    Only(&'static str, &'static str),
+}
+
+/// The secret of [`Account::Only`] in these tests: a neutral constant, not
+/// anything that looks like a real password.
+const FTP_FIXTURE: &str = "kge-100-ftp-fixture";
+
+/// A one-file FTP server: login, SIZE, REST, PASV and RETR.
 struct FtpServer {
     addr: SocketAddr,
     /// The REST offset of every RETR (0 without REST).
@@ -33,6 +46,10 @@ impl FtpServer {
     /// `stall_after`: stop sending for a long time once this many bytes of a
     /// transfer have gone out.
     fn start(data: Arc<Vec<u8>>, stall_after: Option<usize>) -> Self {
+        Self::start_with_login(data, stall_after, Account::Any)
+    }
+
+    fn start_with_login(data: Arc<Vec<u8>>, stall_after: Option<usize>, login: Account) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let retr_offsets = Arc::new(Mutex::new(Vec::new()));
@@ -40,9 +57,9 @@ impl FtpServer {
         std::thread::spawn(move || {
             for conn in listener.incoming() {
                 let Ok(conn) = conn else { return };
-                let (data, offsets) = (data.clone(), offsets.clone());
+                let (data, offsets, login) = (data.clone(), offsets.clone(), login.clone());
                 std::thread::spawn(move || {
-                    let _ = serve(conn, &data, &offsets, stall_after);
+                    let _ = serve(conn, &data, &offsets, stall_after, &login);
                 });
             }
         });
@@ -63,6 +80,7 @@ fn serve(
     data: &[u8],
     offsets: &Mutex<Vec<u64>>,
     stall_after: Option<usize>,
+    login: &Account,
 ) -> std::io::Result<()> {
     let mut out = conn.try_clone()?;
     let mut lines = BufReader::new(conn);
@@ -70,6 +88,7 @@ fn serve(
     let mut rest = 0u64;
     let mut passive: Option<TcpListener> = None;
     let mut line = String::new();
+    let mut user = String::new();
     loop {
         line.clear();
         if lines.read_line(&mut line)? == 0 {
@@ -80,8 +99,16 @@ fn serve(
             .split_once(' ')
             .unwrap_or((line.trim_end(), ""));
         match cmd.to_ascii_uppercase().as_str() {
-            "USER" => out.write_all(b"331 any password\r\n")?,
-            "PASS" => out.write_all(b"230 logged in\r\n")?,
+            "USER" => {
+                user = arg.to_string();
+                out.write_all(b"331 send the password\r\n")?
+            }
+            "PASS" => match login {
+                Account::Only(u, p) if user != *u || arg != *p => {
+                    out.write_all(b"530 login incorrect\r\n")?
+                }
+                _ => out.write_all(b"230 logged in\r\n")?,
+            },
             "TYPE" => out.write_all(b"200 ok\r\n")?,
             "SIZE" => out.write_all(format!("213 {}\r\n", data.len()).as_bytes())?,
             "REST" => {
@@ -356,4 +383,145 @@ fn ftp_pause_interrupts_the_bandwidth_limit_wait() {
     let took = stop_and_time(&m, id, |m, id| m.pause(id).unwrap(), DownloadState::Paused);
     assert!(took < Duration::from_secs(1), "pause took {took:?}");
     assert!(part_len(&out) < SIZE as u64);
+}
+
+/// The error code of a job run with events, and whether it saved the file.
+fn run_with_events(url: String, out: &Path) -> (Option<String>, bool) {
+    let mut job = DownloadJob::new(url);
+    job.output = Some(out.to_string_lossy().into_owned());
+    job.retries = 1;
+    let mut ctx = kget::runner::RunContext::new(kget::Config::default());
+    ctx.record_history = false;
+    let code: Arc<Mutex<Option<String>>> = Arc::default();
+    let seen = code.clone();
+    let reporter = kget::runner::Reporter::events(Arc::new(move |e| {
+        if let kget::events::JsonEvent::Error { code, .. } = e {
+            *seen.lock().unwrap() = Some(code.clone());
+        }
+    }));
+    let ok = kget::runner::run_job(&job, &ctx, &reporter).is_ok();
+    let code = code.lock().unwrap().clone();
+    (code, ok)
+}
+
+/// A refused login (reply 530) is reported as `auth_failed`, so a frontend
+/// knows to ask for a user name and password; the right ones then work.
+#[test]
+fn ftp_refused_login_is_auth_failed_and_the_right_login_works() {
+    let data = Arc::new(b"only for alice".to_vec());
+    let server =
+        FtpServer::start_with_login(data.clone(), None, Account::Only("alice", FTP_FIXTURE));
+    let dir = TempDir::new().unwrap();
+
+    // Anonymous: the server wants a login.
+    let out = dir.path().join("anonymous.bin");
+    let (code, ok) = run_with_events(server.url("file.bin"), &out);
+    assert!(!ok);
+    assert_eq!(code.as_deref(), Some("auth_failed"));
+
+    // A wrong secret in the URL: refused too, and not retryable.
+    let wrong = format!("ftp://alice:not-{FTP_FIXTURE}@{}/file.bin", server.addr);
+    let (code, ok) = run_with_events(wrong, &dir.path().join("wrong.bin"));
+    assert!(!ok);
+    assert_eq!(code.as_deref(), Some("auth_failed"));
+    let err = kget::KgetError::AuthFailed(String::new());
+    assert!(!err.is_retryable(&[500]));
+
+    let right = format!("ftp://alice:{FTP_FIXTURE}@{}/file.bin", server.addr);
+    let out = dir.path().join("right.bin");
+    let (code, ok) = run_with_events(right, &out);
+    assert_eq!(code, None);
+    assert!(ok);
+    assert_eq!(std::fs::read(&out).unwrap(), *data);
+}
+
+/// A password saved in the keychain (`kget --credentials add
+/// ftp://alice@host`, or the app's "Save in the keychain") is used for a
+/// URL that names the user, as every frontend's jobs do through `run_job`.
+#[test]
+fn ftp_uses_the_password_saved_in_the_keychain() {
+    use kget::credentials::{CredentialResolver, Keychain, Target};
+    let data = Arc::new(b"saved login".to_vec());
+    let server =
+        FtpServer::start_with_login(data.clone(), None, Account::Only("alice", FTP_FIXTURE));
+    let dir = TempDir::new().unwrap();
+    let url = format!("ftp://alice@{}/file.bin", server.addr);
+    let keychain = Keychain::mock();
+    keychain
+        .store(&Target::from_url(&url).unwrap(), FTP_FIXTURE)
+        .unwrap();
+    let out = dir.path().join("saved.bin");
+    kget::ftp::FtpDownloader::new(
+        url,
+        out.to_string_lossy().into_owned(),
+        true,
+        kget::config::ProxyConfig::default(),
+        kget::optimization::Optimizer::new(),
+    )
+    .with_credentials(Arc::new(CredentialResolver::with_keychain(keychain)))
+    .download()
+    .unwrap();
+    assert_eq!(std::fs::read(&out).unwrap(), *data);
+}
+
+/// What the desktop app does: an FTP download without a login is refused
+/// with `LoginRequired` (then `Error`), and starting it again with the user
+/// name and password typed in the app downloads the file.
+#[test]
+fn the_app_asks_for_a_login_and_downloads_with_it() {
+    use kget::app::{DownloadCommand, Login, StartOptions, WorkerToGuiMessage as M};
+    let data = Arc::new(b"through the app".to_vec());
+    let server =
+        FtpServer::start_with_login(data.clone(), None, Account::Only("alice", FTP_FIXTURE));
+    let dir = TempDir::new().unwrap();
+    let out = dir.path().join("app.bin");
+    let (tx, rx_worker) = std::sync::mpsc::channel();
+    let (tx_gui, rx) = std::sync::mpsc::channel();
+    let _worker = kget::app::spawn_download_worker_with_manager(manager(), rx_worker, tx_gui);
+    let start = |id, login: Option<Login>| {
+        let mut options = StartOptions::default();
+        options.login = login;
+        DownloadCommand::Start {
+            id,
+            url: server.url("file.bin"),
+            output_path: out.to_string_lossy().into_owned(),
+            is_advanced: false,
+            verify_iso: false,
+            expected_sha256: None,
+            scheduled_at: None,
+            options,
+        }
+    };
+    let next = |what: &dyn Fn(&M) -> bool| loop {
+        let m = rx.recv_timeout(Duration::from_secs(20)).expect("a message");
+        if what(&m) {
+            return m;
+        }
+    };
+
+    tx.send(start(1, None)).unwrap();
+    let m = next(&|m| {
+        matches!(
+            m,
+            M::LoginRequired { .. } | M::Error { .. } | M::Completed { .. }
+        )
+    });
+    assert!(matches!(m, M::LoginRequired { id: 1 }), "{m}");
+    let m = next(&|m| m.job_id() == Some(1) && matches!(m, M::Error { .. }));
+    assert!(matches!(m, M::Error { id: 1, .. }), "{m}");
+
+    let login = Login {
+        user: "alice".into(),
+        password: FTP_FIXTURE.into(),
+    };
+    tx.send(start(2, Some(login))).unwrap();
+    let m = next(&|m| {
+        m.job_id() == Some(2)
+            && matches!(
+                m,
+                M::LoginRequired { .. } | M::Error { .. } | M::Completed { .. }
+            )
+    });
+    assert!(matches!(m, M::Completed { id: 2, .. }), "{m}");
+    assert_eq!(std::fs::read(&out).unwrap(), *data);
 }
