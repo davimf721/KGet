@@ -357,7 +357,9 @@ jobs:
     needs: [packaging-changes, gui-linux]
     if: needs.packaging-changes.outputs.changed == 'true'
     runs-on: ubuntu-latest
-    container: archlinux:latest
+    # From AWS's mirror of the Docker official images, like ubuntu:22.04 above
+    # (same image, same digest), to avoid Docker Hub's anonymous pull limit.
+    container: public.ecr.aws/docker/library/archlinux:latest
     steps:
       - name: Install base-devel and namcap
         run: pacman -Syu --noconfirm --needed base-devel namcap python git
