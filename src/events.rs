@@ -192,6 +192,13 @@ pub struct FileProgressEntry {
 /// {"v":1,"event":"error","code":"http_404","message":"…","retryable":false}
 /// ```
 ///
+/// `kget --check-update --jsonl` prints one [`UpdateEvent`] line instead
+/// (KGet 1.9), or an `error` line with code `update_check_failed`:
+///
+/// ```text
+/// {"v":1,"event":"update","current":"1.9.0","latest":"1.9.1","newer":true,"url":"https://github.com/…"}
+/// ```
+///
 /// Smart rules and duplicate detection add (KGet 1.8):
 ///
 /// ```text
@@ -334,6 +341,42 @@ pub enum DaemonJobEvent {
         state: String,
         scheduled_at: Option<u64>,
     },
+}
+
+/// Result of `kget --check-update --jsonl` (same `"v": 1` protocol); see
+/// [`crate::update`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum UpdateEvent {
+    /// The latest release, and whether it is newer than this build.
+    Update {
+        current: String,
+        latest: String,
+        newer: bool,
+        url: String,
+    },
+}
+
+impl UpdateEvent {
+    /// The event for a successful check.
+    pub fn from_info(info: &crate::update::UpdateInfo) -> Self {
+        UpdateEvent::Update {
+            current: info.current.clone(),
+            latest: info.latest.clone(),
+            newer: info.newer,
+            url: info.url.clone(),
+        }
+    }
+
+    /// Serialize to a single JSON line (including `"v":1`).
+    pub fn to_line(&self) -> String {
+        versioned_line(self)
+    }
+
+    /// Print the event to stdout as one line.
+    pub fn emit(&self) {
+        print_line(&self.to_line());
+    }
 }
 
 impl DaemonJobEvent {

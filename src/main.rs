@@ -190,6 +190,10 @@ struct Args {
     #[arg(long = "doctor")]
     doctor: bool,
 
+    /// Check whether a newer KGet is available (asks GitHub) and exit
+    #[arg(long = "check-update")]
+    check_update: bool,
+
     /// Use GUI mode
     #[arg(long = "gui")]
     gui: bool,
@@ -1018,6 +1022,11 @@ fn real_main() -> Result<i32, BoxError> {
     if args.doctor {
         cli::print_doctor(&config);
         return Ok(0);
+    }
+
+    if args.check_update {
+        args.overrides().apply(&mut config);
+        return Ok(cli::check_update(&config, args.jsonl));
     }
 
     if let Some(cmd) = &args.credentials {

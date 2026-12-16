@@ -402,7 +402,7 @@ impl Default for Config {
 }
 
 /// Settings of the desktop app (`kget-gui`, `kget --gui`).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GuiConfig {
     /// Watch the clipboard and offer to download links copied while the app
@@ -412,6 +412,19 @@ pub struct GuiConfig {
     /// `daemon.download_dir`, else the OS download folder; see
     /// [`Config::gui_download_dir`]).
     pub download_dir: Option<String>,
+    /// Look for a newer KGet at most once a day and show a notice with the
+    /// link (see [`crate::update::check_daily`]). On by default.
+    pub check_updates: bool,
+}
+
+impl Default for GuiConfig {
+    fn default() -> Self {
+        Self {
+            clipboard_monitor: false,
+            download_dir: None,
+            check_updates: true,
+        }
+    }
 }
 
 /// Directory set by [`set_config_dir_override`].
