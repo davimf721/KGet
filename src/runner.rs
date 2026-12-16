@@ -404,7 +404,7 @@ pub fn run_job(
             if let Outcome::Saved(Some(path)) = &outcome
                 && path.is_file()
             {
-                let verified = post_verify(job, ctx, reporter, path)?;
+                let verified = post_verify(job, ctx, reporter, proto, path)?;
                 content_sha = dedupe_after(job, reporter, path, verified);
             }
             Ok(outcome)
@@ -595,8 +595,13 @@ fn record_history(
         Err(e) if matches!(e.downcast_ref(), Some(KgetError::ChecksumMismatch { .. })) => {
             Some(false)
         }
-        Ok(Outcome::Saved(_))
-            if job.sha256.is_some() || job.checksum.is_some() || job.checksum_url.is_some() =>
+        // Only a single file is checked (post_verify, or the HTTP engine);
+        // a torrent, a hand-off or a directory was not.
+        Ok(Outcome::Saved(Some(p)))
+            if p.is_file()
+                && (job.sha256.is_some()
+                    || job.checksum.is_some()
+                    || job.checksum_url.is_some()) =>
         {
             Some(true)
         }
@@ -609,11 +614,26 @@ fn record_history(
     let _ = DownloadHistory::append(entry, status, error_msg);
 }
 
-/// Optional checksum verification for `--checksum` / `--checksum-url`.
+/// Whether `proto`'s engine already compared the file with `--sha256`
+/// (and failed on a mismatch): the HTTP engine, which WebDAV and Hugging
+/// Face files also go through. Any other protocol (FTP, SFTP, video,
+/// Ollama...) is checked by [`post_verify`].
+fn engine_checks_sha256(proto: Protocol) -> bool {
+    matches!(
+        proto,
+        Protocol::Http | Protocol::WebDav | Protocol::HuggingFace
+    )
+}
+
+/// Checksum verification for `--checksum` / `--checksum-url`, and for
+/// `--sha256` when the engine did not check it ([`engine_checks_sha256`]).
+/// Returns the file's SHA-256 only when it was computed (here or by the
+/// engine), never a value that was only typed in.
 fn post_verify(
     job: &DownloadJob,
     ctx: &RunContext,
     reporter: &Reporter,
+    proto: Protocol,
     path: &Path,
 ) -> Result<Option<String>, BoxError> {
     let mut expected = job.checksum.clone();
@@ -645,16 +665,45 @@ fn post_verify(
             ))));
         }
     }
-    let Some((algo, want)) = expected else {
-        if let Some(h) = &job.sha256 {
-            reporter.emit(&JsonEvent::Verified {
-                algorithm: "sha256".into(),
-                hash: h.trim().to_ascii_lowercase(),
-                ok: true,
-            });
+    let typed_sha256 = job.sha256.as_ref().map(|h| h.trim().to_ascii_lowercase());
+    let mut checks: Vec<(ChecksumAlgorithm, String)> = expected.into_iter().collect();
+    if let Some(h) = &typed_sha256 {
+        if engine_checks_sha256(proto) {
+            // Checked by the engine, which fails on a mismatch.
+            if checks.is_empty() {
+                reporter.emit(&JsonEvent::Verified {
+                    algorithm: "sha256".into(),
+                    hash: h.clone(),
+                    ok: true,
+                });
+            }
+        } else if !checks
+            .iter()
+            .any(|(a, w)| *a == ChecksumAlgorithm::Sha256 && w.trim().eq_ignore_ascii_case(h))
+        {
+            checks.push((ChecksumAlgorithm::Sha256, h.clone()));
         }
-        return Ok(job.sha256.as_ref().map(|h| h.trim().to_ascii_lowercase()));
-    };
+    }
+    if checks.is_empty() {
+        return Ok(typed_sha256.filter(|_| engine_checks_sha256(proto)));
+    }
+    let mut sha256 = typed_sha256.filter(|_| engine_checks_sha256(proto));
+    for (algo, want) in checks {
+        if let Some(got) = verify_one(reporter, path, algo, &want)? {
+            sha256 = Some(got);
+        }
+    }
+    Ok(sha256)
+}
+
+/// Compute `algo` of `path` and compare it with `want`; a mismatch removes
+/// the file and fails. Returns the hash when it is a SHA-256.
+fn verify_one(
+    reporter: &Reporter,
+    path: &Path,
+    algo: ChecksumAlgorithm,
+    want: &str,
+) -> Result<Option<String>, BoxError> {
     if !reporter.quiet {
         println!("Verifying {}...", algo.name());
     }
@@ -665,12 +714,14 @@ fn post_verify(
     let got = compute_checksum(path, &algo)?;
     let want = want.trim().to_ascii_lowercase();
     let ok = got == want;
-    reporter.emit(&JsonEvent::Verified {
-        algorithm: algo.name().into(),
-        hash: got.clone(),
-        ok,
-    });
-    if !ok {
+    if ok {
+        // A mismatch is reported once, with the error, by `run_job`.
+        reporter.emit(&JsonEvent::Verified {
+            algorithm: algo.name().into(),
+            hash: got.clone(),
+            ok,
+        });
+    } else {
         let _ = std::fs::remove_file(path);
         return Err(Box::new(KgetError::ChecksumMismatch {
             algorithm: algo.name().into(),

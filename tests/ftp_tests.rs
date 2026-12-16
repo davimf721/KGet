@@ -529,3 +529,179 @@ fn the_app_asks_for_a_login_and_downloads_with_it() {
     assert!(matches!(m, M::Completed { id: 2, .. }), "{m}");
     assert_eq!(std::fs::read(&out).unwrap(), *data);
 }
+
+/// SHA-256 of `bytes`, as kget computes it for a file.
+fn sha256_of(bytes: &[u8]) -> String {
+    let dir = TempDir::new().unwrap();
+    let f = dir.path().join("x");
+    std::fs::write(&f, bytes).unwrap();
+    kget::checksum::compute_checksum(&f, &kget::ChecksumAlgorithm::Sha256).unwrap()
+}
+
+/// Run the `kget` binary with its own config directory (and so its own
+/// history); returns success and the JSONL events.
+fn kget_cli(config: &Path, args: &[&str]) -> (bool, Vec<serde_json::Value>) {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_kget"))
+        .env("KGET_CONFIG_DIR", config)
+        .env("KGET_KEYCHAIN", "off")
+        .args(args)
+        .arg("--jsonl")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    let events = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect();
+    (out.status.success(), events)
+}
+
+fn history(config: &Path) -> Vec<serde_json::Value> {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_kget"))
+        .env("KGET_CONFIG_DIR", config)
+        .env("KGET_KEYCHAIN", "off")
+        .args(["--history", "--json"])
+        .output()
+        .unwrap();
+    serde_json::from_slice(&out.stdout).unwrap_or_default()
+}
+
+fn verified(events: &[serde_json::Value]) -> Vec<(String, bool)> {
+    events
+        .iter()
+        .filter(|e| e["event"] == "verified")
+        .map(|e| {
+            (
+                e["hash"].as_str().unwrap_or("").to_string(),
+                e["ok"] == true,
+            )
+        })
+        .collect()
+}
+
+/// `--sha256` over FTP is computed from the file, not taken on trust: a
+/// right hash passes, a wrong one fails like over HTTP, and the history only
+/// keeps a hash that was computed (KGE-105).
+#[test]
+fn ftp_checks_the_expected_sha256() {
+    let data = b"kge-105 ftp checksum".to_vec();
+    let real = sha256_of(&data);
+    let wrong = sha256_of(b"something else");
+    let server = FtpServer::start(Arc::new(data.clone()), None);
+    let dir = TempDir::new().unwrap();
+    let config = dir.path().join("config");
+    let url = server.url("file.bin");
+
+    let good = dir.path().join("good.bin");
+    let (ok, events) = kget_cli(
+        &config,
+        &[&url, "-O", good.to_str().unwrap(), "--sha256", &real],
+    );
+    assert!(ok, "{events:?}");
+    assert_eq!(verified(&events), vec![(real.clone(), true)]);
+    assert_eq!(std::fs::read(&good).unwrap(), data);
+
+    let bad = dir.path().join("bad.bin");
+    let (ok, events) = kget_cli(
+        &config,
+        &[&url, "-O", bad.to_str().unwrap(), "--sha256", &wrong],
+    );
+    assert!(!ok, "a wrong --sha256 was accepted: {events:?}");
+    // The event carries the hash of the file, never the typed value.
+    assert_eq!(verified(&events), vec![(real.clone(), false)]);
+    assert!(events.iter().any(|e| e["event"] == "error"), "{events:?}");
+    assert!(!bad.exists(), "the file that failed the check is removed");
+
+    let entries = history(&config);
+    assert_eq!(entries.len(), 2, "{entries:?}");
+    for e in &entries {
+        match e["status"].as_str() {
+            Some("completed") => {
+                assert_eq!(e["sha256"], real.as_str(), "{e}");
+                assert_eq!(e["checksum_ok"], true, "{e}");
+            }
+            Some("failed") => {
+                assert!(e["sha256"].is_null(), "an unchecked hash was recorded: {e}");
+                assert_eq!(e["checksum_ok"], false, "{e}");
+            }
+            other => panic!("unexpected status {other:?}: {e}"),
+        }
+    }
+}
+
+/// `--dedupe` never links two different files: the typed `--sha256` of
+/// another file in the history used to be taken as this file's hash and
+/// the new file replaced by a hard link to the old one (KGE-105).
+#[test]
+fn ftp_dedupe_never_links_different_files() {
+    let first = b"kge-105 first file".to_vec();
+    let second = b"kge-105 second file, different".to_vec();
+    let first_sha = sha256_of(&first);
+    let one = FtpServer::start(Arc::new(first.clone()), None);
+    let two = FtpServer::start(Arc::new(second.clone()), None);
+    let dir = TempDir::new().unwrap();
+    let config = dir.path().join("config");
+
+    let a = dir.path().join("a.bin");
+    let (ok, _) = kget_cli(
+        &config,
+        &[
+            &one.url("a.bin"),
+            "-O",
+            a.to_str().unwrap(),
+            "--sha256",
+            &first_sha,
+        ],
+    );
+    assert!(ok);
+
+    // The second file claims the first one's hash: the check fails and
+    // nothing is linked.
+    let b = dir.path().join("b.bin");
+    let (ok, events) = kget_cli(
+        &config,
+        &[
+            &two.url("b.bin"),
+            "-O",
+            b.to_str().unwrap(),
+            "--sha256",
+            &first_sha,
+            "--dedupe",
+        ],
+    );
+    assert!(!ok, "{events:?}");
+    assert!(
+        !events.iter().any(|e| e["event"] == "duplicate"),
+        "{events:?}"
+    );
+    assert_eq!(
+        std::fs::read(&a).unwrap(),
+        first,
+        "the first file is untouched"
+    );
+
+    // With its own right hash it is kept as its own file.
+    let (ok, events) = kget_cli(
+        &config,
+        &[
+            &two.url("b.bin"),
+            "-O",
+            b.to_str().unwrap(),
+            "--sha256",
+            &sha256_of(&second),
+            "--dedupe",
+        ],
+    );
+    assert!(ok, "{events:?}");
+    assert_eq!(std::fs::read(&b).unwrap(), second);
+    assert_eq!(std::fs::read(&a).unwrap(), first);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        assert_ne!(
+            std::fs::metadata(&a).unwrap().ino(),
+            std::fs::metadata(&b).unwrap().ino(),
+            "two different files share an inode"
+        );
+    }
+}
