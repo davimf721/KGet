@@ -18,6 +18,8 @@ mod history;
 static TEST_CONFIG_DIR: std::sync::Mutex<()> = std::sync::Mutex::new(());
 #[path = "gui_rules.rs"]
 mod rules_tab;
+#[path = "gui_settings.rs"]
+mod settings_tab;
 #[path = "gui_torrent.rs"]
 mod torrents;
 
@@ -134,6 +136,7 @@ pub fn run(config: kget::config::Config, initial_url: Option<String>) -> Result<
     let (status_tx_gui, status_rx_gui) = mpsc::channel::<WorkerToGuiMessage>();
 
     let clipboard_monitor = config.gui.clipboard_monitor;
+    let start_dir = start_folder(&config);
     spawn_download_worker(config, download_rx_worker, status_tx_worker);
 
     let window_open = Arc::new(AtomicBool::new(true));
@@ -184,6 +187,7 @@ pub fn run(config: kget::config::Config, initial_url: Option<String>) -> Result<
             let download_tx = download_tx.clone();
             let status_rx = status_rx_gui.take();
             let url = url_for_window.take();
+            let start_dir = start_dir.clone();
             let running = running.clone();
             let asking = std::mem::take(&mut ask_on_open);
             Box::new(move |cc| {
@@ -196,8 +200,13 @@ pub fn run(config: kget::config::Config, initial_url: Option<String>) -> Result<
                     match (slot.as_mut(), status_rx) {
                         (Some(existing), _) => existing.attach(cc),
                         (None, Some(status_rx)) => {
-                            *slot =
-                                Some(KGetGui::new(cc, download_tx, status_rx, clipboard_monitor));
+                            *slot = Some(KGetGui::new(
+                                cc,
+                                download_tx,
+                                status_rx,
+                                clipboard_monitor,
+                                start_dir,
+                            ));
                         }
                         (None, None) => {}
                     }
@@ -422,6 +431,19 @@ impl eframe::App for Window {
         eframe::App::update(gui, ctx, frame);
         self.guard.show(ctx, uses_daemon);
     }
+}
+
+/// The folder the app starts in: the one chosen last
+/// ([`kget::Config::gui_download_dir`]) while it exists, else the OS
+/// download folder.
+fn start_folder(config: &kget::Config) -> String {
+    let dir = config.gui_download_dir();
+    let dir = if dir.is_dir() {
+        dir
+    } else {
+        dirs::download_dir().unwrap_or_else(|| std::env::current_dir().unwrap_or_default())
+    };
+    dir.to_string_lossy().into_owned()
 }
 
 /// What the form checks before Download. Which links work is the engine's
@@ -889,6 +911,7 @@ enum SidebarTab {
     Downloads,
     History,
     Rules,
+    Settings,
 }
 
 #[derive(Debug, Clone)]
@@ -1099,6 +1122,7 @@ pub struct KGetGui {
 
     // Rules tab
     rules: rules_tab::RulesView,
+    settings: settings_tab::SettingsView,
 
     // Resources
     logo_texture: Option<egui::TextureHandle>,
@@ -1114,19 +1138,15 @@ impl KGetGui {
         download_tx: mpsc::Sender<DownloadCommand>,
         status_rx: mpsc::Receiver<WorkerToGuiMessage>,
         clipboard_monitor: bool,
+        output_path: String,
     ) -> Self {
         let ctx = &cc.egui_ctx;
         let dark_mode = ctx.style().visuals.dark_mode;
         let logo_texture = Self::configure_context(ctx);
 
-        let default_download_dir = dirs::download_dir()
-            .unwrap_or_else(|| std::env::current_dir().unwrap_or_default())
-            .to_string_lossy()
-            .to_string();
-
         Self {
             url: String::new(),
-            output_path: default_download_dir,
+            output_path,
             is_advanced: true,
             verify_iso: true,
             expected_sha256: String::new(),
@@ -1158,6 +1178,7 @@ impl KGetGui {
             sidebar_tab: SidebarTab::Downloads,
             history: history::HistoryView::new(),
             rules: rules_tab::RulesView::new(),
+            settings: settings_tab::SettingsView::new(),
             logo_texture,
             download_tx,
             status_rx,
@@ -1501,6 +1522,15 @@ impl KGetGui {
             .pick_folder()
         {
             self.output_path = path.to_string_lossy().to_string();
+            // The next start opens in the same folder.
+            let saved = kget::config::Config::set_value(
+                &["gui", "download_dir"],
+                self.output_path.clone().into(),
+            );
+            match saved {
+                Ok(()) => self.settings.invalidate(),
+                Err(e) => self.status_text = format!("Folder not remembered: {e}"),
+            }
         }
     }
 
@@ -2017,6 +2047,14 @@ impl KGetGui {
             self.sidebar_tab = SidebarTab::Rules;
             // `kget --rules` may have changed them meanwhile.
             self.rules.invalidate();
+        }
+        let settings_selected = self.sidebar_tab == SidebarTab::Settings;
+        if Self::render_sidebar_item(ui, "Settings", 0, settings_selected, c) {
+            if !settings_selected {
+                // `kget --save-config` may have changed them meanwhile.
+                self.settings.invalidate();
+            }
+            self.sidebar_tab = SidebarTab::Settings;
         }
 
         // Bottom: theme toggle + version
@@ -3175,6 +3213,16 @@ impl eframe::App for KGetGui {
                 } else if self.sidebar_tab == SidebarTab::Rules {
                     let daemon = self.daemon.is_some();
                     if self.rules.show(ui, &c, daemon) {
+                        self.config_changed();
+                    }
+                } else if self.sidebar_tab == SidebarTab::Settings {
+                    let daemon = self.daemon.is_some();
+                    let applied = egui::ScrollArea::vertical()
+                        .show(ui, |ui| self.settings.show(ui, &c, daemon))
+                        .inner;
+                    if let Some(applied) = applied {
+                        self.output_path = applied.folder;
+                        self.folder_check = None;
                         self.config_changed();
                     }
                 } else {
