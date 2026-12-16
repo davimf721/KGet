@@ -43,30 +43,9 @@ struct KGetApp: App {
         }
     }
     
+    /// Links from outside the app only fill in the New Download sheet.
     private func handleURL(_ url: URL) {
-        if url.scheme == "kget" {
-            // Share Extension sends: kget://download?url=<percent-encoded original URL>
-            if url.host == "download",
-               let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
-               let urlParam = components.queryItems?.first(where: { $0.name == "url" })?.value {
-                downloadManager.startDownload(url: urlParam)
-                return
-            }
-            // Legacy: kget://host/path -> https://host/path
-            var comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
-            comps?.scheme = "https"
-            if let downloadURL = comps?.url {
-                downloadManager.startDownload(url: downloadURL.absoluteString)
-            }
-        } else if url.scheme == "magnet" {
-            downloadManager.startDownload(url: url.absoluteString)
-        } else if url.scheme == "webdav" || url.scheme == "webdavs" {
-            downloadManager.startDownload(url: url.absoluteString)
-        } else if url.isFileURL && url.pathExtension.lowercased() == "torrent" {
-            downloadManager.startDownload(url: url.path)
-        } else if url.isFileURL {
-            downloadManager.startDownload(url: url.path)
-        }
+        downloadManager.offerLink(url)
     }
 }
 
@@ -92,14 +71,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
     }
     
     func application(_ application: NSApplication, open urls: [URL]) {
-        for url in urls {
-            if url.isFileURL && url.pathExtension.lowercased() == "torrent" {
-                // .torrent files are handled by the native torrent client
-                DownloadManager.shared.startDownload(url: url.path)
-            } else if url.scheme == "magnet" {
-                // Use KGet's native torrent client for magnet links
-                DownloadManager.shared.startDownload(url: url.absoluteString)
-            }
+        // .torrent files and magnet links go to the native torrent client,
+        // once the person confirms them in the New Download sheet.
+        for url in urls where url.scheme == "magnet"
+            || (url.isFileURL && url.pathExtension.lowercased() == "torrent") {
+            DownloadManager.shared.offerLink(url)
         }
     }
     
