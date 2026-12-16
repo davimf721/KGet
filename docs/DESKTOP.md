@@ -260,8 +260,8 @@ and finished jobs show up as cards, including the ones added by other clients, s
 
 - The app never starts the daemon. Start it with `kget daemon` before opening the app (see the
   [README](../README.md#daemon-and-queue)).
-- The daemon saves only inside its folder (`daemon.download_dir`, the system Downloads folder by default), unless it
-  was started with `--allow-outside-download-dir`: then the app warns when **Save to** is outside it.
+- The daemon saves only inside its folder (`daemon.download_dir`, the system Downloads folder by default), and the
+  app warns when **Save to** is outside it. A daemon started with `--allow-outside-download-dir` saves anywhere.
 - Saving in Settings or Rules & Tags makes the daemon reread `config.json` (like `kget daemon reload`): the
   downloads it starts next use the new rules, tags, bandwidth and settings. Only its own `daemon` section (folder,
   concurrency) waits for a restart. If the daemon cannot reread the file, the app says so.

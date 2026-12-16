@@ -137,8 +137,8 @@ todavía no llegó.
 El pie de la barra lateral muestra el límite de velocidad vigente: "No speed limit", "Limit 2.0 MB/s" con el perfil
 horario vigente, y cuándo cambia la próxima vez. En modo de red medida, muestra "Metered network: 256 KB/s" o
 "Metered network: downloads paused". Los perfiles y la configuración de red medida están en la sección `bandwidth` de
-`config.json`, la misma que usan el daemon y `kget queue throttle` (ver [Daemon y cola](README.es.md#daemon-y-cola)
-en el README).
+`config.json`, los mismos que usan el daemon y `kget queue throttle` (ver
+[Daemon y cola](README.es.md#daemon-y-cola) en el README).
 
 **Metered network** activa y desactiva el modo de red medida: las descargas bajan al límite de ese modo, o se pausan,
 según diga `bandwidth.metered`. El límite de velocidad por descarga está en [Settings](#settings).
@@ -184,8 +184,8 @@ archivos a descargar, como `--select`; **All** y **None** marcan todo o nada.
 <!-- SCREENSHOT: desktop-torrent-files.png: the Choose files window with some files ticked -->
 
 La tarjeta de un torrent en curso muestra los peers, la velocidad de subida y la proporción. **Swarm** abre los
-detalles (**Hide swarm** los cierra): peers, seeders y leechers, velocidades, bajado y subido, proporción, tiempo
-compartiendo, archivos y tracker.
+detalles (**Hide swarm** los cierra): peers, seeders y leechers, velocidades, descargado y subido, proporción,
+tiempo compartiendo, archivos y tracker.
 
 ## Reglas y etiquetas
 
@@ -200,8 +200,8 @@ les ponen etiquetas por dominio, extensión, categoría, protocolo, tipo MIME, p
   de URL, tamaño mínimo y máximo) y **Then** (carpeta, como `ISOs/{domain}/{date:%Y-%m}`, etiquetas, conexiones,
   límite de velocidad, extraer, rechazar sin checksum).
 - Cada regla se puede desactivar, editar, mover arriba o abajo (vale la primera que coincida) o borrar.
-- **Test a URL** muestra qué regla cumple un enlace y adónde iría el archivo, como `kget --rules test`. No consulta
-  al servidor, así que las reglas por tipo MIME o tamaño nunca coinciden en la prueba.
+- **Test a URL** muestra con qué regla coincide un enlace y adónde iría el archivo, como `kget --rules test`. No
+  consulta al servidor, así que las reglas por tipo MIME o tamaño nunca coinciden en la prueba.
 
 Los cambios se guardan en `config.json` al momento. Si las reglas cambiaron fuera de la app desde que la pestaña las
 leyó, el cambio se rechaza y la pestaña las recarga. Las etiquetas escritas en la fila de agregar se guardan junto
@@ -270,8 +270,8 @@ daemon en cola, en curso y terminados aparecen como tarjetas, incluidos los agre
 - La app nunca inicia el daemon. Inícialo con `kget daemon` antes de abrir la app (ver
   [Daemon y cola](README.es.md#daemon-y-cola) en el README).
 - El daemon solo guarda dentro de su carpeta (`daemon.download_dir`, la carpeta Descargas del sistema por defecto),
-  salvo que se haya iniciado con `--allow-outside-download-dir`: entonces la app avisa cuando **Save to** está fuera
-  de ella.
+  y la app avisa cuando **Save to** está fuera de ella. Un daemon iniciado con `--allow-outside-download-dir` guarda
+  en cualquier lugar.
 - Guardar en Settings o en Rules & Tags hace que el daemon vuelva a leer `config.json` (como `kget daemon reload`):
   las descargas que inicie después usan las nuevas reglas, etiquetas, ancho de banda y opciones. Solo su sección
   `daemon` (carpeta, concurrencia) espera a un reinicio. Si el daemon no puede volver a leer el archivo, la app lo

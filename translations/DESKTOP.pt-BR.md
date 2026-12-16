@@ -264,8 +264,9 @@ fila, em andamento e terminados aparecem como cards, inclusive os adicionados po
 
 - O app nunca inicia o daemon. Inicie com `kget daemon` antes de abrir o app (veja
   [Daemon e fila](README.pt-BR.md#daemon-e-fila) no README).
-- O daemon só salva dentro da pasta dele (`daemon.download_dir`, a pasta Downloads do sistema por padrão), a menos
-  que tenha sido iniciado com `--allow-outside-download-dir`: aí o app avisa quando o **Save to** está fora dela.
+- O daemon só salva dentro da pasta dele (`daemon.download_dir`, a pasta Downloads do sistema por padrão), e o app
+  avisa quando o **Save to** está fora dela. Um daemon iniciado com `--allow-outside-download-dir` salva em qualquer
+  lugar.
 - Salvar em Settings ou em Rules & Tags faz o daemon reler o `config.json` (como o `kget daemon reload`): os
   downloads que ele iniciar depois usam as novas regras, tags, banda e configurações. Só a seção `daemon` dele
   (pasta, concorrência) espera uma reinicialização. Se o daemon não conseguir reler o arquivo, o app avisa.
