@@ -351,11 +351,11 @@ impl RulesView {
         if daemon {
             ui.label(
                 egui::RichText::new(
-                    "Downloads run in the KGet daemon, which reads the rules when it starts: \
-                     restart it (kget daemon stop, then kget daemon) to use changes.",
+                    "Downloads run in the KGet daemon: saved changes apply to the downloads \
+                     it starts next.",
                 )
                 .size(11.0)
-                .color(c.warning),
+                .color(c.text_muted),
             );
         }
         if let Some((ok, text)) = &self.notice {

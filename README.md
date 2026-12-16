@@ -371,6 +371,7 @@ kget queue list                      # also: status <id>, pause, resume, cancel,
 kget https://example.com/file.zip --via-daemon         # any download through the daemon (Ctrl+C leaves it running)
 kget daemon status                   # exit code 3 if not running
 kget daemon stop                     # unfinished jobs resume on the next start
+kget daemon reload                   # reread config.json (rules, bandwidth); `kget --rules add/remove/...` does it for you
 ```
 
 The daemon keeps a persistent queue (`jobs.db`), runs `daemon.max_concurrent` jobs at a time (`-j`), and saves into
@@ -400,7 +401,7 @@ The daemon's queue shares one global speed limit. Set it per local time range in
 
 `limit` is in bytes per second (`null` or `0` = unlimited). A range can cross midnight (`"23:00"` to `"06:00"`); where
 ranges overlap the lowest limit wins, and outside every range there is no global limit. The daemon switches ranges on
-time and running downloads follow the new speed without restarting. Edit the file, then restart the daemon.
+time and running downloads follow the new speed without restarting. Edit the file, then run `kget daemon reload`.
 
 ```bash
 kget queue throttle on               # metered network: limit the queue (bandwidth.metered.limit, default 256 KiB/s)

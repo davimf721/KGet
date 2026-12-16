@@ -541,6 +541,25 @@ impl Config {
         }
     }
 
+    /// Like [`load`](Self::load), but a file that cannot be parsed, or is
+    /// empty, is an error instead of the defaults, and nothing is written.
+    /// Only a missing file gives the defaults. For reloading a running daemon
+    /// and for commands that save the file: a half-edited file (an editor
+    /// truncates it before writing) must not wipe the rules.
+    pub fn load_strict() -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        let config_path = Self::path()?;
+        let config_str = match fs::read_to_string(&config_path) {
+            Ok(s) => s,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(format!("cannot read {}: {e}", config_path.display()).into()),
+        };
+        if config_str.trim().is_empty() {
+            return Err(format!("{} is empty", config_path.display()).into());
+        }
+        serde_json::from_str(&config_str)
+            .map_err(|e| format!("invalid config {}: {e}", config_path.display()).into())
+    }
+
     /// Save the current configuration to the standard config file location.
     ///
     /// The write is atomic and, on Unix, the file is only readable by the owner

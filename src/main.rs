@@ -416,6 +416,8 @@ enum DaemonAction {
     },
     /// Stop the daemon; unfinished jobs resume on the next start
     Stop,
+    /// Make the running daemon reread config.json (rules, tags, bandwidth); running jobs go on
+    Reload,
 }
 
 #[derive(clap::Subcommand, Debug)]
@@ -718,6 +720,7 @@ fn run_command(cmd: &Command) -> Result<i32, BoxError> {
         Command::Daemon(d) => match &d.action {
             Some(DaemonAction::Status { json }) => daemon_cli::status(*json),
             Some(DaemonAction::Stop) => daemon_cli::stop(),
+            Some(DaemonAction::Reload) => daemon_cli::reload(),
             None if d.foreground => {
                 let options = kget::daemon::DaemonOptions {
                     download_dir: d.download_dir.clone(),
@@ -1005,7 +1008,21 @@ fn real_main() -> Result<i32, BoxError> {
             ai: args.ai,
             apply: args.apply,
         };
+        // These commands save config.json: never over a file that does not
+        // parse (that would save the defaults and, with a daemon running,
+        // hand them to it at once).
+        let mut config = Config::load_strict()
+            .map_err(|e| format!("{e}; fix it before changing the rules (nothing was changed)"))?;
+        let before = serde_json::to_string(&config.rules).ok();
+        let enabled_before = config.rules_enabled;
         kget::rules::command(&parts, &mut config, opts)?;
+        // add/remove/enable/disable/suggest --apply saved config.json: a
+        // running daemon picks the change up without a restart.
+        if serde_json::to_string(&config.rules).ok() != before
+            || config.rules_enabled != enabled_before
+        {
+            daemon_cli::notify_config_changed();
+        }
         return Ok(0);
     }
 

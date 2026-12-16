@@ -142,6 +142,10 @@ pub fn run(options: DaemonOptions) -> Result<(), BoxError> {
 
     let store = JobStore::open(paths.database())?;
     let service = Service::with_store(manager, policy, store, logger.clone());
+    if options.config.is_none() {
+        // Read from config.json, so `config.reload` may read it again.
+        service.allow_config_reload();
+    }
     let persist = service.start_persistence();
     let restored = service.restore_saved();
 
