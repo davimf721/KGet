@@ -336,6 +336,14 @@ claude mcp add kget -- kget mcp --root ~/Downloads/agente # limita el agente a u
 directorio de descargas del daemon). Usa el daemon en marcha, así que las descargas sobreviven a la sesión del
 agente (`--start-daemon` inicia uno; `--no-daemon` lo mantiene todo en el propio proceso).
 
+### App de escritorio (Linux y Windows)
+
+`kget-gui` es una ventana para el mismo motor: agrega enlaces pegándolos, arrastrándolos o copiándolos, prográmalos,
+síguelos en tarjetas y consulta el historial, las reglas y la configuración. Inicia sesión en servidores FTP, SFTP,
+WebDAV y HTTP (con el llavero del sistema), vuelve a listar las descargas sin terminar después de reiniciar y usa el
+daemon cuando está en ejecución. Instálala con el `.msi` de Windows, el `.deb` o el AppImage de Linux, o los
+ejecutables `-gui` simples del release. La [guía de la app de escritorio](DESKTOP.es.md) explica cada parte.
+
 ### Interfaz de terminal
 
 ```bash
@@ -447,6 +455,7 @@ Ejecuta `kget --help` para la lista completa.
 | `--dedupe` | Enlace duro al contenido idéntico que ya está en el historial |
 | `--via-daemon` | Ejecuta la descarga a través del daemon en segundo plano |
 | `--doctor` | Muestra diagnósticos y sale |
+| `--check-update` | Indica si hay una versión nueva de KGet (consulta GitHub, 3 s como máximo; con `--jsonl`, un evento `update`) |
 | `--ftp`, `--sftp`, `--webdav` | Fuerza FTP / SFTP / WebDAV |
 | `--ytdlp` | Enrutar por yt-dlp (auto-detectado para sitios de video) |
 | `--quality <q>` | Calidad yt-dlp: `best`, `1080p`, `720p`, `480p`, `360p`, `audio` |
