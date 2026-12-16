@@ -34,7 +34,7 @@ use crate::events::{FileEntry, FileProgressEntry, JsonEvent, Phase, SpeedMeter};
 use crate::ftp::FtpDownloader;
 use crate::metalink;
 use crate::optimization::Optimizer;
-use crate::organize::{Preempted, apply_rules, check_duplicate, dedupe_after};
+use crate::organize::{Preempted, check_duplicate, dedupe_after, rules_for};
 use crate::protocol::{self, Protocol};
 use crate::queue::{DownloadHistory, EntryStatus, HistoryEntry};
 use crate::sftp::SftpDownloader;
@@ -359,10 +359,11 @@ pub fn run_job(
     // Smart rules may change the destination, tags and per-download settings.
     let mut job = job.clone();
     let mut ruled_ctx = ctx.clone();
-    let (tags, rule_check) = match apply_rules(&mut job, &mut ruled_ctx, reporter, proto) {
-        Ok(tags) => (tags, Ok(())),
-        Err(e) => (job.tags.clone(), Err(e)),
-    };
+    let (tags, rule_command, rule_check) =
+        match rules_for(&mut job, &mut ruled_ctx, reporter, proto) {
+            Ok((tags, run)) => (tags, run, Ok(())),
+            Err(e) => (job.tags.clone(), None, Err(e)),
+        };
     let job = &job;
     let ctx = &ruled_ctx;
     reporter.emit(&JsonEvent::Started {
@@ -484,6 +485,21 @@ pub fn run_job(
                     path: p.to_string_lossy().into_owned(),
                     bytes,
                 });
+                // The rule's command, for a file this job saved or linked
+                // (not one --no-clobber kept or a skipped duplicate).
+                if let Some(cmd) = &rule_command
+                    && !skipped
+                    && !kept
+                    && !cancelled
+                {
+                    let path = std::path::absolute(p).unwrap_or_else(|_| p.clone());
+                    let values = crate::rules::command::Values {
+                        path: &path,
+                        url: &job.url,
+                        size: bytes,
+                    };
+                    crate::rules::command::run_after(cmd, &values, reporter);
+                }
             }
             reporter.emit(&JsonEvent::Completed);
         }

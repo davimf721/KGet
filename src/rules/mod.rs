@@ -44,6 +44,7 @@
 //! assert_eq!(rule.action.folder.as_deref(), Some("Videos"));
 //! ```
 
+pub mod command;
 pub mod suggest;
 
 use crate::protocol::Protocol;
@@ -150,6 +151,13 @@ pub struct RuleAction {
     /// limit applies
     #[serde(skip_serializing_if = "Option::is_none")]
     pub speed_limit: Option<u64>,
+    /// Command run after the download: program and arguments, with
+    /// `{path}`, `{name}`, `{url}` and `{size}` (see [`command`])
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub run: Vec<String>,
+    /// Time limit of `run`, in seconds (default 600)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_timeout: Option<u64>,
 }
 
 impl Rule {
@@ -203,6 +211,9 @@ impl Rule {
         }
         if let Some(folder) = &a.folder {
             validate_template(folder).map_err(|e| format!("rule '{name}': {e}"))?;
+        }
+        if !a.run.is_empty() || a.run_timeout.is_some() {
+            command::validate(&a.run, a.run_timeout).map_err(|e| format!("rule '{name}': {e}"))?;
         }
         Ok(())
     }
@@ -348,6 +359,9 @@ impl Rule {
         }
         if let Some(n) = a.speed_limit {
             parts.push(format!("limit={n}"));
+        }
+        if !a.run.is_empty() {
+            parts.push(format!("run: {}", command::describe(&a.run)));
         }
         parts.join(" ")
     }
@@ -792,7 +806,8 @@ rules add key=value…            Add a rule (or one JSON object), e.g.
                                   rules add name=ISOs ext=iso folder=ISOs/{domain} tag=linux
                                 keys: name domain regex glob ext category mime protocol
                                       min-size max-size folder tag extract checksum
-                                      connections limit position enabled
+                                      connections limit run run-timeout position enabled
+                                run takes the command line, e.g. 'run=notify {path}'
 rules remove <name|#n>          Delete a rule
 rules enable|disable [name|#n]  Organizing on/off (no name), one rule, or 'builtins'
 rules suggest [--ai] [--apply]  Propose rules from your download history";
@@ -1060,6 +1075,15 @@ pub fn parse_rule_spec(spec: &[&str]) -> Result<(Rule, Option<usize>), BoxError>
                 )
             }
             "limit" | "speed-limit" => a.speed_limit = Some(parse_size(v)?),
+            "run" | "command" => {
+                a.run = shlex::split(v).ok_or("run: unbalanced quotes")?;
+            }
+            "run-timeout" => {
+                a.run_timeout = Some(
+                    v.parse()
+                        .map_err(|_| format!("run-timeout: bad number '{v}'"))?,
+                )
+            }
             "position" | "pos" => {
                 position = Some(
                     v.parse()

@@ -256,6 +256,7 @@ Filtros: `--status` (completed, failed, cancelled, handed_off), `--domain` (incl
 
 ```bash
 kget --rules add name=ISOs ext=iso domain=ubuntu.com,debian.org folder="ISOs/{domain}" tags=linux
+kget --rules add name=Avisar ext=iso 'run=/usr/local/bin/notify --file {path}'   # un comando después de cada descarga
 kget --rules test https://releases.ubuntu.com/24.04/ubuntu.iso   # qué regla coincide y adónde iría
 kget --rules enable                     # organiza todas las descargas (o --organize para una ejecución)
 kget --rules enable builtins            # usa también las carpetas integradas Videos/Music/Images/…
@@ -272,6 +273,16 @@ regex/glob de la URL, extensión, categoría, tipo MIME, tamaño o protocolo, y 
 obligatorio. `-O` siempre gana a la carpeta de la regla. `--rules suggest --ai` requiere `ANTHROPIC_API_KEY` y envía
 solo recuentos agregados, tras tu confirmación. Sin `--duplicates`, KGet pregunta en el terminal y vuelve a
 descargar en los demás casos.
+
+La acción `run` de una regla (`"run": ["programa", "arg", ...]` en `config.json`) ejecuta un comando cuando el archivo
+ya está en su sitio, reemplazando `{path}`, `{name}`, `{url}` (sin usuario ni contraseña) y `{size}` en sus
+argumentos. Se ejecuta sin shell, sin stdin y con un tiempo límite (`run_timeout`, 600 segundos por defecto), para un
+archivo que el trabajo guardó: no para una descarga fallida ni para un archivo conservado por `--no-clobber`. Un código
+de salida distinto de cero es un aviso (y un evento `rule_command` en `--jsonl`, y una línea en el registro del
+daemon); la descarga sigue siendo correcta. Solo `config.json` define el comando: los trabajos enviados por el
+servidor MCP, la extensión del navegador o el daemon no pueden. En Windows, un `.bat` o `.cmd` se ejecuta con
+`cmd.exe`; indica un `.exe` para evitarlo. El comando se ejecuta en la carpeta del archivo. `{name}` viene del
+servidor y puede empezar por `-`, que un programa puede tomar por una opción: prefiere `{path}`, que es absoluto.
 
 ### Contraseñas guardadas (llavero)
 

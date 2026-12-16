@@ -228,6 +228,29 @@ impl Service {
                     };
                     // A panic while saving one event is logged and skipped;
                     // persistence carries on with the next one.
+                    // A rule's command: its result and output go to the log.
+                    if let JobEvent::Download {
+                        id,
+                        event:
+                            JsonEvent::RuleCommand {
+                                rule,
+                                ok,
+                                message,
+                                output,
+                                ..
+                            },
+                    } = &event
+                    {
+                        let mut line = format!("job {id}: rule '{rule}' command: {message}");
+                        if !output.is_empty() {
+                            line.push_str(&format!("\n{output}"));
+                        }
+                        if *ok {
+                            logger.info(&line);
+                        } else {
+                            logger.warn(&line);
+                        }
+                    }
                     let result = crate::guard::catch(|| {
                         let store = crate::guard::lock(&store);
                         match &event {
@@ -1135,7 +1158,7 @@ mod tests {
         // The built-in "Disk Images" rule picks a folder under base_dir.
         let mut job = job;
         let mut ctx = RunContext::new(crate::Config::default());
-        let tags = crate::organize::apply_rules(
+        let (tags, _) = crate::organize::rules_for(
             &mut job,
             &mut ctx,
             &crate::runner::Reporter::quiet(),
