@@ -382,18 +382,10 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - name: Build native app + DMG
-        run: |
-          chmod +x build-native-macos.sh
-          ./build-native-macos.sh
-          ls -la release
-      - uses: actions/upload-artifact@v4
+      # Same steps as the test DMG of pull requests (ci.yml)
+      - uses: ./.github/actions/macos-dmg
         with:
-          name: dist-macos-dmg
-          path: release/*.dmg
-          if-no-files-found: error
+          artifact-name: dist-macos-dmg
 
   github-release:
     name: ${{ inputs.dry_run && 'Release files (rehearsal, nothing published)' || 'GitHub release' }}
