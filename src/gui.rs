@@ -361,8 +361,9 @@ impl QuitGuard {
         }
         let stopping = self.would_stop(uses_daemon);
         if stopping == 0 {
-            // They finished while the dialog was open.
-            self.asking = false;
+            // They finished while the dialog was open (or before the window
+            // opened to ask): nothing is lost now, so do what was asked.
+            self.quit_now(ctx);
         } else {
             self.dialog(ctx, stopping);
         }
@@ -378,8 +379,9 @@ impl QuitGuard {
             ui.heading("Quit KGet?");
             ui.add_space(6.0);
             ui.label(match stopping {
-                1 => "1 download is still running. Quitting stops it.".to_string(),
-                n => format!("{n} downloads are still running. Quitting stops them."),
+                // Queued ones count: quitting loses them too.
+                1 => "1 download has not finished. Quitting stops it.".to_string(),
+                n => format!("{n} downloads have not finished. Quitting stops them."),
             });
             ui.label("What was downloaded is kept: add the same link again to continue.");
             ui.add_space(10.0);
@@ -1582,6 +1584,12 @@ impl KGetGui {
     }
 
     fn start_download(&mut self) {
+        // The form takes a link with spaces around it; the card, the history
+        // and the rules get it without them.
+        let url = self.url.trim();
+        if url.len() != self.url.len() {
+            self.url = url.to_string();
+        }
         let scheduled_at = match self.start_at.trim() {
             "" => None,
             spec => match kget::runner::parse_start_time(spec) {
@@ -3708,7 +3716,7 @@ mod tests {
         assert!(Screen::shows(&out, "Quit KGet?"));
         assert!(Screen::shows(
             &out,
-            "2 downloads are still running. Quitting stops them."
+            "2 downloads have not finished. Quitting stops them."
         ));
 
         // Cancel keeps the app and its downloads.
@@ -3779,14 +3787,34 @@ mod tests {
         let out = window_frame(&mut screen, &mut asking, false);
         assert!(Screen::shows(
             &out,
-            "1 download is still running. Quitting stops it."
+            "1 download has not finished. Quitting stops it."
         ));
 
-        // The download ends while the dialog is open: nothing left to ask.
+        // The download ends while the dialog is open: nothing is lost, so
+        // the app quits as asked.
         asking.running.store(0, Ordering::Relaxed);
         let out = window_frame(&mut screen, &mut asking, false);
         assert!(!asking.asking);
+        assert!(asking.quit.get());
+        assert!(commands(&out).contains(&egui::ViewportCommand::Close));
         assert!(!Screen::shows(&out, "Quit KGet?"));
+
+        // Quit from the tray with the window closed: the window opens to ask
+        // (`ask_on_open` in `run`). If the downloads ended meanwhile, it
+        // quits on its first frame instead of staying open.
+        let mut reopened = guard(0, true);
+        reopened.asking = true;
+        let mut screen = Screen::new();
+        let out = window_frame(&mut screen, &mut reopened, false);
+        assert!(reopened.quit.get() && !reopened.asking);
+        assert!(commands(&out).contains(&egui::ViewportCommand::Close));
+        assert!(!Screen::shows(&out, "Quit KGet?"));
+        // Still running: it asks.
+        let mut reopened = guard(1, true);
+        reopened.asking = true;
+        let out = window_frame(&mut Screen::new(), &mut reopened, false);
+        assert!(reopened.asking && !reopened.quit.get());
+        assert!(Screen::shows(&out, "Quit KGet?"));
 
         // With the daemon, or nothing running, Quit is immediate.
         for (running, uses_daemon) in [(4, true), (0, false)] {
