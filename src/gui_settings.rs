@@ -32,6 +32,7 @@ struct Saved {
     max_connections: usize,
     torrent_port: Option<u16>,
     folder: Option<String>,
+    check_updates: bool,
 }
 
 impl Saved {
@@ -56,6 +57,7 @@ impl Saved {
             max_connections: config.optimization.max_connections,
             torrent_port: config.torrent.port,
             folder: config.gui.download_dir.clone(),
+            check_updates: config.gui.check_updates,
         }
     }
 }
@@ -77,6 +79,8 @@ struct SettingsForm {
     torrent_port: String,
     /// Empty = the default (the daemon's folder, else the OS one).
     folder: String,
+    /// Look for a newer KGet once a day (`gui.check_updates`)
+    check_updates: bool,
 }
 
 /// A proxy URL split for the form; one that does not parse goes whole into
@@ -160,6 +164,7 @@ impl SettingsForm {
                 .map(|p| p.to_string())
                 .unwrap_or_default(),
             folder: config.gui.download_dir.clone().unwrap_or_default(),
+            check_updates: config.gui.check_updates,
         }
     }
 
@@ -311,6 +316,9 @@ impl SettingsForm {
                 &["gui", "download_dir"],
                 opt((!folder.is_empty()).then(|| folder.to_string())),
             ));
+        }
+        if self.check_updates != loaded.check_updates {
+            changes.push((&["gui", "check_updates"], self.check_updates.into()));
         }
         Ok(Plan {
             changes,
@@ -644,6 +652,16 @@ impl SettingsView {
             }
         });
 
+        section(ui, "Updates");
+        ui.checkbox(
+            &mut form.check_updates,
+            "Look for a new version of KGet once a day",
+        )
+        .on_hover_text(
+            "Asks GitHub for the latest release when the app opens, at most once a day, and \
+             shows a notice with its link",
+        );
+
         ui.add_space(14.0);
         let edited = form != base;
         ui.horizontal(|ui| {
@@ -809,6 +827,24 @@ mod tests {
             "{head}"
         );
         kget::config::set_config_dir_override(None);
+    }
+
+    #[test]
+    fn the_update_check_is_switched_off_and_on() {
+        let (_lock, _dir) = config_dir();
+        let mut view = view();
+        assert!(Config::load().unwrap().gui.check_updates, "on by default");
+        save_with(&mut view, |f| f.check_updates = false).unwrap();
+        let config = Config::load().unwrap();
+        assert!(!config.gui.check_updates);
+        assert!(!SettingsForm::of(&config).check_updates);
+        // Nothing else was written.
+        assert_eq!(
+            config.optimization.max_connections,
+            Config::default().optimization.max_connections
+        );
+        save_with(&mut view, |f| f.check_updates = true).unwrap();
+        assert!(Config::load().unwrap().gui.check_updates);
     }
 
     #[test]

@@ -209,6 +209,36 @@ struct Release {
     prerelease: bool,
 }
 
+/// `link` is one of KGet's own pages on GitHub ([`RELEASE_LINK_PREFIX`]),
+/// as the browser will read it: `https://github.com/davimf721/KGet/...`
+/// whose path, once normalized, still starts with `/davimf721/KGet/`.
+/// Refused: anything the normalization would change (`/../`, `/./`,
+/// `%2e`, a default port), an encoded `/` or `\`, a backslash, white
+/// space or control characters, a user name or a port.
+pub fn is_release_link(link: &str) -> bool {
+    if !link.starts_with(RELEASE_LINK_PREFIX)
+        || link
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || c == '\\')
+    {
+        return false;
+    }
+    let lower = link.to_ascii_lowercase();
+    if ["%2e", "%2f", "%5c"].iter().any(|e| lower.contains(e)) {
+        return false;
+    }
+    let Ok(url) = url::Url::parse(link) else {
+        return false;
+    };
+    url.as_str() == link
+        && url.scheme() == "https"
+        && url.host_str() == Some("github.com")
+        && url.port().is_none()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.path().starts_with("/davimf721/KGet/")
+}
+
 /// Turn a release object into an [`UpdateInfo`] for `current`.
 fn parse_release(body: &[u8], current: &str) -> Result<UpdateInfo, UpdateError> {
     let r: Release = serde_json::from_slice(body)
@@ -231,7 +261,7 @@ fn parse_release(body: &[u8], current: &str) -> Result<UpdateInfo, UpdateError> 
     // The link is shown in the app: only KGet's own release pages.
     let url = r
         .html_url
-        .filter(|u| u.starts_with(RELEASE_LINK_PREFIX) && !u.chars().any(char::is_whitespace))
+        .filter(|u| is_release_link(u))
         .unwrap_or_else(|| format!("{RELEASE_PAGE}{}", r.tag_name.trim()));
     Ok(UpdateInfo {
         current: current.to_string(),
@@ -393,6 +423,37 @@ mod tests {
     }
 
     #[test]
+    fn release_links_stay_in_kgets_repository() {
+        for good in [
+            "https://github.com/davimf721/KGet/releases/tag/v1.9.1",
+            "https://github.com/davimf721/KGet/releases",
+        ] {
+            assert!(is_release_link(good), "{good}");
+        }
+        for bad in [
+            "https://github.com/davimf721/KGet/../../outro/repo",
+            "https://github.com/davimf721/KGet/releases/../../../outro/repo",
+            "https://github.com/davimf721/KGet/./releases",
+            "https://github.com/davimf721/KGet/%2e%2e/%2e%2e/outro/repo",
+            "https://github.com/davimf721/KGet/%2E%2E/outro",
+            "https://github.com/davimf721/KGet/.%2e/outro",
+            "https://github.com/davimf721/KGet/..%2foutro",
+            "https://github.com/davimf721/KGet/..\\..\\outro",
+            "https://github.com/davimf721/KGet/x\ty",
+            "https://github.com/davimf721/KGet/ x",
+            "https://github.com/davimf721/KGet",
+            "https://github.com/davimf721/KGetx/releases",
+            "http://github.com/davimf721/KGet/releases",
+            "https://github.com:443/davimf721/KGet/releases",
+            "https://evil.example/davimf721/KGet/",
+            "javascript:alert(1)",
+            "",
+        ] {
+            assert!(!is_release_link(bad), "{bad}");
+        }
+    }
+
+    #[test]
     fn release_objects() {
         let body = br#"{"tag_name":"v99.0.0","html_url":"https://github.com/davimf721/KGet/releases/tag/v99.0.0","draft":false,"prerelease":false}"#;
         let i = parse_release(body, "1.9.0").unwrap();
@@ -409,6 +470,7 @@ mod tests {
             "http://github.com/davimf721/KGet/releases/tag/v2.0.0",
             "https://evil.example/davimf721/KGet/",
             "https://github.com/davimf721/KGet.evil.example/x",
+            "https://github.com/davimf721/KGet/../../outro/repo",
         ] {
             let body = serde_json::json!({"tag_name": "v2.0.0", "html_url": link}).to_string();
             let i = parse_release(body.as_bytes(), "1.9.0").unwrap();
