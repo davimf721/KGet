@@ -719,6 +719,24 @@ fn doctor_jsonl_is_one_json_event() {
     // Tests never reach GitHub: the check reports why it did not run.
     assert!(v["update"]["error"].is_string(), "{v}");
     assert_eq!(v["daemon"]["running"], false);
+    assert!(v["proxy"].is_null());
+
+    // A proxy shows without its user and password, in both forms.
+    std::fs::write(
+        dir.path().join("config.json"),
+        r#"{"proxy": {"enabled": true, "url": "http://u:x@proxy.example:8080"}}"#,
+    )
+    .unwrap();
+    for jsonl in [true, false] {
+        let mut cmd = kget_in(dir.path());
+        cmd.env("KGET_TEST", "1").arg("--doctor");
+        if jsonl {
+            cmd.arg("--jsonl");
+        }
+        let out = String::from_utf8(cmd.output().unwrap().stdout).unwrap();
+        assert!(out.contains("proxy.example:8080"), "{out}");
+        assert!(!out.contains("u:x@"), "{out}");
+    }
 }
 
 /// `kget --doctor | head` once panicked on the closed pipe ("failed

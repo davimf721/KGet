@@ -1057,7 +1057,9 @@ fn end_line(id: JobId, state: DownloadState, error: Option<&str>) -> Option<(boo
     }
 }
 
-/// `text` with every URL in it passed through [`redact_url`].
+/// `text` with every URL in it passed through [`redact_url`] and cut at its
+/// query or fragment (`?...`): a signed URL (`?X-Amz-Signature=`,
+/// `?token=`) carries its secret there, and the log is meant to be shared.
 fn redact_urls_in(text: &str) -> String {
     text.split(' ')
         .map(|word| {
@@ -1072,12 +1074,17 @@ fn redact_urls_in(text: &str) -> String {
             let end = rest
                 .find([')', '(', ',', ';', '"', '\'', '>', '<'])
                 .unwrap_or(rest.len());
-            format!(
-                "{}{}{}",
-                &word[..start],
-                redact_url(&rest[..end]),
-                &rest[end..]
-            )
+            let mut url = redact_url(&rest[..end]);
+            if let Some(i) = url.find(['?', '#']) {
+                let mark = if url[i..].starts_with('?') {
+                    "?..."
+                } else {
+                    "#..."
+                };
+                url.truncate(i);
+                url.push_str(mark);
+            }
+            format!("{}{url}{}", &word[..start], &rest[end..])
         })
         .collect::<Vec<_>>()
         .join(" ")
@@ -1112,6 +1119,24 @@ mod tests {
             "job 6 failed: HTTP 404 Not Found: https://h.example/a.bin (url \"ftp://f.example/x\")"
         );
         assert_eq!(redact_urls_in("no url here: a/b"), "no url here: a/b");
+        // A signed URL keeps its secret in the query: the log never has it.
+        let (_, line) = end_line(
+            7,
+            DownloadState::Failed,
+            Some(
+                "error sending request for url (https://b.s3.example/x.iso?X-Amz-Signature=abc&X-Amz-Credential=def)",
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            line,
+            "job 7 failed: error sending request for url (https://b.s3.example/x.iso?...)"
+        );
+        assert!(!line.contains("X-Amz"), "{line}");
+        assert_eq!(
+            redact_urls_in("see https://h.example/p#frag-token now"),
+            "see https://h.example/p#... now"
+        );
     }
     use super::*;
     use crate::runner::RunContext;

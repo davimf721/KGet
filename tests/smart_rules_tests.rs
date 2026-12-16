@@ -1102,12 +1102,33 @@ fn rules_list_and_doctor_show_the_command() {
     let text = String::from_utf8_lossy(&list.stdout);
     assert!(text.contains("run: notify --title 'Done {name}'"), "{text}");
 
-    let doctor = kget_in(cfg.path()).arg("--doctor").output().unwrap();
+    // The doctor's report is pasted into bug reports: the program and the
+    // number of arguments only (an argument may carry a token).
+    let doctor = kget_in(cfg.path())
+        .env("KGET_TEST", "1")
+        .arg("--doctor")
+        .output()
+        .unwrap();
     let text = String::from_utf8_lossy(&doctor.stdout);
     assert!(
-        text.contains("'Record' runs after the download: notify --title 'Done {name}'"),
+        text.contains("'Record' runs after the download: notify (2 argument(s);"),
         "{text}"
     );
+    assert!(!text.contains("Done {name}"), "{text}");
+    let json = kget_in(cfg.path())
+        .env("KGET_TEST", "1")
+        .args(["--doctor", "--jsonl"])
+        .output()
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(
+        v["rules"]["commands"][0],
+        serde_json::json!({
+            "rule": "Record", "enabled": true, "program": "notify",
+            "arguments": 2, "problem": v["rules"]["commands"][0]["problem"]
+        })
+    );
+    assert!(!json.stdout.windows(4).any(|w| w == b"Done"));
 
     // The command line form of `rules add`, and a placeholder typo refused.
     kget_in(cfg.path())

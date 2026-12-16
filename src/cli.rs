@@ -154,12 +154,15 @@ pub struct DoctorRules {
     pub commands: Vec<DoctorRuleCommand>,
 }
 
-/// A rule that runs a command after its downloads.
+/// A rule that runs a command after its downloads. Only the program and
+/// the number of arguments: an argument may carry a token (a webhook URL),
+/// and the report is meant to be pasted into bug reports.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct DoctorRuleCommand {
     pub rule: String,
     pub enabled: bool,
-    pub command: String,
+    pub program: String,
+    pub arguments: usize,
     /// Why the program cannot start, if it cannot
     pub problem: Option<String>,
 }
@@ -292,11 +295,13 @@ impl DoctorReport {
             hf_auth: crate::hf::auth_status(),
             hf_cache: crate::hf::hub_cache_dir().display().to_string(),
             ollama: crate::ollama::models_dir().display().to_string(),
+            // Without the proxy's user and password.
             proxy: config.proxy.enabled.then(|| {
                 config
                     .proxy
                     .url
-                    .clone()
+                    .as_deref()
+                    .map(crate::queue::redact_url)
                     .unwrap_or_else(|| "enabled, but no URL".into())
             }),
             speed_limit: config.optimization.speed_limit,
@@ -311,7 +316,8 @@ impl DoctorReport {
                     .map(|r| DoctorRuleCommand {
                         rule: r.name.clone(),
                         enabled: r.enabled,
-                        command: crate::rules::command::describe(&r.action.run),
+                        program: r.action.run.first().cloned().unwrap_or_default(),
+                        arguments: r.action.run.len().saturating_sub(1),
                         problem: crate::rules::command::program_problem(&r.action.run),
                     })
                     .collect(),
@@ -392,10 +398,11 @@ impl DoctorReport {
         ));
         for r in &self.rules.commands {
             line(format!(
-                "Rules:    '{}'{} runs after the download: {}",
+                "Rules:    '{}'{} runs after the download: {} ({} argument(s); `kget --rules list` shows them)",
                 r.rule,
                 if r.enabled { "" } else { " (disabled)" },
-                r.command
+                r.program,
+                r.arguments
             ));
             if !self.rules.organizing {
                 line("          organizing is off: the command runs only with --organize".into());
