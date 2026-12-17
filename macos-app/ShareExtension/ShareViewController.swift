@@ -87,7 +87,13 @@ class ShareViewController: NSViewController {
         }
     }
 
+    /// Ends the request on the main queue, whichever queue the item provider
+    /// called back on.
     private func complete() {
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { self.complete() }
+            return
+        }
         extensionContext?.completeRequest(returningItems: [], completionHandler: nil)
     }
 
