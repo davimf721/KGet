@@ -1611,11 +1611,19 @@ async fn when_done_runs_the_command_once_and_never_powers_off_in_tests() {
         .as_u64()
         .unwrap();
     wait_state(&c, id, &["completed"]);
+    // The action thread writes the record, then daemon.log, then the last
+    // run: wait for the last step, so the other two are already there.
     let deadline = Instant::now() + Duration::from_secs(20);
-    while std::fs::read_to_string(&record).unwrap_or_default() != "shutdown\n" {
-        assert!(Instant::now() < deadline, "the shutdown was not recorded");
+    loop {
+        let st = c.call("when_done.get", Value::Null).unwrap();
+        if st["last"]["action"] == "shutdown" {
+            assert_eq!(st["last"]["ok"], true, "{st}");
+            break;
+        }
+        assert!(Instant::now() < deadline, "the shutdown did not run: {st}");
         std::thread::sleep(Duration::from_millis(50));
     }
+    assert_eq!(std::fs::read_to_string(&record).unwrap(), "shutdown\n");
     let log = std::fs::read_to_string(dirs.config.join("daemon.log")).unwrap();
     assert!(log.contains("when-done shutdown: recorded in"), "{log}");
     let (ok, out, _) = queue_cli(&dirs, &["when-done"]);
