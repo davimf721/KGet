@@ -24,9 +24,21 @@ let package = Package(
                 "SettingsView.swift"
             ]
         ),
+        // The share extension's link handling, without AppKit, so it can be
+        // tested here; build-native-macos.sh compiles the extension itself.
+        .target(
+            name: "KGetShareLink",
+            path: "ShareExtension",
+            exclude: [
+                "Info.plist",
+                "ShareExtension.entitlements",
+                "ShareViewController.swift"
+            ],
+            sources: ["SharedLink.swift"]
+        ),
         .testTarget(
             name: "KGetTests",
-            dependencies: ["KGet"],
+            dependencies: ["KGet", "KGetShareLink"],
             path: "Tests/KGetTests"
         )
     ]
