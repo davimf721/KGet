@@ -251,6 +251,15 @@ impl Service {
                             logger.warn(&line);
                         }
                     }
+                    if let JobEvent::State { id, state, error } = &event
+                        && let Some((ok, line)) = end_line(*id, *state, error.as_deref())
+                    {
+                        if ok {
+                            logger.info(&line);
+                        } else {
+                            logger.warn(&line);
+                        }
+                    }
                     let result = crate::guard::catch(|| {
                         let store = crate::guard::lock(&store);
                         match &event {
@@ -1031,8 +1040,104 @@ fn validate_headers(headers: Vec<(String, String)>) -> Result<Vec<(String, Strin
     Ok(headers)
 }
 
+/// The log line for a job that ended (completed, failed or cancelled), and
+/// whether it ended well. URLs in the error lose their credentials.
+fn end_line(id: JobId, state: DownloadState, error: Option<&str>) -> Option<(bool, String)> {
+    match state {
+        DownloadState::Completed => Some((true, format!("job {id} completed"))),
+        DownloadState::Cancelled => Some((true, format!("job {id} cancelled"))),
+        DownloadState::Failed => Some((
+            false,
+            match error {
+                Some(e) => format!("job {id} failed: {}", redact_urls_in(e)),
+                None => format!("job {id} failed"),
+            },
+        )),
+        _ => None,
+    }
+}
+
+/// `text` with every URL in it passed through [`redact_url`] and cut at its
+/// query or fragment (`?...`): a signed URL (`?X-Amz-Signature=`,
+/// `?token=`) carries its secret there, and the log is meant to be shared.
+fn redact_urls_in(text: &str) -> String {
+    text.split(' ')
+        .map(|word| {
+            let Some(scheme_end) = word.find("://") else {
+                return word.to_string();
+            };
+            // The scheme starts after the last character that cannot be in one.
+            let start = word[..scheme_end]
+                .rfind(|c: char| !(c.is_ascii_alphanumeric() || "+-.".contains(c)))
+                .map_or(0, |p| p + 1);
+            let rest = &word[start..];
+            let end = rest
+                .find([')', '(', ',', ';', '"', '\'', '>', '<'])
+                .unwrap_or(rest.len());
+            let mut url = redact_url(&rest[..end]);
+            if let Some(i) = url.find(['?', '#']) {
+                let mark = if url[i..].starts_with('?') {
+                    "?..."
+                } else {
+                    "#..."
+                };
+                url.truncate(i);
+                url.push_str(mark);
+            }
+            format!("{}{url}{}", &word[..start], &rest[end..])
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn the_log_says_how_a_job_ended_without_credentials() {
+        assert_eq!(
+            end_line(3, DownloadState::Completed, None),
+            Some((true, "job 3 completed".into()))
+        );
+        assert_eq!(
+            end_line(4, DownloadState::Cancelled, None),
+            Some((true, "job 4 cancelled".into()))
+        );
+        assert_eq!(end_line(5, DownloadState::Running, None), None);
+        assert_eq!(end_line(5, DownloadState::Paused, None), None);
+        let (ok, line) = end_line(
+            6,
+            DownloadState::Failed,
+            Some(
+                "HTTP 404 Not Found: https://me:x@h.example/a.bin (url \"ftp://u:p@f.example/x\")",
+            ),
+        )
+        .unwrap();
+        assert!(!ok);
+        assert_eq!(
+            line,
+            "job 6 failed: HTTP 404 Not Found: https://h.example/a.bin (url \"ftp://f.example/x\")"
+        );
+        assert_eq!(redact_urls_in("no url here: a/b"), "no url here: a/b");
+        // A signed URL keeps its secret in the query: the log never has it.
+        let (_, line) = end_line(
+            7,
+            DownloadState::Failed,
+            Some(
+                "error sending request for url (https://b.s3.example/x.iso?X-Amz-Signature=abc&X-Amz-Credential=def)",
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            line,
+            "job 7 failed: error sending request for url (https://b.s3.example/x.iso?...)"
+        );
+        assert!(!line.contains("X-Amz"), "{line}");
+        assert_eq!(
+            redact_urls_in("see https://h.example/p#frag-token now"),
+            "see https://h.example/p#... now"
+        );
+    }
     use super::*;
     use crate::runner::RunContext;
 

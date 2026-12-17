@@ -341,6 +341,28 @@ pub fn is_cancel_aware(proto: Protocol) -> bool {
     )
 }
 
+/// Whether running the same job again continues the `.part` a cancelled run
+/// left. Turbo HTTP always resumes, FTP and SFTP do unless the file is
+/// overwritten, and plain HTTP and WebDAV only with `resume` (`-c`); the
+/// other protocols resume on their own.
+pub fn resumes_on_rerun(job: &DownloadJob) -> bool {
+    match job.protocol() {
+        Protocol::Http => job.advanced || job.resume,
+        Protocol::WebDav => job.resume,
+        Protocol::Ftp | Protocol::Sftp => job.resume || job.overwrite != OverwritePolicy::Overwrite,
+        _ => true,
+    }
+}
+
+/// What the CLI prints after a cancelled `job`: how to resume it.
+pub fn cancelled_message(job: &DownloadJob) -> &'static str {
+    if resumes_on_rerun(job) {
+        "Download cancelled; run the same command again to resume."
+    } else {
+        "Download cancelled; run the same command again with -c to resume (without it the download starts over)."
+    }
+}
+
 // ============================================================================
 // Running a job
 // ============================================================================
@@ -629,7 +651,7 @@ fn record_history(
         .as_deref()
         .map(utils::expand_tilde)
         .unwrap_or_else(|| ".".into());
-    let mut entry = HistoryEntry::new(&job.url, &output_dir, job.sha256.as_deref());
+    let mut entry = HistoryEntry::new(&history_url(job, proto), &output_dir, job.sha256.as_deref());
     // `-o file.bin`: record that name, so a failed or cancelled entry can be
     // retried/resumed from the right `.part` file.
     if matches!(
@@ -948,6 +970,14 @@ fn dispatch(
             Ok(Outcome::Saved(Some(PathBuf::from(saved))))
         }
         Protocol::WebDav => {
+            if job.advanced {
+                // Say so rather than ignore -a in silence (KGE-110).
+                let note = "Turbo (-a) is not used for WebDAV: downloading in one stream";
+                if reporter.events.is_none() && !quiet {
+                    eprintln!("Note: {note}");
+                }
+                status(note.into());
+            }
             let output = utils::resolve_output_path(job.output.clone(), &job.url, "webdav_output");
             let options = DownloadOptions {
                 expected_sha256: job.sha256.clone(),
@@ -1255,6 +1285,19 @@ fn report_model(done: &crate::fetch::ModelDownload, quiet: bool) {
             humansize::format_size(done.bytes, humansize::BINARY),
             done.path.display()
         );
+    }
+}
+
+/// The URL recorded in the history: a local `.torrent` or `.meta4` file as
+/// an absolute path, so a retry works from any folder (KGE-110).
+fn history_url(job: &DownloadJob, proto: Protocol) -> String {
+    let local_file = matches!(proto, Protocol::Torrent | Protocol::Metalink)
+        && !job.url.contains("://")
+        && Path::new(&job.url).is_file();
+    if local_file {
+        absolute(&job.url).to_string_lossy().into_owned()
+    } else {
+        job.url.clone()
     }
 }
 
@@ -1594,12 +1637,62 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_local_torrent_goes_to_the_history_as_an_absolute_path() {
+        // cargo runs tests in the crate root, where Cargo.toml exists.
+        let local = DownloadJob::new("Cargo.toml");
+        let url = history_url(&local, Protocol::Torrent);
+        assert!(Path::new(&url).is_absolute(), "{url}");
+        assert!(url.ends_with("Cargo.toml"));
+        // Links and missing files stay as typed.
+        for u in [
+            "magnet:?xt=urn:btih:abc",
+            "https://x.y/a.torrent",
+            "missing.torrent",
+        ] {
+            assert_eq!(history_url(&DownloadJob::new(u), Protocol::Torrent), u);
+        }
+        assert_eq!(history_url(&local, Protocol::Http), "Cargo.toml");
+    }
+
+    #[test]
     fn ftp_and_sftp_stop_cleanly_on_cancel() {
         // The CLI's first Ctrl+C then cancels them (keeping the `.part`)
         // instead of exiting at once.
         assert!(is_cancel_aware(Protocol::Ftp));
         assert!(is_cancel_aware(Protocol::Sftp));
         assert!(!is_cancel_aware(Protocol::Metalink));
+    }
+
+    #[test]
+    fn the_cancel_message_says_when_a_rerun_needs_c() {
+        let job = |url: &str, advanced: bool, resume: bool, overwrite| {
+            let mut j = DownloadJob::new(url.to_string());
+            j.advanced = advanced;
+            j.resume = resume;
+            j.overwrite = overwrite;
+            j
+        };
+        let o = OverwritePolicy::Overwrite;
+        let needs_c = [
+            job("https://h/a.bin", false, false, o),
+            job("ftp://h/a.bin", false, false, o),
+            job("sftp://h/a.bin", false, false, o),
+        ];
+        for j in &needs_c {
+            assert!(!resumes_on_rerun(j), "{}", j.url);
+            assert!(cancelled_message(j).contains("with -c"), "{}", j.url);
+        }
+        let resumes = [
+            job("https://h/a.bin", true, false, o),
+            job("https://h/a.bin", false, true, o),
+            job("ftp://h/a.bin", false, true, o),
+            job("ftp://h/a.bin", false, false, OverwritePolicy::Rename),
+            job("hf://org/model", false, false, o),
+        ];
+        for j in &resumes {
+            assert!(resumes_on_rerun(j), "{}", j.url);
+            assert!(!cancelled_message(j).contains("-c"), "{}", j.url);
+        }
     }
 
     #[test]

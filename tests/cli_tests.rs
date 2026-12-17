@@ -692,6 +692,86 @@ fn doctor_reports_environment() {
         .stdout(predicate::str::contains("Features"));
 }
 
+/// `--doctor --jsonl` prints one `doctor` event and no text.
+#[test]
+fn doctor_jsonl_is_one_json_event() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = kget_in(dir.path())
+        .env("KGET_TEST", "1")
+        .args(["--doctor", "--jsonl"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 1, "{stdout}");
+    let v: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+    assert_eq!(v["v"], 1);
+    assert_eq!(v["event"], "doctor");
+    assert_eq!(v["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(
+        v["config_dir"].as_str().map(std::path::PathBuf::from),
+        Some(dir.path().to_path_buf())
+    );
+    assert!(v["features"]["keychain"].is_boolean());
+    assert_eq!(v["rules"]["organizing"], false);
+    assert!(v["tools"].as_array().is_some_and(|t| t.len() == 3));
+    // Tests never reach GitHub: the check reports why it did not run.
+    assert!(v["update"]["error"].is_string(), "{v}");
+    assert_eq!(v["daemon"]["running"], false);
+    assert!(v["proxy"].is_null());
+
+    // A proxy shows without its user and password, in both forms.
+    std::fs::write(
+        dir.path().join("config.json"),
+        r#"{"proxy": {"enabled": true, "url": "http://u:x@proxy.example:8080"}}"#,
+    )
+    .unwrap();
+    for jsonl in [true, false] {
+        let mut cmd = kget_in(dir.path());
+        cmd.env("KGET_TEST", "1").arg("--doctor");
+        if jsonl {
+            cmd.arg("--jsonl");
+        }
+        let out = String::from_utf8(cmd.output().unwrap().stdout).unwrap();
+        assert!(out.contains("proxy.example:8080"), "{out}");
+        assert!(!out.contains("u:x@"), "{out}");
+    }
+}
+
+/// `kget --doctor | head` once panicked on the closed pipe ("failed
+/// printing to stdout"); now it ends quietly, and so do the listings.
+#[cfg(unix)]
+#[test]
+fn a_closed_stdout_ends_doctor_and_listings_quietly() {
+    use std::process::Stdio;
+    let dir = tempfile::tempdir().unwrap();
+    // --history and --rules list had the same panic.
+    let runs: [&[&str]; 4] = [
+        &["--doctor"],
+        &["--doctor", "--jsonl"],
+        &["--history"],
+        &["--rules", "list"],
+    ];
+    for args in runs {
+        let mut cmd = std::process::Command::new(assert_cmd::cargo::cargo_bin!("kget"));
+        cmd.env("KGET_CONFIG_DIR", dir.path())
+            .env("KGET_KEYCHAIN", "off")
+            .env("KGET_TEST", "1")
+            .args(args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cmd.spawn().unwrap();
+        // Close the reading end before kget writes anything.
+        drop(child.stdout.take());
+        let out = child.wait_with_output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!stderr.contains("panicked"), "{args:?}: {stderr}");
+        // A listing may end by SIGPIPE, as `ls | head` does; never code 101.
+        assert_ne!(out.status.code(), Some(101), "{args:?}: {stderr}");
+    }
+}
+
 #[test]
 fn invalid_checksum_spec_is_rejected() {
     kget()
@@ -1208,4 +1288,137 @@ fn a_video_ytdlp_kept_is_never_removed_by_the_checksum() {
     assert!(!ok, "{stdout}");
     assert!(stdout.contains("checksum_mismatch"), "{stdout}");
     assert!(!video.exists());
+}
+
+/// Text a turbo download used to write in text mode that reads like debug
+/// output. A terminal can put it right after the progress bar, on the same
+/// line, so the check looks anywhere in the output.
+const TURBO_DEBUG_TEXT: [&str; 7] = [
+    "PROGRESS:",
+    "Starting advanced download",
+    "Querying server",
+    "Total file size",
+    "Server supports range requests",
+    " chunks with ",
+    "File size verified",
+];
+
+fn assert_no_turbo_debug_lines(output: &str) {
+    for text in TURBO_DEBUG_TEXT {
+        assert!(!output.contains(text), "{text:?} in:\n{output}");
+    }
+}
+
+/// About 1.5 MB at 512 KiB/s (`TURBO_LIMIT`). The limiter lets the first
+/// second's worth through at once, so the rest takes about two seconds: long
+/// enough for the ticker that wrote the old `PROGRESS:` lines every 0.5 s.
+fn turbo_body() -> Vec<u8> {
+    b"kget turbo text output ".repeat(64 * 1024)
+}
+
+const TURBO_LIMIT: &str = "524288";
+
+#[test]
+fn turbo_text_output_has_no_debug_lines_in_a_pipe() {
+    let body = turbo_body();
+    let base = serve_body(body.clone());
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("{base}/turbo.bin");
+    let out = kget_in(dir.path())
+        .current_dir(dir.path())
+        .args(["-a", "-l", TURBO_LIMIT, &url])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}\n{stderr}");
+    assert_eq!(std::fs::read(dir.path().join("turbo.bin")).unwrap(), body);
+    assert_no_turbo_debug_lines(&stdout);
+    assert_no_turbo_debug_lines(&stderr);
+    assert!(
+        stdout.contains("Advanced download completed successfully!"),
+        "{stdout}"
+    );
+
+    // --jsonl keeps its status events.
+    let dir = tempfile::tempdir().unwrap();
+    let events = jsonl_events(dir.path(), &["--jsonl", "-a", &url]);
+    assert!(
+        events.iter().any(|e| e["event"] == "status"
+            && e["message"]
+                .as_str()
+                .is_some_and(|m| m.starts_with("File size verified"))),
+        "{events:#?}"
+    );
+}
+
+/// Runs kget with a pseudo-terminal as stdin, stdout and stderr, so the
+/// progress bar draws, and returns everything it wrote.
+#[cfg(unix)]
+fn kget_in_a_terminal(dir: &std::path::Path, args: &[&str]) -> (bool, String) {
+    use std::io::Read;
+    use std::os::fd::FromRawFd;
+    let (mut master, mut slave) = (0, 0);
+    // SAFETY: openpty writes two new descriptors; the null pointers ask for
+    // no name, default termios and default window size.
+    let rc = unsafe {
+        libc::openpty(
+            &mut master,
+            &mut slave,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    assert_eq!(rc, 0, "openpty failed");
+    // SAFETY: both descriptors were just opened and are owned here.
+    let (master, slave) = unsafe {
+        (
+            std::fs::File::from_raw_fd(master),
+            std::fs::File::from_raw_fd(slave),
+        )
+    };
+    let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin!("kget"))
+        .env("KGET_CONFIG_DIR", dir)
+        .env("KGET_KEYCHAIN", "off")
+        .current_dir(dir)
+        .args(args)
+        .stdin(slave.try_clone().unwrap())
+        .stdout(slave.try_clone().unwrap())
+        .stderr(slave)
+        .spawn()
+        .unwrap();
+    let reader = std::thread::spawn(move || {
+        let mut master = master;
+        let mut all = Vec::new();
+        let mut buf = [0u8; 4096];
+        // The read fails with EIO once the child closes the terminal.
+        while let Ok(n) = master.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            all.extend_from_slice(&buf[..n]);
+        }
+        all
+    });
+    let ok = child.wait().unwrap().success();
+    let all = reader.join().unwrap();
+    (ok, String::from_utf8_lossy(&all).into_owned())
+}
+
+#[cfg(unix)]
+#[test]
+fn turbo_text_output_has_no_debug_lines_in_a_terminal() {
+    let body = turbo_body();
+    let base = serve_body(body.clone());
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("{base}/turbo.bin");
+    let (ok, output) = kget_in_a_terminal(dir.path(), &["-a", "-l", TURBO_LIMIT, &url]);
+    assert!(ok, "{output}");
+    assert_eq!(std::fs::read(dir.path().join("turbo.bin")).unwrap(), body);
+    assert_no_turbo_debug_lines(&output);
+    assert!(
+        output.contains("Advanced download completed successfully!"),
+        "{output}"
+    );
 }

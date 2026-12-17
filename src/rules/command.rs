@@ -201,6 +201,27 @@ pub fn describe(argv: &[String]) -> String {
     shlex::try_join(argv.iter().map(String::as_str)).unwrap_or_else(|_| argv.join(" "))
 }
 
+/// Why the program of `argv` cannot start here, if it cannot: a path that
+/// is not a file, or a bare name not in `PATH`. The usual cause is a path
+/// with spaces given without quotes, so the hint says how to quote it.
+pub fn program_problem(argv: &[String]) -> Option<String> {
+    let program = argv.first()?;
+    let expanded = crate::utils::expand_tilde(program);
+    let path = Path::new(&expanded);
+    let is_path = expanded.contains('/') || (cfg!(windows) && expanded.contains('\\'));
+    let found = if is_path {
+        path.is_file()
+    } else {
+        crate::utils::which_in_path(&expanded).is_some()
+    };
+    (!found).then(|| {
+        format!(
+            "the program '{program}' was not found{}; a path with spaces needs quotes, e.g. run=\"'/path/with spaces/tool' {{path}}\"",
+            if is_path { "" } else { " in PATH" }
+        )
+    })
+}
+
 /// Run `cmd` for a saved file and report it (`rule_command` event, or a
 /// line in text mode). Never fails: a problem is a warning.
 pub fn run_after(

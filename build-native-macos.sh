@@ -208,7 +208,8 @@ if ! swiftc \
     -emit-executable \
     -Xlinker -e -Xlinker _NSExtensionMain \
     -o "${SHARE_EXT_BUNDLE}/Contents/MacOS/KGetShareExtension" \
-    "${SHARE_EXT_DIR}/ShareViewController.swift"; then
+    "${SHARE_EXT_DIR}/ShareViewController.swift" \
+    "${SHARE_EXT_DIR}/SharedLink.swift"; then
     print_error "Share Extension build failed!"
     exit 1
 fi
@@ -266,7 +267,9 @@ CERT_NAME=$(security find-identity -v -p codesigning | grep "Developer ID Applic
 # with the app's entitlements, which have no App Sandbox, and macOS registers
 # an extension only when it is sandboxed.
 if [ -n "$CERT_NAME" ]; then
-    SIGN=(codesign --force --sign "$CERT_NAME" --options runtime)
+    # Developer ID: a secure timestamp on every piece, as notarization
+    # requires (the app below, the DMG in release.yml).
+    SIGN=(codesign --force --sign "$CERT_NAME" --options runtime --timestamp)
 else
     # Ad-hoc signing for local use
     SIGN=(codesign --force --sign -)
@@ -289,6 +292,19 @@ if [ -n "$CERT_NAME" ]; then
     print_success "App signed with: $CERT_NAME"
 else
     print_warning "Ad-hoc signed (no Developer ID found)"
+fi
+
+# With a Developer ID and an App Store Connect API key (release.yml sets these
+# from the APPLE_API_* secrets), notarize the app itself and staple its ticket,
+# so the copy in /Applications opens without a network check too. This comes
+# after the App Sandbox check above, so only an app that passed it is sent.
+# The DMG is notarized afterwards by release.yml.
+if [ -n "$CERT_NAME" ] && [ -n "${KGET_NOTARY_KEY:-}" ]; then
+    print_step "Notarizing the app..."
+    ditto -c -k --keepParent "${TEMP_APP}" "${TEMP_BUILD_DIR}/${APP_NAME}.zip"
+    bash scripts/notarize.sh "${TEMP_BUILD_DIR}/${APP_NAME}.zip" "${TEMP_APP}"
+    rm -f "${TEMP_BUILD_DIR}/${APP_NAME}.zip"
+    print_success "App notarized and stapled!"
 fi
 
 # Move signed app to final location
