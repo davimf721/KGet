@@ -651,7 +651,7 @@ fn record_history(
         .as_deref()
         .map(utils::expand_tilde)
         .unwrap_or_else(|| ".".into());
-    let mut entry = HistoryEntry::new(&job.url, &output_dir, job.sha256.as_deref());
+    let mut entry = HistoryEntry::new(&history_url(job, proto), &output_dir, job.sha256.as_deref());
     // `-o file.bin`: record that name, so a failed or cancelled entry can be
     // retried/resumed from the right `.part` file.
     if matches!(
@@ -970,6 +970,14 @@ fn dispatch(
             Ok(Outcome::Saved(Some(PathBuf::from(saved))))
         }
         Protocol::WebDav => {
+            if job.advanced {
+                // Say so rather than ignore -a in silence (KGE-110).
+                let note = "Turbo (-a) is not used for WebDAV: downloading in one stream";
+                if reporter.events.is_none() && !quiet {
+                    eprintln!("Note: {note}");
+                }
+                status(note.into());
+            }
             let output = utils::resolve_output_path(job.output.clone(), &job.url, "webdav_output");
             let options = DownloadOptions {
                 expected_sha256: job.sha256.clone(),
@@ -1277,6 +1285,19 @@ fn report_model(done: &crate::fetch::ModelDownload, quiet: bool) {
             humansize::format_size(done.bytes, humansize::BINARY),
             done.path.display()
         );
+    }
+}
+
+/// The URL recorded in the history: a local `.torrent` or `.meta4` file as
+/// an absolute path, so a retry works from any folder (KGE-110).
+fn history_url(job: &DownloadJob, proto: Protocol) -> String {
+    let local_file = matches!(proto, Protocol::Torrent | Protocol::Metalink)
+        && !job.url.contains("://")
+        && Path::new(&job.url).is_file();
+    if local_file {
+        absolute(&job.url).to_string_lossy().into_owned()
+    } else {
+        job.url.clone()
     }
 }
 
@@ -1614,6 +1635,24 @@ pub fn wait_until(time: &str, quiet: bool) -> Result<(), BoxError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_local_torrent_goes_to_the_history_as_an_absolute_path() {
+        // cargo runs tests in the crate root, where Cargo.toml exists.
+        let local = DownloadJob::new("Cargo.toml");
+        let url = history_url(&local, Protocol::Torrent);
+        assert!(Path::new(&url).is_absolute(), "{url}");
+        assert!(url.ends_with("Cargo.toml"));
+        // Links and missing files stay as typed.
+        for u in [
+            "magnet:?xt=urn:btih:abc",
+            "https://x.y/a.torrent",
+            "missing.torrent",
+        ] {
+            assert_eq!(history_url(&DownloadJob::new(u), Protocol::Torrent), u);
+        }
+        assert_eq!(history_url(&local, Protocol::Http), "Cargo.toml");
+    }
 
     #[test]
     fn ftp_and_sftp_stop_cleanly_on_cancel() {

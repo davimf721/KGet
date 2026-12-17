@@ -190,6 +190,8 @@ pub struct App {
     pub needs_sync: bool,
     /// The daemon's when-done action, when one is set
     pub when_done: Option<WhenDoneStatus>,
+    /// The jobs belong to a daemon: they keep going when the window quits
+    pub daemon: bool,
 }
 
 impl App {
@@ -210,6 +212,7 @@ impl App {
             message: None,
             needs_sync: false,
             when_done: None,
+            daemon: false,
         }
     }
 
@@ -292,7 +295,22 @@ impl App {
             .sum()
     }
 
+    /// Jobs running or waiting for a slot; a job waiting for its start time
+    /// is not counted.
     pub fn active_count(&self) -> usize {
+        let now = unix_now();
+        self.jobs
+            .iter()
+            .filter(|j| !j.state.is_finished() && j.starts_at(now).is_none())
+            .count()
+    }
+
+    /// Jobs a quit would pause: every unfinished one, scheduled included,
+    /// unless the jobs belong to a daemon, which keeps them going.
+    pub fn paused_on_quit(&self) -> usize {
+        if self.daemon {
+            return 0;
+        }
         self.jobs.iter().filter(|j| !j.state.is_finished()).count()
     }
 
@@ -416,11 +434,11 @@ impl App {
         self.message = None;
         match key.code {
             KeyCode::Char('q') => {
-                if self.active_count() > 0 {
+                let paused = self.paused_on_quit();
+                if paused > 0 {
                     self.mode = Mode::ConfirmQuit;
                     self.message = Some(format!(
-                        "{} download(s) active: they will be paused. Quit? (y/n)",
-                        self.active_count()
+                        "{paused} unfinished download(s) will be paused. Quit? (y/n)"
                     ));
                     Vec::new()
                 } else {
@@ -735,6 +753,12 @@ fn apply_download(row: &mut JobRow, event: JsonEvent) {
     }
 }
 
+pub(super) fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -766,6 +790,42 @@ pub(crate) mod tests {
 
     fn key(c: char) -> KeyEvent {
         KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)
+    }
+
+    #[test]
+    fn a_scheduled_job_is_not_active_and_a_daemon_quits_without_asking() {
+        let mut later = info(2, "https://example.com/b.iso", DownloadState::Queued);
+        later.scheduled_at = Some(unix_now() + 3600);
+        let rows = [
+            info(1, "https://example.com/a.iso", DownloadState::Completed),
+            later,
+        ];
+
+        // Daemon: the scheduled job is not active, and quitting leaves it to
+        // the daemon, so there is nothing to confirm (KGE-110).
+        let mut app = App::new("daemon");
+        app.daemon = true;
+        app.sync(&rows);
+        assert_eq!(app.active_count(), 0);
+        assert_eq!(app.on_key(key('q')), vec![Action::Quit]);
+
+        // In this process: quitting pauses the scheduled job too, so it asks,
+        // without calling it active.
+        let mut app = App::new("local");
+        app.sync(&rows);
+        assert_eq!(app.active_count(), 0);
+        assert!(app.on_key(key('q')).is_empty());
+        assert_eq!(app.mode, Mode::ConfirmQuit);
+        let msg = app.message.clone().unwrap();
+        assert!(
+            msg.starts_with("1 unfinished download(s) will be paused"),
+            "{msg}"
+        );
+        assert!(!msg.contains("active"), "{msg}");
+
+        // A queued job waiting for a slot still counts as active.
+        app.sync(&[info(3, "https://example.com/c.iso", DownloadState::Queued)]);
+        assert_eq!(app.active_count(), 1);
     }
 
     #[test]

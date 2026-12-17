@@ -153,6 +153,7 @@ where
     B::Error: Send + Sync + 'static,
 {
     let mut app = App::new(source.label());
+    app.daemon = source.is_daemon();
     app.sync(&source.snapshot());
     let mut last_sample = Instant::now();
 
