@@ -46,7 +46,7 @@ En Windows, los gestores de paquetes también instalan la app:
   `kget` y la app (menú Inicio, en Scoop Apps), pero no registra los enlaces `kget://`.
 - **winget:** `winget install davimf721.KGet` instala el `.msi`, con los enlaces `kget://`. El paquete está en
   revisión ([winget-pkgs#509773](https://github.com/microsoft/winget-pkgs/pull/509773)) y no está disponible hasta
-  que se fusione.
+  que lo acepten.
 
 El ejecutable es `kget-gui`. Un `kget` compilado desde el código fuente con `--features gui` abre la misma ventana con
 `kget --gui`. `kget-gui --doctor` muestra la versión, el sistema, la carpeta de configuración y las herramientas
