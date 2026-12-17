@@ -665,6 +665,14 @@ impl AdvancedDownloader {
         }
     }
 
+    /// A status message for callbacks only, never printed.
+    fn notify(&self, msg: &str) {
+        if let Some(cb) = &self.status_callback {
+            cb(msg.to_string());
+        }
+    }
+
+    /// A message for the person at the terminal, never sent to callbacks.
     fn log(&self, msg: &str) {
         if !self.quiet_mode {
             println!("{}", msg);
@@ -719,10 +727,6 @@ impl AdvancedDownloader {
 
     fn download_blocking(&self) -> Result<(), BoxError> {
         let is_iso = self.url.to_lowercase().ends_with(".iso");
-        self.log(&format!("Starting advanced download for: {}", self.url));
-        if is_iso {
-            self.log("ISO mode active: data is written byte-for-byte.");
-        }
 
         if let Some(parent) = Path::new(&self.output_path)
             .parent()
@@ -731,19 +735,7 @@ impl AdvancedDownloader {
             std::fs::create_dir_all(parent)?;
         }
 
-        self.log("Querying server for file size and range support...");
         let (client, remote) = self.probe_main()?;
-        self.log(&format!(
-            "Total file size: {}",
-            remote
-                .size
-                .map(|s| format!("{s} bytes"))
-                .unwrap_or_else(|| "unknown".into())
-        ));
-        self.log(&format!(
-            "Server supports range requests: {}",
-            remote.accepts_ranges
-        ));
 
         let Some(total_size) = remote.size.filter(|_| remote.accepts_ranges) else {
             self.log("Range requests not supported, falling back to single-threaded download");
@@ -1025,7 +1017,8 @@ impl AdvancedDownloader {
                 format!("File size mismatch: expected {expected} bytes, got {len} bytes").into(),
             );
         }
-        self.send_status(&format!("File size verified: {len} bytes"));
+        // For status callbacks (`--jsonl`); text mode shows only the bar.
+        self.notify(&format!("File size verified: {len} bytes"));
 
         if self.expected_sha256.is_some() || (is_iso && self.should_verify_iso()) {
             // verify_file_sha256 announces the verifying phase itself.
@@ -1078,12 +1071,6 @@ impl AdvancedDownloader {
     ) -> Result<(), BoxError> {
         let total_size = state.total_size;
         let initial = state.done_bytes();
-        let pending = state
-            .chunks
-            .iter()
-            .filter(|c| c.start + c.done < c.end)
-            .count();
-
         let bar = ProgressBar::new(total_size);
         bar.set_position(initial);
         if self.quiet_mode {
@@ -1097,12 +1084,6 @@ impl AdvancedDownloader {
                 .progress_chars("#>-"),
             );
         }
-        self.log(&format!(
-            "Downloading {} of {} chunks with {} connection(s)",
-            pending,
-            state.chunks.len(),
-            workers
-        ));
 
         let engine = Arc::new(Engine {
             dl: self.clone(),
@@ -1144,10 +1125,6 @@ impl AdvancedDownloader {
             let _ = save_after_data(&engine.file, &final_state, state_path);
         }
         engine.report();
-        let steals = engine.sched.steals.load(Ordering::Relaxed);
-        if steals > 0 {
-            self.log(&format!("Work stealing split {steals} slow range(s)"));
-        }
 
         match result {
             Ok(()) => {
@@ -1345,12 +1322,13 @@ impl Engine {
         first.map_or(Ok(()), Err)
     }
 
-    /// Progress (UI/callbacks every 200 ms), cancellation polling, and the
-    /// resume state persisted every second.
+    /// Progress (bar and callbacks every 200 ms), cancellation polling, and
+    /// the resume state persisted every second. Text output is the bar only;
+    /// machine-readable progress goes through the callbacks (`--jsonl`).
     async fn ticker(self: Arc<Self>) {
         let mut interval = tokio::time::interval(TICK);
         let start = Instant::now();
-        let (mut last_report, mut last_print, mut last_save) = (start, start, start);
+        let (mut last_report, mut last_save) = (start, start);
         while !self.finished.load(Ordering::Relaxed) {
             interval.tick().await;
             if self.dl.is_cancelled() {
@@ -1359,15 +1337,6 @@ impl Engine {
             if last_report.elapsed() >= Duration::from_millis(200) {
                 self.report();
                 last_report = Instant::now();
-            }
-            if !self.dl.quiet_mode && last_print.elapsed() >= Duration::from_millis(500) {
-                let bytes = self.downloaded.load(Ordering::Relaxed);
-                let total = self.total_size;
-                let percent = (bytes as f64 / total.max(1) as f64 * 100.0).min(100.0);
-                // Line-oriented format parsed by the macOS app
-                self.bar
-                    .suspend(|| println!("PROGRESS: {percent:.1}% ({bytes}/{total})"));
-                last_print = Instant::now();
             }
             if last_save.elapsed() >= Duration::from_secs(1)
                 && !self.discard_state.load(Ordering::Relaxed)

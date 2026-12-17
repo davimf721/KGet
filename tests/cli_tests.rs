@@ -1289,3 +1289,136 @@ fn a_video_ytdlp_kept_is_never_removed_by_the_checksum() {
     assert!(stdout.contains("checksum_mismatch"), "{stdout}");
     assert!(!video.exists());
 }
+
+/// Text a turbo download used to write in text mode that reads like debug
+/// output. A terminal can put it right after the progress bar, on the same
+/// line, so the check looks anywhere in the output.
+const TURBO_DEBUG_TEXT: [&str; 7] = [
+    "PROGRESS:",
+    "Starting advanced download",
+    "Querying server",
+    "Total file size",
+    "Server supports range requests",
+    " chunks with ",
+    "File size verified",
+];
+
+fn assert_no_turbo_debug_lines(output: &str) {
+    for text in TURBO_DEBUG_TEXT {
+        assert!(!output.contains(text), "{text:?} in:\n{output}");
+    }
+}
+
+/// About 1.5 MB at 512 KiB/s (`TURBO_LIMIT`). The limiter lets the first
+/// second's worth through at once, so the rest takes about two seconds: long
+/// enough for the ticker that wrote the old `PROGRESS:` lines every 0.5 s.
+fn turbo_body() -> Vec<u8> {
+    b"kget turbo text output ".repeat(64 * 1024)
+}
+
+const TURBO_LIMIT: &str = "524288";
+
+#[test]
+fn turbo_text_output_has_no_debug_lines_in_a_pipe() {
+    let body = turbo_body();
+    let base = serve_body(body.clone());
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("{base}/turbo.bin");
+    let out = kget_in(dir.path())
+        .current_dir(dir.path())
+        .args(["-a", "-l", TURBO_LIMIT, &url])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}\n{stderr}");
+    assert_eq!(std::fs::read(dir.path().join("turbo.bin")).unwrap(), body);
+    assert_no_turbo_debug_lines(&stdout);
+    assert_no_turbo_debug_lines(&stderr);
+    assert!(
+        stdout.contains("Advanced download completed successfully!"),
+        "{stdout}"
+    );
+
+    // --jsonl keeps its status events.
+    let dir = tempfile::tempdir().unwrap();
+    let events = jsonl_events(dir.path(), &["--jsonl", "-a", &url]);
+    assert!(
+        events.iter().any(|e| e["event"] == "status"
+            && e["message"]
+                .as_str()
+                .is_some_and(|m| m.starts_with("File size verified"))),
+        "{events:#?}"
+    );
+}
+
+/// Runs kget with a pseudo-terminal as stdin, stdout and stderr, so the
+/// progress bar draws, and returns everything it wrote.
+#[cfg(unix)]
+fn kget_in_a_terminal(dir: &std::path::Path, args: &[&str]) -> (bool, String) {
+    use std::io::Read;
+    use std::os::fd::FromRawFd;
+    let (mut master, mut slave) = (0, 0);
+    // SAFETY: openpty writes two new descriptors; the null pointers ask for
+    // no name, default termios and default window size.
+    let rc = unsafe {
+        libc::openpty(
+            &mut master,
+            &mut slave,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    assert_eq!(rc, 0, "openpty failed");
+    // SAFETY: both descriptors were just opened and are owned here.
+    let (master, slave) = unsafe {
+        (
+            std::fs::File::from_raw_fd(master),
+            std::fs::File::from_raw_fd(slave),
+        )
+    };
+    let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin!("kget"))
+        .env("KGET_CONFIG_DIR", dir)
+        .env("KGET_KEYCHAIN", "off")
+        .current_dir(dir)
+        .args(args)
+        .stdin(slave.try_clone().unwrap())
+        .stdout(slave.try_clone().unwrap())
+        .stderr(slave)
+        .spawn()
+        .unwrap();
+    let reader = std::thread::spawn(move || {
+        let mut master = master;
+        let mut all = Vec::new();
+        let mut buf = [0u8; 4096];
+        // The read fails with EIO once the child closes the terminal.
+        while let Ok(n) = master.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            all.extend_from_slice(&buf[..n]);
+        }
+        all
+    });
+    let ok = child.wait().unwrap().success();
+    let all = reader.join().unwrap();
+    (ok, String::from_utf8_lossy(&all).into_owned())
+}
+
+#[cfg(unix)]
+#[test]
+fn turbo_text_output_has_no_debug_lines_in_a_terminal() {
+    let body = turbo_body();
+    let base = serve_body(body.clone());
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("{base}/turbo.bin");
+    let (ok, output) = kget_in_a_terminal(dir.path(), &["-a", "-l", TURBO_LIMIT, &url]);
+    assert!(ok, "{output}");
+    assert_eq!(std::fs::read(dir.path().join("turbo.bin")).unwrap(), body);
+    assert_no_turbo_debug_lines(&output);
+    assert!(
+        output.contains("Advanced download completed successfully!"),
+        "{output}"
+    );
+}
