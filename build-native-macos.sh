@@ -208,7 +208,8 @@ if ! swiftc \
     -emit-executable \
     -Xlinker -e -Xlinker _NSExtensionMain \
     -o "${SHARE_EXT_BUNDLE}/Contents/MacOS/KGetShareExtension" \
-    "${SHARE_EXT_DIR}/ShareViewController.swift"; then
+    "${SHARE_EXT_DIR}/ShareViewController.swift" \
+    "${SHARE_EXT_DIR}/SharedLink.swift"; then
     print_error "Share Extension build failed!"
     exit 1
 fi
