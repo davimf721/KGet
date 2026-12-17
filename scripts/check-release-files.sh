@@ -48,6 +48,7 @@ if [ ! -s "$NOTES" ]; then
     problem "notes.md is missing or empty"
 else
     grep -q '^### ' "$NOTES" || problem "notes.md has no CHANGELOG section (### Added, ...)"
+    grep -q '^## Download KGet' "$NOTES" || problem "notes.md has no Download KGet section"
     grep -q '^## Install' "$NOTES" || problem "notes.md has no Install section"
     echo "ok: $(wc -l < "$NOTES" | tr -d ' ') lines; first lines:"
     head -15 "$NOTES" | sed 's/^/    /'
