@@ -1102,12 +1102,33 @@ fn rules_list_and_doctor_show_the_command() {
     let text = String::from_utf8_lossy(&list.stdout);
     assert!(text.contains("run: notify --title 'Done {name}'"), "{text}");
 
-    let doctor = kget_in(cfg.path()).arg("--doctor").output().unwrap();
+    // The doctor's report is pasted into bug reports: the program and the
+    // number of arguments only (an argument may carry a token).
+    let doctor = kget_in(cfg.path())
+        .env("KGET_TEST", "1")
+        .arg("--doctor")
+        .output()
+        .unwrap();
     let text = String::from_utf8_lossy(&doctor.stdout);
     assert!(
-        text.contains("'Record' runs after the download: notify --title 'Done {name}'"),
+        text.contains("'Record' runs after the download: notify (2 argument(s);"),
         "{text}"
     );
+    assert!(!text.contains("Done {name}"), "{text}");
+    let json = kget_in(cfg.path())
+        .env("KGET_TEST", "1")
+        .args(["--doctor", "--jsonl"])
+        .output()
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(
+        v["rules"]["commands"][0],
+        serde_json::json!({
+            "rule": "Record", "enabled": true, "program": "notify",
+            "arguments": 2, "problem": v["rules"]["commands"][0]["problem"]
+        })
+    );
+    assert!(!json.stdout.windows(4).any(|w| w == b"Done"));
 
     // The command line form of `rules add`, and a placeholder typo refused.
     kget_in(cfg.path())
@@ -1126,6 +1147,88 @@ fn rules_list_and_doctor_show_the_command() {
         .assert()
         .failure()
         .stderr(predicates::str::contains("{pth}"));
+}
+
+/// A path with spaces without quotes splits into a program that does not
+/// exist: `rules add` warns at once (it used to fail only at download
+/// time), and with organizing off it says the command will not run, as do
+/// `--rules list` and `--doctor`.
+#[test]
+fn rules_add_warns_about_a_missing_program_and_organizing_off() {
+    let cfg = tempfile::tempdir().unwrap();
+    let missing = kget_in(cfg.path())
+        .env("KGET_TEST", "1")
+        .args([
+            "--rules",
+            "add",
+            "name=Spaces",
+            "ext=gz",
+            "run=/no such dir/tool {path}",
+        ])
+        .output()
+        .unwrap();
+    assert!(missing.status.success());
+    let stderr = String::from_utf8_lossy(&missing.stderr);
+    let stdout = String::from_utf8_lossy(&missing.stdout);
+    assert!(
+        stderr
+            .contains("Warning: the program '/no' was not found; a path with spaces needs quotes"),
+        "{stderr}"
+    );
+    assert!(
+        stdout.contains("its command runs only for downloads with --organize"),
+        "{stdout}"
+    );
+
+    let found = if cfg!(windows) { "cmd" } else { "sh" };
+    let ok = kget_in(cfg.path())
+        .env("KGET_TEST", "1")
+        .args(["--rules", "add", "name=Found", "ext=iso"])
+        .arg(format!("run={found} {{path}}"))
+        .output()
+        .unwrap();
+    assert!(ok.status.success());
+    let stderr = String::from_utf8_lossy(&ok.stderr);
+    assert!(!stderr.contains("Warning"), "{stderr}");
+
+    let list = kget_in(cfg.path())
+        .args(["--rules", "list"])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&list.stdout);
+    assert_eq!(
+        text.matches("(organizing is off: the command runs only with --organize)")
+            .count(),
+        2,
+        "{text}"
+    );
+
+    let doctor = kget_in(cfg.path())
+        .env("KGET_TEST", "1")
+        .arg("--doctor")
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&doctor.stdout);
+    assert!(
+        text.contains("organizing is off: the command runs only with --organize"),
+        "{text}"
+    );
+    assert!(
+        text.contains("problem: the program '/no' was not found"),
+        "{text}"
+    );
+
+    // Once organizing is on, the notes go away.
+    kget_in(cfg.path())
+        .args(["--rules", "enable"])
+        .assert()
+        .success();
+    let list = kget_in(cfg.path())
+        .args(["--rules", "list"])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&list.stdout);
+    assert!(!text.contains("organizing is off"), "{text}");
 }
 
 /// The daemon, the TUI and the app run jobs through `JobManager`: the

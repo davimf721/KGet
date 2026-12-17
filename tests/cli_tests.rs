@@ -692,6 +692,86 @@ fn doctor_reports_environment() {
         .stdout(predicate::str::contains("Features"));
 }
 
+/// `--doctor --jsonl` prints one `doctor` event and no text.
+#[test]
+fn doctor_jsonl_is_one_json_event() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = kget_in(dir.path())
+        .env("KGET_TEST", "1")
+        .args(["--doctor", "--jsonl"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 1, "{stdout}");
+    let v: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+    assert_eq!(v["v"], 1);
+    assert_eq!(v["event"], "doctor");
+    assert_eq!(v["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(
+        v["config_dir"].as_str().map(std::path::PathBuf::from),
+        Some(dir.path().to_path_buf())
+    );
+    assert!(v["features"]["keychain"].is_boolean());
+    assert_eq!(v["rules"]["organizing"], false);
+    assert!(v["tools"].as_array().is_some_and(|t| t.len() == 3));
+    // Tests never reach GitHub: the check reports why it did not run.
+    assert!(v["update"]["error"].is_string(), "{v}");
+    assert_eq!(v["daemon"]["running"], false);
+    assert!(v["proxy"].is_null());
+
+    // A proxy shows without its user and password, in both forms.
+    std::fs::write(
+        dir.path().join("config.json"),
+        r#"{"proxy": {"enabled": true, "url": "http://u:x@proxy.example:8080"}}"#,
+    )
+    .unwrap();
+    for jsonl in [true, false] {
+        let mut cmd = kget_in(dir.path());
+        cmd.env("KGET_TEST", "1").arg("--doctor");
+        if jsonl {
+            cmd.arg("--jsonl");
+        }
+        let out = String::from_utf8(cmd.output().unwrap().stdout).unwrap();
+        assert!(out.contains("proxy.example:8080"), "{out}");
+        assert!(!out.contains("u:x@"), "{out}");
+    }
+}
+
+/// `kget --doctor | head` once panicked on the closed pipe ("failed
+/// printing to stdout"); now it ends quietly, and so do the listings.
+#[cfg(unix)]
+#[test]
+fn a_closed_stdout_ends_doctor_and_listings_quietly() {
+    use std::process::Stdio;
+    let dir = tempfile::tempdir().unwrap();
+    // --history and --rules list had the same panic.
+    let runs: [&[&str]; 4] = [
+        &["--doctor"],
+        &["--doctor", "--jsonl"],
+        &["--history"],
+        &["--rules", "list"],
+    ];
+    for args in runs {
+        let mut cmd = std::process::Command::new(assert_cmd::cargo::cargo_bin!("kget"));
+        cmd.env("KGET_CONFIG_DIR", dir.path())
+            .env("KGET_KEYCHAIN", "off")
+            .env("KGET_TEST", "1")
+            .args(args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cmd.spawn().unwrap();
+        // Close the reading end before kget writes anything.
+        drop(child.stdout.take());
+        let out = child.wait_with_output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!stderr.contains("panicked"), "{args:?}: {stderr}");
+        // A listing may end by SIGPIPE, as `ls | head` does; never code 101.
+        assert_ne!(out.status.code(), Some(101), "{args:?}: {stderr}");
+    }
+}
+
 #[test]
 fn invalid_checksum_spec_is_rejected() {
     kget()

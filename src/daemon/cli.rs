@@ -575,10 +575,7 @@ pub fn list(json_out: bool) -> Result<i32, BoxError> {
     if jobs.is_empty() {
         println!("The queue is empty.");
     } else {
-        println!(
-            "{:>5}  {:<10} {:>7} {:>10}  File / URL",
-            "ID", "State", "Done", "Size"
-        );
+        println!("{}", header_line());
         println!("{}", "-".repeat(80));
         for j in &jobs {
             print_job_line(j);
@@ -604,6 +601,11 @@ fn scheduled_start(j: &Value) -> Option<u64> {
 }
 
 fn print_job_line(j: &Value) {
+    println!("{}", job_line(j));
+}
+
+/// One row of `kget queue list`, aligned with the header.
+fn job_line(j: &Value) -> String {
     let pct = j["progress"]["percent"]
         .as_f64()
         .map(|x| format!("{x:.1}%"))
@@ -622,14 +624,24 @@ fn print_job_line(j: &Value) {
     let when = scheduled_start(j)
         .map(|at| format!("at {}  ", crate::runner::format_local_time(at)))
         .unwrap_or_default();
-    println!(
+    // A JSON number ignores the width: format the id itself.
+    let id = j["id"].as_u64().map(|i| i.to_string()).unwrap_or_default();
+    format!(
         "{:>5}  {:<10} {:>7} {:>10}  {when}{}",
-        j["id"],
+        id,
         state_label(j),
         pct,
         size,
         target
-    );
+    )
+}
+
+/// The header of `kget queue list`.
+fn header_line() -> String {
+    format!(
+        "{:>5}  {:<10} {:>7} {:>10}  File / URL",
+        "ID", "State", "Done", "Size"
+    )
 }
 
 /// `kget queue status <id>`.
@@ -858,4 +870,26 @@ fn wait_quietly(c: &DaemonClient, id: u64, detach: Option<&AtomicBool>) -> Resul
 /// Whether a daemon is already running (never starts one).
 pub fn daemon_running() -> bool {
     DaemonClient::connect_default().is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn queue_list_rows_line_up_with_the_header() {
+        let job = serde_json::json!({
+            "id": 7,
+            "state": "completed",
+            "progress": {"percent": 100.0, "total": 1024},
+            "path": "/dl/a.bin",
+            "job": {"url": "https://h/a.bin"}
+        });
+        let (header, row) = (header_line(), job_line(&job));
+        assert!(header.starts_with("   ID  State"), "{header:?}");
+        assert!(row.starts_with("    7  completed"), "{row:?}");
+        let col = |line: &str, word: &str| line.find(word).unwrap() + word.len();
+        assert_eq!(col(&header, "ID"), col(&row, "7"));
+        assert_eq!(col(&header, "Size"), col(&row, "1 KiB"));
+    }
 }
