@@ -1,6 +1,6 @@
 <img width="1000" height="500" alt="KGet Banner" src="https://github.com/user-attachments/assets/d0888e3f-90a2-42d6-a9aa-b216dc36f1f4" />
 
-# KGet v1.8.2
+# KGet v1.9.0
 
 **Un gestor de descargas rápido y moderno escrito en Rust.**  
 HTTP/HTTPS · FTP/SFTP · WebDAV · BitTorrent · Metalink · yt-dlp · Hugging Face · Ollama · CLI · TUI · GUI · MCP · Biblioteca
@@ -8,11 +8,27 @@ HTTP/HTTPS · FTP/SFTP · WebDAV · BitTorrent · Metalink · yt-dlp · Hugging 
 [English](../README.md) | [Português](README.pt-BR.md) | [Español](README.es.md)
 
 
-> **1.8** lleva KGet a la era de los agentes: daemon con cola persistente, servidor MCP,
-> extensión de navegador, TUI, fuentes de modelos de IA, descargas turbo HTTP/2 e historial
-> SQLite — con extracción de archivos reforzada y credenciales en el llavero del sistema.
-> **1.8.2** corrige la apertura de archivos, carpetas y enlaces en Windows: ya no pasa por `cmd.exe`, así que los
-> nombres con `&`, `^` o `%` se abren correctamente. Ver el [CHANGELOG](CHANGELOG.es.md).
+> **1.9** lleva la app de escritorio a Linux y Windows, con un instalador para cada sistema en cada release: un `.msi`,
+> un AppImage y un `.deb`. La cola del daemon suma descargas programadas, perfiles de ancho de banda por horario, el
+> modo red medida y una acción para cuando la cola termina, y una regla puede ejecutar un comando tras la descarga.
+> En macOS, Compartir > KGet funciona en Safari, y los enlaces se abren en la ventana que ya está abierta.
+> `kget --doctor --jsonl` entrega el diagnóstico a scripts. Ver el [CHANGELOG](CHANGELOG.es.md).
+
+---
+
+## Descargar KGet
+
+| Sistema | Descarga | Cómo instalar |
+|---------|----------|---------------|
+| macOS 13+ (Apple Silicon) | [KGet para macOS (.dmg)](https://github.com/davimf721/KGet/releases/latest/download/KGet-macOS.dmg) | Ábrelo y arrastra KGet a Aplicaciones |
+| Windows 10 / 11 (x64) | [Instalador de KGet (.msi)](https://github.com/davimf721/KGet/releases/latest/download/KGet-windows-x64.msi) | Ejecútalo; añade KGet al menú Inicio. No está firmado, así que SmartScreen puede preguntar: **Más información**, **Ejecutar de todas formas** |
+| Linux x86_64, cualquier distro | [AppImage de KGet](https://github.com/davimf721/KGet/releases/latest/download/KGet-x86_64.AppImage) | `chmod +x KGet-x86_64.AppImage` y ejecútalo |
+| Debian, Ubuntu (x86_64) | [Paquete de KGet (.deb)](https://github.com/davimf721/KGet/releases/latest/download/kget_amd64.deb) | `sudo apt install ./kget_amd64.deb` |
+| Solo línea de comandos | `brew install davimf721/kget/kget` o `cargo install Kget` | O un binario único para tu sistema en la [última release](https://github.com/davimf721/KGet/releases/latest) |
+
+Los enlaces apuntan siempre a la última release. Los paquetes de Linux necesitan glibc 2.35 o posterior (Ubuntu 22.04,
+Debian 12). Macs Intel: usa la línea de comandos (Homebrew). Checksums: `SHA256SUMS-<versión>.txt` en la [release](https://github.com/davimf721/KGet/releases/latest).
+Para usar la app de escritorio sin instalarla, o un binario único de la línea de comandos, ver [Binarios precompilados](#binarios-precompilados).
 
 ---
 
@@ -98,8 +114,14 @@ brew install davimf721/kget/kget --with-gui --with-torrent # todas las caracter�
 ### Binarios precompilados
 
 Descarga la última versión desde [Releases](https://github.com/davimf721/KGet/releases):
-- **macOS** — `KGet-1.8.2-macOS-Native.dmg` (app SwiftUI nativa, sin necesidad de Rust)
-- **Linux/Windows** — binario CLI o GUI (ver assets del release)
+- **App para macOS** — `KGet-1.9.0-macOS-Native.dmg` (app SwiftUI nativa para Apple Silicon, sin necesidad de Rust)
+- **Instalador para Windows** — `KGet-1.9.0-windows-x64.msi` (app de escritorio, acceso directo en el menú Inicio, `kget` en el PATH opcional)
+- **Paquetes de Linux** — `KGet-1.9.0-x86_64.AppImage` (cualquier distro) y `kget_1.9.0_amd64.deb` (Debian, Ubuntu); los dos necesitan glibc 2.35 o posterior
+- **App de escritorio sin instalar** — `kget-1.9.0-linux-x64-gui` / `.tar.gz` (Linux x86_64), `kget-1.9.0-windows-x64-gui.exe` / `.zip` (Windows x64)
+- **CLI para macOS** — `kget-1.9.0-macos-arm64` (Apple Silicon) / `kget-1.9.0-macos-x64` (Intel)
+- **CLI para Linux** — `kget-1.9.0-linux-x64`, `kget-1.9.0-linux-x64-static` (musl), `kget-1.9.0-linux-arm64`
+- **CLI para Windows** — `kget-1.9.0-windows-x64.exe` / `.zip`
+- Verifica con `SHA256SUMS-1.9.0.txt`
 
 ### Desde crates.io
 
@@ -493,7 +515,7 @@ KGet también es una biblioteca Rust reutilizable. Agrégala a tu proyecto:
 
 ```toml
 [dependencies]
-Kget = "1.8.2"
+Kget = "1.9.0"
 ```
 
 ### API Builder (recomendada)

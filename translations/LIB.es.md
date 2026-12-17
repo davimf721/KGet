@@ -10,13 +10,13 @@ de descargas, proxy y verificación de checksum multi-algoritmo.
 
 ```toml
 [dependencies]
-Kget = "1.8.2"
+Kget = "1.9.0"
 
 # Opcional: cliente torrent nativo
-Kget = { version = "1.8.2", features = ["torrent-native"] }
+Kget = { version = "1.9.0", features = ["torrent-native"] }
 
 # Opcional: API async
-Kget = { version = "1.8.2", features = ["async"] }
+Kget = { version = "1.9.0", features = ["async"] }
 ```
 
 ## Quick Start — API Builder (recomendada)
