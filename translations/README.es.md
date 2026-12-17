@@ -22,6 +22,8 @@ HTTP/HTTPS · FTP/SFTP · WebDAV · BitTorrent · Metalink · yt-dlp · Hugging 
 |---------|----------|---------------|
 | macOS 13+ (Apple Silicon) | [KGet para macOS (.dmg)](https://github.com/davimf721/KGet/releases/latest/download/KGet-macOS.dmg) | Ábrelo y arrastra KGet a Aplicaciones |
 | Windows 10 / 11 (x64) | [Instalador de KGet (.msi)](https://github.com/davimf721/KGet/releases/latest/download/KGet-windows-x64.msi) | Ejecútalo; añade KGet al menú Inicio. No está firmado, así que SmartScreen puede preguntar: **Más información**, **Ejecutar de todas formas** |
+| Windows, con Scoop | `scoop bucket add kget https://github.com/davimf721/scoop-kget` y después `scoop install kget` | Instala el comando `kget` y la app (menú Inicio, en Scoop Apps), sin permisos de administrador. No registra los enlaces `kget://` |
+| Windows, con winget | `winget install davimf721.KGet` | **En revisión, todavía no disponible:** [winget-pkgs#509773](https://github.com/microsoft/winget-pkgs/pull/509773). Instala el `.msi` de arriba, con los enlaces `kget://` |
 | Linux x86_64, cualquier distro | [AppImage de KGet](https://github.com/davimf721/KGet/releases/latest/download/KGet-x86_64.AppImage) | `chmod +x KGet-x86_64.AppImage` y ejecútalo |
 | Debian, Ubuntu (x86_64) | [Paquete de KGet (.deb)](https://github.com/davimf721/KGet/releases/latest/download/kget_amd64.deb) | `sudo apt install ./kget_amd64.deb` |
 | Solo línea de comandos | `brew install davimf721/kget/kget` o `cargo install Kget` | O un binario único para tu sistema en la [última release](https://github.com/davimf721/KGet/releases/latest) |

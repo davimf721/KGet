@@ -40,6 +40,14 @@ Cada versión en la [página de Releases](https://github.com/davimf721/KGet/rele
 | Linux (cualquiera) | `KGet-<versión>-x86_64.AppImage` | La app en un solo archivo: hazlo ejecutable con `chmod +x` y ejecútalo |
 | Linux (cualquiera) | `kget-<versión>-linux-x64-gui` (o `.tar.gz`) | Solo la app, como ejecutable simple |
 
+En Windows, los gestores de paquetes también instalan la app:
+
+- **Scoop:** `scoop bucket add kget https://github.com/davimf721/scoop-kget` y después `scoop install kget`. Instala
+  `kget` y la app (menú Inicio, en Scoop Apps), pero no registra los enlaces `kget://`.
+- **winget:** `winget install davimf721.KGet` instala el `.msi`, con los enlaces `kget://`. El paquete está en
+  revisión ([winget-pkgs#509773](https://github.com/microsoft/winget-pkgs/pull/509773)) y no está disponible hasta
+  que lo acepten.
+
 El ejecutable es `kget-gui`. Un `kget` compilado desde el código fuente con `--features gui` abre la misma ventana con
 `kget --gui`. `kget-gui --doctor` muestra la versión, el sistema, la carpeta de configuración y las herramientas
 auxiliares encontradas, como `kget --doctor`.
