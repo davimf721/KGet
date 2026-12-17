@@ -5,10 +5,6 @@ the [CHANGELOG](../CHANGELOG.md) has the full list of changes per version.
 
 ## Next
 
-### v1.9: desktop app for Linux and Windows
-- The egui interface (`kget --gui`) as a desktop app for Linux and Windows.
-- Installers for both systems, so using it does not need Rust or a terminal.
-
 ### v2.0: later
 Candidates, not commitments:
 - Browser extension in the browser stores (today it is loaded from `browser-extension/`).
@@ -26,6 +22,15 @@ Not planned for a version yet:
 - iPhone and iPad app: shared SwiftUI code on top of the UniFFI bindings, share sheet, Files integration.
 
 ## Shipped
+
+### v1.9.0
+- Desktop app (`kget-gui`) for Linux and Windows, with a tray icon, notifications, history, settings, rules and tags.
+- Installers in every release: `.msi` for Windows, AppImage and `.deb` for Linux; a signed DMG for macOS when the
+  signing secrets are set.
+- Scheduled downloads, bandwidth profiles by time of day, a metered mode and an action when the queue finishes,
+  in the daemon, the CLI, the TUI, MCP and the desktop app.
+- Smart rules can run a command after a download; FTP and SFTP check `--sha256`; update notice.
+- Ready-to-submit manifests for winget, Scoop and the AUR attached to every release.
 
 ### v1.8.1
 - Release binaries, the crates.io package and the Homebrew formula built and published only by GitHub Actions.

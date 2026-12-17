@@ -1,6 +1,6 @@
 <img width="1000" height="500" alt="KGet Banner" src="https://github.com/user-attachments/assets/d0888e3f-90a2-42d6-a9aa-b216dc36f1f4" />
 
-# KGet v1.8.2
+# KGet v1.9.0
 
 **A fast, modern download manager written in Rust.**  
 HTTP/HTTPS · FTP/SFTP · WebDAV · BitTorrent · Metalink · yt-dlp · Hugging Face · Ollama · CLI · TUI · GUI · MCP · Library
@@ -11,11 +11,10 @@ HTTP/HTTPS · FTP/SFTP · WebDAV · BitTorrent · Metalink · yt-dlp · Hugging 
 [![crates.io](https://img.shields.io/crates/v/Kget.svg)](https://crates.io/crates/Kget)
 [![docs.rs](https://docs.rs/Kget/badge.svg)](https://docs.rs/Kget)
 
-> **1.8** brings KGet to the agent era: a persistent daemon, MCP server,
-> browser extension, terminal UI, AI-model sources, HTTP/2 turbo downloads and
-> SQLite history — with hardened archive extraction and OS-backed credentials.
-> **1.8.2** fixes opening files, folders and links on Windows: it no longer goes through `cmd.exe`, so names with `&`,
-> `^` or `%` open correctly. See the [CHANGELOG](CHANGELOG.md).
+> **1.9** brings the desktop app to Linux and Windows, with an installer for each system in every release: an `.msi`,
+> an AppImage and a `.deb`. The daemon queue gains scheduled downloads, bandwidth profiles by time of day, a metered
+> mode and an action for when the queue finishes, and a smart rule can run a command after a download.
+> See the [CHANGELOG](CHANGELOG.md).
 
 ---
 
@@ -149,14 +148,14 @@ brew trust davimf721/kget
 ### Pre-built binaries
 
 Download the latest release from [Releases](https://github.com/davimf721/KGet/releases):
-- **macOS app** — `KGet-1.8.2-macOS-Native.dmg` (native SwiftUI app for Apple Silicon, no Rust needed)
-- **Windows installer** — `KGet-1.8.2-windows-x64.msi` (desktop app, Start menu shortcut, optional `kget` in PATH)
-- **Linux packages** — `KGet-1.8.2-x86_64.AppImage` (any distro) and `kget_1.8.2_amd64.deb` (Debian, Ubuntu); both need glibc 2.35 or newer
-- **Desktop app without installing** — `kget-1.8.2-linux-x64-gui` / `.tar.gz` (Linux x86_64), `kget-1.8.2-windows-x64-gui.exe` / `.zip` (Windows x64)
-- **macOS CLI** — `kget-1.8.2-macos-arm64` (Apple Silicon) / `kget-1.8.2-macos-x64` (Intel)
-- **Linux CLI** — `kget-1.8.2-linux-x64`, `kget-1.8.2-linux-x64-static` (musl), `kget-1.8.2-linux-arm64`
-- **Windows CLI** — `kget-1.8.2-windows-x64.exe` / `.zip`
-- Verify with `SHA256SUMS-1.8.2.txt`
+- **macOS app** — `KGet-1.9.0-macOS-Native.dmg` (native SwiftUI app for Apple Silicon, no Rust needed)
+- **Windows installer** — `KGet-1.9.0-windows-x64.msi` (desktop app, Start menu shortcut, optional `kget` in PATH)
+- **Linux packages** — `KGet-1.9.0-x86_64.AppImage` (any distro) and `kget_1.9.0_amd64.deb` (Debian, Ubuntu); both need glibc 2.35 or newer
+- **Desktop app without installing** — `kget-1.9.0-linux-x64-gui` / `.tar.gz` (Linux x86_64), `kget-1.9.0-windows-x64-gui.exe` / `.zip` (Windows x64)
+- **macOS CLI** — `kget-1.9.0-macos-arm64` (Apple Silicon) / `kget-1.9.0-macos-x64` (Intel)
+- **Linux CLI** — `kget-1.9.0-linux-x64`, `kget-1.9.0-linux-x64-static` (musl), `kget-1.9.0-linux-arm64`
+- **Windows CLI** — `kget-1.9.0-windows-x64.exe` / `.zip`
+- Verify with `SHA256SUMS-1.9.0.txt`
 
 ### From crates.io
 
@@ -650,13 +649,13 @@ KGet is also a reusable Rust library. Add it to your project:
 
 ```toml
 [dependencies]
-Kget = "1.8.2"
+Kget = "1.9.0"
 
 # Optional: torrent client
-Kget = { version = "1.8.2", features = ["torrent-native"] }
+Kget = { version = "1.9.0", features = ["torrent-native"] }
 
 # Optional: async API
-Kget = { version = "1.8.2", features = ["async"] }
+Kget = { version = "1.9.0", features = ["async"] }
 ```
 
 ### Builder API (recommended)
