@@ -20,6 +20,10 @@ struct KGetApp: App {
                 .onOpenURL { url in
                     handleURL(url)
                 }
+                // A link goes to the window already open, instead of making a
+                // new one each time; with none open, SwiftUI still makes one
+                // (KGE-113).
+                .handlesExternalEvents(preferring: ["*"], allowing: ["*"])
         }
         .commands {
             CommandGroup(replacing: .newItem) {

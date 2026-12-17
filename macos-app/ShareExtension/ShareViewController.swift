@@ -9,6 +9,7 @@
 
 import Cocoa
 import UniformTypeIdentifiers
+import os
 
 class ShareViewController: NSViewController {
 
@@ -21,79 +22,73 @@ class ShareViewController: NSViewController {
 
     // MARK: - Item Processing
 
-    private func processSharedItems() {
-        guard
-            let extensionItem = extensionContext?.inputItems.first as? NSExtensionItem,
-            let attachments = extensionItem.attachments,
-            !attachments.isEmpty
-        else {
-            complete()
-            return
-        }
+    private static let log = Logger(subsystem: "com.davimf721.kget.ShareExtension", category: "share")
 
-        // Try URL first, then fall back to plain text
-        let attachment = attachments[0]
-        if attachment.hasItemConformingToTypeIdentifier(UTType.url.identifier) {
-            attachment.loadItem(forTypeIdentifier: UTType.url.identifier, options: nil) { [weak self] item, _ in
-                if let url = item as? URL {
-                    self?.openInKGet(url.absoluteString)
-                } else {
-                    self?.complete()
-                }
-            }
-        } else if attachment.hasItemConformingToTypeIdentifier(UTType.plainText.identifier) {
-            attachment.loadItem(forTypeIdentifier: UTType.plainText.identifier, options: nil) { [weak self] item, _ in
-                if let text = item as? String, Self.looksLikeDownloadURL(text) {
-                    self?.openInKGet(text)
-                } else {
-                    self?.complete()
-                }
+    private func processSharedItems() {
+        let attachments = (extensionContext?.inputItems as? [NSExtensionItem] ?? [])
+            .flatMap { $0.attachments ?? [] }
+        // A web page usually comes as a URL plus its title as text: prefer the
+        // URL, whichever attachment carries it.
+        if let provider = attachments.first(where: { $0.hasItemConformingToTypeIdentifier(UTType.url.identifier) }) {
+            loadURL(from: provider)
+        } else if let provider = attachments.first(where: {
+            $0.hasItemConformingToTypeIdentifier(UTType.plainText.identifier)
+        }) {
+            provider.loadItem(forTypeIdentifier: UTType.plainText.identifier, options: nil) { [weak self] item, error in
+                self?.open(SharedLink.string(from: item), source: "text", error: error)
             }
         } else {
+            Self.log.error("Nothing to share: \(attachments.count) attachment(s), none with a URL or text")
             complete()
+        }
+    }
+
+    /// `loadObject(ofClass: NSURL.self)` decodes the URL whatever form the
+    /// sharing app used; `loadItem` is the fallback (KGE-114).
+    private func loadURL(from provider: NSItemProvider) {
+        guard provider.canLoadObject(ofClass: NSURL.self) else {
+            provider.loadItem(forTypeIdentifier: UTType.url.identifier, options: nil) { [weak self] item, error in
+                self?.open(SharedLink.string(from: item), source: "url item", error: error)
+            }
+            return
+        }
+        _ = provider.loadObject(ofClass: NSURL.self) { [weak self] object, error in
+            if let link = SharedLink.string(from: object) {
+                self?.open(link, source: "url", error: nil)
+                return
+            }
+            provider.loadItem(forTypeIdentifier: UTType.url.identifier, options: nil) { item, itemError in
+                self?.open(SharedLink.string(from: item), source: "url item", error: itemError ?? error)
+            }
         }
     }
 
     // MARK: - Open KGet
 
-    /// Encodes `urlString` as a query param in a `kget://download?url=…` URL
-    /// and asks NSWorkspace to open it, which activates the main app.
-    private func openInKGet(_ urlString: String) {
-        // .urlQueryAllowed keeps "&", "=", "+" and "?", which would split the
-        // original URL into several query items: encode them too.
-        var allowed = CharacterSet.urlQueryAllowed
-        allowed.remove(charactersIn: "&=+?#")
-        guard
-            let encoded = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
-                .addingPercentEncoding(withAllowedCharacters: allowed),
-            let kgetURL = URL(string: "kget://download?url=\(encoded)")
-        else {
+    /// Opens `kget://download?url=<link>`, which activates the main app with
+    /// the link in its New Download sheet.
+    private func open(_ link: String?, source: String, error: Error?) {
+        guard let link else {
+            let reason = error.map { String(describing: $0) } ?? "unreadable item"
+            Self.log.error("Shared \(source, privacy: .public) gave no link: \(reason, privacy: .public)")
             complete()
             return
         }
-
+        guard SharedLink.looksLikeDownloadURL(link), let kgetURL = SharedLink.kgetURL(for: link) else {
+            Self.log.error("Shared \(source, privacy: .public) is not a download link: \(link, privacy: .private)")
+            complete()
+            return
+        }
         DispatchQueue.main.async {
-            NSWorkspace.shared.open(kgetURL)
+            if !NSWorkspace.shared.open(kgetURL) {
+                Self.log.error("Could not open KGet for the shared link")
+            }
             self.complete()
         }
     }
 
     private func complete() {
         extensionContext?.completeRequest(returningItems: [], completionHandler: nil)
-    }
-
-    // MARK: - Helpers
-
-    /// Returns true for HTTP(S), FTP, SFTP, WebDAV, and magnet URLs.
-    static func looksLikeDownloadURL(_ s: String) -> Bool {
-        let lower = s.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return lower.hasPrefix("http://")
-            || lower.hasPrefix("https://")
-            || lower.hasPrefix("ftp://")
-            || lower.hasPrefix("sftp://")
-            || lower.hasPrefix("webdav://")
-            || lower.hasPrefix("webdavs://")
-            || lower.hasPrefix("magnet:")
     }
 
     // MARK: - IBActions (called by the system if a nib were present)
