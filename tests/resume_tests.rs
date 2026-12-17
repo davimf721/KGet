@@ -731,16 +731,21 @@ fn two_sigints_during_a_turbo_state_save_leave_a_valid_kget() {
             std::thread::sleep(Duration::from_millis(5));
         }
         std::thread::sleep(Duration::from_millis(round * 130));
-        let signals = Command::new("sh")
+        // Either kill may find the process gone: the first SIGINT can end it
+        // (or the download can finish) before the second. The child is not
+        // reaped until `wait` below, so its pid cannot be reused meanwhile;
+        // macOS still answers ESRCH for an exited, unreaped process, so the
+        // kills' own status says nothing. The exit code and the .kget below
+        // are what this test checks.
+        Command::new("sh")
             .arg("-c")
             .arg(format!(
-                "kill -INT {0}; sleep 0.00{1}; kill -INT {0}",
+                "kill -INT {0} 2>/dev/null; sleep 0.00{1}; kill -INT {0} 2>/dev/null; exit 0",
                 child.id(),
                 round % 4
             ))
             .status()
             .unwrap();
-        assert!(signals.success());
         let status = child.wait().unwrap();
         if out.exists() {
             break; // finished before the signals
