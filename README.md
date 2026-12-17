@@ -14,7 +14,8 @@ HTTP/HTTPS · FTP/SFTP · WebDAV · BitTorrent · Metalink · yt-dlp · Hugging 
 > **1.9** brings the desktop app to Linux and Windows, with an installer for each system in every release: an `.msi`,
 > an AppImage and a `.deb`. The daemon queue gains scheduled downloads, bandwidth profiles by time of day, a metered
 > mode and an action for when the queue finishes, and a smart rule can run a command after a download.
-> See the [CHANGELOG](CHANGELOG.md).
+> On macOS, Share > KGet works from Safari, and links open in the window that is already open.
+> `kget --doctor --jsonl` gives the diagnostics to scripts. See the [CHANGELOG](CHANGELOG.md).
 
 ---
 

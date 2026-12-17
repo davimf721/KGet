@@ -11,7 +11,8 @@ HTTP/HTTPS · FTP/SFTP · WebDAV · BitTorrent · Metalink · yt-dlp · Hugging 
 > A **1.9** leva o app de desktop ao Linux e ao Windows, com um instalador para cada sistema em todo release: um `.msi`,
 > um AppImage e um `.deb`. A fila do daemon ganha downloads agendados, perfis de banda por horário, o modo rede
 > limitada e uma ação para quando a fila termina, e uma regra pode rodar um comando depois do download.
-> Veja o [CHANGELOG](CHANGELOG.pt-BR.md).
+> No macOS, Compartilhar > KGet funciona no Safari, e os links abrem na janela que já está aberta.
+> `kget --doctor --jsonl` entrega o diagnóstico a scripts. Veja o [CHANGELOG](CHANGELOG.pt-BR.md).
 
 ---
 
