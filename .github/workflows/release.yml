@@ -136,9 +136,13 @@ jobs:
         include:
           # Ubuntu 22.04 container, like linux-x64-gui: glibc 2.35 and newer,
           # and the .deb ships this kget next to kget-gui.
+          # The ubuntu:22.04 containers in this file come from AWS's public
+          # mirror of the Docker official images (same image, same digest):
+          # anonymous pulls from Docker Hub hit its per-IP limit on shared
+          # runners (429 Too Many Requests).
           - name: linux-x64
             os: ubuntu-latest
-            container: ubuntu:22.04
+            container: public.ecr.aws/docker/library/ubuntu:22.04
             target: x86_64-unknown-linux-gnu
             cross: false
             features: torrent-native
@@ -175,7 +179,7 @@ jobs:
           # X11, Wayland, xkbcommon and GL are loaded at run time.
           - name: linux-x64-gui
             os: ubuntu-latest
-            container: ubuntu:22.04
+            container: public.ecr.aws/docker/library/ubuntu:22.04
             target: x86_64-unknown-linux-gnu
             cross: false
             features: gui
@@ -287,7 +291,7 @@ jobs:
     name: Linux packages (.deb, AppImage)
     needs: [prepare, build]
     runs-on: ubuntu-latest
-    container: ubuntu:22.04
+    container: public.ecr.aws/docker/library/ubuntu:22.04
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
     steps:
@@ -322,7 +326,7 @@ jobs:
     name: Linux packages (install test)
     needs: [prepare, linux-packages]
     runs-on: ubuntu-latest
-    container: ubuntu:22.04
+    container: public.ecr.aws/docker/library/ubuntu:22.04
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -382,10 +386,18 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
-      # Same steps as the test DMG of pull requests (ci.yml)
+      # Same steps as the test DMG of pull requests (ci.yml). With the APPLE_*
+      # secrets the app is signed with Developer ID, and the app and the DMG notarized;
+      # without them (the case today) both stay as before, without an error.
+      # See packaging/README.md.
       - uses: ./.github/actions/macos-dmg
         with:
           artifact-name: dist-macos-dmg
+          apple-certificate-p12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
+          apple-certificate-password: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          apple-api-key-p8: ${{ secrets.APPLE_API_KEY_P8 }}
+          apple-api-key-id: ${{ secrets.APPLE_API_KEY_ID }}
+          apple-api-issuer-id: ${{ secrets.APPLE_API_ISSUER_ID }}
 
   github-release:
     name: ${{ inputs.dry_run && 'Release files (rehearsal, nothing published)' || 'GitHub release' }}
