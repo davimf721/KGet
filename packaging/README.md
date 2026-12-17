@@ -29,6 +29,10 @@ mkdir manifests && tar -xzf "KGet-$VERSION-package-manifests.tar.gz" -C manifest
 
 Package `davimf721.KGet`, installs the MSI (machine-wide, `kget` on PATH, `kget://` links).
 
+Status: the first submission, 1.9.0, is
+[microsoft/winget-pkgs#509773](https://github.com/microsoft/winget-pkgs/pull/509773), open and in review (CLA
+accepted). Until a moderator merges it, `winget install davimf721.KGet` finds nothing, and the READMEs say so.
+
 First release:
 
 1. Fork [microsoft/winget-pkgs](https://github.com/microsoft/winget-pkgs) on GitHub.
@@ -46,6 +50,9 @@ Later releases: the same steps with the new folder. Alternatively, `wingetcreate
 (from [winget-create](https://github.com/microsoft/winget-create)) opens the pull request for you.
 
 ## Scoop
+
+Status: KGet has its own bucket, [davimf721/scoop-kget](https://github.com/davimf721/scoop-kget), with 1.9.0. Users
+run `scoop bucket add kget https://github.com/davimf721/scoop-kget` and `scoop install kget`.
 
 Scoop installs from buckets (git repositories of manifests). Two options:
 
