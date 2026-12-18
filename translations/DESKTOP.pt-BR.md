@@ -197,11 +197,13 @@ Os torrents baixam no próprio app (o cliente BitTorrent embutido). Para um link
 **Choose files...** lê a lista de arquivos (do swarm, no caso de um magnet) e deixa marcar os arquivos a baixar, como
 o `--select`; **All** e **None** marcam tudo ou nada.
 
-Um arquivo que você não escolheu ainda pode aparecer na pasta do download, às vezes com o tamanho cheio: as peças de um
-torrent atravessam a fronteira entre arquivos, então a peça que ele divide com um arquivo escolhido também é gravada
-nele. Só essa peça ocupa espaço em sistemas de arquivos com arquivos esparsos (APFS, ext4, Btrfs, NTFS). Em exFAT ou
-FAT32 (muitos pendrives e cartões de memória) o arquivo ocupa o tamanho cheio, então escolha uma pasta em outro sistema
-de arquivos ou reserve esse espaço. Os arquivos não escolhidos podem ser apagados quando o download terminar.
+Com o cliente embutido, um arquivo que você não escolheu ainda pode aparecer na pasta do download, às vezes com o
+tamanho cheio: as peças de um torrent atravessam a fronteira entre arquivos, então a peça que ele divide com um arquivo
+escolhido também é gravada nele. Só essa peça ocupa espaço em sistemas de arquivos com arquivos esparsos (APFS, ext4,
+Btrfs, NTFS). Em exFAT, FAT32 (muitos pendrives e cartões de memória) ou HFS+ (discos externos antigos de Mac) o
+arquivo ocupa o tamanho cheio, então escolha uma pasta em outro sistema de arquivos ou reserve esse espaço. Os arquivos
+não escolhidos podem ser apagados quando o download e o compartilhamento terminarem: a peça dividida é necessária para
+semear ou conferir o torrent de novo.
 
 <!-- SCREENSHOT: desktop-torrent-files.png: the Choose files window with some files ticked -->
 

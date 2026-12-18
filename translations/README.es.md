@@ -219,11 +219,13 @@ La selección, `--list-files` y `--seed-time` requieren el cliente nativo (`--fe
 Transmission admite `--select` y `--seed-ratio`. Con `--jsonl`, los eventos `torrent_stats` informan de peers,
 seeders, velocidades, ratio y trackers.
 
-Un archivo que no elegiste puede aparecer igual en la carpeta de la descarga, a veces con su tamaño completo: las piezas
-de un torrent cruzan el límite entre archivos, así que la pieza que comparte con un archivo elegido también se escribe
-en él. Solo esa pieza ocupa espacio en sistemas de archivos con archivos dispersos (APFS, ext4, Btrfs, NTFS). En exFAT
-o FAT32 (muchas memorias USB y tarjetas de memoria) el archivo ocupa su tamaño completo, así que elige una carpeta en
-otro sistema de archivos o reserva ese espacio. Los archivos no elegidos se pueden borrar cuando termina la descarga.
+Con el cliente integrado, un archivo que no elegiste puede aparecer igual en la carpeta de la descarga, a veces con su
+tamaño completo: las piezas de un torrent cruzan el límite entre archivos, así que la pieza que comparte con un archivo
+elegido también se escribe en él. Solo esa pieza ocupa espacio en sistemas de archivos con archivos dispersos (APFS,
+ext4, Btrfs, NTFS). En exFAT, FAT32 (muchas memorias USB y tarjetas de memoria) o HFS+ (discos externos antiguos de
+Mac) el archivo ocupa su tamaño completo, así que elige una carpeta en otro sistema de archivos o reserva ese espacio.
+Los archivos no elegidos se pueden borrar cuando terminan la descarga y el compartir: la pieza compartida hace falta
+para sembrar o verificar el torrent de nuevo.
 
 ### Descargas de video
 
