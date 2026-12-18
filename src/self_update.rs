@@ -1002,7 +1002,11 @@ mod tests {
         assert_eq!(
             brew,
             vec![Step::Run {
-                program: "/opt/homebrew/bin/brew".into(),
+                // Path::join uses the platform's separator.
+                program: Path::new("/opt/homebrew")
+                    .join("bin/brew")
+                    .to_string_lossy()
+                    .into_owned(),
                 args: vec!["upgrade".into(), BREW_FORMULA.into()],
             }]
         );
