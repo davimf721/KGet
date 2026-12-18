@@ -963,6 +963,14 @@ fn dispatch(
                         )
                     }
                     VideoEvent::Saved(path) if !jsonl => println!("SAVED: {path}"),
+                    // Structured for --jsonl, so the apps can show it (KGE-45).
+                    VideoEvent::Log(l) if l == crate::ytdlp::FFMPEG_MISSING_NOTE => {
+                        if jsonl {
+                            status(l);
+                        } else if !quiet {
+                            eprintln!("Note: {l}");
+                        }
+                    }
                     VideoEvent::Log(l) if !quiet => println!("{l}"),
                     _ => {}
                 },
