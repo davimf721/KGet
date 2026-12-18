@@ -3,7 +3,7 @@
     "description": "Download manager for HTTP, FTP, SFTP, torrents, video sites and AI models (command line and desktop app).",
     "homepage": "https://github.com/davimf721/KGet",
     "license": "MIT",
-    "notes": "Run 'kget' in a terminal, or open KGet from the Start menu (Scoop Apps). kget:// links (browser extension) are not registered; the winget/MSI install registers them.",
+    "notes": "Run 'kget' in a terminal, or open KGet from the Start menu (Scoop Apps). kget:// links are not registered (the MSI/winget install does). For the browser extension, run: kget native-host install",
     "architecture": {
         "64bit": {
             "url": [
