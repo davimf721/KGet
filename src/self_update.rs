@@ -623,6 +623,7 @@ pub fn execute(
             }
             Step::WingetOrMsi { asset } => {
                 refuse_in_test(test, step)?;
+                let mut via_winget = false;
                 if winget_has_package() {
                     let args: Vec<String> = ["upgrade", "--id", WINGET_ID, "-e"]
                         .map(String::from)
@@ -631,8 +632,14 @@ pub fn execute(
                         "Starting in a new window: winget {}",
                         args.join(" ")
                     ));
-                    start_detached("winget", &args)?;
-                } else {
+                    // If winget cannot be started after all, the .msi
+                    // updates the same installation.
+                    match start_detached("winget", &args) {
+                        Ok(()) => via_winget = true,
+                        Err(e) => status(format!("{e}; using the installer instead")),
+                    }
+                }
+                if !via_winget {
                     let dir = std::env::temp_dir();
                     let file = fetch(asset, &dir)?;
                     let msi = dir.join(asset);
@@ -1132,11 +1139,13 @@ pub fn windows_command_line<S: AsRef<str>>(args: &[S]) -> String {
 
 /// The executable `program` names: itself when it has a folder, else the
 /// first `program` (or `program.exe`) in an absolute folder of `path`
-/// (`PATH`). The current folder is never searched.
+/// (`PATH`). The current folder is never searched. Only `.exe` is tried,
+/// not every `PATHEXT` extension, on purpose: the programs started are
+/// powershell, winget and msiexec (cargo comes with its full path).
 pub fn find_program(program: &str, path: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
     let p = Path::new(program);
     if p.components().count() > 1 {
-        return p.is_file().then(|| p.to_path_buf());
+        return is_program_file(p).then(|| p.to_path_buf());
     }
     let names: Vec<String> = if p.extension().is_some() {
         vec![program.to_string()]
@@ -1146,7 +1155,14 @@ pub fn find_program(program: &str, path: Option<&std::ffi::OsStr>) -> Option<Pat
     std::env::split_paths(path?)
         .filter(|dir| dir.is_absolute())
         .flat_map(|dir| names.iter().map(move |n| dir.join(n)))
-        .find(|candidate| candidate.is_file())
+        .find(|candidate| is_program_file(candidate))
+}
+
+/// Is `path` a file, without following a link? winget is usually an app
+/// execution alias (`WindowsApps\winget.exe`), a reparse point that
+/// `fs::metadata` cannot open; std's own program search accepts it too.
+fn is_program_file(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| !m.is_dir())
 }
 
 /// Start `program` in a window of its own and do not wait for it. Nothing
@@ -1842,6 +1858,20 @@ mod tests {
         // A relative folder in PATH (here the current one) is skipped.
         let cwd_only = std::env::join_paths([Path::new(".")]).unwrap();
         assert_eq!(find_program("Cargo.toml", Some(&cwd_only)), None);
+        // A link that cannot be followed (as winget's app execution alias)
+        // still counts.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(dir.path().join("nowhere"), bin.join("alias.exe")).unwrap();
+            assert!(std::fs::metadata(bin.join("alias.exe")).is_err());
+            assert_eq!(
+                find_program("alias", Some(&path)),
+                Some(bin.join("alias.exe"))
+            );
+        }
+        // A folder is not a program.
+        std::fs::create_dir(bin.join("folder.exe")).unwrap();
+        assert_eq!(find_program("folder", Some(&path)), None);
         // A program with a folder is taken as is.
         let full = bin.join("tool");
         assert_eq!(
