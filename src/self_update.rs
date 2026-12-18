@@ -1092,49 +1092,135 @@ fn run_and_wait(program: &str, args: &[String], jsonl: bool) -> Result<(), Updat
     Ok(())
 }
 
-/// What [`start_detached`] runs on Windows: `cmd /C start "KGet update"
-/// <program> <args>`. `start` opens a console of its own with its own
-/// handles, so the program writes to that window (not to the terminal kget
-/// was started from, nor to a pipe reading `--jsonl`), and its prompts wait
-/// for the user.
-pub fn windows_detached_command(program: &str, args: &[String]) -> (String, Vec<String>) {
-    let mut all = vec![
-        "/C".to_string(),
-        "start".to_string(),
-        "KGet update".to_string(),
-        program.to_string(),
-    ];
-    all.extend(args.iter().cloned());
-    ("cmd".to_string(), all)
+/// `args` as one Windows command line, quoted the way
+/// `CommandLineToArgvW` and the C runtime split it again: an argument with
+/// a space, a tab or a quote (or an empty one) goes in quotes, a quote is
+/// escaped, and backslashes before a quote are doubled. No shell reads it.
+pub fn windows_command_line<S: AsRef<str>>(args: &[S]) -> String {
+    let mut line = String::new();
+    for (i, arg) in args.iter().enumerate() {
+        let arg = arg.as_ref();
+        if i > 0 {
+            line.push(' ');
+        }
+        if !arg.is_empty() && !arg.contains([' ', '\t', '\n', '"']) {
+            line.push_str(arg);
+            continue;
+        }
+        line.push('"');
+        let mut backslashes = 0;
+        for c in arg.chars() {
+            match c {
+                '\\' => backslashes += 1,
+                '"' => {
+                    line.extend(std::iter::repeat_n('\\', backslashes * 2 + 1));
+                    line.push('"');
+                    backslashes = 0;
+                }
+                _ => {
+                    line.extend(std::iter::repeat_n('\\', backslashes));
+                    line.push(c);
+                    backslashes = 0;
+                }
+            }
+        }
+        line.extend(std::iter::repeat_n('\\', backslashes * 2));
+        line.push('"');
+    }
+    line
 }
 
-/// Start `program` in a window of its own and do not wait for it. Its
-/// stdio never reaches kget's: on Windows `start` gives the new window its
-/// own console; elsewhere it goes to the null device.
-fn start_detached(program: &str, args: &[String]) -> Result<(), UpdateFailed> {
-    let mut cmd = if cfg!(windows) {
-        let (cmd_program, cmd_args) = windows_detached_command(program, args);
-        let mut c = Command::new(cmd_program);
-        c.args(cmd_args);
-        c
-    } else {
-        let mut c = Command::new(program);
-        c.args(args);
-        c
-    };
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        // cmd itself needs no window: start opens the visible one.
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
+/// The executable `program` names: itself when it has a folder, else the
+/// first `program` (or `program.exe`) in an absolute folder of `path`
+/// (`PATH`). The current folder is never searched.
+pub fn find_program(program: &str, path: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    let p = Path::new(program);
+    if p.components().count() > 1 {
+        return p.is_file().then(|| p.to_path_buf());
     }
-    cmd.spawn()
-        .map(|_| ())
-        .map_err(|e| UpdateFailed(format!("cannot start {program}: {e}")))
+    let names: Vec<String> = if p.extension().is_some() {
+        vec![program.to_string()]
+    } else {
+        vec![format!("{program}.exe"), program.to_string()]
+    };
+    std::env::split_paths(path?)
+        .filter(|dir| dir.is_absolute())
+        .flat_map(|dir| names.iter().map(move |n| dir.join(n)))
+        .find(|candidate| candidate.is_file())
+}
+
+/// Start `program` in a window of its own and do not wait for it. Nothing
+/// of kget's stdio reaches it: on Windows it gets a new console and uses
+/// that window (see [`start_in_new_console`]); elsewhere its stdio is the
+/// null device.
+fn start_detached(program: &str, args: &[String]) -> Result<(), UpdateFailed> {
+    #[cfg(windows)]
+    let started = start_in_new_console(program, args);
+    #[cfg(not(windows))]
+    let started = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map(|_| ());
+    started.map_err(|e| UpdateFailed(format!("cannot start {program}: {e}")))
+}
+
+/// `CreateProcessW` with `CREATE_NEW_CONSOLE`, no inherited handles and no
+/// `STARTF_USESTDHANDLES`, so the program reads and writes its new window.
+/// `std::process::Command` always passes kget's handles instead: the
+/// output would go to kget's terminal (or into the `--jsonl` pipe) and the
+/// window would stay empty. No shell is involved (see
+/// `system_open::tests::nothing_runs_cmd`).
+#[cfg(windows)]
+fn start_in_new_console(program: &str, args: &[String]) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        CREATE_NEW_CONSOLE, CreateProcessW, PROCESS_INFORMATION, STARTUPINFOW,
+    };
+
+    let exe = find_program(program, std::env::var_os("PATH").as_deref()).ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::NotFound, format!("{program} not found"))
+    })?;
+    let mut words = vec![exe.to_string_lossy().into_owned()];
+    words.extend(args.iter().cloned());
+    let application: Vec<u16> = exe.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut command_line: Vec<u16> = windows_command_line(&words)
+        .encode_utf16()
+        .chain(Some(0))
+        .collect();
+    // SAFETY: both structs are plain data for which all zeros is valid.
+    let mut startup: STARTUPINFOW = unsafe { std::mem::zeroed() };
+    startup.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+    let mut info: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: the strings are NUL-terminated UTF-16 that outlive the call,
+    // the command line buffer is writable as CreateProcessW requires, and
+    // the null pointers are the documented defaults.
+    let ok = unsafe {
+        CreateProcessW(
+            application.as_ptr(),
+            command_line.as_mut_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+            CREATE_NEW_CONSOLE,
+            std::ptr::null(),
+            std::ptr::null(),
+            &startup,
+            &mut info,
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: CreateProcessW succeeded, so both handles are open and ours.
+    unsafe {
+        CloseHandle(info.hProcess);
+        CloseHandle(info.hThread);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1714,22 +1800,53 @@ mod tests {
     }
 
     #[test]
-    fn windows_window_comes_from_start() {
-        let (program, args) = windows_detached_command(
-            r"C:\Users\Ana Maria\.cargo\bin\cargo.exe",
-            &["install".into(), "Kget".into()],
-        );
-        assert_eq!(program, "cmd");
+    fn quotes_a_windows_command_line() {
         assert_eq!(
-            args,
-            [
-                "/C",
-                "start",
-                "KGet update",
+            windows_command_line(&[
                 r"C:\Users\Ana Maria\.cargo\bin\cargo.exe",
                 "install",
-                "Kget"
-            ]
+                "Kget",
+            ]),
+            r#""C:\Users\Ana Maria\.cargo\bin\cargo.exe" install Kget"#
+        );
+        // The Scoop step: one argument with spaces, semicolons and quotes.
+        assert_eq!(
+            windows_command_line(&["powershell", "-Command", "a; Read-Host 'x y'"]),
+            r#"powershell -Command "a; Read-Host 'x y'""#
+        );
+        assert_eq!(windows_command_line(&["a", ""]), r#"a """#);
+        assert_eq!(windows_command_line(&[r#"say "hi""#]), r#""say \"hi\"""#);
+        // Backslashes count only before a quote.
+        assert_eq!(windows_command_line(&[r"C:\a b\"]), r#""C:\a b\\""#);
+        assert_eq!(windows_command_line(&[r#"x\"y z"#]), r#""x\\\"y z""#);
+        assert_eq!(windows_command_line(&[r"C:\no\space"]), r"C:\no\space");
+        // Shell characters are plain text: no shell reads this line.
+        assert_eq!(windows_command_line(&["a&b|c"]), "a&b|c");
+    }
+
+    #[test]
+    fn finds_a_program_on_the_path_but_not_in_the_current_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        std::fs::write(bin.join("winget.exe"), b"").unwrap();
+        std::fs::write(bin.join("tool"), b"").unwrap();
+        let path = std::env::join_paths([Path::new("relative"), bin.as_path()]).unwrap();
+        assert_eq!(
+            find_program("winget", Some(&path)),
+            Some(bin.join("winget.exe"))
+        );
+        assert_eq!(find_program("tool", Some(&path)), Some(bin.join("tool")));
+        assert_eq!(find_program("missing", Some(&path)), None);
+        assert_eq!(find_program("winget", None), None);
+        // A relative folder in PATH (here the current one) is skipped.
+        let cwd_only = std::env::join_paths([Path::new(".")]).unwrap();
+        assert_eq!(find_program("Cargo.toml", Some(&cwd_only)), None);
+        // A program with a folder is taken as is.
+        let full = bin.join("tool");
+        assert_eq!(
+            find_program(&full.to_string_lossy(), Some(&path)),
+            Some(full.clone())
         );
     }
 
