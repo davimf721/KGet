@@ -1092,24 +1092,46 @@ fn run_and_wait(program: &str, args: &[String], jsonl: bool) -> Result<(), Updat
     Ok(())
 }
 
-/// Start `program` in a window of its own and do not wait for it.
+/// What [`start_detached`] runs on Windows: `cmd /C start "KGet update"
+/// <program> <args>`. `start` opens a console of its own with its own
+/// handles, so the program writes to that window (not to the terminal kget
+/// was started from, nor to a pipe reading `--jsonl`), and its prompts wait
+/// for the user.
+pub fn windows_detached_command(program: &str, args: &[String]) -> (String, Vec<String>) {
+    let mut all = vec![
+        "/C".to_string(),
+        "start".to_string(),
+        "KGet update".to_string(),
+        program.to_string(),
+    ];
+    all.extend(args.iter().cloned());
+    ("cmd".to_string(), all)
+}
+
+/// Start `program` in a window of its own and do not wait for it. Its
+/// stdio never reaches kget's: on Windows `start` gives the new window its
+/// own console; elsewhere it goes to the null device.
 fn start_detached(program: &str, args: &[String]) -> Result<(), UpdateFailed> {
-    let mut cmd = Command::new(program);
-    cmd.args(args);
-    // On Windows the stdio is left alone: redirecting any of it passes the
-    // handles to the new process, which then writes to and reads from NUL
-    // instead of its new console (an empty window whose prompts end at
-    // once).
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
-        cmd.creation_flags(CREATE_NEW_CONSOLE);
-    }
-    #[cfg(not(windows))]
+    let mut cmd = if cfg!(windows) {
+        let (cmd_program, cmd_args) = windows_detached_command(program, args);
+        let mut c = Command::new(cmd_program);
+        c.args(cmd_args);
+        c
+    } else {
+        let mut c = Command::new(program);
+        c.args(args);
+        c
+    };
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // cmd itself needs no window: start opens the visible one.
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
     cmd.spawn()
         .map(|_| ())
         .map_err(|e| UpdateFailed(format!("cannot start {program}: {e}")))
@@ -1667,7 +1689,17 @@ mod tests {
             std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
         assert!(!app_is_running(&bundle));
-        let mut child = Command::new(&exe).spawn().unwrap();
+        // On Linux, a fork by another test thread while the script was
+        // still open for writing makes exec fail with ETXTBSY: try again.
+        let mut child = (0..50)
+            .find_map(|_| match Command::new(&exe).spawn() {
+                Err(e) if e.raw_os_error() == Some(26) => {
+                    std::thread::sleep(Duration::from_millis(50));
+                    None
+                }
+                other => Some(other.unwrap()),
+            })
+            .expect("spawn the fake app");
         let mut seen = false;
         for _ in 0..50 {
             if app_is_running(&bundle) {
@@ -1679,6 +1711,26 @@ mod tests {
         let _ = child.kill();
         let _ = child.wait();
         assert!(seen, "pgrep did not find {}", exe.display());
+    }
+
+    #[test]
+    fn windows_window_comes_from_start() {
+        let (program, args) = windows_detached_command(
+            r"C:\Users\Ana Maria\.cargo\bin\cargo.exe",
+            &["install".into(), "Kget".into()],
+        );
+        assert_eq!(program, "cmd");
+        assert_eq!(
+            args,
+            [
+                "/C",
+                "start",
+                "KGet update",
+                r"C:\Users\Ana Maria\.cargo\bin\cargo.exe",
+                "install",
+                "Kget"
+            ]
+        );
     }
 
     #[test]
