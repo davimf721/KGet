@@ -9,7 +9,7 @@ the [CHANGELOG](../CHANGELOG.md) has the full list of changes per version.
 Candidates, not commitments:
 - Browser extension in the browser stores (today it is loaded from `browser-extension/`).
 - Packages for winget and Flathub.
-- Automatic updates.
+- Automatic updates inside the apps (KGE-59). Since 1.9.1, `kget update` already updates KGet from the terminal.
 
 ## Ideas
 

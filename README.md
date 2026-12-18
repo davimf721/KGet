@@ -1,6 +1,6 @@
 <img width="1000" height="500" alt="KGet Banner" src="https://github.com/user-attachments/assets/d0888e3f-90a2-42d6-a9aa-b216dc36f1f4" />
 
-# KGet v1.9.0
+# KGet v1.9.1
 
 **A fast, modern download manager written in Rust.**  
 HTTP/HTTPS · FTP/SFTP · WebDAV · BitTorrent · Metalink · yt-dlp · Hugging Face · Ollama · CLI · TUI · GUI · MCP · Library
@@ -151,14 +151,14 @@ brew trust davimf721/kget
 ### Pre-built binaries
 
 Download the latest release from [Releases](https://github.com/davimf721/KGet/releases):
-- **macOS app** — `KGet-1.9.0-macOS-Native.dmg` (native SwiftUI app for Apple Silicon, no Rust needed)
-- **Windows installer** — `KGet-1.9.0-windows-x64.msi` (desktop app, Start menu shortcut, optional `kget` in PATH)
-- **Linux packages** — `KGet-1.9.0-x86_64.AppImage` (any distro) and `kget_1.9.0_amd64.deb` (Debian, Ubuntu); both need glibc 2.35 or newer
-- **Desktop app without installing** — `kget-1.9.0-linux-x64-gui` / `.tar.gz` (Linux x86_64), `kget-1.9.0-windows-x64-gui.exe` / `.zip` (Windows x64)
-- **macOS CLI** — `kget-1.9.0-macos-arm64` (Apple Silicon) / `kget-1.9.0-macos-x64` (Intel)
-- **Linux CLI** — `kget-1.9.0-linux-x64`, `kget-1.9.0-linux-x64-static` (musl), `kget-1.9.0-linux-arm64`
-- **Windows CLI** — `kget-1.9.0-windows-x64.exe` / `.zip`
-- Verify with `SHA256SUMS-1.9.0.txt`
+- **macOS app** — `KGet-1.9.1-macOS-Native.dmg` (native SwiftUI app for Apple Silicon, no Rust needed)
+- **Windows installer** — `KGet-1.9.1-windows-x64.msi` (desktop app, Start menu shortcut, optional `kget` in PATH)
+- **Linux packages** — `KGet-1.9.1-x86_64.AppImage` (any distro) and `kget_1.9.1_amd64.deb` (Debian, Ubuntu); both need glibc 2.35 or newer
+- **Desktop app without installing** — `kget-1.9.1-linux-x64-gui` / `.tar.gz` (Linux x86_64), `kget-1.9.1-windows-x64-gui.exe` / `.zip` (Windows x64)
+- **macOS CLI** — `kget-1.9.1-macos-arm64` (Apple Silicon) / `kget-1.9.1-macos-x64` (Intel)
+- **Linux CLI** — `kget-1.9.1-linux-x64`, `kget-1.9.1-linux-x64-static` (musl), `kget-1.9.1-linux-arm64`
+- **Windows CLI** — `kget-1.9.1-windows-x64.exe` / `.zip`
+- Verify with `SHA256SUMS-1.9.1.txt`
 
 ### From crates.io
 
@@ -676,13 +676,13 @@ KGet is also a reusable Rust library. Add it to your project:
 
 ```toml
 [dependencies]
-Kget = "1.9.0"
+Kget = "1.9.1"
 
 # Optional: torrent client
-Kget = { version = "1.9.0", features = ["torrent-native"] }
+Kget = { version = "1.9.1", features = ["torrent-native"] }
 
 # Optional: async API
-Kget = { version = "1.9.0", features = ["async"] }
+Kget = { version = "1.9.1", features = ["async"] }
 ```
 
 ### Builder API (recommended)
