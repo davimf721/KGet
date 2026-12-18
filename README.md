@@ -215,7 +215,19 @@ kget --doctor
 
 # Is there a newer KGet? (the desktop app checks once a day; turn it off with gui.check_updates)
 kget --check-update
+
+# Update KGet the way it was installed (--check shows what it would do)
+kget update
 ```
+
+`kget update` finds out how KGet was installed and updates it that way: Homebrew, Scoop and `cargo install`
+run their own upgrade; winget is used when it has the package, else the `.msi` is downloaded and started; the
+`.deb` is installed with `sudo apt-get`; an AppImage, the macOS app (Apple Silicon DMG) and a binary copied by
+hand are replaced in place. Every downloaded file is checked against the release's `SHA256SUMS` first. An AUR
+install is left to your AUR helper, and so is anything `kget update` did not install (a build in `target/`, Nix, an
+rpm package, a global Scoop install, a `kget` inside another program's AppImage or app): it says what to run
+instead. On Windows, the installer or package manager opens in its own window and
+`kget` exits so it can be replaced.
 
 ### Protocols
 
@@ -637,6 +649,7 @@ Run `kget --help` for the full list.
 | `--via-daemon` | Run the download through the background daemon |
 | `--doctor` | Print diagnostics and exit |
 | `--check-update` | Say whether a newer KGet is available (asks GitHub, 3 s at most; with `--jsonl`, one `update` event) |
+| `update [--check]` | Update KGet the way it was installed; `--check` only shows the steps (with `--jsonl`: `update`, `status`, `completed` or `error` events) |
 | `--ftp`, `--sftp`, `--webdav` | Force FTP / SFTP / WebDAV |
 | `--ytdlp` | Route through yt-dlp (auto-detected for video sites) |
 | `--quality <q>` | yt-dlp quality: `best`, `1080p`, `720p`, `480p`, `360p`, `audio` |

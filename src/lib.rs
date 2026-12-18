@@ -121,6 +121,7 @@ pub mod protocol;
 pub mod queue;
 pub mod rules;
 pub mod runner;
+pub mod self_update;
 pub mod single_instance;
 pub mod source;
 pub mod system_open;

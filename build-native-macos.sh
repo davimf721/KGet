@@ -163,7 +163,9 @@ if [ -f "logo.png" ]; then
     cp "logo.png" "${TEMP_APP}/Contents/Resources/logo.png"
 fi
 
-# Copy Info.plist
+# Copy Info.plist. Keep it XML (PlistBuddy below keeps the format): `kget update`
+# reads CFBundleIdentifier from it as text, and treats an app with a binary
+# Info.plist as not KGet's, so it would stop updating the app.
 cp "$SWIFT_PROJECT_DIR/Info.plist" "${TEMP_APP}/Contents/Info.plist"
 
 # Replace placeholders in Info.plist

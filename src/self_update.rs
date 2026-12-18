@@ -1,0 +1,1890 @@
+//! `kget update`: install the latest release the same way KGet was
+//! installed (KGE-118).
+//!
+//! 1. [`detect`] works out how this copy was installed from where its
+//!    executable is (Homebrew's `Cellar`, Scoop's `apps`, `.cargo/bin`, an
+//!    AppImage, `KGet.app`, `Program Files`) and, on Linux, which package
+//!    owns it (`dpkg -S`, `pacman -Qo`).
+//! 2. [`plan`] turns that into [`Step`]s: run the package manager, or
+//!    download a release file and put it in place.
+//! 3. [`execute`] runs the steps. Every downloaded file is checked against
+//!    the release's `SHA256SUMS-X.Y.Z.txt` before it is used.
+//!
+//! When the copy is not one KGet installed (an AppImage or a `.app` of
+//! another program, a build in `target/`, Nix, an rpm package), detection
+//! returns [`Install::Unmanaged`] and nothing is replaced.
+//!
+//! On Windows a running executable cannot be replaced or removed, so the
+//! package managers (Scoop, winget, cargo) and the `.msi` are started in
+//! their own window and `kget update` exits right away; a standalone
+//! `kget.exe` is renamed to `kget.exe.old` (or `kget.exe.old.N` when that
+//! one is still in use, for example by the tray app; all are removed by the
+//! next `kget update`) and the new one takes its name. Every file is
+//! downloaded and checked before the first one is replaced, and `kget-gui`
+//! is replaced before `kget`.
+//!
+//! Under `KGET_TEST`, no package manager, installer or `hdiutil` is run,
+//! no server other than GitHub's release downloads is accepted unless
+//! `KGET_UPDATE_URL` is set, and a file is replaced only when it is the one
+//! [`EXE_ENV`] names (or the `kget-gui` next to it): a test never changes
+//! the binary that runs it.
+
+use crate::config::ProxyConfig;
+use crate::update::{LatestRelease, ReleaseAsset};
+use sha2::{Digest, Sha256};
+use std::fmt;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+/// Replaces the path of the running executable (tests).
+pub const EXE_ENV: &str = "KGET_UPDATE_EXE";
+/// The only place release files are downloaded from, unless `KGET_TEST`
+/// is set and `KGET_UPDATE_URL` points at a test server.
+pub const DOWNLOAD_PREFIX: &str = "https://github.com/davimf721/KGet/releases/download/";
+/// Homebrew formula of the tap.
+pub const BREW_FORMULA: &str = "davimf721/kget/kget";
+/// winget package identifier.
+pub const WINGET_ID: &str = "davimf721.KGet";
+/// `CFBundleIdentifier` of the macOS app.
+pub const APP_BUNDLE_ID: &str = "com.davimf721.kget";
+
+/// How this copy of KGet was installed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Install {
+    /// `brew install`, with the Homebrew prefix (`/opt/homebrew`)
+    Homebrew { prefix: PathBuf },
+    /// `scoop install kget`; `global` for `scoop install -g` (all users)
+    Scoop { global: bool },
+    /// The `.msi`, directly or through winget
+    Msi,
+    /// `cargo install Kget`, with the directory of `cargo`
+    Cargo { bin_dir: PathBuf },
+    /// The `.deb` package
+    Deb,
+    /// A pacman package (the AUR)
+    Pacman,
+    /// An AppImage, with the path of the `.AppImage` file
+    AppImage { path: PathBuf },
+    /// The macOS app, with the path of `KGet.app`
+    MacApp { bundle: PathBuf },
+    /// A binary copied by hand (release `.tar.gz`, `.zip` or `.exe`)
+    Standalone { exe: PathBuf },
+    /// A copy KGet must not replace (inside another program's AppImage or
+    /// app, a build in `target/`, Nix, rpm); `reason` says what to do
+    Unmanaged { exe: PathBuf, reason: String },
+}
+
+impl fmt::Display for Install {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Install::Homebrew { .. } => write!(f, "Homebrew"),
+            Install::Scoop { global: false } => write!(f, "Scoop"),
+            Install::Scoop { global: true } => write!(f, "Scoop (global)"),
+            Install::Msi => write!(f, "the Windows installer (.msi or winget)"),
+            Install::Cargo { .. } => write!(f, "cargo install"),
+            Install::Deb => write!(f, "the .deb package"),
+            Install::Pacman => write!(f, "a pacman package (AUR)"),
+            Install::AppImage { path } => write!(f, "an AppImage ({})", path.display()),
+            Install::MacApp { bundle } => write!(f, "the macOS app ({})", bundle.display()),
+            Install::Standalone { exe } => write!(f, "a standalone binary ({})", exe.display()),
+            Install::Unmanaged { exe, .. } => {
+                write!(f, "a copy kget update does not manage ({})", exe.display())
+            }
+        }
+    }
+}
+
+/// Package that owns a file, as the Linux package manager reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Owner {
+    Dpkg,
+    Pacman,
+    Rpm,
+}
+
+/// Facts about the running copy that [`detect`] needs.
+#[derive(Debug, Clone)]
+pub struct Probe {
+    /// The executable, links resolved
+    pub exe: PathBuf,
+    /// `APPIMAGE`, set by the AppImage runtime. Every process started from
+    /// an AppImage inherits it (the terminal of an editor shipped as one),
+    /// so it only counts when `exe` is under `appdir`.
+    pub appimage: Option<PathBuf>,
+    /// `APPDIR`, where the AppImage runtime mounted the image
+    pub appdir: Option<PathBuf>,
+    /// Scoop roots from `SCOOP` and `SCOOP_GLOBAL` (`true` for the global
+    /// one), for Scoop installed somewhere other than a `scoop` folder
+    pub scoop_roots: Vec<(PathBuf, bool)>,
+    /// `$CARGO_HOME/bin` (default `~/.cargo/bin`)
+    pub cargo_bin: Option<PathBuf>,
+    /// `windows`, `macos`, `linux`, ...
+    pub os: &'static str,
+}
+
+impl Probe {
+    /// The running process.
+    pub fn current() -> std::io::Result<Self> {
+        let exe = match std::env::var_os(EXE_ENV).filter(|v| !v.is_empty()) {
+            Some(p) => PathBuf::from(p),
+            None => std::env::current_exe()?,
+        };
+        let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
+        let cargo_bin = std::env::var_os("CARGO_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| dirs::home_dir().map(|h| h.join(".cargo")))
+            .map(|c| c.join("bin"));
+        let var = |name: &str| {
+            std::env::var_os(name)
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        };
+        let scoop_roots = [("SCOOP", false), ("SCOOP_GLOBAL", true)]
+            .into_iter()
+            .filter_map(|(name, global)| var(name).map(|p| (p, global)))
+            .collect();
+        Ok(Self {
+            exe,
+            appimage: var("APPIMAGE"),
+            appdir: var("APPDIR").map(|d| std::fs::canonicalize(&d).unwrap_or(d)),
+            scoop_roots,
+            cargo_bin,
+            os: std::env::consts::OS,
+        })
+    }
+}
+
+/// How the copy described by `probe` was installed. `owner` asks the Linux
+/// package manager who owns a file (see [`package_owner`]).
+pub fn detect(probe: &Probe, owner: impl Fn(&Path) -> Option<Owner>) -> Install {
+    let exe = &probe.exe;
+    let unmanaged = |reason: String| Install::Unmanaged {
+        exe: exe.clone(),
+        reason,
+    };
+    // APPIMAGE alone is not enough: a kget started from the terminal of
+    // another AppImage (an editor) inherits it, and replacing that file
+    // would overwrite the other program.
+    if let (Some(path), Some(dir)) = (&probe.appimage, &probe.appdir)
+        && exe.starts_with(dir)
+    {
+        return Install::AppImage { path: path.clone() };
+    }
+    // Compare with forward slashes and, on Windows, without case.
+    let mut text = exe.to_string_lossy().replace('\\', "/");
+    if probe.os == "windows" {
+        text = text.to_lowercase();
+    }
+    if probe.os != "windows" && text.starts_with("/nix/store/") {
+        return unmanaged(
+            "KGet comes from Nix: update it with Nix (for example nix profile upgrade)".into(),
+        );
+    }
+    if let Some(i) = text.find("/Cellar/kget/") {
+        return Install::Homebrew {
+            prefix: PathBuf::from(&text[..i]),
+        };
+    }
+    if let Some(i) = text.find(".app/Contents/MacOS/") {
+        let bundle = PathBuf::from(&text[..i + ".app".len()]);
+        if !is_kget_app(&bundle) {
+            return unmanaged(format!(
+                "kget runs from inside {}, which is not the KGet app: update that program instead",
+                bundle.display()
+            ));
+        }
+        return Install::MacApp { bundle };
+    }
+    if probe.os == "windows" {
+        for (root, global) in &probe.scoop_roots {
+            let mut root = root.to_string_lossy().replace('\\', "/").to_lowercase();
+            if !root.ends_with('/') {
+                root.push('/');
+            }
+            if text.starts_with(&format!("{root}apps/kget/")) {
+                return Install::Scoop { global: *global };
+            }
+        }
+        if text.contains("/scoop/apps/kget/") {
+            return Install::Scoop {
+                global: text.contains("/programdata/scoop/"),
+            };
+        }
+        if text.contains("/program files/kget/") || text.contains("/program files (x86)/kget/") {
+            return Install::Msi;
+        }
+    }
+    if let (Some(bin), Some(dir)) = (&probe.cargo_bin, exe.parent())
+        && same_dir(bin, dir)
+    {
+        return Install::Cargo {
+            bin_dir: bin.clone(),
+        };
+    }
+    if built_from_source(&text) {
+        return unmanaged(format!(
+            "{} was built from source: update it with git pull and cargo build --release",
+            exe.display()
+        ));
+    }
+    if probe.os == "linux" {
+        match owner(exe) {
+            Some(Owner::Dpkg) => return Install::Deb,
+            Some(Owner::Pacman) => return Install::Pacman,
+            Some(Owner::Rpm) => {
+                return unmanaged(
+                    "kget belongs to an rpm package: update it with your package manager \
+                     (for example dnf upgrade kget or zypper update kget)"
+                        .into(),
+                );
+            }
+            None => {}
+        }
+    }
+    Install::Standalone { exe: exe.clone() }
+}
+
+/// Is the executable at `path` (with `/` separators) in a cargo build
+/// folder (`target/release`, `target/debug`, `target/<triple>/release`)?
+fn built_from_source(path: &str) -> bool {
+    let mut names: Vec<_> = path.split('/').map(str::to_lowercase).collect();
+    names.pop();
+    names.iter().rposition(|n| n == "target").is_some_and(|i| {
+        names[i + 1..]
+            .iter()
+            .any(|n| n == "release" || n == "debug")
+    })
+}
+
+/// Is `bundle` the KGet app? Its `Info.plist` must name
+/// [`APP_BUNDLE_ID`] and it must have the `KGet` executable. A binary
+/// plist counts as not KGet's (the app ships an XML one).
+pub fn is_kget_app(bundle: &Path) -> bool {
+    let contents = bundle.join("Contents");
+    if !contents.join("MacOS/KGet").is_file() {
+        return false;
+    }
+    let Ok(plist) = std::fs::read_to_string(contents.join("Info.plist")) else {
+        return false;
+    };
+    plist_string(&plist, "CFBundleIdentifier").as_deref() == Some(APP_BUNDLE_ID)
+}
+
+/// The `<string>` value after `<key>key</key>` in an XML plist.
+fn plist_string(xml: &str, key: &str) -> Option<String> {
+    let after = &xml[xml.find(&format!("<key>{key}</key>"))?..];
+    let start = after.find("<string>")? + "<string>".len();
+    let end = after[start..].find("</string>")?;
+    // Only whitespace may separate the key from its value.
+    let between = &after[format!("<key>{key}</key>").len()..start - "<string>".len()];
+    between
+        .trim()
+        .is_empty()
+        .then(|| after[start..start + end].trim().to_string())
+}
+
+fn same_dir(a: &Path, b: &Path) -> bool {
+    let a = std::fs::canonicalize(a).unwrap_or_else(|_| a.to_path_buf());
+    let b = std::fs::canonicalize(b).unwrap_or_else(|_| b.to_path_buf());
+    a == b
+}
+
+/// Which Linux package manager owns `path`, if any (runs `dpkg -S`,
+/// `pacman -Qqo` and `rpm -qf`, without a shell, output discarded).
+pub fn package_owner(path: &Path) -> Option<Owner> {
+    let quiet = |program: &str, args: &[&std::ffi::OsStr]| {
+        Command::new(program)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    };
+    if quiet("dpkg", &["-S".as_ref(), path.as_os_str()]) {
+        return Some(Owner::Dpkg);
+    }
+    if quiet("pacman", &["-Qqo".as_ref(), path.as_os_str()]) {
+        return Some(Owner::Pacman);
+    }
+    if quiet("rpm", &["-qf".as_ref(), path.as_os_str()]) {
+        return Some(Owner::Rpm);
+    }
+    None
+}
+
+/// One thing [`execute`] does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Step {
+    /// Run a program and wait for it (`brew upgrade`, `sudo apt-get`)
+    Run { program: String, args: Vec<String> },
+    /// Windows: start a program in its own window, then exit, so it can
+    /// replace the running `kget.exe`
+    RunAfterExit { program: String, args: Vec<String> },
+    /// winget when it knows the package, else download and start the .msi
+    WingetOrMsi { asset: String },
+    /// Download a release file and put it at `target` (an executable or
+    /// an AppImage)
+    Replace { asset: String, target: PathBuf },
+    /// Download the .deb and install it with `sudo apt-get install`
+    InstallDeb { asset: String },
+    /// Download the DMG and replace `KGet.app` with the app inside it
+    ReplaceApp { asset: String, bundle: PathBuf },
+    /// Nothing KGet can do itself: tell the user what to run
+    Manual(String),
+}
+
+impl fmt::Display for Step {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Step::Run { program, args } => write!(f, "run: {program} {}", args.join(" ")),
+            Step::RunAfterExit { program, args } => {
+                write!(f, "start in a new window: {program} {}", args.join(" "))
+            }
+            Step::WingetOrMsi { asset } => write!(
+                f,
+                "winget upgrade --id {WINGET_ID} -e, or download and run {asset}"
+            ),
+            Step::Replace { asset, target } => {
+                write!(f, "download {asset} and replace {}", target.display())
+            }
+            Step::InstallDeb { asset } => {
+                write!(
+                    f,
+                    "download {asset} and run: sudo apt-get install -y ./{asset}"
+                )
+            }
+            Step::ReplaceApp { asset, bundle } => {
+                write!(f, "download {asset} and replace {}", bundle.display())
+            }
+            Step::Manual(m) => write!(f, "{m}"),
+        }
+    }
+}
+
+/// Release name of the CPU (`x64`, `arm64`), as in the file names.
+fn arch_name(arch: &str) -> Option<&'static str> {
+    match arch {
+        "x86_64" => Some("x64"),
+        "aarch64" => Some("arm64"),
+        _ => None,
+    }
+}
+
+/// Release file of the `kget` executable for this system, or `None` when
+/// the release has none.
+pub fn binary_asset(version: &str, os: &str, arch: &str, static_build: bool) -> Option<String> {
+    let a = arch_name(arch)?;
+    match (os, a) {
+        ("macos", _) => Some(format!("kget-{version}-macos-{a}")),
+        ("linux", "x64") if static_build => Some(format!("kget-{version}-linux-x64-static")),
+        ("linux", _) => Some(format!("kget-{version}-linux-{a}")),
+        ("windows", "x64") => Some(format!("kget-{version}-windows-x64.exe")),
+        _ => None,
+    }
+}
+
+/// Release file of the `kget-gui` executable for this system, if any.
+pub fn gui_asset(version: &str, os: &str, arch: &str) -> Option<String> {
+    match (os, arch) {
+        ("linux", "x86_64") => Some(format!("kget-{version}-linux-x64-gui")),
+        ("windows", "x86_64") => Some(format!("kget-{version}-windows-x64-gui.exe")),
+        _ => None,
+    }
+}
+
+/// The steps that update `install` to `version` on `os`/`arch`.
+/// `static_build` is true for the static (musl) Linux binary.
+pub fn plan(
+    install: &Install,
+    version: &str,
+    os: &str,
+    arch: &str,
+    static_build: bool,
+) -> Vec<Step> {
+    let windows = os == "windows";
+    let manual_download = || {
+        Step::Manual(format!(
+            "The release has no file for this system ({os}, {arch}): download it from \
+             {DOWNLOAD_PREFIX}v{version}/"
+        ))
+    };
+    match install {
+        Install::Homebrew { prefix } => vec![Step::Run {
+            program: prefix.join("bin/brew").to_string_lossy().into_owned(),
+            args: vec!["upgrade".into(), BREW_FORMULA.into()],
+        }],
+        // A global install needs an administrator terminal.
+        Install::Scoop { global: true } => vec![Step::Manual(
+            "KGet was installed with Scoop for all users: run scoop update -g kget in a \
+             terminal opened as administrator"
+                .into(),
+        )],
+        Install::Scoop { global: false } => vec![Step::RunAfterExit {
+            program: "powershell".into(),
+            args: vec![
+                "-NoProfile".into(),
+                "-Command".into(),
+                "Start-Sleep -Seconds 2; scoop update kget; Read-Host 'Done. Press Enter to close'"
+                    .into(),
+            ],
+        }],
+        Install::Msi => vec![Step::WingetOrMsi {
+            asset: format!("KGet-{version}-windows-x64.msi"),
+        }],
+        Install::Cargo { bin_dir } => {
+            let cargo = bin_dir
+                .join(if windows { "cargo.exe" } else { "cargo" })
+                .to_string_lossy()
+                .into_owned();
+            let args = vec![
+                "install".into(),
+                "Kget".into(),
+                "--locked".into(),
+                "--force".into(),
+            ];
+            if windows {
+                vec![Step::RunAfterExit {
+                    program: cargo,
+                    args,
+                }]
+            } else {
+                vec![Step::Run {
+                    program: cargo,
+                    args,
+                }]
+            }
+        }
+        Install::Deb if arch == "x86_64" => vec![Step::InstallDeb {
+            asset: format!("kget_{version}_amd64.deb"),
+        }],
+        Install::Deb => vec![manual_download()],
+        Install::Pacman => vec![Step::Manual(
+            "KGet was installed with pacman (the AUR): update it with your AUR helper, \
+             for example: yay -Syu kget"
+                .into(),
+        )],
+        Install::AppImage { path } if arch == "x86_64" => vec![Step::Replace {
+            asset: format!("KGet-{version}-x86_64.AppImage"),
+            target: path.clone(),
+        }],
+        Install::AppImage { .. } => vec![manual_download()],
+        // The DMG is built for Apple Silicon.
+        Install::MacApp { bundle } if arch == "aarch64" => vec![Step::ReplaceApp {
+            asset: format!("KGet-{version}-macOS-Native.dmg"),
+            bundle: bundle.clone(),
+        }],
+        Install::MacApp { .. } => vec![manual_download()],
+        Install::Standalone { exe } => {
+            let Some(asset) = binary_asset(version, os, arch, static_build) else {
+                return vec![manual_download()];
+            };
+            let mut steps = Vec::new();
+            // A kget-gui next to kget comes from the same release. It goes
+            // first: on Windows it is the one an open tray app can hold, and
+            // a failure there must not leave a new kget with an old GUI.
+            let gui = exe.with_file_name(if windows { "kget-gui.exe" } else { "kget-gui" });
+            if gui.is_file()
+                && let Some(asset) = gui_asset(version, os, arch)
+            {
+                steps.push(Step::Replace { asset, target: gui });
+            }
+            steps.push(Step::Replace {
+                asset,
+                target: exe.clone(),
+            });
+            steps
+        }
+        Install::Unmanaged { reason, .. } => vec![Step::Manual(reason.clone())],
+    }
+}
+
+/// Error of [`execute`].
+#[derive(Debug)]
+pub struct UpdateFailed(pub String);
+
+impl fmt::Display for UpdateFailed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for UpdateFailed {}
+
+fn fail<T>(message: impl Into<String>) -> Result<T, UpdateFailed> {
+    Err(UpdateFailed(message.into()))
+}
+
+/// What [`execute`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    /// The new version is in place
+    Updated,
+    /// A package manager ran and succeeded (`brew upgrade`, `cargo
+    /// install`); it may not have had the new version yet
+    Finished { program: String },
+    /// An installer or package manager was started in its own window; it
+    /// finishes after `kget` exits
+    Started,
+    /// Nothing was done: the user has to run what [`Step::Manual`] says
+    Manual(String),
+}
+
+/// Runs the steps of [`plan`]. `status` gets one line per thing done;
+/// `jsonl` keeps the output of the programs run off stdout.
+pub fn execute(
+    steps: &[Step],
+    release: &LatestRelease,
+    proxy: &ProxyConfig,
+    jsonl: bool,
+    status: &dyn Fn(String),
+) -> Result<Outcome, UpdateFailed> {
+    let test = cfg!(test) || std::env::var_os(crate::system_open::TEST_ENV).is_some();
+    // Another download server only for tests: outside them the checksum
+    // would come from that same server and prove nothing.
+    let custom_server =
+        test && std::env::var_os(crate::update::UPDATE_URL_ENV).is_some_and(|v| !v.is_empty());
+    let mut outcome = Outcome::Updated;
+    let sums = std::cell::OnceCell::new();
+    let checksums = || -> Result<&Vec<(String, String)>, UpdateFailed> {
+        if sums.get().is_none() {
+            let name = format!("SHA256SUMS-{}.txt", release.info.latest);
+            let url = asset_url(release, &name, custom_server)?;
+            let _ = sums.set(parse_sums(&download_text(&url, proxy)?));
+        }
+        sums.get()
+            .ok_or_else(|| UpdateFailed("cannot read the release's SHA256SUMS".into()))
+    };
+    let fetch = |asset: &str, dir: &Path| -> Result<tempfile::NamedTempFile, UpdateFailed> {
+        let expected = checksums()?
+            .iter()
+            .find(|(_, n)| n == asset)
+            .map(|(h, _)| h.clone())
+            .ok_or_else(|| UpdateFailed(format!("{asset} is not in the release's SHA256SUMS")))?;
+        let url = asset_url(release, asset, custom_server)?;
+        status(format!("Downloading {asset}"));
+        let file = download_to(&url, dir, proxy)?;
+        status(format!("Checking the SHA-256 of {asset}"));
+        let got = sha256_file(file.path())?;
+        if !got.eq_ignore_ascii_case(&expected) {
+            return fail(format!(
+                "{asset} does not match the release's SHA256SUMS (expected {expected}, got {got}); \
+                 nothing was changed"
+            ));
+        }
+        Ok(file)
+    };
+    if let Some(m) = steps.iter().find_map(|s| match s {
+        Step::Manual(m) => Some(m),
+        _ => None,
+    }) {
+        return Ok(Outcome::Manual(m.clone()));
+    }
+    // Download and check every file to put in place before replacing the
+    // first one, so a bad download leaves everything as it was.
+    let mut fetched = std::collections::HashMap::new();
+    for (i, step) in steps.iter().enumerate() {
+        if let Step::Replace { asset, target } = step {
+            if test && !test_may_replace(target, std::env::var_os(EXE_ENV).as_deref()) {
+                return fail(format!(
+                    "{} is set, so kget update replaces only the file {EXE_ENV} names, not {}",
+                    crate::system_open::TEST_ENV,
+                    target.display()
+                ));
+            }
+            let dir = target
+                .parent()
+                .ok_or_else(|| UpdateFailed(format!("{} has no folder", target.display())))?;
+            fetched.insert(i, fetch(asset, dir).map_err(|e| writable_hint(e, dir))?);
+        }
+    }
+    for (i, step) in steps.iter().enumerate() {
+        match step {
+            Step::Manual(m) => return Ok(Outcome::Manual(m.clone())),
+            Step::Run { program, args } => {
+                refuse_in_test(test, step)?;
+                status(format!("Running: {program} {}", args.join(" ")));
+                run_and_wait(program, args, jsonl)?;
+                outcome = Outcome::Finished {
+                    program: program_name(program),
+                };
+            }
+            Step::RunAfterExit { program, args } => {
+                refuse_in_test(test, step)?;
+                status(format!(
+                    "Starting in a new window: {program} {}",
+                    args.join(" ")
+                ));
+                start_detached(program, args)?;
+                outcome = Outcome::Started;
+            }
+            Step::WingetOrMsi { asset } => {
+                refuse_in_test(test, step)?;
+                let mut via_winget = false;
+                if winget_has_package() {
+                    let args: Vec<String> = ["upgrade", "--id", WINGET_ID, "-e"]
+                        .map(String::from)
+                        .to_vec();
+                    status(format!(
+                        "Starting in a new window: winget {}",
+                        args.join(" ")
+                    ));
+                    // If winget cannot be started after all, the .msi
+                    // updates the same installation.
+                    match start_detached("winget", &args) {
+                        Ok(()) => via_winget = true,
+                        Err(e) => status(format!("{e}; using the installer instead")),
+                    }
+                }
+                if !via_winget {
+                    let dir = std::env::temp_dir();
+                    let file = fetch(asset, &dir)?;
+                    let msi = dir.join(asset);
+                    file.persist(&msi)
+                        .map_err(|e| UpdateFailed(format!("cannot save {asset}: {e}")))?;
+                    let args = vec![
+                        "/i".to_string(),
+                        msi.to_string_lossy().into_owned(),
+                        "/passive".to_string(),
+                    ];
+                    status(format!(
+                        "Starting the installer: msiexec {}",
+                        args.join(" ")
+                    ));
+                    start_detached("msiexec", &args)?;
+                }
+                outcome = Outcome::Started;
+            }
+            Step::Replace { target, .. } => {
+                let file = fetched
+                    .remove(&i)
+                    .ok_or_else(|| UpdateFailed("bug: the file was not downloaded".into()))?;
+                status(format!("Replacing {}", target.display()));
+                let moved_aside = cfg!(windows);
+                replace_file(file, target, moved_aside)?;
+                let gui = target
+                    .file_stem()
+                    .is_some_and(|n| n.eq_ignore_ascii_case("kget-gui"));
+                if moved_aside && gui {
+                    status(
+                        "If KGet's window or tray icon is open, it keeps the old version \
+                         until you close it and open it again"
+                            .into(),
+                    );
+                }
+            }
+            Step::InstallDeb { asset } => {
+                refuse_in_test(test, step)?;
+                // A folder of its own, not a fixed name in the shared /tmp.
+                let work = tempfile::tempdir()
+                    .map_err(|e| UpdateFailed(format!("cannot create a temporary folder: {e}")))?;
+                let file = fetch(asset, work.path())?;
+                let deb = work.path().join(asset);
+                file.persist(&deb)
+                    .map_err(|e| UpdateFailed(format!("cannot save {asset}: {e}")))?;
+                let root = is_root();
+                let (program, mut args) = if root {
+                    ("apt-get".to_string(), Vec::new())
+                } else {
+                    ("sudo".to_string(), vec!["apt-get".to_string()])
+                };
+                args.extend([
+                    "install".into(),
+                    "-y".into(),
+                    deb.to_string_lossy().into_owned(),
+                ]);
+                status(format!("Running: {program} {}", args.join(" ")));
+                run_and_wait(&program, &args, jsonl)?;
+            }
+            Step::ReplaceApp { asset, bundle } => {
+                // Checked again here: detect() only chose the bundle.
+                if !is_kget_app(bundle) {
+                    return Ok(Outcome::Manual(format!(
+                        "{} is not the KGet app, so kget update leaves it alone",
+                        bundle.display()
+                    )));
+                }
+                refuse_in_test(test, step)?;
+                if app_is_running(bundle) {
+                    return fail(
+                        "The KGet app is open: quit it (KGet menu, Quit) and run kget update again",
+                    );
+                }
+                let parent = bundle
+                    .parent()
+                    .ok_or_else(|| UpdateFailed(format!("{} has no folder", bundle.display())))?;
+                let work = tempfile::tempdir()
+                    .map_err(|e| UpdateFailed(format!("cannot create a temporary folder: {e}")))?;
+                let dmg = fetch(asset, work.path())?;
+                status(format!("Replacing {}", bundle.display()));
+                replace_app(dmg.path(), work.path(), bundle, parent)?;
+            }
+        }
+    }
+    Ok(outcome)
+}
+
+/// Under `KGET_TEST`: is `target` the file `named` ([`EXE_ENV`]), or the
+/// `kget-gui` next to it?
+fn test_may_replace(target: &Path, named: Option<&std::ffi::OsStr>) -> bool {
+    let Some(named) = named.filter(|v| !v.is_empty()) else {
+        return false;
+    };
+    let named = PathBuf::from(named);
+    let named = std::fs::canonicalize(&named).unwrap_or(named);
+    let canonical = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    if canonical(target) == named {
+        return true;
+    }
+    let gui = target
+        .file_stem()
+        .is_some_and(|n| n.eq_ignore_ascii_case("kget-gui"));
+    gui && target.parent().map(canonical).as_deref() == named.parent()
+}
+
+/// `brew` from `/opt/homebrew/bin/brew`.
+fn program_name(program: &str) -> String {
+    Path::new(program)
+        .file_stem()
+        .map_or_else(|| program.to_string(), |n| n.to_string_lossy().into_owned())
+}
+
+fn refuse_in_test(test: bool, step: &Step) -> Result<(), UpdateFailed> {
+    if test {
+        return fail(format!(
+            "{} is set, so kget update does not {step}",
+            crate::system_open::TEST_ENV
+        ));
+    }
+    Ok(())
+}
+
+fn writable_hint(e: UpdateFailed, dir: &Path) -> UpdateFailed {
+    if e.0.contains("ermission denied") || e.0.contains("Access is denied") {
+        UpdateFailed(format!(
+            "{} (KGet cannot write to {}; run kget update with sudo, or as an administrator)",
+            e.0,
+            dir.display()
+        ))
+    } else {
+        e
+    }
+}
+
+/// URL of the release file `name`; only KGet's own release downloads,
+/// unless `custom_server` (a test server, see [`execute`]).
+fn asset_url(
+    release: &LatestRelease,
+    name: &str,
+    custom_server: bool,
+) -> Result<String, UpdateFailed> {
+    let asset: &ReleaseAsset = release
+        .assets
+        .iter()
+        .find(|a| a.name == name)
+        .ok_or_else(|| {
+            UpdateFailed(format!(
+                "the release {} has no file {name}",
+                release.info.latest
+            ))
+        })?;
+    let url = &asset.browser_download_url;
+    if !custom_server && !url.starts_with(DOWNLOAD_PREFIX) {
+        return fail(format!("refusing to download {name} from {url}"));
+    }
+    Ok(url.clone())
+}
+
+fn client(proxy: &ProxyConfig) -> Result<reqwest::blocking::Client, UpdateFailed> {
+    let opts = crate::http::ClientOptions {
+        connect_timeout: Duration::from_secs(15),
+        io_timeout: Some(Duration::from_secs(60)),
+        ..Default::default()
+    };
+    crate::http::build_client(proxy, &opts).map_err(|e| UpdateFailed(e.to_string()))
+}
+
+fn get(url: &str, proxy: &ProxyConfig) -> Result<reqwest::blocking::Response, UpdateFailed> {
+    let resp = client(proxy)?
+        .get(url)
+        .send()
+        .map_err(|e| UpdateFailed(format!("cannot download {url}: {e}")))?;
+    if !resp.status().is_success() {
+        return fail(format!(
+            "cannot download {url}: HTTP {}",
+            resp.status().as_u16()
+        ));
+    }
+    Ok(resp)
+}
+
+fn download_text(url: &str, proxy: &ProxyConfig) -> Result<String, UpdateFailed> {
+    let mut text = String::new();
+    get(url, proxy)?
+        .take(1 << 20)
+        .read_to_string(&mut text)
+        .map_err(|e| UpdateFailed(format!("cannot read {url}: {e}")))?;
+    Ok(text)
+}
+
+/// Download `url` into a new temporary file in `dir`.
+fn download_to(
+    url: &str,
+    dir: &Path,
+    proxy: &ProxyConfig,
+) -> Result<tempfile::NamedTempFile, UpdateFailed> {
+    let mut file = tempfile::Builder::new()
+        .prefix(".kget-update-")
+        .tempfile_in(dir)
+        .map_err(|e| UpdateFailed(format!("cannot write to {}: {e}", dir.display())))?;
+    let mut resp = get(url, proxy)?;
+    std::io::copy(&mut resp, file.as_file_mut())
+        .map_err(|e| UpdateFailed(format!("cannot download {url}: {e}")))?;
+    file.as_file_mut()
+        .flush()
+        .map_err(|e| UpdateFailed(format!("cannot write {}: {e}", file.path().display())))?;
+    Ok(file)
+}
+
+/// `(hash, file name)` pairs of a `SHA256SUMS` file (`<hash>  <name>`,
+/// or `<hash> *<name>`).
+pub fn parse_sums(text: &str) -> Vec<(String, String)> {
+    text.lines()
+        .filter_map(|l| {
+            let (hash, name) = l.trim().split_once(char::is_whitespace)?;
+            let name = name.trim_start().trim_start_matches('*');
+            (hash.len() == 64 && hash.chars().all(|c| c.is_ascii_hexdigit()) && !name.is_empty())
+                .then(|| (hash.to_ascii_lowercase(), name.to_string()))
+        })
+        .collect()
+}
+
+fn sha256_file(path: &Path) -> Result<String, UpdateFailed> {
+    let mut f = std::fs::File::open(path)
+        .map_err(|e| UpdateFailed(format!("cannot read {}: {e}", path.display())))?;
+    let mut h = Sha256::new();
+    std::io::copy(&mut f, &mut h)
+        .map_err(|e| UpdateFailed(format!("cannot read {}: {e}", path.display())))?;
+    Ok(format!("{:x}", h.finalize()))
+}
+
+/// Path a replaced Windows executable is moved to.
+pub fn old_path(target: &Path) -> PathBuf {
+    let mut name = target.file_name().unwrap_or_default().to_os_string();
+    name.push(".old");
+    target.with_file_name(name)
+}
+
+/// Is `name` one of the files a replaced `base` was moved to
+/// (`base.old` or `base.old.N`)?
+fn is_old_of(name: &str, base: &str) -> bool {
+    let Some(rest) = name.strip_prefix(base).and_then(|r| r.strip_prefix(".old")) else {
+        return false;
+    };
+    rest.is_empty()
+        || rest
+            .strip_prefix('.')
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Where to move `target` aside: `target.old`, or the first free
+/// `target.old.N` when an older one cannot be removed (Windows keeps a
+/// running image, such as an open tray app, from being deleted).
+fn free_old_path(target: &Path) -> Result<PathBuf, UpdateFailed> {
+    let first = old_path(target);
+    for n in 0..100 {
+        let path = if n == 0 {
+            first.clone()
+        } else {
+            let mut name = first.file_name().unwrap_or_default().to_os_string();
+            name.push(format!(".{n}"));
+            target.with_file_name(name)
+        };
+        let _ = std::fs::remove_file(&path);
+        if std::fs::symlink_metadata(&path).is_err() {
+            return Ok(path);
+        }
+    }
+    fail(format!(
+        "cannot move {} aside: too many old copies next to it",
+        target.display()
+    ))
+}
+
+/// Remove what earlier updates left (`kget.exe.old`, `kget-gui.exe.old.1`,
+/// ... next to the running executable). Files still in use stay.
+pub fn cleanup_old(exe: &Path) {
+    let Some(dir) = exe.parent() else { return };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if ["kget.exe", "kget-gui.exe", "kget", "kget-gui"]
+            .iter()
+            .any(|base| is_old_of(&name, base))
+        {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Put the downloaded `file` at `target`, keeping it executable.
+/// `move_aside` (Windows) renames the old file first instead of writing
+/// over it.
+fn replace_file(
+    file: tempfile::NamedTempFile,
+    target: &Path,
+    move_aside: bool,
+) -> Result<(), UpdateFailed> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(file.path(), std::fs::Permissions::from_mode(0o755))
+            .map_err(|e| UpdateFailed(format!("cannot make the new file executable: {e}")))?;
+    }
+    if move_aside && target.exists() {
+        // A running .exe cannot be overwritten, but it can be renamed.
+        let old = free_old_path(target)?;
+        std::fs::rename(target, &old)
+            .map_err(|e| UpdateFailed(format!("cannot move {} aside: {e}", target.display())))?;
+        if let Err(e) = file.persist(target) {
+            let _ = std::fs::rename(&old, target);
+            return fail(format!("cannot write {}: {}", target.display(), e.error));
+        }
+        return Ok(());
+    }
+    // Unix: rename over the old file; a running program keeps its copy.
+    file.persist(target)
+        .map(|_| ())
+        .map_err(|e| UpdateFailed(format!("cannot write {}: {}", target.display(), e.error)))
+}
+
+/// Mount `dmg`, copy its `KGet.app` next to `bundle`, swap the two and
+/// remove the old app. The DMG is always detached.
+fn replace_app(dmg: &Path, work: &Path, bundle: &Path, parent: &Path) -> Result<(), UpdateFailed> {
+    let mount = work.join("mnt");
+    std::fs::create_dir_all(&mount)
+        .map_err(|e| UpdateFailed(format!("cannot create {}: {e}", mount.display())))?;
+    let attach = Command::new("hdiutil")
+        .args([
+            "attach",
+            "-nobrowse",
+            "-readonly",
+            "-noautoopen",
+            "-quiet",
+            "-mountpoint",
+        ])
+        .arg(&mount)
+        .arg(dmg)
+        .stdin(Stdio::null())
+        .status()
+        .map_err(|e| UpdateFailed(format!("cannot run hdiutil: {e}")))?;
+    if !attach.success() {
+        return fail("hdiutil could not open the DMG");
+    }
+    let result = (|| {
+        let name = bundle.file_name().unwrap_or_default();
+        let source = ["KGet.app".as_ref(), name]
+            .iter()
+            .map(|n| mount.join(n))
+            .find(|p| p.is_dir())
+            .ok_or_else(|| UpdateFailed("the DMG has no KGet.app".into()))?;
+        let fresh = parent.join(".KGet.app.kget-update");
+        let old = parent.join(".KGet.app.old");
+        let _ = std::fs::remove_dir_all(&fresh);
+        let _ = std::fs::remove_dir_all(&old);
+        let copied = Command::new("ditto")
+            .arg(&source)
+            .arg(&fresh)
+            .stdin(Stdio::null())
+            .status()
+            .map_err(|e| UpdateFailed(format!("cannot run ditto: {e}")))?;
+        if !copied.success() {
+            let _ = std::fs::remove_dir_all(&fresh);
+            return fail(format!(
+                "cannot copy the new app to {} (run kget update with sudo if you cannot write there)",
+                parent.display()
+            ));
+        }
+        std::fs::rename(bundle, &old)
+            .map_err(|e| UpdateFailed(format!("cannot move {} aside: {e}", bundle.display())))?;
+        if let Err(e) = std::fs::rename(&fresh, bundle) {
+            let _ = std::fs::rename(&old, bundle);
+            return fail(format!(
+                "cannot put the new app at {}: {e}",
+                bundle.display()
+            ));
+        }
+        let _ = std::fs::remove_dir_all(&old);
+        Ok(())
+    })();
+    let _ = Command::new("hdiutil")
+        .args(["detach", "-quiet"])
+        .arg(&mount)
+        .stdin(Stdio::null())
+        .status();
+    result
+}
+
+/// Is the app at `bundle` open? Its main executable is `KGet`.
+fn app_is_running(bundle: &Path) -> bool {
+    let exe = bundle.join("Contents/MacOS/KGet");
+    // pgrep takes a regular expression: a folder such as `Apps (old)`
+    // must match itself.
+    Command::new("pgrep")
+        .arg("-f")
+        .arg(ere_escape(&exe.to_string_lossy()))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// `text` as an extended regular expression that matches only itself.
+fn ere_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if "\\^$.|?*+()[]{}".contains(c) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn winget_has_package() -> bool {
+    Command::new("winget")
+        .args(["list", "--id", WINGET_ID, "-e", "--disable-interactivity"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+#[cfg(unix)]
+fn is_root() -> bool {
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    unsafe { libc::geteuid() == 0 }
+}
+
+#[cfg(not(unix))]
+fn is_root() -> bool {
+    false
+}
+
+/// Run `program` with the terminal (a sudo prompt works); with `jsonl`
+/// its stdout is discarded so the event stream stays clean.
+fn run_and_wait(program: &str, args: &[String], jsonl: bool) -> Result<(), UpdateFailed> {
+    let status = Command::new(program)
+        .args(args)
+        .stdout(if jsonl {
+            Stdio::null()
+        } else {
+            Stdio::inherit()
+        })
+        .status()
+        .map_err(|e| UpdateFailed(format!("cannot run {program}: {e}")))?;
+    if !status.success() {
+        return fail(format!(
+            "{program} failed (exit {})",
+            status.code().map_or("?".into(), |c| c.to_string())
+        ));
+    }
+    Ok(())
+}
+
+/// `args` as one Windows command line, quoted the way
+/// `CommandLineToArgvW` and the C runtime split it again: an argument with
+/// a space, a tab or a quote (or an empty one) goes in quotes, a quote is
+/// escaped, and backslashes before a quote are doubled. No shell reads it.
+pub fn windows_command_line<S: AsRef<str>>(args: &[S]) -> String {
+    let mut line = String::new();
+    for (i, arg) in args.iter().enumerate() {
+        let arg = arg.as_ref();
+        if i > 0 {
+            line.push(' ');
+        }
+        if !arg.is_empty() && !arg.contains([' ', '\t', '\n', '"']) {
+            line.push_str(arg);
+            continue;
+        }
+        line.push('"');
+        let mut backslashes = 0;
+        for c in arg.chars() {
+            match c {
+                '\\' => backslashes += 1,
+                '"' => {
+                    line.extend(std::iter::repeat_n('\\', backslashes * 2 + 1));
+                    line.push('"');
+                    backslashes = 0;
+                }
+                _ => {
+                    line.extend(std::iter::repeat_n('\\', backslashes));
+                    line.push(c);
+                    backslashes = 0;
+                }
+            }
+        }
+        line.extend(std::iter::repeat_n('\\', backslashes * 2));
+        line.push('"');
+    }
+    line
+}
+
+/// The executable `program` names: itself when it has a folder, else the
+/// first `program` (or `program.exe`) in an absolute folder of `path`
+/// (`PATH`). The current folder is never searched. Only `.exe` is tried,
+/// not every `PATHEXT` extension, on purpose: the programs started are
+/// powershell, winget and msiexec (cargo comes with its full path).
+pub fn find_program(program: &str, path: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    let p = Path::new(program);
+    if p.components().count() > 1 {
+        return is_program_file(p).then(|| p.to_path_buf());
+    }
+    let names: Vec<String> = if p.extension().is_some() {
+        vec![program.to_string()]
+    } else {
+        vec![format!("{program}.exe"), program.to_string()]
+    };
+    std::env::split_paths(path?)
+        .filter(|dir| dir.is_absolute())
+        .flat_map(|dir| names.iter().map(move |n| dir.join(n)))
+        .find(|candidate| is_program_file(candidate))
+}
+
+/// Is `path` a file, without following a link? winget is usually an app
+/// execution alias (`WindowsApps\winget.exe`), a reparse point that
+/// `fs::metadata` cannot open; std's own program search accepts it too.
+fn is_program_file(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| !m.is_dir())
+}
+
+/// Start `program` in a window of its own and do not wait for it. Nothing
+/// of kget's stdio reaches it: on Windows it gets a new console and uses
+/// that window (see [`start_in_new_console`]); elsewhere its stdio is the
+/// null device.
+fn start_detached(program: &str, args: &[String]) -> Result<(), UpdateFailed> {
+    #[cfg(windows)]
+    let started = start_in_new_console(program, args);
+    #[cfg(not(windows))]
+    let started = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map(|_| ());
+    started.map_err(|e| UpdateFailed(format!("cannot start {program}: {e}")))
+}
+
+/// `CreateProcessW` with `CREATE_NEW_CONSOLE`, no inherited handles and no
+/// `STARTF_USESTDHANDLES`, so the program reads and writes its new window.
+/// `std::process::Command` always passes kget's handles instead: the
+/// output would go to kget's terminal (or into the `--jsonl` pipe) and the
+/// window would stay empty. No shell is involved (see
+/// `system_open::tests::nothing_runs_cmd`).
+#[cfg(windows)]
+fn start_in_new_console(program: &str, args: &[String]) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        CREATE_NEW_CONSOLE, CreateProcessW, PROCESS_INFORMATION, STARTUPINFOW,
+    };
+
+    let exe = find_program(program, std::env::var_os("PATH").as_deref()).ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::NotFound, format!("{program} not found"))
+    })?;
+    let mut words = vec![exe.to_string_lossy().into_owned()];
+    words.extend(args.iter().cloned());
+    let application: Vec<u16> = exe.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut command_line: Vec<u16> = windows_command_line(&words)
+        .encode_utf16()
+        .chain(Some(0))
+        .collect();
+    // SAFETY: both structs are plain data for which all zeros is valid.
+    let mut startup: STARTUPINFOW = unsafe { std::mem::zeroed() };
+    startup.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+    let mut info: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: the strings are NUL-terminated UTF-16 that outlive the call,
+    // the command line buffer is writable as CreateProcessW requires, and
+    // the null pointers are the documented defaults.
+    let ok = unsafe {
+        CreateProcessW(
+            application.as_ptr(),
+            command_line.as_mut_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+            CREATE_NEW_CONSOLE,
+            std::ptr::null(),
+            std::ptr::null(),
+            &startup,
+            &mut info,
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: CreateProcessW succeeded, so both handles are open and ours.
+    unsafe {
+        CloseHandle(info.hProcess);
+        CloseHandle(info.hThread);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn probe(exe: &str, os: &'static str) -> Probe {
+        Probe {
+            exe: PathBuf::from(exe),
+            appimage: None,
+            appdir: None,
+            scoop_roots: Vec::new(),
+            cargo_bin: Some(PathBuf::from("/home/ana/.cargo/bin")),
+            os,
+        }
+    }
+
+    fn no_owner(_: &Path) -> Option<Owner> {
+        None
+    }
+
+    #[test]
+    fn detects_each_install() {
+        assert_eq!(
+            detect(
+                &probe("/opt/homebrew/Cellar/kget/1.9.0/bin/kget", "macos"),
+                no_owner
+            ),
+            Install::Homebrew {
+                prefix: "/opt/homebrew".into()
+            }
+        );
+        assert_eq!(
+            detect(
+                &probe(
+                    "/home/linuxbrew/.linuxbrew/Cellar/kget/1.9.0/bin/kget",
+                    "linux"
+                ),
+                no_owner
+            ),
+            Install::Homebrew {
+                prefix: "/home/linuxbrew/.linuxbrew".into()
+            }
+        );
+        assert_eq!(
+            detect(
+                &probe(r"C:\Users\Ana\scoop\apps\kget\1.9.0\kget.exe", "windows"),
+                no_owner
+            ),
+            Install::Scoop { global: false }
+        );
+        assert_eq!(
+            detect(
+                &probe(r"C:\ProgramData\scoop\apps\kget\1.9.0\kget.exe", "windows"),
+                no_owner
+            ),
+            Install::Scoop { global: true }
+        );
+        assert_eq!(
+            detect(
+                &probe(r"C:\Program Files\KGet\kget.exe", "windows"),
+                no_owner
+            ),
+            Install::Msi
+        );
+        assert_eq!(
+            detect(&probe("/usr/bin/kget", "linux"), |_| Some(Owner::Dpkg)),
+            Install::Deb
+        );
+        assert_eq!(
+            detect(&probe("/usr/bin/kget", "linux"), |_| Some(Owner::Pacman)),
+            Install::Pacman
+        );
+        assert_eq!(
+            detect(&probe("/home/ana/bin/kget", "linux"), no_owner),
+            Install::Standalone {
+                exe: "/home/ana/bin/kget".into()
+            }
+        );
+        let mut p = probe("/tmp/.mount_KGet/usr/bin/kget", "linux");
+        p.appimage = Some("/home/ana/KGet.AppImage".into());
+        p.appdir = Some("/tmp/.mount_KGet".into());
+        assert_eq!(
+            detect(&p, |_| Some(Owner::Dpkg)),
+            Install::AppImage {
+                path: "/home/ana/KGet.AppImage".into()
+            }
+        );
+    }
+
+    #[test]
+    fn appimage_counts_only_for_an_exe_inside_it() {
+        // kget run from the terminal of an editor shipped as an AppImage:
+        // APPIMAGE and APPDIR are the editor's.
+        let mut p = probe("/home/ana/bin/kget", "linux");
+        p.appimage = Some("/home/ana/Applications/Cursor.AppImage".into());
+        p.appdir = Some("/tmp/.mount_CursorAb12".into());
+        assert_eq!(
+            detect(&p, no_owner),
+            Install::Standalone {
+                exe: "/home/ana/bin/kget".into()
+            }
+        );
+        // APPIMAGE without APPDIR is not trusted either.
+        p.appdir = None;
+        assert!(matches!(detect(&p, no_owner), Install::Standalone { .. }));
+        // A sibling folder whose name starts the same is not inside.
+        let mut q = probe("/tmp/.mount_KGet2/usr/bin/kget", "linux");
+        q.appimage = Some("/home/ana/KGet.AppImage".into());
+        q.appdir = Some("/tmp/.mount_KGet".into());
+        assert!(matches!(detect(&q, no_owner), Install::Standalone { .. }));
+    }
+
+    /// `name.app` in `dir` with `id` as its bundle identifier.
+    fn fake_app(dir: &Path, name: &str, id: &str) -> PathBuf {
+        let bundle = dir.join(format!("{name}.app"));
+        let macos = bundle.join("Contents/MacOS");
+        std::fs::create_dir_all(&macos).unwrap();
+        std::fs::write(macos.join("KGet"), b"app").unwrap();
+        std::fs::write(macos.join("kget-bin"), b"cli").unwrap();
+        std::fs::write(
+            bundle.join("Contents/Info.plist"),
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\">\n<dict>\n\
+                 \t<key>CFBundleExecutable</key>\n\t<string>KGet</string>\n\
+                 \t<key>CFBundleIdentifier</key>\n\t<string>{id}</string>\n</dict>\n</plist>\n"
+            ),
+        )
+        .unwrap();
+        bundle
+    }
+
+    #[test]
+    fn only_kgets_own_app_is_a_mac_app() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_string_lossy().replace('\\', "/");
+        let kget = fake_app(dir.path(), "KGet", APP_BUNDLE_ID);
+        assert_eq!(
+            detect(
+                &probe(&format!("{root}/KGet.app/Contents/MacOS/kget-bin"), "macos"),
+                no_owner
+            ),
+            Install::MacApp {
+                bundle: PathBuf::from(format!("{root}/KGet.app"))
+            }
+        );
+        assert!(is_kget_app(&kget));
+        // Another app that ships a kget, even one named KGet.
+        fake_app(dir.path(), "Foo", "com.example.foo");
+        let foo = format!("{root}/Foo.app/Contents/MacOS/kget-bin");
+        assert!(matches!(
+            detect(&probe(&foo, "macos"), no_owner),
+            Install::Unmanaged { .. }
+        ));
+        let other = dir.path().join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        let fake = fake_app(&other, "KGet", "com.example.kget");
+        assert!(!is_kget_app(&fake));
+        // A bundle without Info.plist is not KGet's either.
+        std::fs::remove_file(kget.join("Contents/Info.plist")).unwrap();
+        assert!(!is_kget_app(&kget));
+        // Unmanaged plans nothing but a message.
+        assert!(matches!(
+            plan(
+                &detect(&probe(&foo, "macos"), no_owner),
+                "1.9.1",
+                "macos",
+                "aarch64",
+                false
+            )[..],
+            [Step::Manual(_)]
+        ));
+    }
+
+    #[test]
+    fn reads_a_plist_string() {
+        let xml = "<dict><key>A</key>\n  <string> x </string><key>CFBundleIdentifier</key><string>id</string></dict>";
+        assert_eq!(plist_string(xml, "A").as_deref(), Some("x"));
+        assert_eq!(
+            plist_string(xml, "CFBundleIdentifier").as_deref(),
+            Some("id")
+        );
+        assert_eq!(plist_string(xml, "B"), None);
+        // The next <string> belongs to another key.
+        assert_eq!(
+            plist_string("<key>A</key><true/><key>B</key><string>b</string>", "A"),
+            None
+        );
+    }
+
+    #[test]
+    fn copies_kget_update_must_not_replace() {
+        let um = |exe: &str, os: &'static str, owner: Option<Owner>| {
+            matches!(
+                detect(&probe(exe, os), |_| owner),
+                Install::Unmanaged { .. }
+            )
+        };
+        assert!(um("/home/ana/src/KGet/target/release/kget", "linux", None));
+        assert!(um(
+            "/home/ana/src/KGet/target/x86_64-unknown-linux-musl/release/kget",
+            "linux",
+            None
+        ));
+        assert!(um(r"C:\src\KGet\target\debug\kget.exe", "windows", None));
+        assert!(um("/nix/store/abc-kget-1.9.0/bin/kget", "linux", None));
+        assert!(um("/usr/bin/kget", "linux", Some(Owner::Rpm)));
+        // A folder called target that is not a cargo build is fine.
+        assert!(!um("/srv/target/kget", "linux", None));
+    }
+
+    #[test]
+    fn scoop_roots_from_the_environment() {
+        let mut p = probe(r"D:\Tools\apps\kget\1.9.0\kget.exe", "windows");
+        assert!(matches!(detect(&p, no_owner), Install::Standalone { .. }));
+        p.scoop_roots = vec![(r"D:\Tools".into(), false)];
+        assert_eq!(detect(&p, no_owner), Install::Scoop { global: false });
+        p.scoop_roots = vec![(r"d:\tools\".into(), true)];
+        assert_eq!(detect(&p, no_owner), Install::Scoop { global: true });
+    }
+
+    #[test]
+    fn detects_cargo_install() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut p = probe("", "linux");
+        p.exe = dir.path().join("kget");
+        p.cargo_bin = Some(dir.path().to_path_buf());
+        assert_eq!(
+            detect(&p, |_| Some(Owner::Dpkg)),
+            Install::Cargo {
+                bin_dir: dir.path().to_path_buf()
+            }
+        );
+    }
+
+    #[test]
+    fn package_owner_is_asked_only_on_linux() {
+        let asked = std::cell::Cell::new(false);
+        let owner = |_: &Path| {
+            asked.set(true);
+            Some(Owner::Dpkg)
+        };
+        assert!(matches!(
+            detect(&probe("/usr/local/bin/kget", "macos"), owner),
+            Install::Standalone { .. }
+        ));
+        assert!(!asked.get());
+    }
+
+    #[test]
+    fn release_file_names() {
+        assert_eq!(
+            binary_asset("1.9.1", "macos", "aarch64", false).as_deref(),
+            Some("kget-1.9.1-macos-arm64")
+        );
+        assert_eq!(
+            binary_asset("1.9.1", "macos", "x86_64", false).as_deref(),
+            Some("kget-1.9.1-macos-x64")
+        );
+        assert_eq!(
+            binary_asset("1.9.1", "linux", "x86_64", true).as_deref(),
+            Some("kget-1.9.1-linux-x64-static")
+        );
+        assert_eq!(
+            binary_asset("1.9.1", "linux", "aarch64", false).as_deref(),
+            Some("kget-1.9.1-linux-arm64")
+        );
+        assert_eq!(
+            binary_asset("1.9.1", "windows", "x86_64", false).as_deref(),
+            Some("kget-1.9.1-windows-x64.exe")
+        );
+        assert_eq!(binary_asset("1.9.1", "windows", "aarch64", false), None);
+        assert_eq!(binary_asset("1.9.1", "freebsd", "x86_64", false), None);
+        assert_eq!(
+            gui_asset("1.9.1", "linux", "x86_64").as_deref(),
+            Some("kget-1.9.1-linux-x64-gui")
+        );
+    }
+
+    #[test]
+    fn plans() {
+        let brew = plan(
+            &Install::Homebrew {
+                prefix: "/opt/homebrew".into(),
+            },
+            "1.9.1",
+            "macos",
+            "aarch64",
+            false,
+        );
+        assert_eq!(
+            brew,
+            vec![Step::Run {
+                // Path::join uses the platform's separator.
+                program: Path::new("/opt/homebrew")
+                    .join("bin/brew")
+                    .to_string_lossy()
+                    .into_owned(),
+                args: vec!["upgrade".into(), BREW_FORMULA.into()],
+            }]
+        );
+        assert!(matches!(
+            plan(
+                &Install::Scoop { global: false },
+                "1.9.1",
+                "windows",
+                "x86_64",
+                false
+            )[..],
+            [Step::RunAfterExit { .. }]
+        ));
+        assert!(matches!(
+            plan(
+                &Install::Scoop { global: true },
+                "1.9.1",
+                "windows",
+                "x86_64",
+                false
+            )[..],
+            [Step::Manual(_)]
+        ));
+        assert_eq!(
+            plan(&Install::Msi, "1.9.1", "windows", "x86_64", false),
+            vec![Step::WingetOrMsi {
+                asset: "KGet-1.9.1-windows-x64.msi".into()
+            }]
+        );
+        assert_eq!(
+            plan(&Install::Deb, "1.9.1", "linux", "x86_64", false),
+            vec![Step::InstallDeb {
+                asset: "kget_1.9.1_amd64.deb".into()
+            }]
+        );
+        assert!(matches!(
+            plan(&Install::Deb, "1.9.1", "linux", "aarch64", false)[..],
+            [Step::Manual(_)]
+        ));
+        assert!(matches!(
+            plan(&Install::Pacman, "1.9.1", "linux", "x86_64", false)[..],
+            [Step::Manual(_)]
+        ));
+        assert_eq!(
+            plan(
+                &Install::MacApp {
+                    bundle: "/Applications/KGet.app".into()
+                },
+                "1.9.1",
+                "macos",
+                "aarch64",
+                false
+            ),
+            vec![Step::ReplaceApp {
+                asset: "KGet-1.9.1-macOS-Native.dmg".into(),
+                bundle: "/Applications/KGet.app".into()
+            }]
+        );
+        assert!(matches!(
+            plan(
+                &Install::MacApp {
+                    bundle: "/Applications/KGet.app".into()
+                },
+                "1.9.1",
+                "macos",
+                "x86_64",
+                false
+            )[..],
+            [Step::Manual(_)]
+        ));
+        assert!(matches!(
+            plan(
+                &Install::Cargo {
+                    bin_dir: "C:/Users/a/.cargo/bin".into()
+                },
+                "1.9.1",
+                "windows",
+                "x86_64",
+                false
+            )[..],
+            [Step::RunAfterExit { .. }]
+        ));
+    }
+
+    #[test]
+    fn standalone_plan_includes_a_gui_next_to_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("kget");
+        std::fs::write(&exe, b"old").unwrap();
+        let only = plan(
+            &Install::Standalone { exe: exe.clone() },
+            "1.9.1",
+            "linux",
+            "x86_64",
+            false,
+        );
+        assert_eq!(only.len(), 1);
+        std::fs::write(dir.path().join("kget-gui"), b"old").unwrap();
+        let both = plan(
+            &Install::Standalone { exe },
+            "1.9.1",
+            "linux",
+            "x86_64",
+            false,
+        );
+        // The GUI goes first.
+        assert_eq!(
+            both[0],
+            Step::Replace {
+                asset: "kget-1.9.1-linux-x64-gui".into(),
+                target: dir.path().join("kget-gui")
+            }
+        );
+        assert!(matches!(&both[1], Step::Replace { asset, .. } if asset == "kget-1.9.1-linux-x64"));
+    }
+
+    #[test]
+    fn parses_sha256sums() {
+        let h = "a".repeat(64);
+        let text =
+            format!("{h}  kget-1.9.1-macos-arm64\n{h} *KGet-1.9.1-windows-x64.msi\nnot a line\n");
+        assert_eq!(
+            parse_sums(&text),
+            vec![
+                (h.clone(), "kget-1.9.1-macos-arm64".to_string()),
+                (h, "KGet-1.9.1-windows-x64.msi".to_string())
+            ]
+        );
+    }
+
+    fn release_with(url: &str) -> LatestRelease {
+        LatestRelease {
+            info: crate::update::UpdateInfo {
+                current: "1.9.0".into(),
+                latest: "1.9.1".into(),
+                newer: true,
+                url: String::new(),
+            },
+            assets: vec![ReleaseAsset {
+                name: "kget-1.9.1-linux-x64".into(),
+                browser_download_url: url.into(),
+            }],
+        }
+    }
+
+    #[test]
+    fn downloads_only_from_kgets_releases() {
+        let ours = format!("{DOWNLOAD_PREFIX}v1.9.1/kget-1.9.1-linux-x64");
+        let name = "kget-1.9.1-linux-x64";
+        assert_eq!(asset_url(&release_with(&ours), name, false).unwrap(), ours);
+        for other in [
+            "http://127.0.0.1:9/dl/kget-1.9.1-linux-x64",
+            "https://github.com/someone/KGet/releases/download/v1.9.1/kget",
+            "https://github.com/davimf721/KGet/releases/downloadX/kget",
+        ] {
+            assert!(
+                asset_url(&release_with(other), name, false).is_err(),
+                "{other}"
+            );
+        }
+        // A test server is accepted only when execute() allows it.
+        assert!(asset_url(&release_with("http://127.0.0.1:9/dl/x"), name, true).is_ok());
+        assert!(asset_url(&release_with(&ours), "missing", false).is_err());
+    }
+
+    #[test]
+    fn tests_replace_only_the_named_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("kget");
+        std::fs::write(&exe, b"old").unwrap();
+        let named = Some(exe.as_os_str());
+        assert!(test_may_replace(&exe, named));
+        assert!(test_may_replace(&dir.path().join("kget-gui"), named));
+        assert!(test_may_replace(&dir.path().join("kget-gui.exe"), named));
+        assert!(!test_may_replace(&dir.path().join("other"), named));
+        assert!(!test_may_replace(Path::new("/usr/bin/kget"), named));
+        assert!(!test_may_replace(&exe, None));
+        assert!(!test_may_replace(&exe, Some("".as_ref())));
+    }
+
+    #[test]
+    fn names_of_old_copies() {
+        assert!(is_old_of("kget.exe.old", "kget.exe"));
+        assert!(is_old_of("kget.exe.old.3", "kget.exe"));
+        assert!(!is_old_of("kget.exe.old.", "kget.exe"));
+        assert!(!is_old_of("kget.exe.old.x", "kget.exe"));
+        assert!(!is_old_of("kget.exe.older", "kget.exe"));
+        assert!(!is_old_of("kget.exe", "kget.exe"));
+        assert!(!is_old_of("kget-gui.exe.old", "kget.exe"));
+    }
+
+    #[test]
+    fn a_second_update_with_an_old_copy_in_use() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("kget-gui.exe");
+        std::fs::write(&target, b"v1").unwrap();
+        // A .old that cannot be removed, as a running tray app's image on
+        // Windows (here a folder, which remove_file cannot delete).
+        std::fs::create_dir(old_path(&target)).unwrap();
+        std::fs::write(old_path(&target).join("x"), b"").unwrap();
+        let new = |bytes: &[u8]| {
+            let mut f = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+            f.write_all(bytes).unwrap();
+            f
+        };
+        replace_file(new(b"v2"), &target, true).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"v2");
+        assert_eq!(
+            std::fs::read(dir.path().join("kget-gui.exe.old.1")).unwrap(),
+            b"v1"
+        );
+        // And again: .old.1 is free (removable) and is reused.
+        replace_file(new(b"v3"), &target, true).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"v3");
+        assert_eq!(
+            std::fs::read(dir.path().join("kget-gui.exe.old.1")).unwrap(),
+            b"v2"
+        );
+        // cleanup_old removes the old copies it can and leaves the rest.
+        std::fs::write(dir.path().join("kget.exe.old.7"), b"").unwrap();
+        std::fs::write(dir.path().join("notes.old"), b"").unwrap();
+        cleanup_old(&dir.path().join("kget.exe"));
+        assert!(!dir.path().join("kget-gui.exe.old.1").exists());
+        assert!(!dir.path().join("kget.exe.old.7").exists());
+        assert!(dir.path().join("notes.old").exists());
+        assert!(old_path(&target).is_dir());
+        assert_eq!(std::fs::read(&target).unwrap(), b"v3");
+    }
+
+    #[test]
+    fn escapes_regex_characters() {
+        assert_eq!(
+            ere_escape("/Apps (old)+[x]/K.app"),
+            r"/Apps \(old\)\+\[x\]/K\.app"
+        );
+        assert_eq!(ere_escape("plain/path"), "plain/path");
+    }
+
+    /// pgrep finds an app whose folder has regex characters in its name.
+    #[cfg(unix)]
+    #[test]
+    fn finds_a_running_app_in_a_folder_with_regex_characters() {
+        let dir = tempfile::tempdir().unwrap();
+        let bundle = dir.path().join("Apps (old)+[1]").join("KGet.app");
+        let macos = bundle.join("Contents/MacOS");
+        std::fs::create_dir_all(&macos).unwrap();
+        let exe = macos.join("KGet");
+        // A script, not a copy of sleep: some sleep binaries are multi-call
+        // ones that look at their own name (uutils on Ubuntu) and would
+        // exit at once as "KGet". Its command line contains the path.
+        std::fs::write(&exe, "#!/bin/sh\nwhile :; do sleep 1; done\n").unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert!(!app_is_running(&bundle));
+        // On Linux, a fork by another test thread while the script was
+        // still open for writing makes exec fail with ETXTBSY: try again.
+        let mut child = (0..50)
+            .find_map(|_| match Command::new(&exe).spawn() {
+                Err(e) if e.raw_os_error() == Some(26) => {
+                    std::thread::sleep(Duration::from_millis(50));
+                    None
+                }
+                other => Some(other.unwrap()),
+            })
+            .expect("spawn the fake app");
+        let mut seen = false;
+        for _ in 0..50 {
+            if app_is_running(&bundle) {
+                seen = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(seen, "pgrep did not find {}", exe.display());
+    }
+
+    #[test]
+    fn quotes_a_windows_command_line() {
+        assert_eq!(
+            windows_command_line(&[
+                r"C:\Users\Ana Maria\.cargo\bin\cargo.exe",
+                "install",
+                "Kget",
+            ]),
+            r#""C:\Users\Ana Maria\.cargo\bin\cargo.exe" install Kget"#
+        );
+        // The Scoop step: one argument with spaces, semicolons and quotes.
+        assert_eq!(
+            windows_command_line(&["powershell", "-Command", "a; Read-Host 'x y'"]),
+            r#"powershell -Command "a; Read-Host 'x y'""#
+        );
+        assert_eq!(windows_command_line(&["a", ""]), r#"a """#);
+        assert_eq!(windows_command_line(&[r#"say "hi""#]), r#""say \"hi\"""#);
+        // Backslashes count only before a quote.
+        assert_eq!(windows_command_line(&[r"C:\a b\"]), r#""C:\a b\\""#);
+        assert_eq!(windows_command_line(&[r#"x\"y z"#]), r#""x\\\"y z""#);
+        assert_eq!(windows_command_line(&[r"C:\no\space"]), r"C:\no\space");
+        // Shell characters are plain text: no shell reads this line.
+        assert_eq!(windows_command_line(&["a&b|c"]), "a&b|c");
+    }
+
+    #[test]
+    fn finds_a_program_on_the_path_but_not_in_the_current_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        std::fs::write(bin.join("winget.exe"), b"").unwrap();
+        std::fs::write(bin.join("tool"), b"").unwrap();
+        let path = std::env::join_paths([Path::new("relative"), bin.as_path()]).unwrap();
+        assert_eq!(
+            find_program("winget", Some(&path)),
+            Some(bin.join("winget.exe"))
+        );
+        assert_eq!(find_program("tool", Some(&path)), Some(bin.join("tool")));
+        assert_eq!(find_program("missing", Some(&path)), None);
+        assert_eq!(find_program("winget", None), None);
+        // A relative folder in PATH (here the current one) is skipped.
+        let cwd_only = std::env::join_paths([Path::new(".")]).unwrap();
+        assert_eq!(find_program("Cargo.toml", Some(&cwd_only)), None);
+        // A link that cannot be followed (as winget's app execution alias)
+        // still counts.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(dir.path().join("nowhere"), bin.join("alias.exe")).unwrap();
+            assert!(std::fs::metadata(bin.join("alias.exe")).is_err());
+            assert_eq!(
+                find_program("alias", Some(&path)),
+                Some(bin.join("alias.exe"))
+            );
+        }
+        // A folder is not a program.
+        std::fs::create_dir(bin.join("folder.exe")).unwrap();
+        assert_eq!(find_program("folder", Some(&path)), None);
+        // A program with a folder is taken as is.
+        let full = bin.join("tool");
+        assert_eq!(
+            find_program(&full.to_string_lossy(), Some(&path)),
+            Some(full.clone())
+        );
+    }
+
+    #[test]
+    fn old_path_appends_old() {
+        assert_eq!(
+            old_path(Path::new("/x/kget.exe")),
+            PathBuf::from("/x/kget.exe.old")
+        );
+    }
+}

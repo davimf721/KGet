@@ -497,6 +497,7 @@ Rode `kget --help` para a lista completa.
 | `--via-daemon` | Roda o download pelo daemon em segundo plano |
 | `--doctor` | Imprime diagnósticos e sai |
 | `--check-update` | Diz se há uma versão nova do KGet (consulta o GitHub, no máximo 3 s; com `--jsonl`, um evento `update`) |
+| `update [--check]` | Atualiza o KGet do jeito que ele foi instalado (Homebrew, Scoop, winget/.msi, cargo, .deb, AppImage, app do macOS ou binário solto), conferindo o SHA256 de cada arquivo; `--check` só mostra os passos |
 | `--ftp`, `--sftp`, `--webdav` | Força FTP / SFTP / WebDAV |
 | `--ytdlp` | Rotear pelo yt-dlp (auto-detectado para sites de vídeo) |
 | `--quality <q>` | Qualidade yt-dlp: `best`, `1080p`, `720p`, `480p`, `360p`, `audio` |
