@@ -199,6 +199,14 @@ Los torrents se descargan en la propia app (el cliente BitTorrent integrado). Pa
 `.torrent`, **Choose files...** lee la lista de archivos (del swarm, en el caso de un magnet) y deja marcar los
 archivos a descargar, como `--select`; **All** y **None** marcan todo o nada.
 
+Con el cliente integrado, un archivo que no elegiste puede aparecer igual en la carpeta de la descarga, a veces con su
+tamaño completo: las piezas de un torrent cruzan el límite entre archivos, así que la pieza que comparte con un archivo
+elegido también se escribe en él. Solo esa pieza ocupa espacio en sistemas de archivos con archivos dispersos (APFS,
+ext4, Btrfs, NTFS). En exFAT, FAT32 (muchas memorias USB y tarjetas de memoria) o HFS+ (discos externos antiguos de
+Mac) el archivo ocupa su tamaño completo, así que elige una carpeta en otro sistema de archivos o reserva ese espacio.
+Los archivos no elegidos se pueden borrar cuando terminan la descarga y el compartir: la pieza compartida hace falta
+para sembrar o verificar el torrent de nuevo.
+
 <!-- SCREENSHOT: desktop-torrent-files.png: the Choose files window with some files ticked -->
 
 La tarjeta de un torrent en curso muestra los peers, la velocidad de subida y la proporción. **Swarm** abre los

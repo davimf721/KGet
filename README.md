@@ -270,6 +270,13 @@ Selection, `--list-files` and `--seed-time` need the native client (`--features 
 Transmission backend supports `--select` and `--seed-ratio`. With `--jsonl`, `torrent_stats` events report peers,
 seeders, speeds, ratio and trackers.
 
+With the built-in client, a file you did not select can still appear in the download folder, sometimes with its full
+size: a torrent's pieces cross file boundaries, so the piece shared with a selected file is written into its neighbor
+too. Only that piece takes disk space on file systems with sparse files (APFS, ext4, Btrfs, NTFS). On exFAT, FAT32
+(many USB drives and memory cards) or HFS+ (older Mac external disks) the file takes its full size, so pick a folder
+on another file system or make room for it. You can delete the files you did not select once the download and any
+seeding are done: that shared piece is needed to seed or check the torrent again.
+
 ### Video downloads
 
 ```bash

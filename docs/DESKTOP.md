@@ -194,6 +194,13 @@ Torrents download in the app (the built-in BitTorrent client). For a magnet link
 files...** reads the file list (from the swarm, for a magnet) and lets you tick the files to download, like
 `--select`; **All** and **None** tick everything or nothing.
 
+With the built-in client, a file you did not select can still appear in the download folder, sometimes with its full
+size: a torrent's pieces cross file boundaries, so the piece shared with a selected file is written into its neighbor
+too. Only that piece takes disk space on file systems with sparse files (APFS, ext4, Btrfs, NTFS). On exFAT, FAT32
+(many USB drives and memory cards) or HFS+ (older Mac external disks) the file takes its full size, so pick a folder
+on another file system or make room for it. You can delete the files you did not select once the download and any
+seeding are done: that shared piece is needed to seed or check the torrent again.
+
 <!-- SCREENSHOT: desktop-torrent-files.png: the Choose files window with some files ticked -->
 
 A running torrent's card shows its peers, upload speed and ratio. **Swarm** opens the details (**Hide swarm**
