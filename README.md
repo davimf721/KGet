@@ -286,7 +286,11 @@ kget --ytdlp --quality audio https://www.youtube.com/watch?v=dQw4w9WgXcQ
 yt-dlp is looked up in `PATH`, then in `/opt/homebrew/bin`, `/usr/local/bin`,
 `/opt/local/bin` and `~/.local/bin` (so the macOS app finds Homebrew installs
 when opened from the Dock). Set `KGET_YTDLP_PATH=/path/to/yt-dlp` to use a
-specific binary.
+specific binary. ffmpeg, which yt-dlp needs to join the video and audio of the
+best formats, is looked up in `KGET_FFMPEG_PATH`, then in the folder of that
+yt-dlp, then in the same places. Without it, KGet downloads a format that comes
+as one file, which may be lower quality. The daemon and the apps look for
+ffmpeg once, so restart them after installing it.
 
 ### Batch & scheduling
 

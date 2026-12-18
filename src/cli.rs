@@ -102,6 +102,8 @@ pub struct DoctorReport {
     pub path: String,
     /// yt-dlp binary, `None` when not found
     pub ytdlp: Option<String>,
+    /// ffmpeg binary, which yt-dlp uses to merge video and audio
+    pub ffmpeg: Option<String>,
     /// Extraction helpers (`unzip`, `tar`, `7z`), `None` when missing
     pub tools: Vec<DoctorTool>,
     /// Compile-time features
@@ -278,6 +280,7 @@ impl DoctorReport {
             config_error,
             path: std::env::var("PATH").unwrap_or_default(),
             ytdlp: ytdlp_binary(),
+            ffmpeg: crate::ytdlp::ffmpeg_binary(),
             tools: ["unzip", "tar", "7z"]
                 .into_iter()
                 .map(|t| DoctorTool {
@@ -363,6 +366,13 @@ impl DoctorReport {
             None => line(format!(
                 "yt-dlp:   NOT FOUND\n{}",
                 crate::ytdlp::ytdlp_not_found_message()
+            )),
+        }
+        match &self.ffmpeg {
+            Some(p) => line(format!("ffmpeg:   {p}")),
+            None => line(format!(
+                "ffmpeg:   NOT FOUND (videos come as one file, maybe lower quality; {})",
+                crate::ytdlp::FFMPEG_INSTALL_HINT
             )),
         }
         for t in &self.tools {
