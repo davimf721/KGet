@@ -224,7 +224,9 @@ kget update
 run their own upgrade; winget is used when it has the package, else the `.msi` is downloaded and started; the
 `.deb` is installed with `sudo apt-get`; an AppImage, the macOS app (Apple Silicon DMG) and a binary copied by
 hand are replaced in place. Every downloaded file is checked against the release's `SHA256SUMS` first. An AUR
-install is left to your AUR helper. On Windows, the installer or package manager opens in its own window and
+install is left to your AUR helper, and so is anything `kget update` did not install (a build in `target/`, Nix, an
+rpm package, a global Scoop install, a `kget` inside another program's AppImage or app): it says what to run
+instead. On Windows, the installer or package manager opens in its own window and
 `kget` exits so it can be replaced.
 
 ### Protocols

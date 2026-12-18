@@ -601,6 +601,19 @@ pub fn self_update(config: &Config, jsonl: bool, check_only: bool) -> i32 {
             }
             0
         }
+        Ok(Outcome::Finished { program }) => {
+            // The package manager may not have the new version yet, so
+            // this does not claim one.
+            say(format!(
+                "{program} finished. Run kget --version to see the version now installed \
+                 ({} is the latest release).",
+                release.info.latest
+            ));
+            if jsonl {
+                JsonEvent::Completed.emit();
+            }
+            0
+        }
         Ok(Outcome::Started) => {
             say(format!(
                 "The update to {} continues in the new window; kget exits now so it can be replaced.",

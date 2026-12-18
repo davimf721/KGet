@@ -63,10 +63,18 @@ fn sha256(bytes: &[u8]) -> String {
 
 /// Run `kget update` with `exe` as the "installed" executable.
 fn update(server: &MockServer, exe: &Path, extra: &[&str]) -> Output {
+    update_with(server, exe, extra, &[])
+}
+
+/// `kget update` with `env` added. `KGET_TEST` is set here, not only by
+/// `.cargo/config.toml`, so running this binary some other way still
+/// starts no package manager.
+fn update_with(server: &MockServer, exe: &Path, extra: &[&str], env: &[(&str, &Path)]) -> Output {
     let config = TempDir::new().unwrap();
     Command::new(BIN)
         .arg("update")
         .args(extra)
+        .env("KGET_TEST", "1")
         .env("KGET_CONFIG_DIR", config.path())
         .env("KGET_KEYCHAIN", "off")
         .env(
@@ -75,12 +83,16 @@ fn update(server: &MockServer, exe: &Path, extra: &[&str]) -> Output {
         )
         .env("KGET_UPDATE_EXE", exe)
         .env_remove("APPIMAGE")
+        .env_remove("APPDIR")
+        .env_remove("SCOOP")
+        .env_remove("SCOOP_GLOBAL")
         .env_remove("HTTP_PROXY")
         .env_remove("HTTPS_PROXY")
         .env_remove("ALL_PROXY")
         .env_remove("http_proxy")
         .env_remove("https_proxy")
         .env_remove("all_proxy")
+        .envs(env.iter().map(|(k, v)| (*k, v.as_os_str())))
         .stdin(Stdio::null())
         .output()
         .expect("run kget")
@@ -190,4 +202,28 @@ async fn package_managers_are_not_run_under_kget_test() {
     assert!(!out.status.success(), "{t}");
     assert!(t.contains(&format!("Installed with: {manager}")), "{t}");
     assert!(t.contains("KGET_TEST is set"), "{t}");
+}
+
+/// A kget started from the terminal of another AppImage (an editor)
+/// inherits its APPIMAGE: that file must not be taken for KGet's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn another_programs_appimage_is_left_alone() {
+    let server = MockServer::start().await;
+    fake_release(&server, &sha256(NEW)).await;
+    let (dir, exe) = standalone();
+    let editor = dir.path().join("Cursor.AppImage");
+    std::fs::write(&editor, b"the editor").unwrap();
+    let mount = TempDir::new().unwrap();
+
+    let out = update_with(
+        &server,
+        &exe,
+        &[],
+        &[("APPIMAGE", &editor), ("APPDIR", mount.path())],
+    );
+    let t = text(&out);
+    assert!(out.status.success(), "{t}");
+    assert!(t.contains("Installed with: a standalone binary"), "{t}");
+    assert_eq!(std::fs::read(&editor).unwrap(), b"the editor");
+    assert_eq!(std::fs::read(&exe).unwrap(), NEW);
 }
