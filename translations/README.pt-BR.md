@@ -219,6 +219,12 @@ Seleção, `--list-files` e `--seed-time` exigem o cliente nativo (`--features t
 Transmission suporta `--select` e `--seed-ratio`. Com `--jsonl`, eventos `torrent_stats` informam peers, seeders,
 velocidades, ratio e trackers.
 
+Um arquivo que você não escolheu ainda pode aparecer na pasta do download, às vezes com o tamanho cheio: as peças de um
+torrent atravessam a fronteira entre arquivos, então a peça que ele divide com um arquivo escolhido também é gravada
+nele. Só essa peça ocupa espaço em sistemas de arquivos com arquivos esparsos (APFS, ext4, Btrfs, NTFS). Em exFAT ou
+FAT32 (muitos pendrives e cartões de memória) o arquivo ocupa o tamanho cheio, então escolha uma pasta em outro sistema
+de arquivos ou reserve esse espaço. Os arquivos não escolhidos podem ser apagados quando o download terminar.
+
 ### Downloads de vídeo
 
 ```bash

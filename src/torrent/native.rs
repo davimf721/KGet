@@ -470,10 +470,11 @@ impl NativeTorrentDownloader {
         if !self.selection.is_empty() {
             // Fetch the file list first (the peers seen while resolving a
             // magnet are reused), then add the torrent with only the chosen
-            // files, so only they are downloaded. librqbit 9.0.1 still creates
-            // the other files, and on macOS one of them was seen growing to
-            // full size, filled with zeros (KGE-110; KGE-111 tracks the fix
-            // with a newer librqbit).
+            // files, so only they are downloaded. librqbit (9.0.1 and 9.1.0
+            // alike) still creates the other files: a piece that crosses into
+            // one of them is written there, so it can reach its full length.
+            // It is sparse where the file system allows it (KGE-111; see the
+            // README and docs/DESKTOP.md).
             self.emit_status("Fetching torrent metadata from peers...");
             let listed = cancellable(&self.cancel, async {
                 session
