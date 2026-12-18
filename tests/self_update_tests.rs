@@ -172,15 +172,22 @@ async fn check_only_changes_nothing() {
 async fn package_managers_are_not_run_under_kget_test() {
     let server = MockServer::start().await;
     fake_release(&server, &sha256(NEW)).await;
+    // Homebrew does not exist on Windows (and detection there compares the
+    // path in lower case), so Windows checks Scoop, its package manager.
+    let (folder, name, manager) = if cfg!(windows) {
+        ("scoop/apps/kget/current", "kget.exe", "Scoop")
+    } else {
+        ("Cellar/kget/1.9.0/bin", "kget", "Homebrew")
+    };
     let dir = TempDir::new().unwrap();
-    let cellar = dir.path().join("Cellar/kget/1.9.0/bin");
-    std::fs::create_dir_all(&cellar).unwrap();
-    let exe = cellar.join("kget");
+    let bin = dir.path().join(folder);
+    std::fs::create_dir_all(&bin).unwrap();
+    let exe = bin.join(name);
     std::fs::write(&exe, b"old kget").unwrap();
 
     let out = update(&server, &exe, &[]);
     let t = text(&out);
     assert!(!out.status.success(), "{t}");
-    assert!(t.contains("Installed with: Homebrew"), "{t}");
+    assert!(t.contains(&format!("Installed with: {manager}")), "{t}");
     assert!(t.contains("KGET_TEST is set"), "{t}");
 }
