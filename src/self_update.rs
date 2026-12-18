@@ -1658,13 +1658,16 @@ mod tests {
         let macos = bundle.join("Contents/MacOS");
         std::fs::create_dir_all(&macos).unwrap();
         let exe = macos.join("KGet");
-        let sleep = ["/bin/sleep", "/usr/bin/sleep"]
-            .into_iter()
-            .find(|p| Path::new(p).is_file())
-            .expect("sleep");
-        std::fs::copy(sleep, &exe).unwrap();
+        // A script, not a copy of sleep: some sleep binaries are multi-call
+        // ones that look at their own name (uutils on Ubuntu) and would
+        // exit at once as "KGet". Its command line contains the path.
+        std::fs::write(&exe, "#!/bin/sh\nwhile :; do sleep 1; done\n").unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
         assert!(!app_is_running(&bundle));
-        let mut child = Command::new(&exe).arg("30").spawn().unwrap();
+        let mut child = Command::new(&exe).spawn().unwrap();
         let mut seen = false;
         for _ in 0..50 {
             if app_is_running(&bundle) {
