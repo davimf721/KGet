@@ -370,10 +370,10 @@ impl DoctorReport {
         }
         match &self.ffmpeg {
             Some(p) => line(format!("ffmpeg:   {p}")),
-            None => line(
-                "ffmpeg:   NOT FOUND (videos come as one file, maybe lower quality; brew install ffmpeg)"
-                    .to_string(),
-            ),
+            None => line(format!(
+                "ffmpeg:   NOT FOUND (videos come as one file, maybe lower quality; {})",
+                crate::ytdlp::FFMPEG_INSTALL_HINT
+            )),
         }
         for t in &self.tools {
             match &t.path {

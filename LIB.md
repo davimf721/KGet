@@ -441,8 +441,9 @@ if is_video_url(url) {
 (`-x --audio-format m4a`), `Custom(format)`; `VideoQuality::parse("720p")`.
 yt-dlp is found via `KGET_YTDLP_PATH`, `ytdlp_path` in `config.json`, `PATH`,
 then `/opt/homebrew/bin`, `/usr/local/bin`, `/opt/local/bin`, `~/.local/bin`.
-ffmpeg is found the same way (`KGET_FFMPEG_PATH` first, see `ytdlp::ffmpeg_binary`)
-and passed with `--ffmpeg-location`; without it, a format that needs no merge is used.
+ffmpeg is found in `KGET_FFMPEG_PATH`, then next to that yt-dlp, then the same way
+(see `ytdlp::ffmpeg_binary`, cached per process) and passed with `--ffmpeg-location`;
+without it, a format that needs no merge is used.
 Use `download_video_with_cancel` to stop it with an `AtomicBool`.
 
 ## Magnet Links

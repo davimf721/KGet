@@ -1290,6 +1290,75 @@ fn a_video_ytdlp_kept_is_never_removed_by_the_checksum() {
     assert!(!video.exists());
 }
 
+/// yt-dlp gets the ffmpeg from `KGET_FFMPEG_PATH`, or else the one next to
+/// it; and a file it reports but never wrote is an error (KGE-45).
+#[cfg(unix)]
+#[test]
+fn a_video_uses_the_right_ffmpeg_and_fails_when_the_file_is_missing() {
+    use std::os::unix::fs::PermissionsExt;
+    let exe = |p: &std::path::Path, body: &str| {
+        std::fs::write(p, body).unwrap();
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    let dir = tempfile::TempDir::new().unwrap();
+    let tools = dir.path().join("tools");
+    std::fs::create_dir_all(&tools).unwrap();
+    let fake = tools.join("yt-dlp");
+    let args = dir.path().join("args.txt");
+    exe(
+        &fake,
+        "#!/bin/sh\n\
+         for a in \"$@\"; do echo \"$a\"; done > \"$KGET_FAKE_ARGS\"\n\
+         echo 'KGETSAVED /nonexistent/kge-45/clip.mp4'\n",
+    );
+    let next_to_ytdlp = tools.join("ffmpeg");
+    exe(&next_to_ytdlp, "#!/bin/sh\n");
+    let explicit = dir.path().join("my-ffmpeg");
+    exe(&explicit, "#!/bin/sh\n");
+
+    let run = |ffmpeg_env: Option<&std::path::Path>| {
+        let mut cmd = kget_in(&dir.path().join("config"));
+        cmd.env("KGET_YTDLP_PATH", &fake)
+            .env("KGET_FAKE_ARGS", &args)
+            .env_remove("KGET_FFMPEG_PATH")
+            .args(["--ytdlp", "https://video.invalid/watch?v=1", "-O"])
+            .arg(dir.path().join("videos"))
+            .arg("--jsonl");
+        if let Some(p) = ffmpeg_env {
+            cmd.env("KGET_FFMPEG_PATH", p);
+        }
+        let out = cmd.output().unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let args = std::fs::read_to_string(&args).unwrap();
+        (out.status.success(), text, args)
+    };
+    let location = |args: &str| {
+        let lines: Vec<&str> = args.lines().collect();
+        let i = lines
+            .iter()
+            .position(|l| *l == "--ffmpeg-location")
+            .expect(args);
+        lines[i + 1].to_string()
+    };
+
+    let (ok, text, got) = run(Some(&explicit));
+    assert!(!ok, "{text}");
+    assert!(
+        text.contains("/nonexistent/kge-45/clip.mp4") && text.contains("does not exist"),
+        "{text}"
+    );
+    assert_eq!(location(&got), explicit.to_str().unwrap(), "{got}");
+    assert!(got.contains("--merge-output-format"), "{got}");
+
+    let (ok, text, got) = run(None);
+    assert!(!ok, "{text}");
+    assert_eq!(location(&got), next_to_ytdlp.to_str().unwrap(), "{got}");
+}
+
 /// Text a turbo download used to write in text mode that reads like debug
 /// output. A terminal can put it right after the progress bar, on the same
 /// line, so the check looks anywhere in the output.
