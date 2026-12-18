@@ -521,6 +521,101 @@ pub fn check_update(config: &Config, jsonl: bool) -> i32 {
     }
 }
 
+/// `kget update [--check]`: install the latest release the way this copy
+/// was installed (see [`crate::self_update`]). Returns the exit code.
+pub fn self_update(config: &Config, jsonl: bool, check_only: bool) -> i32 {
+    use crate::events::JsonEvent;
+    use crate::self_update::{self as su, Outcome};
+    let say = |message: String| {
+        if jsonl {
+            JsonEvent::Status { message }.emit();
+        } else {
+            println!("{message}");
+        }
+    };
+    let error = |code: &str, message: String, retryable: bool| {
+        if jsonl {
+            JsonEvent::Error {
+                code: code.into(),
+                message,
+                retryable,
+            }
+            .emit();
+        } else {
+            eprintln!("{message}");
+        }
+        1
+    };
+    let probe = match su::Probe::current() {
+        Ok(p) => p,
+        Err(e) => {
+            return error(
+                "update_failed",
+                format!("cannot find the kget executable: {e}"),
+                false,
+            );
+        }
+    };
+    su::cleanup_old(&probe.exe);
+    let release = match crate::update::latest_release(&config.proxy) {
+        Ok(r) => r,
+        Err(e) => return error("update_check_failed", e.to_string(), e.retryable),
+    };
+    if jsonl {
+        crate::events::UpdateEvent::from_info(&release.info).emit();
+    }
+    let install = su::detect(&probe, su::package_owner);
+    say(format!("Installed with: {install}"));
+    if !release.info.newer {
+        say(release.info.line());
+        if jsonl {
+            JsonEvent::Completed.emit();
+        }
+        return 0;
+    }
+    let steps = su::plan(
+        &install,
+        &release.info.latest,
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        cfg!(target_env = "musl"),
+    );
+    say(format!(
+        "KGet {} -> {}",
+        release.info.current, release.info.latest
+    ));
+    if check_only {
+        for step in &steps {
+            say(format!("Would {step}"));
+        }
+        if jsonl {
+            JsonEvent::Completed.emit();
+        }
+        return 0;
+    }
+    match su::execute(&steps, &release, &config.proxy, jsonl, &say) {
+        Ok(Outcome::Updated) => {
+            say(format!("KGet updated to {}.", release.info.latest));
+            if jsonl {
+                JsonEvent::Completed.emit();
+            }
+            0
+        }
+        Ok(Outcome::Started) => {
+            say(format!(
+                "The update to {} continues in the new window; kget exits now so it can be replaced.",
+                release.info.latest
+            ));
+            if jsonl {
+                JsonEvent::Completed.emit();
+            }
+            0
+        }
+        Ok(Outcome::Manual(m)) => error("update_manual", m, false),
+        Err(e) => error("update_failed", e.to_string(), false),
+    }
+}
+
 /// Save `config` to `config.json` (`kget --save-config`) and return its path.
 ///
 /// The proxy password is never written to the file: it goes to the system

@@ -151,6 +151,47 @@ pub fn check_url(
     proxy: &ProxyConfig,
     timeout: Duration,
 ) -> Result<UpdateInfo, UpdateError> {
+    parse_release(
+        &fetch_release(url, proxy, timeout)?,
+        env!("CARGO_PKG_VERSION"),
+    )
+}
+
+/// A file attached to a release.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleaseAsset {
+    /// File name (`kget-1.9.1-macos-arm64`)
+    pub name: String,
+    /// Where to download it
+    pub browser_download_url: String,
+}
+
+/// The latest release with its files (`kget update`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LatestRelease {
+    pub info: UpdateInfo,
+    pub assets: Vec<ReleaseAsset>,
+}
+
+/// Like [`check`], also returning the release's files. Uses a longer
+/// timeout than [`TIMEOUT`]: someone is waiting for the update.
+pub fn latest_release(proxy: &ProxyConfig) -> Result<LatestRelease, UpdateError> {
+    let mut proxy = proxy.clone();
+    crate::credentials::fill_proxy_password(&mut proxy);
+    let body = fetch_release(&release_url()?, &proxy, Duration::from_secs(15))?;
+    let info = parse_release(&body, env!("CARGO_PKG_VERSION"))?;
+    let assets = serde_json::from_slice::<Release>(&body)
+        .map(|r| r.assets)
+        .unwrap_or_default();
+    Ok(LatestRelease { info, assets })
+}
+
+/// GET `url` and return the body (at most [`MAX_BODY`] bytes).
+fn fetch_release(
+    url: &str,
+    proxy: &ProxyConfig,
+    timeout: Duration,
+) -> Result<Vec<u8>, UpdateError> {
     let opts = crate::http::ClientOptions {
         connect_timeout: timeout,
         io_timeout: Some(timeout),
@@ -183,7 +224,7 @@ pub fn check_url(
     resp.take(MAX_BODY)
         .read_to_end(&mut body)
         .map_err(|e| UpdateError::retry(format!("cannot read the answer: {e}")))?;
-    parse_release(&body, env!("CARGO_PKG_VERSION"))
+    Ok(body)
 }
 
 fn describe_request_error(e: &reqwest::Error, timeout: Duration) -> UpdateError {
@@ -207,6 +248,8 @@ struct Release {
     draft: bool,
     #[serde(default)]
     prerelease: bool,
+    #[serde(default)]
+    assets: Vec<ReleaseAsset>,
 }
 
 /// `link` is one of KGet's own pages on GitHub ([`RELEASE_LINK_PREFIX`]),

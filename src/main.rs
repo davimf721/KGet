@@ -376,6 +376,18 @@ enum Command {
     /// Native-messaging host for the browser extension (started by the browser)
     #[command(hide = true)]
     NativeHost(NativeHostArgs),
+    /// Update KGet to the latest release, the way it was installed
+    Update(UpdateArgs),
+}
+
+#[derive(clap::Args, Debug)]
+struct UpdateArgs {
+    /// Only show what would be done; change nothing
+    #[arg(long = "check")]
+    check: bool,
+    /// Print JSON Lines events instead of text
+    #[arg(long = "jsonl")]
+    jsonl: bool,
 }
 
 #[derive(clap::Args, Debug)]
@@ -808,6 +820,8 @@ fn run_command(cmd: &Command) -> Result<i32, BoxError> {
             Ok(0)
         }
         Command::NativeHost(n) => native_host_command(n),
+        // Handled in `real_main` (needs the global flags).
+        Command::Update(u) => Ok(cli::self_update(&Config::load()?, u.jsonl, u.check)),
     }
 }
 
@@ -1027,6 +1041,12 @@ fn real_main() -> Result<i32, BoxError> {
         let mut config = Config::load()?;
         args.overrides().apply(&mut config);
         return launch_tui(config, t);
+    }
+    if let Some(Command::Update(u)) = &args.command {
+        // Global flags (`--proxy`, `--jsonl`) apply to the update too.
+        let mut config = Config::load()?;
+        args.overrides().apply(&mut config);
+        return Ok(cli::self_update(&config, args.jsonl || u.jsonl, u.check));
     }
     if let Some(cmd) = &args.command {
         return run_command(cmd);

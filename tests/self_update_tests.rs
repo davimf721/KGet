@@ -1,0 +1,186 @@
+//! `kget update` against a fake release (wiremock). `KGET_UPDATE_EXE` points
+//! the command at a file in a temporary folder, so no test replaces a real
+//! binary; `KGET_TEST` (set by `.cargo/config.toml`) keeps every package
+//! manager and installer from running.
+
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::path::Path;
+use std::process::{Command, Output, Stdio};
+use tempfile::TempDir;
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+const BIN: &str = env!("CARGO_BIN_EXE_kget");
+const NEW: &[u8] = b"#!/bin/sh\necho new kget\n";
+
+/// Release file of the `kget` executable for the machine running the test.
+fn host_asset(version: &str) -> String {
+    kget::self_update::binary_asset(
+        version,
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        cfg!(target_env = "musl"),
+    )
+    .expect("the release has a binary for this machine")
+}
+
+/// A release `v99.0.0` with the host's binary and `SHA256SUMS-99.0.0.txt`;
+/// `sum` is the hash written in that file.
+async fn fake_release(server: &MockServer, sum: &str) {
+    let asset = host_asset("99.0.0");
+    let base = server.uri();
+    Mock::given(method("GET"))
+        .and(path("/repos/davimf721/KGet/releases/latest"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "tag_name": "v99.0.0",
+            "html_url": "https://github.com/davimf721/KGet/releases/tag/v99.0.0",
+            "draft": false,
+            "prerelease": false,
+            "assets": [
+                {"name": asset, "browser_download_url": format!("{base}/dl/{asset}")},
+                {"name": "SHA256SUMS-99.0.0.txt",
+                 "browser_download_url": format!("{base}/dl/SHA256SUMS-99.0.0.txt")},
+            ],
+        })))
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/dl/{asset}")))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(NEW))
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/dl/SHA256SUMS-99.0.0.txt"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(format!("{sum}  {asset}\n")))
+        .mount(server)
+        .await;
+}
+
+fn sha256(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+/// Run `kget update` with `exe` as the "installed" executable.
+fn update(server: &MockServer, exe: &Path, extra: &[&str]) -> Output {
+    let config = TempDir::new().unwrap();
+    Command::new(BIN)
+        .arg("update")
+        .args(extra)
+        .env("KGET_CONFIG_DIR", config.path())
+        .env("KGET_KEYCHAIN", "off")
+        .env(
+            "KGET_UPDATE_URL",
+            format!("{}/repos/davimf721/KGet/releases/latest", server.uri()),
+        )
+        .env("KGET_UPDATE_EXE", exe)
+        .env_remove("APPIMAGE")
+        .env_remove("HTTP_PROXY")
+        .env_remove("HTTPS_PROXY")
+        .env_remove("ALL_PROXY")
+        .env_remove("http_proxy")
+        .env_remove("https_proxy")
+        .env_remove("all_proxy")
+        .stdin(Stdio::null())
+        .output()
+        .expect("run kget")
+}
+
+/// A standalone `kget` in a fresh folder, outside any package manager's.
+fn standalone() -> (TempDir, std::path::PathBuf) {
+    let dir = TempDir::new().unwrap();
+    let exe = dir
+        .path()
+        .join(if cfg!(windows) { "kget.exe" } else { "kget" });
+    std::fs::write(&exe, b"old kget").unwrap();
+    (dir, exe)
+}
+
+fn text(o: &Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_standalone_binary_is_replaced_after_the_checksum() {
+    let server = MockServer::start().await;
+    fake_release(&server, &sha256(NEW)).await;
+    let (dir, exe) = standalone();
+
+    let out = update(&server, &exe, &["--jsonl"]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert_eq!(std::fs::read(&exe).unwrap(), NEW);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&exe).unwrap().permissions().mode();
+        assert_eq!(mode & 0o111, 0o111, "the new file is executable");
+    }
+    // No temporary file is left next to it (on Windows, the old one is
+    // kept as kget.exe.old until the next update).
+    let left: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| !n.ends_with(".old"))
+        .collect();
+    assert_eq!(left.len(), 1, "{left:?}");
+
+    let events: Vec<Value> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("every line is JSON"))
+        .collect();
+    assert_eq!(events[0]["event"], "update");
+    assert_eq!(events[0]["latest"], "99.0.0");
+    assert_eq!(events.last().unwrap()["event"], "completed");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_wrong_checksum_changes_nothing() {
+    let server = MockServer::start().await;
+    fake_release(&server, &"0".repeat(64)).await;
+    let (dir, exe) = standalone();
+
+    let out = update(&server, &exe, &[]);
+    assert!(!out.status.success());
+    assert!(text(&out).contains("does not match"), "{}", text(&out));
+    assert_eq!(std::fs::read(&exe).unwrap(), b"old kget");
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn check_only_changes_nothing() {
+    let server = MockServer::start().await;
+    fake_release(&server, &sha256(NEW)).await;
+    let (_dir, exe) = standalone();
+
+    let out = update(&server, &exe, &["--check"]);
+    assert!(out.status.success(), "{}", text(&out));
+    let t = text(&out);
+    assert!(t.contains("Installed with: a standalone binary"), "{t}");
+    assert!(
+        t.contains(&format!("Would download {}", host_asset("99.0.0"))),
+        "{t}"
+    );
+    assert_eq!(std::fs::read(&exe).unwrap(), b"old kget");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn package_managers_are_not_run_under_kget_test() {
+    let server = MockServer::start().await;
+    fake_release(&server, &sha256(NEW)).await;
+    let dir = TempDir::new().unwrap();
+    let cellar = dir.path().join("Cellar/kget/1.9.0/bin");
+    std::fs::create_dir_all(&cellar).unwrap();
+    let exe = cellar.join("kget");
+    std::fs::write(&exe, b"old kget").unwrap();
+
+    let out = update(&server, &exe, &[]);
+    let t = text(&out);
+    assert!(!out.status.success(), "{t}");
+    assert!(t.contains("Installed with: Homebrew"), "{t}");
+    assert!(t.contains("KGET_TEST is set"), "{t}");
+}
