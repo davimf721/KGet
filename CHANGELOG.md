@@ -7,6 +7,38 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0.html),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.9.1] - 2026-12-18
+
+### Added
+- **`kget update`:** updates KGet the way it was installed. Homebrew, Scoop and `cargo install` run their own
+  upgrade; winget is used when it has the package, else the `.msi` is downloaded and started; the `.deb` is installed
+  with `sudo apt-get`; an AppImage, the macOS app and a binary copied by hand are replaced in place, and the old
+  version is removed. Every downloaded file is checked against the release's `SHA256SUMS` first. `kget update --check`
+  only shows what it would do; `--jsonl` prints events. A copy it did not install (a build in `target/`, Nix, an rpm
+  package, a global Scoop install, a `kget` inside another program's AppImage or app) is left alone, with what to run
+  instead.
+- **Install on Windows with Scoop:** `scoop bucket add kget https://github.com/davimf721/scoop-kget`, then
+  `scoop install kget`, installs the `kget` command and the desktop app (Start menu, under Scoop Apps). It does not
+  register `kget://` links. A winget package (`winget install davimf721.KGet`, the MSI with `kget://` links) is in
+  review at microsoft/winget-pkgs#509773.
+
+### Changed
+- **Torrent file selection:** the README and the desktop guide explain why a file left out with `--select` (or
+  **Choose files...**) can still appear with its full size: the piece it shares with a chosen file is written into it.
+  It takes only that piece of disk space on APFS, ext4, Btrfs and NTFS, and its full size on exFAT, FAT32 or HFS+.
+
+### Fixed
+- **Videos from the macOS app:** opened from the Finder, the app found yt-dlp but not ffmpeg, so a video came as
+  two files (picture and sound) and KGet reported a file that did not exist. KGet now finds ffmpeg next to yt-dlp
+  and in the same places as yt-dlp, and passes it on. Without ffmpeg it downloads a format that comes as one file,
+  says so, and `kget --doctor` shows where ffmpeg is. A download that reports a missing file now fails with the
+  reason.
+- **Scoop install note:** it said the browser extension uses `kget://` links. The extension uses native messaging;
+  the note now says to run `kget native-host install` for it.
+- **Torrents:** the built-in client could say "Download complete" before downloading anything, right after it checked
+  the files already on disk, leaving the chosen files empty. A torrent now counts as done only when librqbit is past
+  that check and the chosen files are complete.
+
 ## [1.9.0] - 2026-12-17
 
 ### Added
