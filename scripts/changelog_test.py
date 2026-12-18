@@ -186,7 +186,7 @@ class MergeIntoTheRealUnreleasedSection(unittest.TestCase):
     """While the CHANGELOGs still have an unreleased section, assemble keeps
     its entries, adds the fragments' entries after them and renames it."""
 
-    def test_assemble_1_9_0_over_todays_changelogs(self):
+    def test_assemble_over_todays_changelogs(self):
         frag_text = GOOD + "\n" + GOOD.replace("## Added", "## Developer").replace("Thing", "Tool")
         frag_text = frag_text.replace("## Added", "## Intro\n\n### en\nIntro.\n\n### pt-BR\nIntro pt.\n\n### es\nIntro es.\n\n## Added", 1)
         with tempfile.TemporaryDirectory() as tmp:
@@ -194,9 +194,13 @@ class MergeIntoTheRealUnreleasedSection(unittest.TestCase):
             (tmp / "changelog.d").mkdir()
             (tmp / "changelog.d" / "kge-1.md").write_text(frag_text, encoding="utf-8")
             frag = cl.parse(tmp / "changelog.d" / "kge-1.md")
+            # A version no CHANGELOG has, so the test does not depend on the
+            # latest release: assemble refuses a version that already exists.
+            version = "99.0.0"
             originals = {}
             for lang, rel in cl.LANGUAGES.items():
                 text = (cl.ROOT / rel).read_text(encoding="utf-8")
+                self.assertNotIn(f"## [{version}]", text, rel)
                 if cl.unreleased_span(text) is None:
                     # Entries now live in fragments: turn the latest release
                     # into the unreleased section to have a real one to merge into.
@@ -204,7 +208,7 @@ class MergeIntoTheRealUnreleasedSection(unittest.TestCase):
                 originals[lang] = text
                 (tmp / rel).parent.mkdir(parents=True, exist_ok=True)
                 (tmp / rel).write_text(originals[lang], encoding="utf-8")
-            code, _, err = run("--dir", str(tmp / "changelog.d"), "--root", str(tmp), "assemble", "1.9.0", "--date", "2027-01-15")
+            code, _, err = run("--dir", str(tmp / "changelog.d"), "--root", str(tmp), "assemble", version, "--date", "2027-01-15")
             self.assertEqual(code, 0, err)
             for lang, rel in cl.LANGUAGES.items():
                 old = originals[lang]
@@ -213,7 +217,7 @@ class MergeIntoTheRealUnreleasedSection(unittest.TestCase):
                 if span is None:
                     self.skipTest(f"{rel} has no unreleased section any more")
                 start, end = span
-                heading = "## [1.9.0] - 2027-01-15"
+                heading = f"## [{version}] - 2027-01-15"
                 self.assertTrue(new.startswith(old[:start] + heading + "\n"), rel)
                 tail = old[end:]
                 self.assertTrue(new.endswith(tail), f"{rel}: the released versions changed")
