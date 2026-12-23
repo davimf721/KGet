@@ -15,6 +15,17 @@
 //!    `~/.local/bin` and `~/Library/Python/*/bin`
 //!
 //! The search runs no external process and its result is cached.
+//!
+//! yt-dlp needs ffmpeg to merge the separate video and audio streams of the
+//! best formats. A GUI app's yt-dlp child inherits the same minimal `PATH`
+//! and would not find ffmpeg, so KGet looks for ffmpeg in the same places and
+//! passes it with `--ffmpeg-location`. Without ffmpeg, it asks for formats
+//! that come as one file instead (KGE-45). ffmpeg is searched first in
+//! `KGET_FFMPEG_PATH`, then in the folder of the yt-dlp in use (where a
+//! Windows yt-dlp.exe finds an ffmpeg.exe next to it), then in the yt-dlp
+//! search directories. Like the yt-dlp lookup, the result is cached: a
+//! long-running process (the daemon, the GUI, the macOS app) sees an ffmpeg
+//! installed after it started only once it is restarted.
 
 use std::collections::VecDeque;
 use std::error::Error;
@@ -113,14 +124,97 @@ pub fn locate_ytdlp() -> Option<String> {
     {
         return Some(p.to_string_lossy().into_owned());
     }
+    find_in_search_dirs(CANDIDATES)
+}
+
+/// First executable named one of `names` in [`ytdlp_search_dirs`].
+fn find_in_search_dirs(names: &[&str]) -> Option<String> {
     ytdlp_search_dirs().into_iter().find_map(|dir| {
-        CANDIDATES
+        names
             .iter()
             .map(|name| dir.join(name))
             .find(|c| is_executable(c))
             .map(|c| c.to_string_lossy().into_owned())
     })
 }
+
+/// Environment variable with an explicit ffmpeg path (highest priority).
+pub const FFMPEG_PATH_ENV: &str = "KGET_FFMPEG_PATH";
+
+/// Locate ffmpeg without caching: `KGET_FFMPEG_PATH`, then the folder of the
+/// yt-dlp in use, then the same directories as yt-dlp (`PATH`, then the
+/// common install locations).
+pub fn locate_ffmpeg() -> Option<String> {
+    let explicit = std::env::var_os(FFMPEG_PATH_ENV)
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from);
+    let ytdlp_dir = locate_ytdlp().and_then(|y| Path::new(&y).parent().map(Path::to_path_buf));
+    find_ffmpeg(explicit, ytdlp_dir, ytdlp_search_dirs())
+}
+
+/// The ffmpeg lookup itself, with its inputs passed in (see [`locate_ffmpeg`]).
+fn find_ffmpeg(
+    explicit: Option<PathBuf>,
+    ytdlp_dir: Option<PathBuf>,
+    search_dirs: Vec<PathBuf>,
+) -> Option<String> {
+    if let Some(p) = explicit
+        && is_executable(&p)
+    {
+        return Some(p.to_string_lossy().into_owned());
+    }
+    let name = if cfg!(windows) {
+        "ffmpeg.exe"
+    } else {
+        "ffmpeg"
+    };
+    ytdlp_dir
+        .into_iter()
+        .chain(search_dirs)
+        .map(|dir| dir.join(name))
+        .find(|c| is_executable(c))
+        .map(|c| c.to_string_lossy().into_owned())
+}
+
+/// Returns the absolute path of ffmpeg, or `None`.
+///
+/// The result is cached for the lifetime of the process, so the daemon and
+/// the apps notice an ffmpeg installed after they started only once they are
+/// restarted.
+pub fn ffmpeg_binary() -> Option<String> {
+    static CACHE: OnceLock<Option<String>> = OnceLock::new();
+    CACHE.get_or_init(locate_ffmpeg).clone()
+}
+
+#[cfg(target_os = "macos")]
+macro_rules! ffmpeg_install_hint {
+    () => {
+        "brew install ffmpeg"
+    };
+}
+#[cfg(windows)]
+macro_rules! ffmpeg_install_hint {
+    () => {
+        "winget install ffmpeg, or: scoop install ffmpeg"
+    };
+}
+#[cfg(not(any(target_os = "macos", windows)))]
+macro_rules! ffmpeg_install_hint {
+    () => {
+        "sudo apt install ffmpeg, or your distribution's package manager"
+    };
+}
+
+/// How to install ffmpeg on this platform.
+pub const FFMPEG_INSTALL_HINT: &str = ffmpeg_install_hint!();
+
+/// Shown when ffmpeg is missing: what changes and how to fix it.
+pub const FFMPEG_MISSING_NOTE: &str = concat!(
+    "ffmpeg not found: downloading a format that comes as one file, which may be lower quality. ",
+    "For the best quality, install ffmpeg (",
+    ffmpeg_install_hint!(),
+    ") and restart KGet."
+);
 
 /// Returns the absolute path of yt-dlp (or youtube-dl), or `None`.
 ///
@@ -228,6 +322,20 @@ impl VideoQuality {
             VideoQuality::Custom(f) => f,
         }
     }
+
+    /// The yt-dlp format to use when ffmpeg is missing: one that comes as a
+    /// single file, so nothing has to be merged. A custom format is kept.
+    pub fn yt_dlp_format_without_ffmpeg(&self) -> &str {
+        match self {
+            VideoQuality::Best => "best",
+            VideoQuality::P1080 => "best[height<=1080]/best",
+            VideoQuality::P720 => "best[height<=720]/best",
+            VideoQuality::P480 => "best[height<=480]/best",
+            VideoQuality::P360 => "best[height<=360]/best",
+            VideoQuality::AudioOnly => "bestaudio[ext=m4a]/bestaudio",
+            VideoQuality::Custom(f) => f,
+        }
+    }
 }
 
 /// Progress reported by yt-dlp.
@@ -311,9 +419,17 @@ where
     std::fs::create_dir_all(&output_dir)?;
     let template = Path::new(&output_dir).join("%(title)s.%(ext)s");
 
+    let ffmpeg = ffmpeg_binary();
+    let format = if ffmpeg.is_some() {
+        quality.yt_dlp_format()
+    } else {
+        on_event(VideoEvent::Log(FFMPEG_MISSING_NOTE.to_string()));
+        quality.yt_dlp_format_without_ffmpeg()
+    };
+
     let mut cmd = Command::new(&bin);
     cmd.arg("-f")
-        .arg(quality.yt_dlp_format())
+        .arg(format)
         .arg("-o")
         .arg(&template)
         .arg("--no-playlist")
@@ -325,10 +441,13 @@ where
         // Final path, printed after merging/post-processing
         .arg("--print")
         .arg("after_move:KGETSAVED %(filepath)s");
-    if *quality == VideoQuality::AudioOnly {
-        cmd.arg("-x").arg("--audio-format").arg("m4a");
-    } else {
-        cmd.arg("--merge-output-format").arg("mp4");
+    if let Some(ffmpeg) = &ffmpeg {
+        cmd.arg("--ffmpeg-location").arg(ffmpeg);
+        if *quality == VideoQuality::AudioOnly {
+            cmd.arg("-x").arg("--audio-format").arg("m4a");
+        } else {
+            cmd.arg("--merge-output-format").arg("mp4");
+        }
     }
     // "--" keeps a URL starting with "-" from being read as a flag
     cmd.arg("--")
@@ -411,7 +530,17 @@ where
         )
         .into());
     }
-    saved.ok_or_else(|| "yt-dlp finished but did not report the output file".into())
+    let saved = saved.ok_or("yt-dlp finished but did not report the output file")?;
+    // yt-dlp reports the merged name even when the merge did not happen.
+    if !Path::new(&saved).is_file() {
+        let hint = if ffmpeg.is_none() {
+            format!(" (ffmpeg was not found; install it: {FFMPEG_INSTALL_HINT})")
+        } else {
+            String::new()
+        };
+        return Err(format!("yt-dlp reported {saved}, but that file does not exist{hint}").into());
+    }
+    Ok(saved)
 }
 
 #[cfg(test)]
@@ -436,6 +565,80 @@ mod tests {
             parse_ytdlp_line("[info] x"),
             VideoEvent::Log("[info] x".into())
         );
+    }
+
+    /// An executable file named like ffmpeg on this platform, in `dir`.
+    fn fake_ffmpeg(dir: &Path) -> PathBuf {
+        let p = dir.join(if cfg!(windows) {
+            "ffmpeg.exe"
+        } else {
+            "ffmpeg"
+        });
+        std::fs::write(&p, "#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        p
+    }
+
+    #[test]
+    fn ffmpeg_lookup_order() {
+        let explicit_dir = tempfile::tempdir().unwrap();
+        let ytdlp_dir = tempfile::tempdir().unwrap();
+        let path_dir = tempfile::tempdir().unwrap();
+        let explicit = explicit_dir.path().join("my-ffmpeg");
+        std::fs::rename(fake_ffmpeg(explicit_dir.path()), &explicit).unwrap();
+        let next_to_ytdlp = fake_ffmpeg(ytdlp_dir.path());
+        let in_path = fake_ffmpeg(path_dir.path());
+        let s = |p: &Path| Some(p.to_string_lossy().into_owned());
+        let dirs = || vec![path_dir.path().to_path_buf()];
+
+        // KGET_FFMPEG_PATH wins.
+        assert_eq!(
+            find_ffmpeg(
+                Some(explicit.clone()),
+                Some(ytdlp_dir.path().into()),
+                dirs()
+            ),
+            s(&explicit)
+        );
+        // Then the folder of yt-dlp, before PATH (yt-dlp.exe and ffmpeg.exe
+        // side by side outside PATH on Windows).
+        let missing = explicit_dir.path().join("nothing-here");
+        assert_eq!(
+            find_ffmpeg(Some(missing), Some(ytdlp_dir.path().into()), dirs()),
+            s(&next_to_ytdlp)
+        );
+        assert_eq!(find_ffmpeg(None, None, dirs()), s(&in_path));
+        assert_eq!(find_ffmpeg(None, None, vec![]), None);
+    }
+
+    #[test]
+    fn ffmpeg_note_names_the_install_hint() {
+        assert!(FFMPEG_MISSING_NOTE.contains(FFMPEG_INSTALL_HINT));
+        assert_eq!(
+            FFMPEG_INSTALL_HINT.contains("brew"),
+            cfg!(target_os = "macos")
+        );
+        assert_eq!(FFMPEG_INSTALL_HINT.contains("winget"), cfg!(windows));
+    }
+
+    #[test]
+    fn formats_without_ffmpeg_need_no_merge() {
+        for q in [
+            VideoQuality::Best,
+            VideoQuality::P1080,
+            VideoQuality::P720,
+            VideoQuality::P480,
+            VideoQuality::P360,
+            VideoQuality::AudioOnly,
+        ] {
+            assert!(!q.yt_dlp_format_without_ffmpeg().contains('+'), "{q:?}");
+        }
+        let custom = VideoQuality::Custom("bv*+ba".into());
+        assert_eq!(custom.yt_dlp_format_without_ffmpeg(), "bv*+ba");
     }
 
     #[test]

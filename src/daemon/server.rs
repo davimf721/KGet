@@ -142,8 +142,13 @@ pub fn run(options: DaemonOptions) -> Result<(), BoxError> {
 
     let store = JobStore::open(paths.database())?;
     let service = Service::with_store(manager, policy, store, logger.clone());
+    if options.config.is_none() {
+        // Read from config.json, so `config.reload` may read it again.
+        service.allow_config_reload();
+    }
     let persist = service.start_persistence();
     let restored = service.restore_saved();
+    let when_done = service.start_when_done();
 
     let kind = options.transport.unwrap_or_else(TransportKind::from_env);
     let listener = Listener::bind(kind, &paths)?;
@@ -175,6 +180,10 @@ pub fn run(options: DaemonOptions) -> Result<(), BoxError> {
 
     logger.info("shutting down");
     drop(listener);
+    // First, so pausing the running jobs below can never fire it.
+    if let Some(w) = when_done {
+        w.stop();
+    }
     stop(&service, persist);
     let _ = std::fs::remove_file(paths.pid());
     logger.info("stopped");
@@ -249,6 +258,9 @@ fn stop(service: &Service, persist: Option<PersistHandle>) {
             .logger()
             .warn("some jobs did not stop in time; they will resume on the next start");
     }
+    // A rule's or the when-done command (and what it started) does not
+    // outlive the daemon, even when its job did not stop in time.
+    crate::process::kill_running();
     service.save_for_restart(&active);
 }
 

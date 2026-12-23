@@ -192,12 +192,32 @@ pub struct FileProgressEntry {
 /// {"v":1,"event":"error","code":"http_404","message":"…","retryable":false}
 /// ```
 ///
+/// `kget --check-update --jsonl` prints one [`UpdateEvent`] line instead
+/// (KGet 1.9), or an `error` line with code `update_check_failed`:
+///
+/// ```text
+/// {"v":1,"event":"update","current":"1.9.0","latest":"1.9.1","newer":true,"url":"https://github.com/…"}
+/// ```
+///
+/// `kget --doctor --jsonl` prints one `doctor` line with the same facts as
+/// the text report ([`crate::cli::DoctorReport`]) (KGet 1.9):
+///
+/// ```text
+/// {"v":1,"event":"doctor","version":"1.9.0","os":"macos","features":{…},"rules":{…},"update":{…},"daemon":{…},…}
+/// ```
+///
 /// Smart rules and duplicate detection add (KGet 1.8):
 ///
 /// ```text
 /// {"v":1,"event":"rule","name":"builtin:videos","output":"./Videos/","tags":["talks"]}
 /// {"v":1,"event":"duplicate","kind":"url","action":"skip","path":"/abs/x.iso","existing_id":"…"}
 /// {"v":1,"event":"duplicate","kind":"content","action":"linked","path":"/abs/old.iso","existing_id":"…","sha256":"…"}
+/// ```
+///
+/// A rule with a `run` command adds, after `saved` (KGet 1.9):
+///
+/// ```text
+/// {"v":1,"event":"rule_command","rule":"Notify","program":"notify","ok":true,"exit_code":0,"message":"notify exited with exit status: 0"}
 /// ```
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
@@ -274,6 +294,20 @@ pub enum JsonEvent {
     },
     /// The file was written to its final location.
     Saved { path: String, bytes: u64 },
+    /// A matching rule's `run` command finished (after `saved`, before
+    /// `completed`). `ok` is false when it could not start, exited with a
+    /// non-zero status or ran out of time; the download still succeeded.
+    /// `output` is the end of its stdout and stderr.
+    RuleCommand {
+        rule: String,
+        program: String,
+        ok: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        exit_code: Option<i32>,
+        message: String,
+        #[serde(skip_serializing_if = "String::is_empty", default)]
+        output: String,
+    },
     /// The download finished successfully.
     Completed,
     /// The download failed.
@@ -284,14 +318,110 @@ pub enum JsonEvent {
     },
 }
 
+/// One JSON line with `"v":1` added.
+fn versioned_line(event: &impl serde::Serialize) -> String {
+    let mut v = serde_json::to_value(event).unwrap_or_default();
+    if let Some(obj) = v.as_object_mut() {
+        obj.insert("v".into(), JSONL_VERSION.into());
+    }
+    v.to_string()
+}
+
+/// Print one line to stdout and flush it.
+fn print_line(line: &str) {
+    use std::io::Write;
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(out, "{line}");
+    let _ = out.flush();
+}
+
+/// Events about the daemon job that `kget --via-daemon --jsonl` adds to the
+/// [`JsonEvent`] stream (same `"v": 1` protocol).
+///
+/// ```text
+/// {"v":1,"event":"queued","job_id":7,"scheduled_at":1797631200}
+/// {"v":1,"event":"detached","job_id":7,"state":"queued","scheduled_at":1797631200}
+/// ```
+///
+/// `queued` comes first, once the daemon accepted the job. `job_id` is the
+/// id that `kget queue status|cancel <id>` and the daemon protocol use;
+/// `scheduled_at` is the start time in Unix seconds, or `null` when the job
+/// starts as soon as a slot is free. The download events that follow
+/// (`started`, `progress`, `saved`, `completed`, `error`, ...) have the same
+/// shape as for a local download.
+///
+/// `detached` is the last line when Ctrl+C stops following the job (exit
+/// code 130): the job stays in the daemon. `state` is its state at that
+/// moment (`queued`, `running`, `paused`, ... as in `kget queue list --json`);
+/// `scheduled_at` is set while it still waits for its start time.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum DaemonJobEvent {
+    /// The daemon accepted the job.
+    Queued {
+        job_id: u64,
+        scheduled_at: Option<u64>,
+    },
+    /// This process stopped following the job; it stays in the daemon.
+    Detached {
+        job_id: u64,
+        state: String,
+        scheduled_at: Option<u64>,
+    },
+}
+
+/// Result of `kget --check-update --jsonl` (same `"v": 1` protocol); see
+/// [`crate::update`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum UpdateEvent {
+    /// The latest release, and whether it is newer than this build.
+    Update {
+        current: String,
+        latest: String,
+        newer: bool,
+        url: String,
+    },
+}
+
+impl UpdateEvent {
+    /// The event for a successful check.
+    pub fn from_info(info: &crate::update::UpdateInfo) -> Self {
+        UpdateEvent::Update {
+            current: info.current.clone(),
+            latest: info.latest.clone(),
+            newer: info.newer,
+            url: info.url.clone(),
+        }
+    }
+
+    /// Serialize to a single JSON line (including `"v":1`).
+    pub fn to_line(&self) -> String {
+        versioned_line(self)
+    }
+
+    /// Print the event to stdout as one line.
+    pub fn emit(&self) {
+        print_line(&self.to_line());
+    }
+}
+
+impl DaemonJobEvent {
+    /// Serialize to a single JSON line (including `"v":1`).
+    pub fn to_line(&self) -> String {
+        versioned_line(self)
+    }
+
+    /// Print the event to stdout as one line.
+    pub fn emit(&self) {
+        print_line(&self.to_line());
+    }
+}
+
 impl JsonEvent {
     /// Serialize to a single JSON line (including `"v":1`).
     pub fn to_line(&self) -> String {
-        let mut v = serde_json::to_value(self).unwrap_or_default();
-        if let Some(obj) = v.as_object_mut() {
-            obj.insert("v".into(), JSONL_VERSION.into());
-        }
-        v.to_string()
+        versioned_line(self)
     }
 
     /// The `phase` event announced by an engine status message, if any.
@@ -311,11 +441,7 @@ impl JsonEvent {
 
     /// Print the event to stdout as one line.
     pub fn emit(&self) {
-        use std::io::Write;
-        let line = self.to_line();
-        let mut out = std::io::stdout().lock();
-        let _ = writeln!(out, "{line}");
-        let _ = out.flush();
+        print_line(&self.to_line());
     }
 }
 

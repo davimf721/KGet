@@ -50,16 +50,16 @@ pub fn metalink(data: &[u8]) {
 pub fn magnet(data: &[u8]) {
     let s = String::from_utf8_lossy(data);
     let protocol = crate::protocol::detect(&s);
-    // Model-source schemes deliberately take precedence over a filename
-    // suffix: `hf://org/model.torrent` is a Hugging Face repository name,
-    // not a torrent URL. Keep this invariant aligned with `protocol::detect`.
-    let lower = s.to_ascii_lowercase();
-    let model_source = lower.starts_with("hf://")
-        || lower.contains("huggingface.co/")
-        || lower.starts_with("ollama://");
-    if !model_source
-        && (crate::torrent::is_supported_magnet_link(&s) || crate::torrent::is_torrent_file(&s))
-    {
+    if crate::torrent::is_supported_magnet_link(&s) {
+        assert_eq!(protocol, crate::Protocol::Torrent, "{s:?}");
+    }
+    // Model sources deliberately take precedence over a filename suffix:
+    // `hf://org/model.torrent` is a Hugging Face repository name, not a
+    // torrent URL. Ask the same predicates as `protocol::detect`: a copy of
+    // their rules here misses cases (surrounding whitespace, `hf.co`, a
+    // mirror set with `HF_ENDPOINT`).
+    let model_source = crate::hf::is_hf_url(&s) || crate::ollama::is_ollama_url(&s);
+    if !model_source && crate::torrent::is_torrent_file(&s) {
         assert_eq!(protocol, crate::Protocol::Torrent, "{s:?}");
     }
     let _ = crate::torrent::is_supported_torrent_source(&s);
@@ -180,6 +180,14 @@ pub fn checksum_spec(data: &[u8]) {
                     .chars()
                     .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
         );
+    }
+}
+
+/// `--glob` patterns: no panic, and never more URLs than the limit.
+pub fn url_glob(data: &[u8]) {
+    let s = String::from_utf8_lossy(data);
+    if let Ok(urls) = crate::runner::expand_url_patterns(&s) {
+        assert!(!urls.is_empty() && urls.len() <= crate::runner::MAX_URL_EXPANSION_LIMIT);
     }
 }
 

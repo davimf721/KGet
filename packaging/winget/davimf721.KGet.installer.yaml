@@ -1,0 +1,28 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.28.0.schema.json
+
+PackageIdentifier: davimf721.KGet
+PackageVersion: @VERSION@
+InstallerType: wix
+Scope: machine
+InstallModes:
+- interactive
+- silent
+- silentWithProgress
+UpgradeBehavior: install
+Commands:
+- kget
+Protocols:
+- kget
+ReleaseDate: @RELEASE_DATE@
+Installers:
+- Architecture: x64
+  InstallerUrl: @MSI_URL@
+  InstallerSha256: @MSI_SHA256@
+  ProductCode: '@PRODUCT_CODE@'
+  AppsAndFeaturesEntries:
+  - DisplayName: KGet
+    Publisher: KGet
+    ProductCode: '@PRODUCT_CODE@'
+    UpgradeCode: '{8A06B35A-6871-4EB9-B4C6-5064A0321755}'
+ManifestType: installer
+ManifestVersion: 1.28.0

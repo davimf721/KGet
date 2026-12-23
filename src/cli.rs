@@ -84,60 +84,559 @@ impl ConfigOverrides {
     }
 }
 
+/// What `kget --doctor` found, printed as text or, with `--jsonl`, as one
+/// `{"v":1,"event":"doctor",…}` line.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct DoctorReport {
+    /// This build's version
+    pub version: String,
+    /// `std::env::consts::OS`
+    pub os: String,
+    /// `std::env::consts::ARCH`
+    pub arch: String,
+    /// Directory of `config.json` and `history.db`
+    pub config_dir: Option<String>,
+    /// Why the config directory is unavailable
+    pub config_error: Option<String>,
+    /// The `PATH` KGet searches for helpers
+    pub path: String,
+    /// yt-dlp binary, `None` when not found
+    pub ytdlp: Option<String>,
+    /// ffmpeg binary, which yt-dlp uses to merge video and audio
+    pub ffmpeg: Option<String>,
+    /// Extraction helpers (`unzip`, `tar`, `7z`), `None` when missing
+    pub tools: Vec<DoctorTool>,
+    /// Compile-time features
+    pub features: DoctorFeatures,
+    /// System keychain state
+    pub keychain: String,
+    /// Hugging Face token state
+    pub hf_auth: String,
+    /// Hugging Face hub cache
+    pub hf_cache: String,
+    /// Ollama models directory
+    pub ollama: String,
+    /// Proxy URL, `None` when disabled
+    pub proxy: Option<String>,
+    /// Speed limit in bytes per second, `None` when unlimited
+    pub speed_limit: Option<u64>,
+    /// Connections per turbo download
+    pub connections: usize,
+    /// Smart rules
+    pub rules: DoctorRules,
+    /// Latest release, or why it could not be checked
+    pub update: DoctorUpdate,
+    /// Bandwidth profiles and metered mode
+    pub bandwidth: DoctorBandwidth,
+    /// The running daemon, if any
+    pub daemon: DoctorDaemon,
+}
+
+/// One extraction helper.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct DoctorTool {
+    pub name: String,
+    pub path: Option<String>,
+}
+
+/// Compile-time features.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct DoctorFeatures {
+    pub gui: bool,
+    pub torrent_native: bool,
+    pub torrent_transmission: bool,
+    pub keychain: bool,
+}
+
+/// Smart rules: whether organizing is on, and the rules with a command.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct DoctorRules {
+    pub organizing: bool,
+    pub count: usize,
+    pub commands: Vec<DoctorRuleCommand>,
+}
+
+/// A rule that runs a command after its downloads. Only the program and
+/// the number of arguments: an argument may carry a token (a webhook URL),
+/// and the report is meant to be pasted into bug reports.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct DoctorRuleCommand {
+    pub rule: String,
+    pub enabled: bool,
+    pub program: String,
+    pub arguments: usize,
+    /// Why the program cannot start, if it cannot
+    pub problem: Option<String>,
+}
+
+/// The update check.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct DoctorUpdate {
+    pub latest: Option<String>,
+    pub newer: Option<bool>,
+    pub url: Option<String>,
+    pub error: Option<String>,
+    /// The line shown to people
+    pub message: String,
+}
+
+/// Bandwidth profiles and metered mode from the config.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct DoctorBandwidth {
+    pub profiles: Vec<DoctorProfile>,
+    pub problems: Vec<String>,
+    /// `limit` or `pause`
+    pub metered_mode: String,
+    pub metered_limit: u64,
+}
+
+/// One bandwidth profile.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct DoctorProfile {
+    pub label: String,
+    pub start: String,
+    pub end: String,
+    pub limit: Option<u64>,
+    pub active: bool,
+}
+
+/// The daemon as the doctor saw it.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct DoctorDaemon {
+    pub running: bool,
+    /// `throttle.get` result
+    pub throttle: Option<serde_json::Value>,
+    pub when_done: Option<String>,
+    pub error: Option<String>,
+}
+
+impl DoctorReport {
+    /// Look at the environment, the config and the daemon (this checks for
+    /// updates over the network).
+    pub fn collect(config: &Config) -> Self {
+        use crate::bandwidth;
+        let (config_dir, config_error) = match crate::config::config_dir() {
+            Ok(d) => (Some(d.display().to_string()), None),
+            Err(e) => (None, Some(e.to_string())),
+        };
+        let bw = &config.bandwidth;
+        let now = chrono::Local::now().time();
+        let active = bandwidth::active_profile(&bw.profiles, now).map(|(i, _)| i);
+        let profiles = bw
+            .profiles
+            .iter()
+            .enumerate()
+            .map(|(i, p)| DoctorProfile {
+                label: p.label(),
+                start: p.start.trim().to_string(),
+                end: p.end.trim().to_string(),
+                limit: p.limit_bps(),
+                active: active == Some(i),
+            })
+            .collect();
+        let daemon = match crate::daemon::client::DaemonClient::connect_default() {
+            Ok(c) => match c.call("throttle.get", serde_json::Value::Null) {
+                Ok(status) => DoctorDaemon {
+                    running: true,
+                    throttle: Some(status),
+                    when_done: crate::daemon::cli::when_done_line(&c),
+                    error: None,
+                },
+                Err(e) => DoctorDaemon {
+                    running: true,
+                    throttle: None,
+                    when_done: None,
+                    error: Some(e.message),
+                },
+            },
+            Err(_) => DoctorDaemon {
+                running: false,
+                throttle: None,
+                when_done: None,
+                error: None,
+            },
+        };
+        let update = match crate::update::check(&config.proxy) {
+            Ok(info) => DoctorUpdate {
+                latest: Some(info.latest.clone()),
+                newer: Some(info.newer),
+                url: Some(info.url.clone()),
+                error: None,
+                message: info.line(),
+            },
+            Err(e) => DoctorUpdate {
+                latest: None,
+                newer: None,
+                url: None,
+                error: Some(e.message.clone()),
+                message: e.to_string(),
+            },
+        };
+        DoctorReport {
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            os: std::env::consts::OS.to_string(),
+            arch: std::env::consts::ARCH.to_string(),
+            config_dir,
+            config_error,
+            path: std::env::var("PATH").unwrap_or_default(),
+            ytdlp: ytdlp_binary(),
+            ffmpeg: crate::ytdlp::ffmpeg_binary(),
+            tools: ["unzip", "tar", "7z"]
+                .into_iter()
+                .map(|t| DoctorTool {
+                    name: t.to_string(),
+                    path: utils::which_in_path(t).map(|p| p.display().to_string()),
+                })
+                .collect(),
+            features: DoctorFeatures {
+                gui: cfg!(feature = "gui"),
+                torrent_native: cfg!(feature = "torrent-native"),
+                torrent_transmission: cfg!(feature = "torrent-transmission"),
+                keychain: cfg!(feature = "keychain"),
+            },
+            keychain: crate::credentials::status(),
+            hf_auth: crate::hf::auth_status(),
+            hf_cache: crate::hf::hub_cache_dir().display().to_string(),
+            ollama: crate::ollama::models_dir().display().to_string(),
+            // Without the proxy's user and password.
+            proxy: config.proxy.enabled.then(|| {
+                config
+                    .proxy
+                    .url
+                    .as_deref()
+                    .map(crate::queue::redact_url)
+                    .unwrap_or_else(|| "enabled, but no URL".into())
+            }),
+            speed_limit: config.optimization.speed_limit,
+            connections: config.optimization.max_connections,
+            rules: DoctorRules {
+                organizing: config.rules_enabled,
+                count: config.rules.len(),
+                commands: config
+                    .rules
+                    .iter()
+                    .filter(|r| !r.action.run.is_empty())
+                    .map(|r| DoctorRuleCommand {
+                        rule: r.name.clone(),
+                        enabled: r.enabled,
+                        program: r.action.run.first().cloned().unwrap_or_default(),
+                        arguments: r.action.run.len().saturating_sub(1),
+                        problem: crate::rules::command::program_problem(&r.action.run),
+                    })
+                    .collect(),
+            },
+            update,
+            bandwidth: DoctorBandwidth {
+                profiles,
+                problems: bandwidth::profile_problems(bw),
+                metered_mode: match bw.metered.mode {
+                    bandwidth::MeteredMode::Limit => "limit".into(),
+                    bandwidth::MeteredMode::Pause => "pause".into(),
+                },
+                metered_limit: bw
+                    .metered
+                    .limit
+                    .filter(|l| *l > 0)
+                    .unwrap_or(bandwidth::DEFAULT_METERED_LIMIT),
+            },
+            daemon,
+        }
+    }
+
+    /// The report for people, one finding per line.
+    pub fn text(&self) -> String {
+        use crate::bandwidth::format_rate;
+        let mut s = String::new();
+        let mut line = |l: String| {
+            s.push_str(&l);
+            s.push('\n');
+        };
+        line(format!("KGet {}", self.version));
+        line(format!("OS:       {} ({})", self.os, self.arch));
+        match (&self.config_dir, &self.config_error) {
+            (Some(d), _) => line(format!("Config:   {d}")),
+            (None, e) => line(format!(
+                "Config:   unavailable ({})",
+                e.as_deref().unwrap_or("?")
+            )),
+        }
+        line(format!("PATH:     {}", self.path));
+        match &self.ytdlp {
+            Some(p) => line(format!("yt-dlp:   {p}")),
+            None => line(format!(
+                "yt-dlp:   NOT FOUND\n{}",
+                crate::ytdlp::ytdlp_not_found_message()
+            )),
+        }
+        match &self.ffmpeg {
+            Some(p) => line(format!("ffmpeg:   {p}")),
+            None => line(format!(
+                "ffmpeg:   NOT FOUND (videos come as one file, maybe lower quality; {})",
+                crate::ytdlp::FFMPEG_INSTALL_HINT
+            )),
+        }
+        for t in &self.tools {
+            match &t.path {
+                Some(p) => line(format!("{:<9} {p}", t.name)),
+                None => line(format!("{:<9} missing (needed for --extract)", t.name)),
+            }
+        }
+        let f = &self.features;
+        line(format!(
+            "Features: gui={} torrent-native={} torrent-transmission={} keychain={}",
+            f.gui, f.torrent_native, f.torrent_transmission, f.keychain
+        ));
+        line(format!("Keychain: {}", self.keychain));
+        line(format!("HF auth:  {}", self.hf_auth));
+        line(format!("HF cache: {}", self.hf_cache));
+        line(format!("Ollama:   {}", self.ollama));
+        line(format!(
+            "Proxy:    {}",
+            self.proxy.as_deref().unwrap_or("disabled")
+        ));
+        line(format!(
+            "Limit:    {}",
+            self.speed_limit
+                .map(|l| format!("{l} B/s"))
+                .unwrap_or_else(|| "unlimited".into())
+        ));
+        line(format!("Connections: {}", self.connections));
+        line(format!(
+            "Rules:    organizing {}, {} rule(s)",
+            if self.rules.organizing { "on" } else { "off" },
+            self.rules.count
+        ));
+        for r in &self.rules.commands {
+            line(format!(
+                "Rules:    '{}'{} runs after the download: {} ({} argument(s); `kget --rules list` shows them)",
+                r.rule,
+                if r.enabled { "" } else { " (disabled)" },
+                r.program,
+                r.arguments
+            ));
+            if !self.rules.organizing {
+                line("          organizing is off: the command runs only with --organize".into());
+            }
+            if let Some(p) = &r.problem {
+                line(format!("          problem: {p}"));
+            }
+        }
+        line(format!("Update:   {}", self.update.message));
+        let bw = &self.bandwidth;
+        if bw.profiles.is_empty() {
+            line("Profiles: none (no global limit by time of day)".into());
+        } else {
+            line("Profiles:".into());
+            for p in &bw.profiles {
+                line(format!(
+                    "  {:<12} {}-{}  {}{}",
+                    p.label,
+                    p.start,
+                    p.end,
+                    format_rate(p.limit),
+                    if p.active { "  (in force now)" } else { "" }
+                ));
+            }
+        }
+        for problem in &bw.problems {
+            line(format!("  problem: {problem}"));
+        }
+        line(format!(
+            "Metered:  `kget queue throttle on` would {}",
+            if bw.metered_mode == "pause" {
+                "pause the queue".to_string()
+            } else {
+                format!("limit the queue to {}", format_rate(Some(bw.metered_limit)))
+            }
+        ));
+        let d = &self.daemon;
+        match (&d.throttle, &d.error) {
+            (Some(status), _) => {
+                line(format!(
+                    "Daemon:   {}",
+                    crate::daemon::cli::bandwidth_line(status)
+                ));
+                if let Some(w) = &d.when_done {
+                    line(format!("Daemon:   {w}"));
+                }
+            }
+            (None, Some(e)) => line(format!(
+                "Daemon:   running, bandwidth state unavailable ({e})"
+            )),
+            (None, None) => {
+                line("Daemon:   not running (profiles apply to the daemon's queue)".into())
+            }
+        }
+        s
+    }
+
+    /// The report as one JSON line (`"event":"doctor"`, `"v":1`).
+    pub fn json_line(&self) -> String {
+        let mut v = serde_json::to_value(self).unwrap_or_default();
+        if let Some(obj) = v.as_object_mut() {
+            obj.insert("event".into(), "doctor".into());
+            obj.insert("v".into(), crate::events::JSONL_VERSION.into());
+        }
+        v.to_string()
+    }
+}
+
 /// Print diagnostics (`kget --doctor`, interactive `doctor`).
 pub fn print_doctor(config: &Config) {
-    println!("KGet {}", env!("CARGO_PKG_VERSION"));
-    println!(
-        "OS:       {} ({})",
-        std::env::consts::OS,
-        std::env::consts::ARCH
-    );
-    match crate::config::config_dir() {
-        Ok(d) => println!("Config:   {}", d.display()),
-        Err(e) => println!("Config:   unavailable ({e})"),
-    }
-    println!("PATH:     {}", std::env::var("PATH").unwrap_or_default());
-    match ytdlp_binary() {
-        Some(p) => println!("yt-dlp:   {p}"),
-        None => println!(
-            "yt-dlp:   NOT FOUND\n{}",
-            crate::ytdlp::ytdlp_not_found_message()
-        ),
-    }
-    for tool in ["unzip", "tar", "7z"] {
-        match utils::which_in_path(tool) {
-            Some(p) => println!("{tool:<9} {}", p.display()),
-            None => println!("{tool:<9} missing (needed for --extract)"),
+    doctor(config, false);
+}
+
+/// `kget --doctor`, as text or (`jsonl`) one JSON line. The report is
+/// written in one go and a closed stdout (`kget --doctor | head`) is not an
+/// error.
+pub fn doctor(config: &Config, jsonl: bool) {
+    use std::io::Write;
+    let report = DoctorReport::collect(config);
+    let out = if jsonl {
+        report.json_line() + "\n"
+    } else {
+        report.text()
+    };
+    let mut stdout = std::io::stdout().lock();
+    let _ = stdout
+        .write_all(out.as_bytes())
+        .and_then(|_| stdout.flush());
+}
+
+/// `kget --check-update`: one line (or one JSON line with `--jsonl`). Exit
+/// code 0 when the check worked (newer or not), 1 when it could not.
+pub fn check_update(config: &Config, jsonl: bool) -> i32 {
+    match crate::update::check(&config.proxy) {
+        Ok(info) => {
+            if jsonl {
+                crate::events::UpdateEvent::from_info(&info).emit();
+            } else {
+                println!("{}", info.line());
+            }
+            0
+        }
+        Err(e) => {
+            if jsonl {
+                crate::events::JsonEvent::Error {
+                    code: "update_check_failed".into(),
+                    message: e.message.clone(),
+                    retryable: e.retryable,
+                }
+                .emit();
+            } else {
+                eprintln!("{e}");
+            }
+            1
         }
     }
-    println!(
-        "Features: gui={} torrent-native={} torrent-transmission={} keychain={}",
-        cfg!(feature = "gui"),
-        cfg!(feature = "torrent-native"),
-        cfg!(feature = "torrent-transmission"),
-        cfg!(feature = "keychain")
-    );
-    println!("Keychain: {}", crate::credentials::status());
-    println!("HF auth:  {}", crate::hf::auth_status());
-    println!("HF cache: {}", crate::hf::hub_cache_dir().display());
-    println!("Ollama:   {}", crate::ollama::models_dir().display());
-    println!(
-        "Proxy:    {}",
-        if config.proxy.enabled {
-            config.proxy.url.as_deref().unwrap_or("enabled, but no URL")
+}
+
+/// `kget update [--check]`: install the latest release the way this copy
+/// was installed (see [`crate::self_update`]). Returns the exit code.
+pub fn self_update(config: &Config, jsonl: bool, check_only: bool) -> i32 {
+    use crate::events::JsonEvent;
+    use crate::self_update::{self as su, Outcome};
+    let say = |message: String| {
+        if jsonl {
+            JsonEvent::Status { message }.emit();
         } else {
-            "disabled"
+            println!("{message}");
         }
+    };
+    let error = |code: &str, message: String, retryable: bool| {
+        if jsonl {
+            JsonEvent::Error {
+                code: code.into(),
+                message,
+                retryable,
+            }
+            .emit();
+        } else {
+            eprintln!("{message}");
+        }
+        1
+    };
+    let probe = match su::Probe::current() {
+        Ok(p) => p,
+        Err(e) => {
+            return error(
+                "update_failed",
+                format!("cannot find the kget executable: {e}"),
+                false,
+            );
+        }
+    };
+    su::cleanup_old(&probe.exe);
+    let release = match crate::update::latest_release(&config.proxy) {
+        Ok(r) => r,
+        Err(e) => return error("update_check_failed", e.to_string(), e.retryable),
+    };
+    if jsonl {
+        crate::events::UpdateEvent::from_info(&release.info).emit();
+    }
+    let install = su::detect(&probe, su::package_owner);
+    say(format!("Installed with: {install}"));
+    if !release.info.newer {
+        say(release.info.line());
+        if jsonl {
+            JsonEvent::Completed.emit();
+        }
+        return 0;
+    }
+    let steps = su::plan(
+        &install,
+        &release.info.latest,
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        cfg!(target_env = "musl"),
     );
-    println!(
-        "Limit:    {}",
-        config
-            .optimization
-            .speed_limit
-            .map(|l| format!("{l} B/s"))
-            .unwrap_or_else(|| "unlimited".into())
-    );
-    println!("Connections: {}", config.optimization.max_connections);
+    say(format!(
+        "KGet {} -> {}",
+        release.info.current, release.info.latest
+    ));
+    if check_only {
+        for step in &steps {
+            say(format!("Would {step}"));
+        }
+        if jsonl {
+            JsonEvent::Completed.emit();
+        }
+        return 0;
+    }
+    match su::execute(&steps, &release, &config.proxy, jsonl, &say) {
+        Ok(Outcome::Updated) => {
+            say(format!("KGet updated to {}.", release.info.latest));
+            if jsonl {
+                JsonEvent::Completed.emit();
+            }
+            0
+        }
+        Ok(Outcome::Finished { program }) => {
+            // The package manager may not have the new version yet, so
+            // this does not claim one.
+            say(format!(
+                "{program} finished. Run kget --version to see the version now installed \
+                 ({} is the latest release).",
+                release.info.latest
+            ));
+            if jsonl {
+                JsonEvent::Completed.emit();
+            }
+            0
+        }
+        Ok(Outcome::Started) => {
+            say(format!(
+                "The update to {} continues in the new window; kget exits now so it can be replaced.",
+                release.info.latest
+            ));
+            if jsonl {
+                JsonEvent::Completed.emit();
+            }
+            0
+        }
+        Ok(Outcome::Manual(m)) => error("update_manual", m, false),
+        Err(e) => error("update_failed", e.to_string(), false),
+    }
 }
 
 /// Save `config` to `config.json` (`kget --save-config`) and return its path.

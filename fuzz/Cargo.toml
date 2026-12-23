@@ -103,3 +103,10 @@ path = "fuzz_targets/url_list.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "url_glob"
+path = "fuzz_targets/url_glob.rs"
+test = false
+doc = false
+bench = false

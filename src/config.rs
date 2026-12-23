@@ -374,6 +374,11 @@ pub struct Config {
     pub rules: Vec<crate::rules::Rule>,
     /// Daemon and MCP server settings
     pub daemon: DaemonConfig,
+    /// Time-of-day bandwidth profiles and metered mode, applied by the job
+    /// queue (daemon, GUI, TUI, MCP); see [`crate::bandwidth`]
+    pub bandwidth: crate::bandwidth::BandwidthConfig,
+    /// Desktop app (egui) settings
+    pub gui: GuiConfig,
 }
 
 impl Default for Config {
@@ -390,6 +395,34 @@ impl Default for Config {
             organize_dir: None,
             rules: Vec::new(),
             daemon: DaemonConfig::default(),
+            bandwidth: Default::default(),
+            gui: GuiConfig::default(),
+        }
+    }
+}
+
+/// Settings of the desktop app (`kget-gui`, `kget --gui`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GuiConfig {
+    /// Watch the clipboard and offer to download links copied while the app
+    /// runs. Off by default: reading the clipboard is opt-in.
+    pub clipboard_monitor: bool,
+    /// Folder the app saves downloads in, as last chosen in it (`None` =
+    /// `daemon.download_dir`, else the OS download folder; see
+    /// [`Config::gui_download_dir`]).
+    pub download_dir: Option<String>,
+    /// Look for a newer KGet at most once a day and show a notice with the
+    /// link (see [`crate::update::check_daily`]). On by default.
+    pub check_updates: bool,
+}
+
+impl Default for GuiConfig {
+    fn default() -> Self {
+        Self {
+            clipboard_monitor: false,
+            download_dir: None,
+            check_updates: true,
         }
     }
 }
@@ -429,19 +462,34 @@ pub fn config_dir() -> Result<PathBuf, io::Error> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Not able to find config directory"))
 }
 
-/// Write `contents` to `path` atomically (temporary file + rename).
+/// Held (shared) by every [`write_atomic`] in progress; taken exclusively by
+/// [`exit_after_pending_writes`].
+static PENDING_WRITES: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+/// Write `contents` to `path` atomically: a temporary file, flushed to disk,
+/// then renamed over `path`. A reader sees the old file or the new one,
+/// never part of it; [`exit_after_pending_writes`] lets a write in progress
+/// finish, so no temporary file is left behind either.
 pub(crate) fn write_atomic(
     path: &std::path::Path,
     contents: &[u8],
     private: bool,
 ) -> io::Result<()> {
+    let _writing = PENDING_WRITES.read().unwrap_or_else(|e| e.into_inner());
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)?;
     }
     let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
     tmp_name.push(format!(".{}.tmp", std::process::id()));
     let tmp = path.with_file_name(tmp_name);
-    fs::write(&tmp, contents)?;
+    {
+        use std::io::Write;
+        let mut file = fs::File::create(&tmp)?;
+        file.write_all(contents)?;
+        // Without it, a crash right after the rename can leave an empty
+        // file on some filesystems.
+        file.sync_all()?;
+    }
     #[cfg(unix)]
     if private {
         use std::os::unix::fs::PermissionsExt;
@@ -452,6 +500,35 @@ pub(crate) fn write_atomic(
     fs::rename(&tmp, path).inspect_err(|_| {
         let _ = fs::remove_file(&tmp);
     })
+}
+
+/// Wait until the atomic writes in progress (resume state, config, ...)
+/// finish, at most `max`, then exit the process with `code`. No new write
+/// starts in the meantime. For signal handlers that quit at once, such as a
+/// second Ctrl+C.
+pub fn exit_after_pending_writes(code: i32, max: std::time::Duration) -> ! {
+    // A rule's command (and what it started) does not outlive KGet.
+    crate::process::kill_running();
+    let _hold = hold_pending_writes(max);
+    std::process::exit(code)
+}
+
+/// Block new atomic writes once the ones in progress finish; `None` if they
+/// take longer than `max`.
+fn hold_pending_writes(
+    max: std::time::Duration,
+) -> Option<std::sync::RwLockWriteGuard<'static, ()>> {
+    let deadline = std::time::Instant::now() + max;
+    loop {
+        match PENDING_WRITES.try_write() {
+            Ok(guard) => return Some(guard),
+            Err(std::sync::TryLockError::Poisoned(e)) => return Some(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        }
+    }
 }
 
 impl Config {
@@ -483,6 +560,25 @@ impl Config {
         }
     }
 
+    /// Like [`load`](Self::load), but a file that cannot be parsed, or is
+    /// empty, is an error instead of the defaults, and nothing is written.
+    /// Only a missing file gives the defaults. For reloading a running daemon
+    /// and for commands that save the file: a half-edited file (an editor
+    /// truncates it before writing) must not wipe the rules.
+    pub fn load_strict() -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        let config_path = Self::path()?;
+        let config_str = match fs::read_to_string(&config_path) {
+            Ok(s) => s,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(format!("cannot read {}: {e}", config_path.display()).into()),
+        };
+        if config_str.trim().is_empty() {
+            return Err(format!("{} is empty", config_path.display()).into());
+        }
+        serde_json::from_str(&config_str)
+            .map_err(|e| format!("invalid config {}: {e}", config_path.display()).into())
+    }
+
     /// Save the current configuration to the standard config file location.
     ///
     /// The write is atomic and, on Unix, the file is only readable by the owner
@@ -501,5 +597,270 @@ impl Config {
     /// Full path of `config.json` (see [`config_dir`]).
     pub fn path() -> Result<PathBuf, io::Error> {
         Ok(config_dir()?.join("config.json"))
+    }
+
+    /// Set one setting in `config.json` and leave the rest of the file as it
+    /// is, including keys this version does not know (written by a newer
+    /// KGet). `keys` is the path to the setting, e.g. `["gui",
+    /// "clipboard_monitor"]`.
+    ///
+    /// Unlike [`load`](Self::load) followed by [`save`](Self::save), this
+    /// never replaces a file it cannot parse with the defaults.
+    ///
+    /// # Errors
+    ///
+    /// Fails, without writing, when `config.json` is not valid JSON, when the
+    /// result would not load as a [`Config`], or when the file cannot be
+    /// written.
+    pub fn set_value(
+        keys: &[&str],
+        value: serde_json::Value,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        set_values_in(&Self::path()?, &[(keys, value)])
+    }
+
+    /// [`set_value`](Self::set_value) for several settings in one write:
+    /// either all of them are saved or, on an error, none.
+    pub fn set_values(
+        changes: &[(&[&str], serde_json::Value)],
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        set_values_in(&Self::path()?, changes)
+    }
+
+    /// The folder the desktop app starts in: `gui.download_dir`, else the
+    /// folder of the daemon and the MCP server (`daemon.download_dir`, else
+    /// the OS download folder). `~` is expanded.
+    pub fn gui_download_dir(&self) -> PathBuf {
+        match self
+            .gui
+            .download_dir
+            .as_deref()
+            .filter(|d| !d.trim().is_empty())
+        {
+            Some(dir) => PathBuf::from(crate::utils::expand_tilde(dir)),
+            None => self.daemon.resolved_download_dir(),
+        }
+    }
+}
+
+/// [`Config::set_value`] on the config file at `path`.
+#[cfg(test)]
+fn set_value_in(
+    path: &std::path::Path,
+    keys: &[&str],
+    value: serde_json::Value,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    set_values_in(path, &[(keys, value)])
+}
+
+/// [`Config::set_values`] on the config file at `path`.
+fn set_values_in(
+    path: &std::path::Path,
+    changes: &[(&[&str], serde_json::Value)],
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    use serde_json::{Map, Value};
+
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e.into()),
+    };
+    let mut root = if text.trim().is_empty() {
+        Value::Object(Map::new())
+    } else {
+        serde_json::from_str(&text).map_err(|e| format!("config.json is invalid ({e})"))?
+    };
+    if !root.is_object() {
+        return Err("config.json is invalid (it is not a JSON object)".into());
+    }
+    for (keys, value) in changes {
+        let (last, parents) = keys.split_last().ok_or("no setting named")?;
+        let mut node = &mut root;
+        for key in parents {
+            let object = node.as_object_mut().ok_or_else(|| {
+                format!("config.json: '{key}' is inside a value that is not an object")
+            })?;
+            node = object
+                .entry(key.to_string())
+                .or_insert_with(|| Value::Object(Map::new()));
+        }
+        node.as_object_mut()
+            .ok_or_else(|| {
+                format!("config.json: '{last}' is inside a value that is not an object")
+            })?
+            .insert(last.to_string(), value.clone());
+    }
+
+    // Refuse a value of the wrong type rather than write a file that would
+    // then load as the defaults.
+    serde_json::from_value::<Config>(root.clone())
+        .map_err(|e| format!("the new setting would make config.json invalid ({e})"))?;
+    write_atomic(path, serde_json::to_string_pretty(&root)?.as_bytes(), true)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_exit_waits_for_the_atomic_write_in_progress() {
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            // Stands for a write_atomic call that takes 300 ms.
+            let _writing = PENDING_WRITES.read().unwrap();
+            started_tx.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(300));
+        });
+        started_rx.recv().unwrap();
+        let t0 = std::time::Instant::now();
+        let held = hold_pending_writes(std::time::Duration::from_secs(5));
+        assert!(held.is_some());
+        assert!(t0.elapsed() >= std::time::Duration::from_millis(250));
+        drop(held);
+        writer.join().unwrap();
+    }
+
+    #[test]
+    fn an_exit_gives_up_on_a_write_that_hangs() {
+        let _writing = PENDING_WRITES.read().unwrap();
+        let t0 = std::time::Instant::now();
+        assert!(hold_pending_writes(std::time::Duration::from_millis(100)).is_none());
+        assert!(t0.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    #[test]
+    fn an_atomic_write_leaves_no_temporary_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f.kget");
+        write_atomic(&path, b"old", false).unwrap();
+        write_atomic(&path, b"new", false).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        let names: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, vec![std::ffi::OsString::from("f.kget")]);
+    }
+
+    #[test]
+    fn the_clipboard_monitor_is_off_unless_the_user_turned_it_on() {
+        // A config written before the `gui` section existed.
+        let old: Config = serde_json::from_str(r#"{"rules_enabled": true}"#).unwrap();
+        assert!(!old.gui.clipboard_monitor);
+        assert!(!Config::default().gui.clipboard_monitor);
+
+        let mut on = Config::default();
+        on.gui.clipboard_monitor = true;
+        let text = serde_json::to_string(&on).unwrap();
+        let back: Config = serde_json::from_str(&text).unwrap();
+        assert!(back.gui.clipboard_monitor);
+    }
+
+    #[test]
+    fn set_values_writes_all_settings_or_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        fs::write(
+            &path,
+            r#"{"proxy": {"enabled": false, "later": 1}, "x": 2}"#,
+        )
+        .unwrap();
+        set_values_in(
+            &path,
+            &[
+                (&["proxy", "enabled"], true.into()),
+                (&["proxy", "url"], "http://p:3128".into()),
+                (&["optimization", "max_connections"], 8.into()),
+            ],
+        )
+        .unwrap();
+        let written: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            written,
+            serde_json::json!({
+                "proxy": {"enabled": true, "later": 1, "url": "http://p:3128"},
+                "optimization": {"max_connections": 8},
+                "x": 2
+            })
+        );
+        // One bad value and nothing is written.
+        let before = fs::read_to_string(&path).unwrap();
+        assert!(
+            set_values_in(
+                &path,
+                &[
+                    (&["proxy", "enabled"], false.into()),
+                    (&["optimization", "max_connections"], "lots".into()),
+                ],
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn the_app_folder_is_its_own_then_the_daemon_one() {
+        let mut config = Config::default();
+        assert_eq!(
+            config.gui_download_dir(),
+            config.daemon.resolved_download_dir()
+        );
+        config.daemon.download_dir = Some("/srv/daemon".into());
+        assert_eq!(config.gui_download_dir(), PathBuf::from("/srv/daemon"));
+        config.gui.download_dir = Some("/data/in".into());
+        assert_eq!(config.gui_download_dir(), PathBuf::from("/data/in"));
+        config.gui.download_dir = Some("  ".into());
+        assert_eq!(config.gui_download_dir(), PathBuf::from("/srv/daemon"));
+    }
+
+    #[test]
+    fn set_value_changes_one_key_and_keeps_the_rest_of_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let key = ["gui", "clipboard_monitor"];
+
+        // No file yet: one is written with just the setting.
+        set_value_in(&path, &key, true.into()).unwrap();
+        let written: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            written,
+            serde_json::json!({"gui": {"clipboard_monitor": true}})
+        );
+
+        // Other settings and keys from a newer KGet stay as they were.
+        fs::write(
+            &path,
+            r#"{"rules_enabled": true, "from_newer_kget": [1, 2], "gui": {"later": "x"}}"#,
+        )
+        .unwrap();
+        set_value_in(&path, &key, false.into()).unwrap();
+        let written: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            written,
+            serde_json::json!({
+                "rules_enabled": true,
+                "from_newer_kget": [1, 2],
+                "gui": {"later": "x", "clipboard_monitor": false}
+            })
+        );
+
+        // A file that does not parse is left alone.
+        let broken = r#"{"rules_enabled": true,}"#;
+        fs::write(&path, broken).unwrap();
+        let err = set_value_in(&path, &key, true.into()).unwrap_err();
+        assert!(err.to_string().contains("config.json is invalid"), "{err}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), broken);
+
+        // So is one the new value would make unloadable.
+        fs::write(&path, "{}").unwrap();
+        assert!(set_value_in(&path, &key, "yes".into()).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "{}");
+        fs::write(&path, "[1]").unwrap();
+        let err = set_value_in(&path, &key, true.into()).unwrap_err();
+        assert!(err.to_string().contains("config.json is invalid"), "{err}");
     }
 }

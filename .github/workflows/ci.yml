@@ -6,6 +6,9 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
@@ -35,6 +38,15 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings
+      # Builds the crate from the packaged files, which catches files missing
+      # from the package (default features only: a file used just by `gui` or
+      # `torrent-native` is not covered). A version already on crates.io is only
+      # a warning here.
+      # Runs before the tests because they write into the checkout, and cargo
+      # refuses to package a dirty tree.
+      - name: Package for crates.io (dry run)
+        if: runner.os == 'Linux'
+        run: cargo publish -p Kget --dry-run --locked
       - name: Tests
         run: cargo test --all-targets
       - name: Doctests
@@ -44,12 +56,342 @@ jobs:
       - name: Transmission feature
         if: runner.os == 'Linux'
         run: cargo check --features torrent-transmission
-      - name: GUI build (Linux deps)
+      - name: GUI system libraries
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y libxkbcommon-dev libgtk-3-dev libdbus-1-dev
-          cargo check --features gui
+      - name: GUI build
+        if: runner.os != 'macOS'
+        run: cargo check --features gui
+      # Linux and Windows releases ship the desktop app as `kget-gui`; build it
+      # here too so a break shows up before release day. Linux is covered by
+      # the gui-linux job, in the same container the release uses.
+      # Unit tests of the desktop app (src/gui.rs, src/gui_tray.rs), whose
+      # tray code only compiles on Linux and Windows.
+      # Without gui above; this lints the Windows-only parts of the desktop app
+      # (tray message loop, windows_subsystem, error dialog). Linux does the
+      # same in the gui-linux job.
+      - name: Clippy (gui)
+        if: runner.os == 'Windows'
+        run: cargo clippy --locked --all-targets --features gui -- -D warnings
+      - name: GUI tests
+        if: runner.os == 'Windows'
+        run: cargo test --locked --features gui --bin kget-gui
+      - name: Desktop app (kget-gui) builds and starts
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          cargo build --locked --features gui --bin kget-gui
+          BIN=target/debug/kget-gui
+          REPORTED=$("$BIN" --version | tr -d '\r')
+          echo "$REPORTED"
+          EXPECTED=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          if [ "$REPORTED" != "kget-gui $EXPECTED" ]; then
+            echo "::error::kget-gui --version printed '$REPORTED', expected 'kget-gui $EXPECTED'"
+            exit 1
+          fi
+      # build.rs embeds packaging/windows/kget.ico in kget-gui.exe.
+      - name: Desktop app (kget-gui) has the embedded icon
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/check-windows-icon.ps1 -Exe target/debug/kget-gui.exe
+      # The release builds the same installer from release binaries; here the
+      # debug ones are enough to check what it installs and removes.
+      - name: Windows installer (build, silent install, uninstall)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          cargo build --locked --bin kget
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          ./scripts/build-windows-installer.ps1 -Kget target/debug/kget.exe -KgetGui target/debug/kget-gui.exe -Out installer/KGet-ci.msi
+          # Same files with a higher version, to test upgrades and downgrades.
+          ./scripts/build-windows-installer.ps1 -Version 9.9.9 -Kget target/debug/kget.exe -KgetGui target/debug/kget-gui.exe -Out installer/KGet-ci-9.9.9.msi
+          ./scripts/test-windows-installer.ps1 -Msi installer/KGet-ci.msi -UpgradeMsi installer/KGet-ci-9.9.9.msi -UpgradeVersion 9.9.9
+      # The release reads the MSI's ProductCode for the winget manifest.
+      - name: MSI ProductCode for winget
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/msi-product-code.ps1 -Msi installer/KGet-ci.msi
+      # The runner has no GPU and only OpenGL 1.1, so the test copies Mesa's
+      # software OpenGL (pinned, checksum from the GitHub release) next to a
+      # temporary copy of kget-gui.
+      - name: Desktop app opens (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          MESA_URL: https://github.com/pal1000/mesa-dist-win/releases/download/26.3.1/mesa3d-26.3.1-release-msvc.7z
+          MESA_SHA256: 64e84cf13d67dd354640bf443ed0445e6a83afd06a5729f0750b3744d633b3f1
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP 'mesa.7z'
+          Invoke-WebRequest $env:MESA_URL -OutFile $archive
+          $hash = (Get-FileHash $archive -Algorithm SHA256).Hash.ToLower()
+          if ($hash -ne $env:MESA_SHA256) { throw "Mesa checksum mismatch: $hash" }
+          $mesa = Join-Path $env:RUNNER_TEMP 'mesa'
+          7z x $archive "-o$mesa" -y | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw '7z could not extract Mesa' }
+          ./scripts/gui-smoke-test.ps1 -Bin target/debug/kget-gui.exe -MesaDir (Join-Path $mesa 'x64')
+
+  gui-linux:
+    name: Desktop app (Linux, Ubuntu 22.04 container)
+    runs-on: ubuntu-latest
+    # Same container and packages as the linux-x64-gui release job.
+    # ubuntu:22.04 from AWS's public mirror of the Docker official images
+    # (same image, same digest): anonymous pulls from Docker Hub hit its
+    # per-IP limit on shared runners (429 Too Many Requests).
+    container: public.ecr.aws/docker/library/ubuntu:22.04
+    steps:
+      - name: Install system packages
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends build-essential pkg-config perl curl git \
+            ca-certificates libxkbcommon-dev libwayland-dev libx11-dev dpkg-dev file desktop-file-utils
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Build kget-gui and check its version
+        shell: bash
+        run: |
+          cargo build --locked --features gui --bin kget-gui
+          BIN=target/debug/kget-gui
+          REPORTED=$("$BIN" --version)
+          echo "$REPORTED"
+          EXPECTED=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          if [ "$REPORTED" != "kget-gui $EXPECTED" ]; then
+            echo "::error::kget-gui --version printed '$REPORTED', expected 'kget-gui $EXPECTED'"
+            exit 1
+          fi
+          echo "Newest glibc symbol needed:"
+          objdump -T "$BIN" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1
+      # The Rust job lints without gui; this is where the gui code (and its
+      # Linux-only parts: tray, D-Bus) gets linted.
+      - name: Clippy (gui)
+        run: cargo clippy --locked --all-targets --features gui -- -D warnings
+      - name: GUI tests
+        run: cargo test --locked --features gui --bin kget-gui
+      # What a desktop provides at run time: X (Xvfb), software OpenGL (Mesa),
+      # the libraries winit opens with dlopen, and a D-Bus session for the tray
+      # and notifications.
+      - name: Desktop app runtime for the open test
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get install -y --no-install-recommends xvfb xauth x11-utils dbus libgl1 libegl1 \
+            libgl1-mesa-dri libegl-mesa0 libx11-xcb1 libxcursor1 libxrandr2 libxi6 libxkbcommon-x11-0
+      - name: Desktop app opens (Xvfb)
+        env:
+          LIBGL_ALWAYS_SOFTWARE: "1"
+        run: dbus-run-session -- xvfb-run -a -s "-screen 0 1280x1024x24" bash scripts/gui-smoke-test.sh target/debug/kget-gui
+      # The release builds the same packages from release binaries; debug ones
+      # are enough to check how they install.
+      - name: Linux packages (.deb, AppImage)
+        shell: bash
+        run: |
+          cargo build --locked --bin kget
+          VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          bash scripts/build-linux-packages.sh "$VERSION" target/debug/kget target/debug/kget-gui packages
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-packages-ci
+          path: packages/*
+          if-no-files-found: error
+          retention-days: 3
+
+  linux-packages-test:
+    name: Linux packages (install test, clean Ubuntu 22.04)
+    needs: gui-linux
+    runs-on: ubuntu-latest
+    container: public.ecr.aws/docker/library/ubuntu:22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-packages-ci
+          path: packages
+      - name: Install and run
+        run: |
+          VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          bash scripts/test-linux-packages.sh "$VERSION" packages
+
+  changelog:
+    name: Changelog fragments
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test the tool and check changelog.d/
+        run: |
+          python3 -B scripts/changelog_test.py
+          python3 -B scripts/changelog.py check
+          python3 -B scripts/changelog.py preview
+
+  # Package-manager manifests (packaging/, scripts/package-manifests.py), filled
+  # from fake release files the way release.yml fills them from the real ones.
+  # Nothing is submitted anywhere.
+  # winget-validate and aur-package depend on things outside this repository
+  # (PSGallery, the rolling Arch image and namcap rules), so on pull requests
+  # they run only when the packaging changes. On main and manual runs they
+  # always run. A skipped job is not a failure.
+  packaging-changes:
+    name: Packaging changed?
+    runs-on: ubuntu-latest
+    outputs:
+      changed: ${{ steps.diff.outputs.changed }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: diff
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [ "$EVENT" != "pull_request" ]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # HEAD is the merge of the pull request into its base.
+          git diff --name-only "$BASE" HEAD > changed.txt
+          cat changed.txt
+          if grep -E '^(packaging/|\.github/workflows/|scripts/(package-manifests\.py|check-package-manifests\.py|msi-product-code\.ps1|fake-release-manifests\.sh|build-linux-packages\.sh)$)' changed.txt > /dev/null; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  package-manifests:
+    name: Package manifests (winget and Scoop schemas)
+    runs-on: ubuntu-latest
+    env:
+      # Official schemas at pinned commits, checked by SHA-256.
+      WINGET_SCHEMAS: https://raw.githubusercontent.com/microsoft/winget-cli/dafe5e7795c6b36e2a8cea86aa9fddec898df795/schemas/JSON/manifests/v1.28.0
+      SCOOP_SCHEMA: https://raw.githubusercontent.com/ScoopInstaller/Scoop/79669717fe3e53ba642ec073a45bbe53acb77b8e/schema.json
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fill the manifests from fake release files
+        run: bash scripts/fake-release-manifests.sh fake out
+      - name: Check them against the winget and Scoop schemas
+        run: |
+          mkdir schemas
+          for kind in version installer defaultLocale; do
+            curl -fsSL --retry 3 -o "schemas/manifest.${kind}.1.28.0.json" "${WINGET_SCHEMAS}/manifest.${kind}.1.28.0.json"
+          done
+          curl -fsSL --retry 3 -o schemas/scoop.schema.json "$SCOOP_SCHEMA"
+          (cd schemas && sha256sum -c - <<'SUMS'
+          734c069c82470e3436d274fb381bfbe03e22f8fbfae2d2dd50df7dc055a3e061  manifest.defaultLocale.1.28.0.json
+          2caa4cd3a630c284b5ef750522e2e5861f751f376180b89cd29873eb30504ef4  manifest.installer.1.28.0.json
+          5c9fa37ebe70dd410114157d31e4d9e84451b2bb8890e1c4345b4c690406ee1a  manifest.version.1.28.0.json
+          64ec829c70758d3fba2c8c168a5901a64408a6493efda25f172b0fe4505caac0  scoop.schema.json
+          SUMS
+          )
+          python3 -m venv venv
+          venv/bin/pip install --quiet jsonschema==4.26.0 pyyaml==6.0.5
+          venv/bin/python -B scripts/check-package-manifests.py --out out --schemas schemas
+      - uses: actions/upload-artifact@v4
+        with:
+          name: package-manifests-ci
+          path: out
+          include-hidden-files: true
+          retention-days: 3
+
+  winget-validate:
+    name: Package manifests (winget validate)
+    needs: [packaging-changes, package-manifests]
+    if: needs.packaging-changes.outputs.changed == 'true'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: package-manifests-ci
+          path: out
+      # The runner image has no winget; the Microsoft.WinGet.Client module
+      # installs it, pinned to a version known to work here (-Latest once
+      # picked a bundle without an x64 package). Two attempts; if both fail,
+      # this is a runner problem, not a manifest problem: warn and skip the
+      # validation (the schema job still checks the manifests).
+      - name: Install winget
+        id: winget
+        shell: pwsh
+        env:
+          WINGET_VERSION: 1.30.320
+        run: |
+          $installed = $false
+          foreach ($attempt in 1, 2) {
+            try {
+              $ErrorActionPreference = 'Stop'
+              Set-PSRepository -Name PSGallery -InstallationPolicy Trusted
+              Install-Module -Name Microsoft.WinGet.Client -Repository PSGallery -Force
+              Repair-WinGetPackageManager -AllUsers -Version $env:WINGET_VERSION
+              $reported = (winget --version) | Out-String
+              if ($LASTEXITCODE -eq 0 -and $reported.Trim() -eq "v$env:WINGET_VERSION") {
+                Write-Host "winget $($reported.Trim()) installed"
+                $installed = $true
+                break
+              }
+              Write-Host "attempt ${attempt}: winget reports '$($reported.Trim())', expected v$env:WINGET_VERSION"
+            } catch {
+              Write-Host "attempt ${attempt} failed: $($_.Exception.Message)"
+            }
+            if ($attempt -eq 1) { Start-Sleep -Seconds 20 }
+          }
+          if (-not $installed) {
+            Write-Host '::warning::winget could not be installed on the runner; validate skipped (the schema job still checks the manifests)'
+          }
+          "installed=$($installed.ToString().ToLower())" >> $env:GITHUB_OUTPUT
+          exit 0
+      - name: winget validate
+        if: steps.winget.outputs.installed == 'true'
+        shell: pwsh
+        run: |
+          $dir = Get-ChildItem -Directory out/winget/manifests/d/davimf721/KGet | Select-Object -First 1
+          if ($null -eq $dir) { throw 'no winget manifest folder in the artifact' }
+          winget validate --manifest $dir.FullName
+          if ($LASTEXITCODE -ne 0) { throw "winget validate exited with $LASTEXITCODE" }
+
+  # Builds kget-bin from the CI .deb in Arch Linux, the way an AUR user would.
+  aur-package:
+    name: Package manifests (AUR, Arch Linux)
+    needs: [packaging-changes, gui-linux]
+    if: needs.packaging-changes.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    # From AWS's mirror of the Docker official images, like ubuntu:22.04 above
+    # (same image, same digest), to avoid Docker Hub's anonymous pull limit.
+    container: public.ecr.aws/docker/library/archlinux:latest
+    steps:
+      - name: Install base-devel and namcap
+        run: pacman -Syu --noconfirm --needed base-devel namcap python git
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-packages-ci
+          path: packages
+      - name: Fill the PKGBUILD for the CI .deb
+        run: bash scripts/fake-release-manifests.sh fake out packages
+      - name: makepkg --printsrcinfo matches .SRCINFO
+        run: |
+          useradd -m builder
+          cp packages/kget_*_amd64.deb out/aur/
+          chown -R builder out/aur
+          su builder -c 'cd out/aur && makepkg --printsrcinfo' > srcinfo
+          diff -u out/aur/.SRCINFO srcinfo
+      - name: Build, check with namcap, install and run
+        run: |
+          su builder -c 'cd out/aur && makepkg --nodeps --noconfirm'
+          cd out/aur
+          namcap PKGBUILD | tee namcap.txt
+          namcap kget-bin-*.pkg.tar.zst | tee -a namcap.txt
+          if grep -q ' E: ' namcap.txt; then
+            echo "::error::namcap reported errors"
+            exit 1
+          fi
+          pacman -U --noconfirm kget-bin-*.pkg.tar.zst
+          kget --version
+          kget-gui --version
+          test -f /usr/share/applications/kget.desktop
+          cmp /usr/share/licenses/kget-bin/LICENSE "$GITHUB_WORKSPACE/LICENSE"
 
   fuzz:
     name: Fuzz (smoke)
@@ -116,3 +458,52 @@ jobs:
       - uses: actions/checkout@v4
       - name: Build SwiftUI app
         run: cd macos-app && swift build -c release
+      - name: Test SwiftUI app
+        run: cd macos-app && swift test
+
+  # Test DMG for pull requests: the same build as the release DMG
+  # (.github/actions/macos-dmg), uploaded as an artifact of the run and kept
+  # 7 days. Nothing is released or tagged. To try a change to the app, download
+  # "macos-dmg-test" from the run's Summary page. The DMG is not notarized:
+  # the first time, open KGet with right-click, Open.
+  # It runs on pull requests that change the app or what goes into it, and on
+  # manual runs; never on pushes to main, which the release builds anyway.
+  macos-dmg-changes:
+    name: macOS app changed?
+    runs-on: ubuntu-latest
+    outputs:
+      changed: ${{ steps.diff.outputs.changed }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: diff
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          case "$EVENT" in
+            workflow_dispatch) echo "changed=true" >> "$GITHUB_OUTPUT"; exit 0 ;;
+            pull_request) ;;
+            *) echo "changed=false" >> "$GITHUB_OUTPUT"; exit 0 ;;
+          esac
+          # HEAD is the merge of the pull request into its base.
+          git diff --name-only "$BASE" HEAD > changed.txt
+          cat changed.txt
+          if grep -E '^(macos-app/|src/|dmg_assets/|\.github/actions/macos-dmg/|(Cargo\.toml|Cargo\.lock|build\.rs|build-native-macos\.sh|generate-dmg-background\.swift|logo\.png|\.github/workflows/ci\.yml)$)' changed.txt > /dev/null; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  macos-dmg:
+    name: macOS app (test DMG)
+    needs: macos-dmg-changes
+    if: needs.macos-dmg-changes.outputs.changed == 'true'
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/macos-dmg
+        with:
+          artifact-name: macos-dmg-test
+          retention-days: 7

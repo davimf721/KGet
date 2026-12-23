@@ -1,6 +1,6 @@
 [package]
 name = "Kget"
-version = "1.8.0"
+version = "1.9.1"
 edition = "2024"
 description = "A powerful and versatile download manager and library"
 authors = ["Davi Moreira Fuzatto <davimoreiraf@gmail.com>"]
@@ -29,7 +29,16 @@ path = "src/lib.rs"
 name = "kget"
 path = "src/main.rs"
 
+# Standalone desktop app, shipped in Linux and Windows releases. Built only
+# with `--features gui`, so `cargo build`/`cargo install` skip it by default.
+[[bin]]
+name = "kget-gui"
+path = "src/bin/kget-gui.rs"
+required-features = ["gui"]
+
 [dependencies]
+# Anonymous files for the output of a rule's or the when-done command.
+tempfile = "3.10"
 clap = { version = "4.5.60", features = ["derive"] }
 fs2 = "0.4.3"
 humansize = "2.1.3"
@@ -64,7 +73,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 # Credential store API; the platform stores below are enabled by the `keychain` feature
 keyring-core = "1.0.1"
 rpassword = "7.5.4"
-rusqlite = { version = "0.40.2", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
 regex = "1.11"
 # Terminal UI (`kget tui`); crossterm comes re-exported as `ratatui::crossterm`
 ratatui = { version = "0.30.2", optional = true }
@@ -89,7 +98,7 @@ http3 = ["reqwest/http3"]
 # `kget tui`: full-screen terminal UI driven by the job manager. Pure Rust
 # (ratatui + crossterm, no system libraries), so it is on by default.
 tui = ["dep:ratatui"]
-gui = ["eframe", "egui", "rfd", "arboard", "image", "egui_extras", "torrent-native", "notify-rust"]
+gui = ["eframe", "egui", "rfd", "arboard", "image", "egui_extras", "torrent-native", "notify-rust", "tray-icon", "zbus"]
 torrent-transmission = ["transmission-rpc"]
 torrent-native = ["librqbit"]
 
@@ -123,6 +132,28 @@ optional = true
 version = "4.11"
 optional = true
 
+# System tray of the egui app (src/gui_tray.rs). On Linux it uses the KSNI
+# backend: StatusNotifierItem over D-Bus in pure Rust, so neither GTK nor
+# libappindicator is needed to build or run it.
+[target.'cfg(windows)'.dependencies.tray-icon]
+version = "0.28"
+optional = true
+default-features = false
+
+[target.'cfg(target_os = "linux")'.dependencies.tray-icon]
+version = "0.28"
+optional = true
+default-features = false
+features = ["ksni"]
+
+# Asks the session bus whether a tray host is running before the window
+# closes to the tray (stock GNOME has none). Same zbus that ksni uses.
+[target.'cfg(target_os = "linux")'.dependencies.zbus]
+version = "5"
+optional = true
+default-features = false
+features = ["async-io", "blocking-api"]
+
 [dependencies.librqbit]
 version = "9.0.1"
 optional = true
@@ -139,8 +170,13 @@ urlencoding = "2.1"
 serde_json = "1.0"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_System_Console", "Win32_Foundation"] }
+windows-sys = { version = "0.61.2", features = ["Win32_System_Console", "Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_System_Power", "Win32_System_JobObjects", "Win32_Security", "Win32_System_Threading"] }
 windows-native-keyring-store = { version = "1.1.0", optional = true, default-features = false }
+
+# Stop a rule's command and everything it started (process group) at its
+# time limit.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 apple-native-keyring-store = { version = "1.0.2", optional = true, features = ["keychain"] }
@@ -149,6 +185,16 @@ apple-native-keyring-store = { version = "1.0.2", optional = true, features = ["
 # cross builds keep working.
 [target.'cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))'.dependencies]
 zbus-secret-service-keyring-store = { version = "1.0.1", optional = true, features = ["crypto-rust"] }
+
+# Smaller target/ and faster builds: backtraces keep file and line for KGet's own
+# code, dependencies carry no debug info. To inspect KGet's variables in a debugger,
+# run cargo with CARGO_PROFILE_DEV_DEBUG=full. Profiles are ignored when KGet is used
+# as a dependency.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
 
 [lints.rust]
 # `reqwest_unstable` comes from RUSTFLAGS when building the `http3` feature.

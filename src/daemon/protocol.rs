@@ -19,6 +19,12 @@
 //! | `unsubscribe` | – | `{subscribed: false}` |
 //! | `history.query` | [`HistoryParams`] | `{entries: [entry], total}` |
 //! | `config.get` | – | `{config, download_dir, allow_outside_download_dir, max_concurrent}` |
+//! | `config.reload` | – | same as `config.get`, after rereading `config.json` (rules, tags, bandwidth, profiles; the `daemon` section stays as started); running jobs go on. `INVALID_STATE` if the file is empty or does not parse, or if the daemon was started with a configuration other than `config.json` |
+//! | `throttle.get` | – | bandwidth status (below) |
+//! | `throttle.set` | [`ThrottleParams`] | bandwidth status |
+//! | `when_done.get` | – | [`WhenDoneStatus`](crate::when_done::WhenDoneStatus) |
+//! | `when_done.set` | [`WhenDone`](crate::when_done::WhenDone) | same as `when_done.get` |
+//! | `when_done.cancel` | – | same, with `cancelled: true` if a countdown was stopped |
 //! | `shutdown` | – | `{ok: true}`; running jobs are saved and resumed on the next start |
 //!
 //! A job snapshot is a [`JobInfo`](crate::jobs::JobInfo) with credentials
@@ -27,8 +33,46 @@
 //! ```json
 //! {"id":1,"state":"running","protocol":"http","created_at":1760000000,
 //!  "started_at":1760000001,"finished_at":null,"path":null,"error":null,
-//!  "handed_off":false,"progress":{"bytes":1024,"total":4096,"percent":25.0,
-//!  "speed_bps":2048,"eta_secs":1},"job":{"url":"https://example.com/a.iso",…}}
+//!  "handed_off":false,"scheduled_at":null,"progress":{"bytes":1024,
+//!  "total":4096,"percent":25.0,"speed_bps":2048,"eta_secs":1},
+//!  "job":{"url":"https://example.com/a.iso",…}}
+//! ```
+//!
+//! **Scheduled jobs** (KGet 1.9): `submit` with `scheduled_at` (Unix
+//! seconds) queues a job that starts no earlier than that time. Until then
+//! its state is `queued` and its snapshot has `scheduled_at` in the future;
+//! clients compare it with the current time to show "starts at …". The time
+//! survives a daemon restart; a time that passed while the daemon was
+//! stopped starts the job when the daemon starts again. `submit` rejects a
+//! `scheduled_at` more than [`SCHEDULE_PAST_GRACE_SECS`] in the past or more
+//! than [`SCHEDULE_MAX_AHEAD_SECS`] ahead (a timestamp in milliseconds is a
+//! common mistake). `cancel` before the time means the job never starts.
+//!
+//! **Bandwidth** (KGet 1.9): every job shares one global limit, set by the
+//! time-of-day profiles in `config.bandwidth` or by metered mode (see
+//! [`crate::bandwidth`]). `throttle.get` returns a
+//! [`BandwidthStatus`](crate::jobs::BandwidthStatus):
+//!
+//! ```json
+//! {"metered":{"on":false,"mode":"limit","limit":0},"limit":2097152,"paused":false,
+//!  "profile":{"name":"work","start":"08:00","end":"18:00","limit":2097152},
+//!  "next_change_at":1797372000}
+//! ```
+//!
+//! `throttle.set` switches metered mode; it is saved and survives a restart.
+//! A job paused by metered mode in `pause` mode has `metered_pause: true` in
+//! its snapshot, and turning metered mode off resumes it.
+//!
+//! **When the queue finishes** (KGet 1.9): `when_done.set` chooses what the
+//! daemon does once no job is left queued, scheduled, running or paused
+//! after one finished: `shutdown` or `sleep` (after a countdown that
+//! `when_done.cancel` stops), or `command` (a program and its arguments, no
+//! shell). It fires once unless `always` is true, and survives a restart.
+//! See [`crate::when_done`]. The MCP server and the browser extension do
+//! not offer these methods.
+//!
+//! ```json
+//! {"jsonrpc":"2.0","id":1,"method":"when_done.set","params":{"action":"command","command":["notify-send","KGet","done"]}}
 //! ```
 //!
 //! Events are notifications on the subscribed connection; `params` is a
@@ -52,6 +96,14 @@ use std::path::Path;
 /// Version of the daemon protocol.
 pub const PROTOCOL_VERSION: u32 = 1;
 
+/// How far in the past `submit`'s `scheduled_at` may be (clock jitter
+/// between a client computing "the next 03:00" and the daemon); such a job
+/// starts at once.
+pub const SCHEDULE_PAST_GRACE_SECS: u64 = 60;
+
+/// How far ahead `submit`'s `scheduled_at` may be (366 days).
+pub const SCHEDULE_MAX_AHEAD_SECS: u64 = 366 * 24 * 3600;
+
 /// Method name of event notifications sent after `subscribe`.
 pub const EVENT_METHOD: &str = "job.event";
 
@@ -71,6 +123,12 @@ pub const METHODS: &[&str] = &[
     "unsubscribe",
     "history.query",
     "config.get",
+    "config.reload",
+    "throttle.get",
+    "throttle.set",
+    "when_done.get",
+    "when_done.set",
+    "when_done.cancel",
     "shutdown",
 ];
 
@@ -100,6 +158,9 @@ pub mod codes {
     pub const SHUTTING_DOWN: i64 = -32006;
     /// Client and daemon speak incompatible protocol versions
     pub const VERSION_MISMATCH: i64 = -32007;
+    /// Set by the client, never sent by the daemon: it did not answer in
+    /// time (it is stopped, frozen or overloaded)
+    pub const TIMEOUT: i64 = -32008;
 }
 
 /// JSON-RPC error object.
@@ -167,6 +228,20 @@ impl From<super::PathError> for RpcError {
     }
 }
 
+/// A daemon older than this client rejects a `submit` field it does not know
+/// (`deny_unknown_fields`), e.g. `scheduled_at` sent to a KGet 1.8 daemon
+/// still running after an upgrade. Turn that into advice; other errors pass
+/// through unchanged.
+pub fn explain_old_daemon(e: RpcError) -> RpcError {
+    if e.code == codes::INVALID_PARAMS && e.message.contains("unknown field `scheduled_at`") {
+        return RpcError::new(
+            codes::INVALID_PARAMS,
+            "The running KGet daemon is older than this kget and cannot schedule downloads. Restart it (`kget daemon stop`, then `kget daemon`) and try again.",
+        );
+    }
+    e
+}
+
 /// Successful response.
 pub fn success(id: &Value, result: Value) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "result": result})
@@ -206,7 +281,8 @@ pub fn parse_params<T: for<'de> Deserialize<'de> + Default>(params: Value) -> Re
 ///
 /// ```json
 /// {"url":"https://example.com/a.iso","dir":"isos","filename":"a.iso",
-///  "checksum":"sha256:9f86d0…","headers":{"Referer":"https://example.com/"}}
+///  "checksum":"sha256:9f86d0…","headers":{"Referer":"https://example.com/"},
+///  "scheduled_at":1797735600}
 /// ```
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -311,6 +387,10 @@ pub struct SubmitParams {
     /// Torrent: keep seeding for this many seconds
     #[serde(skip_serializing_if = "Option::is_none")]
     pub seed_time_secs: Option<u64>,
+    /// Do not start before this time (Unix seconds); see the
+    /// [module documentation](self) for the limits
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scheduled_at: Option<u64>,
 }
 
 impl SubmitParams {
@@ -389,6 +469,7 @@ impl SubmitParams {
             select_glob: job.torrent.select.globs.clone(),
             seed_ratio: job.torrent.seed_ratio,
             seed_time_secs: job.torrent.seed_time_secs,
+            scheduled_at: None,
         }
     }
 }
@@ -405,6 +486,25 @@ fn header_list<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<(String, String)>,
         Some(Headers::Map(m)) => m.into_iter().collect(),
         Some(Headers::List(l)) => l,
     })
+}
+
+/// Parameters of `throttle.set`.
+///
+/// ```json
+/// {"on": true, "mode": "limit", "limit": 524288}
+/// ```
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ThrottleParams {
+    /// Turn metered mode on or off
+    pub on: bool,
+    /// `limit` or `pause` (default: `bandwidth.metered.mode` in the config)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<crate::bandwidth::MeteredMode>,
+    /// Bytes per second in `limit` mode (default: `bandwidth.metered.limit`,
+    /// else 256 KiB/s)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u64>,
 }
 
 /// `{id}` (`get`, `cancel`, `pause`, `resume`, `remove`).
@@ -557,6 +657,25 @@ mod tests {
         assert!(serde_json::from_value::<SubmitParams>(json!({"url": "u", "bogus": 1})).is_err());
         let t: SubmitParams = serde_json::from_value(json!({"url": "u", "turbo": true})).unwrap();
         assert!(t.advanced);
+        let s: SubmitParams =
+            serde_json::from_value(json!({"url": "u", "scheduled_at": 1797735600u64})).unwrap();
+        assert_eq!(s.scheduled_at, Some(1797735600));
+        // Absent stays absent on the wire (older daemons reject unknown fields).
+        let wire = serde_json::to_value(SubmitParams::new("u")).unwrap();
+        assert!(wire.get("scheduled_at").is_none());
+    }
+
+    #[test]
+    fn old_daemons_rejecting_scheduled_at_get_advice() {
+        // What a KGet 1.8 daemon answers (serde's deny_unknown_fields).
+        let old = RpcError::invalid_params(
+            "unknown field `scheduled_at`, expected one of `url`, `dir`, `filename`",
+        );
+        let e = explain_old_daemon(old);
+        assert_eq!(e.code, codes::INVALID_PARAMS);
+        assert!(e.message.contains("kget daemon stop"), "{}", e.message);
+        let other = RpcError::invalid_params("url is required");
+        assert_eq!(explain_old_daemon(other.clone()), other);
     }
 
     #[test]
@@ -591,6 +710,8 @@ mod tests {
             path: None,
             error: None,
             handed_off: false,
+            scheduled_at: None,
+            metered_pause: false,
         };
         let text = redact_info(&info).to_string();
         assert!(!text.contains("secret"), "{text}");

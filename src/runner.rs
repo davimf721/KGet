@@ -34,7 +34,7 @@ use crate::events::{FileEntry, FileProgressEntry, JsonEvent, Phase, SpeedMeter};
 use crate::ftp::FtpDownloader;
 use crate::metalink;
 use crate::optimization::Optimizer;
-use crate::organize::{Preempted, apply_rules, check_duplicate, dedupe_after};
+use crate::organize::{Preempted, check_duplicate, dedupe_after, rules_for};
 use crate::protocol::{self, Protocol};
 use crate::queue::{DownloadHistory, EntryStatus, HistoryEntry};
 use crate::sftp::SftpDownloader;
@@ -214,6 +214,9 @@ pub struct RunContext {
     /// stdin/stderr are not terminals, so background jobs never block on a
     /// prompt.
     pub credential_prompts: bool,
+    /// Global limit shared with other jobs (set by the job queue; `None` =
+    /// only the configured per-download limit)
+    pub limiter: Option<crate::bandwidth::RateLimiter>,
 }
 
 impl RunContext {
@@ -225,6 +228,7 @@ impl RunContext {
             cancel_aware: None,
             record_history: true,
             credential_prompts: false,
+            limiter: None,
         }
     }
 
@@ -328,11 +332,35 @@ pub fn is_cancel_aware(proto: Protocol) -> bool {
         proto,
         Protocol::Http
             | Protocol::WebDav
+            | Protocol::Ftp
+            | Protocol::Sftp
             | Protocol::Torrent
             | Protocol::Video
             | Protocol::HuggingFace
             | Protocol::Ollama
     )
+}
+
+/// Whether running the same job again continues the `.part` a cancelled run
+/// left. Turbo HTTP always resumes, FTP and SFTP do unless the file is
+/// overwritten, and plain HTTP and WebDAV only with `resume` (`-c`); the
+/// other protocols resume on their own.
+pub fn resumes_on_rerun(job: &DownloadJob) -> bool {
+    match job.protocol() {
+        Protocol::Http => job.advanced || job.resume,
+        Protocol::WebDav => job.resume,
+        Protocol::Ftp | Protocol::Sftp => job.resume || job.overwrite != OverwritePolicy::Overwrite,
+        _ => true,
+    }
+}
+
+/// What the CLI prints after a cancelled `job`: how to resume it.
+pub fn cancelled_message(job: &DownloadJob) -> &'static str {
+    if resumes_on_rerun(job) {
+        "Download cancelled; run the same command again to resume."
+    } else {
+        "Download cancelled; run the same command again with -c to resume (without it the download starts over)."
+    }
 }
 
 // ============================================================================
@@ -353,10 +381,11 @@ pub fn run_job(
     // Smart rules may change the destination, tags and per-download settings.
     let mut job = job.clone();
     let mut ruled_ctx = ctx.clone();
-    let (tags, rule_check) = match apply_rules(&mut job, &mut ruled_ctx, reporter, proto) {
-        Ok(tags) => (tags, Ok(())),
-        Err(e) => (job.tags.clone(), Err(e)),
-    };
+    let (tags, rule_command, rule_check) =
+        match rules_for(&mut job, &mut ruled_ctx, reporter, proto) {
+            Ok((tags, run)) => (tags, run, Ok(())),
+            Err(e) => (job.tags.clone(), None, Err(e)),
+        };
     let job = &job;
     let ctx = &ruled_ctx;
     reporter.emit(&JsonEvent::Started {
@@ -383,6 +412,22 @@ pub fn run_job(
     let started = std::time::Instant::now();
     let mut content_sha: Option<String> = None;
     let mut skipped = false;
+    // `--no-clobber` kept an existing file: it was not downloaded, so it is
+    // neither checked nor removed, and no checksum is claimed for it.
+    let mut kept = false;
+    // A checksum was computed (or checked by the engine) for this file.
+    let mut checked = false;
+    let job_started = std::time::SystemTime::now();
+    // The file `--no-clobber` would keep, when its name is known up front.
+    let existing = (job.overwrite == OverwritePolicy::Skip)
+        .then(|| {
+            absolute(&utils::resolve_output_path(
+                job.output.clone(),
+                &job.url,
+                "download",
+            ))
+        })
+        .filter(|p| p.exists());
     let result = match rule_check.and_then(|()| check_duplicate(job, ctx, reporter, proto)) {
         Err(e) => Err(e),
         Ok(Some(Preempted::Skipped(path))) => {
@@ -393,16 +438,33 @@ pub fn run_job(
             content_sha = sha;
             Ok(Outcome::Saved(Some(path)))
         }
-        Ok(None) => dispatch(job, ctx, reporter, proto, &creds).and_then(|outcome| {
-            // Checksums and dedupe apply to single files, not hf:// directories.
-            if let Outcome::Saved(Some(path)) = &outcome
-                && path.is_file()
-            {
-                let verified = post_verify(job, ctx, reporter, path)?;
-                content_sha = dedupe_after(job, reporter, path, verified);
-            }
-            Ok(outcome)
-        }),
+        Ok(None) => {
+            let result = dispatch(job, ctx, reporter, proto, &creds, &mut kept);
+            result.and_then(|outcome| {
+                // Checksums and dedupe apply to single files, not hf:// directories.
+                if let Outcome::Saved(Some(path)) = &outcome
+                    && path.is_file()
+                {
+                    // The HTTP engine (also WebDAV) skips an existing file
+                    // under --no-clobber without saying so, and yt-dlp never
+                    // replaces one: it is the file that existed before the
+                    // job, or (for a name the server or yt-dlp chose) one
+                    // not modified since well before it started.
+                    kept = kept
+                        || ((job.overwrite == OverwritePolicy::Skip || proto == Protocol::Video)
+                            && (existing.as_deref() == Some(path.as_path())
+                                || untouched_since(path, job_started)));
+                    if kept {
+                        note_kept(job, reporter, path);
+                    } else {
+                        let verified = post_verify(job, ctx, reporter, proto, path)?;
+                        checked = has_checksum(job);
+                        content_sha = dedupe_after(job, reporter, path, verified);
+                    }
+                }
+                Ok(outcome)
+            })
+        }
     };
     // Offer to save / save accepted passwords once the progress output is done.
     creds.finish();
@@ -410,7 +472,18 @@ pub fn run_job(
     let cancelled = ctx.cancelled();
     if ctx.record_history && !skipped && !matches!(proto, Protocol::Metalink) {
         let elapsed = started.elapsed();
-        record_history(job, proto, &result, cancelled, elapsed, &tags, content_sha);
+        record_history(
+            job,
+            proto,
+            &result,
+            cancelled,
+            elapsed,
+            &tags,
+            FileCheck {
+                sha256: content_sha,
+                checked,
+            },
+        );
     }
 
     match &result {
@@ -434,6 +507,26 @@ pub fn run_job(
                     path: p.to_string_lossy().into_owned(),
                     bytes,
                 });
+                // The rule's command, for a file this job saved or linked
+                // (not one --no-clobber kept or a skipped duplicate).
+                if let Some(cmd) = &rule_command
+                    && !skipped
+                    && !kept
+                    && !cancelled
+                {
+                    let path = std::path::absolute(p).unwrap_or_else(|_| p.clone());
+                    let values = crate::rules::command::Values {
+                        path: &path,
+                        url: &job.url,
+                        size: bytes,
+                    };
+                    // The command stops on a cancel (the first Ctrl+C in
+                    // the CLI), whatever the protocol was.
+                    if let Some(flag) = &ctx.cancel_aware {
+                        flag.store(true, Ordering::SeqCst);
+                    }
+                    crate::rules::command::run_after(cmd, &values, &ctx.cancel, reporter);
+                }
             }
             reporter.emit(&JsonEvent::Completed);
         }
@@ -535,6 +628,14 @@ fn torrent_progress(stats: &crate::events::TorrentStats) -> JsonEvent {
     }
 }
 
+/// What the history may say about the saved file's content.
+struct FileCheck {
+    /// SHA-256 computed from the file (never a typed one).
+    sha256: Option<String>,
+    /// A checksum asked for was checked.
+    checked: bool,
+}
+
 /// History entry for a finished job (best-effort; never fails the download).
 fn record_history(
     job: &DownloadJob,
@@ -543,14 +644,14 @@ fn record_history(
     cancelled: bool,
     elapsed: std::time::Duration,
     tags: &[String],
-    sha256: Option<String>,
+    check: FileCheck,
 ) {
     let output_dir = job
         .output
         .as_deref()
         .map(utils::expand_tilde)
         .unwrap_or_else(|| ".".into());
-    let mut entry = HistoryEntry::new(&job.url, &output_dir, job.sha256.as_deref());
+    let mut entry = HistoryEntry::new(&history_url(job, proto), &output_dir, job.sha256.as_deref());
     // `-o file.bin`: record that name, so a failed or cancelled entry can be
     // retried/resumed from the right `.part` file.
     if matches!(
@@ -589,25 +690,69 @@ fn record_history(
         Err(e) if matches!(e.downcast_ref(), Some(KgetError::ChecksumMismatch { .. })) => {
             Some(false)
         }
-        Ok(Outcome::Saved(_))
-            if job.sha256.is_some() || job.checksum.is_some() || job.checksum_url.is_some() =>
-        {
-            Some(true)
-        }
+        // Only a file that was checked (post_verify, or the HTTP engine);
+        // not a torrent, a directory, or a file kept by --no-clobber.
+        Ok(Outcome::Saved(Some(_))) if check.checked => Some(true),
         _ => None,
     };
     entry.tags = tags.to_vec();
     if status == EntryStatus::Completed {
-        entry.sha256 = sha256;
+        entry.sha256 = check.sha256;
     }
     let _ = DownloadHistory::append(entry, status, error_msg);
 }
 
-/// Optional checksum verification for `--checksum` / `--checksum-url`.
+/// `--sha256`, `--checksum` or `--checksum-url` was given.
+fn has_checksum(job: &DownloadJob) -> bool {
+    job.sha256.is_some() || job.checksum.is_some() || job.checksum_url.is_some()
+}
+
+/// `path` was last modified more than two seconds before `since`, so it
+/// existed before the job (the margin covers coarse file system clocks,
+/// such as FAT's two seconds).
+fn untouched_since(path: &Path, since: std::time::SystemTime) -> bool {
+    std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .is_ok_and(|t| t + std::time::Duration::from_secs(2) < since)
+}
+
+/// Say that an existing file was kept, and that its checksum was not
+/// checked when one was asked for.
+fn note_kept(job: &DownloadJob, reporter: &Reporter, path: &Path) {
+    if !has_checksum(job) {
+        return;
+    }
+    let message = format!(
+        "{} already exists and was kept (--no-clobber); its checksum was not checked",
+        path.display()
+    );
+    if reporter.events.is_some() {
+        reporter.emit(&JsonEvent::Status { message });
+    } else if !reporter.quiet {
+        println!("{message}");
+    }
+}
+
+/// Whether `proto`'s engine already compared the file with `--sha256`
+/// (and failed on a mismatch): the HTTP engine, which WebDAV and Hugging
+/// Face files also go through. Any other protocol (FTP, SFTP, video,
+/// Ollama...) is checked by [`post_verify`].
+fn engine_checks_sha256(proto: Protocol) -> bool {
+    matches!(
+        proto,
+        Protocol::Http | Protocol::WebDav | Protocol::HuggingFace
+    )
+}
+
+/// Checksum verification for `--checksum` / `--checksum-url`, and for
+/// `--sha256` when the engine did not check it ([`engine_checks_sha256`]).
+/// Returns the file's SHA-256 only when it was computed (here or by the
+/// engine), never a value that was only typed in.
 fn post_verify(
     job: &DownloadJob,
     ctx: &RunContext,
     reporter: &Reporter,
+    proto: Protocol,
     path: &Path,
 ) -> Result<Option<String>, BoxError> {
     let mut expected = job.checksum.clone();
@@ -639,16 +784,45 @@ fn post_verify(
             ))));
         }
     }
-    let Some((algo, want)) = expected else {
-        if let Some(h) = &job.sha256 {
-            reporter.emit(&JsonEvent::Verified {
-                algorithm: "sha256".into(),
-                hash: h.trim().to_ascii_lowercase(),
-                ok: true,
-            });
+    let typed_sha256 = job.sha256.as_ref().map(|h| h.trim().to_ascii_lowercase());
+    let mut checks: Vec<(ChecksumAlgorithm, String)> = expected.into_iter().collect();
+    if let Some(h) = &typed_sha256 {
+        if engine_checks_sha256(proto) {
+            // Checked by the engine, which fails on a mismatch.
+            if checks.is_empty() {
+                reporter.emit(&JsonEvent::Verified {
+                    algorithm: "sha256".into(),
+                    hash: h.clone(),
+                    ok: true,
+                });
+            }
+        } else if !checks
+            .iter()
+            .any(|(a, w)| *a == ChecksumAlgorithm::Sha256 && w.trim().eq_ignore_ascii_case(h))
+        {
+            checks.push((ChecksumAlgorithm::Sha256, h.clone()));
         }
-        return Ok(job.sha256.as_ref().map(|h| h.trim().to_ascii_lowercase()));
-    };
+    }
+    if checks.is_empty() {
+        return Ok(typed_sha256.filter(|_| engine_checks_sha256(proto)));
+    }
+    let mut sha256 = typed_sha256.filter(|_| engine_checks_sha256(proto));
+    for (algo, want) in checks {
+        if let Some(got) = verify_one(reporter, path, algo, &want)? {
+            sha256 = Some(got);
+        }
+    }
+    Ok(sha256)
+}
+
+/// Compute `algo` of `path` and compare it with `want`; a mismatch removes
+/// the file and fails. Returns the hash when it is a SHA-256.
+fn verify_one(
+    reporter: &Reporter,
+    path: &Path,
+    algo: ChecksumAlgorithm,
+    want: &str,
+) -> Result<Option<String>, BoxError> {
     if !reporter.quiet {
         println!("Verifying {}...", algo.name());
     }
@@ -659,12 +833,14 @@ fn post_verify(
     let got = compute_checksum(path, &algo)?;
     let want = want.trim().to_ascii_lowercase();
     let ok = got == want;
-    reporter.emit(&JsonEvent::Verified {
-        algorithm: algo.name().into(),
-        hash: got.clone(),
-        ok,
-    });
-    if !ok {
+    if ok {
+        // A mismatch is reported once, with the error, by `run_job`.
+        reporter.emit(&JsonEvent::Verified {
+            algorithm: algo.name().into(),
+            hash: got.clone(),
+            ok,
+        });
+    } else {
         let _ = std::fs::remove_file(path);
         return Err(Box::new(KgetError::ChecksumMismatch {
             algorithm: algo.name().into(),
@@ -711,9 +887,11 @@ fn dispatch(
     reporter: &Reporter,
     proto: Protocol,
     creds: &Arc<CredentialResolver>,
+    kept: &mut bool,
 ) -> Result<Outcome, BoxError> {
     let config = &ctx.config;
-    let optimizer = Optimizer::from_config(config.optimization.clone());
+    let optimizer =
+        Optimizer::from_config(config.optimization.clone()).with_limiter(ctx.limiter.clone());
     let jsonl = reporter.jsonl();
     let quiet = reporter.quiet || jsonl;
     let status = event_status(reporter);
@@ -785,6 +963,14 @@ fn dispatch(
                         )
                     }
                     VideoEvent::Saved(path) if !jsonl => println!("SAVED: {path}"),
+                    // Structured for --jsonl, so the apps can show it (KGE-45).
+                    VideoEvent::Log(l) if l == crate::ytdlp::FFMPEG_MISSING_NOTE => {
+                        if jsonl {
+                            status(l);
+                        } else if !quiet {
+                            eprintln!("Note: {l}");
+                        }
+                    }
                     VideoEvent::Log(l) if !quiet => println!("{l}"),
                     _ => {}
                 },
@@ -792,6 +978,14 @@ fn dispatch(
             Ok(Outcome::Saved(Some(PathBuf::from(saved))))
         }
         Protocol::WebDav => {
+            if job.advanced {
+                // Say so rather than ignore -a in silence (KGE-110).
+                let note = "Turbo (-a) is not used for WebDAV: downloading in one stream";
+                if reporter.events.is_none() && !quiet {
+                    eprintln!("Note: {note}");
+                }
+                status(note.into());
+            }
             let output = utils::resolve_output_path(job.output.clone(), &job.url, "webdav_output");
             let options = DownloadOptions {
                 expected_sha256: job.sha256.clone(),
@@ -839,11 +1033,13 @@ fn dispatch(
             )
             .with_config(config.ftp.clone())
             .with_credentials(creds.clone())
+            .with_cancel_token(ctx.cancel.clone())
             .with_resume(job.resume || job.overwrite != OverwritePolicy::Overwrite);
             if let Some(cb) = event_progress(reporter) {
                 dl = dl.with_progress_callback(cb);
             }
             if job.overwrite == OverwritePolicy::Skip && Path::new(&output).exists() {
+                *kept = true;
                 return Ok(Outcome::Saved(Some(absolute(&output))));
             }
             dl.download()?;
@@ -852,6 +1048,7 @@ fn dispatch(
         Protocol::Sftp => {
             let output = utils::resolve_output_path(job.output.clone(), &job.url, "sftp_output");
             if job.overwrite == OverwritePolicy::Skip && Path::new(&output).exists() {
+                *kept = true;
                 return Ok(Outcome::Saved(Some(absolute(&output))));
             }
             let mut dl = SftpDownloader::new(
@@ -863,6 +1060,7 @@ fn dispatch(
             )
             .with_key_path(config.sftp.key_path.clone())
             .with_credentials(creds.clone())
+            .with_cancel_token(ctx.cancel.clone())
             .with_resume(job.resume || job.overwrite != OverwritePolicy::Overwrite);
             if let Some(cb) = event_progress(reporter) {
                 dl = dl.with_progress_callback(cb);
@@ -982,6 +1180,7 @@ fn dispatch(
                         if !quiet {
                             println!("File already exists, skipping: {}", output_abs.display());
                         }
+                        *kept = true;
                         return Ok(Outcome::Saved(Some(output_abs)));
                     }
                     OverwritePolicy::Rename | OverwritePolicy::Overwrite => {}
@@ -1073,7 +1272,8 @@ fn transfer_options(
 ) -> crate::fetch::TransferOptions {
     crate::fetch::TransferOptions {
         proxy: ctx.config.proxy.clone(),
-        optimizer: Optimizer::from_config(ctx.config.optimization.clone()),
+        optimizer: Optimizer::from_config(ctx.config.optimization.clone())
+            .with_limiter(ctx.limiter.clone()),
         cancel: ctx.cancel.clone(),
         retries: job.retries,
         timeout: job.timeout,
@@ -1096,6 +1296,19 @@ fn report_model(done: &crate::fetch::ModelDownload, quiet: bool) {
     }
 }
 
+/// The URL recorded in the history: a local `.torrent` or `.meta4` file as
+/// an absolute path, so a retry works from any folder (KGE-110).
+fn history_url(job: &DownloadJob, proto: Protocol) -> String {
+    let local_file = matches!(proto, Protocol::Torrent | Protocol::Metalink)
+        && !job.url.contains("://")
+        && Path::new(&job.url).is_file();
+    if local_file {
+        absolute(&job.url).to_string_lossy().into_owned()
+    } else {
+        job.url.clone()
+    }
+}
+
 fn absolute(p: &str) -> PathBuf {
     let p = PathBuf::from(p);
     if p.is_absolute() {
@@ -1109,186 +1322,286 @@ fn absolute(p: &str) -> PathBuf {
 // Batch
 // ============================================================================
 
-/// Maximum number of URLs a wildcard pattern can expand to (prevents runaway allocations).
+/// Most URLs `--glob` may produce, for one URL or for a whole batch.
 pub const MAX_URL_EXPANSION_LIMIT: usize = 10_000;
 
-fn expand_range(range_str: &str, step: usize) -> Option<Vec<String>> {
-    let (start_str, end_str) = range_str.split_once('-')?;
-    let start_str = start_str.trim();
-    let end_str = end_str.trim();
-
-    // Check numeric range e.g. 1-10, 01-10, 10-1
-    if let (Ok(start), Ok(end)) = (start_str.parse::<i64>(), end_str.parse::<i64>()) {
-        let pad_width = if start_str.starts_with('0') && start_str.len() > 1 {
-            start_str.len()
-        } else {
-            0
-        };
-        let mut items = Vec::new();
-        let step = (step as i64).max(1);
-        if start <= end {
-            let mut curr = start;
-            while curr <= end {
-                items.push(if pad_width > 0 {
-                    format!("{curr:0pad_width$}")
-                } else {
-                    curr.to_string()
-                });
-                if items.len() >= MAX_URL_EXPANSION_LIMIT {
-                    break;
-                }
-                curr = curr.saturating_add(step);
-            }
-        } else {
-            let mut curr = start;
-            while curr >= end {
-                items.push(if pad_width > 0 {
-                    format!("{curr:0pad_width$}")
-                } else {
-                    curr.to_string()
-                });
-                if items.len() >= MAX_URL_EXPANSION_LIMIT {
-                    break;
-                }
-                curr = curr.saturating_sub(step);
-            }
-        }
-        return Some(items);
-    }
-
-    // Check alphabetic single-char range e.g. 'a'-'z' or 'A'-'Z'
-    if start_str.chars().count() == 1 && end_str.chars().count() == 1 {
-        let c1 = start_str.chars().next()?;
-        let c2 = end_str.chars().next()?;
-        if c1.is_ascii_alphabetic()
-            && c2.is_ascii_alphabetic()
-            && (c1.is_ascii_lowercase() == c2.is_ascii_lowercase())
-        {
-            let mut items = Vec::new();
-            let step = (step as u8).max(1);
-            if c1 <= c2 {
-                let mut curr = c1 as u8;
-                let end = c2 as u8;
-                while curr <= end {
-                    items.push((curr as char).to_string());
-                    if items.len() >= MAX_URL_EXPANSION_LIMIT {
-                        break;
-                    }
-                    curr = curr.saturating_add(step);
-                }
-            } else {
-                let mut curr = c1 as u8;
-                let end = c2 as u8;
-                while curr >= end {
-                    items.push((curr as char).to_string());
-                    if items.len() >= MAX_URL_EXPANSION_LIMIT {
-                        break;
-                    }
-                    curr = curr.saturating_sub(step);
-                }
-            }
-            return Some(items);
-        }
-    }
-
-    None
+/// One piece of a URL under `--glob`.
+enum GlobPart {
+    Literal(String),
+    List(Vec<String>),
+    /// `count` values from `start`, `step` apart
+    Range {
+        start: u64,
+        step: u64,
+        count: usize,
+        descending: bool,
+        /// Zero-padded width of numbers
+        width: usize,
+        letters: bool,
+    },
 }
 
-fn expand_single_pattern(content: &str) -> Option<Vec<String>> {
-    let content = content.trim();
-    if content.is_empty() {
-        return None;
+impl GlobPart {
+    fn count(&self) -> usize {
+        match self {
+            GlobPart::Literal(_) => 1,
+            GlobPart::List(items) => items.len(),
+            GlobPart::Range { count, .. } => *count,
+        }
     }
 
-    // Check for comma-separated alternatives e.g. "us,eu,asia"
+    fn item(&self, i: usize) -> String {
+        match self {
+            GlobPart::Literal(s) => s.clone(),
+            GlobPart::List(items) => items[i].clone(),
+            GlobPart::Range {
+                start,
+                step,
+                descending,
+                width,
+                letters,
+                ..
+            } => {
+                // `i * step` never exceeds the distance between the ends.
+                let offset = i as u64 * step;
+                let value = if *descending {
+                    start - offset
+                } else {
+                    start + offset
+                };
+                if *letters {
+                    char::from(value as u8).to_string()
+                } else {
+                    format!("{value:0width$}")
+                }
+            }
+        }
+    }
+}
+
+fn too_many_urls() -> String {
+    format!("--glob would produce more than {MAX_URL_EXPANSION_LIMIT} URLs")
+}
+
+/// The pattern written between a pair of brackets or braces: `Ok(None)` when
+/// it is not one (it stays literal), an error when it is a range that cannot
+/// be expanded.
+fn parse_glob_group(content: &str) -> Result<Option<GlobPart>, String> {
+    let content = content.trim();
     if content.contains(',') {
         let items: Vec<String> = content
             .split(',')
-            .map(|s| s.trim().to_string())
+            .map(str::trim)
             .filter(|s| !s.is_empty())
+            .map(str::to_string)
             .collect();
-        if !items.is_empty() {
-            return Some(items);
+        return Ok((!items.is_empty()).then_some(GlobPart::List(items)));
+    }
+    let (range, step) = match content.split_once(':') {
+        Some((range, step)) => (range, Some(step.trim())),
+        None => (content, None),
+    };
+    let Some((from, to)) = range.split_once('-') else {
+        return Ok(None);
+    };
+    let (from, to) = (from.trim(), to.trim());
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let letter = |s: &str| s.len() == 1 && s.as_bytes()[0].is_ascii_alphabetic();
+    let letters = letter(from) && letter(to);
+    if !letters && !(digits(from) && digits(to)) {
+        return Ok(None);
+    }
+    let step = match step {
+        None => 1,
+        Some(s) => s
+            .parse::<u64>()
+            .ok()
+            .filter(|s| *s > 0)
+            .ok_or_else(|| format!("invalid step in range '{content}'"))?,
+    };
+    let (start, end, width) = if letters {
+        let (a, b) = (from.as_bytes()[0], to.as_bytes()[0]);
+        if a.is_ascii_lowercase() != b.is_ascii_lowercase() {
+            return Err(format!("range '{content}' mixes upper and lower case"));
         }
-    }
-
-    // Check for range with optional step e.g. "1-10" or "01-20:2"
-    if let Some((range_part, step_str)) = content.split_once(':') {
-        let step = step_str.trim().parse::<usize>().ok()?.max(1);
-        expand_range(range_part.trim(), step)
+        (u64::from(a), u64::from(b), 0)
     } else {
-        expand_range(content, 1)
-    }
+        let number = |s: &str| {
+            s.parse::<u64>()
+                .map_err(|_| format!("number too large in range '{content}'"))
+        };
+        let padded = |s: &str| if s.starts_with('0') { s.len() } else { 0 };
+        (number(from)?, number(to)?, padded(from).max(padded(to)))
+    };
+    let count = (start.abs_diff(end) / step)
+        .checked_add(1)
+        .filter(|n| *n <= MAX_URL_EXPANSION_LIMIT as u64)
+        .ok_or_else(too_many_urls)?;
+    Ok(Some(GlobPart::Range {
+        start,
+        step,
+        count: count as usize,
+        descending: start > end,
+        width,
+        letters,
+    }))
 }
 
-/// Expand wildcard range patterns in a URL (e.g. `[01-10]`, `[a-z]`, `[us,eu]`, `{1-5}`).
-///
-/// Multiple wildcard blocks in a single URL are expanded via Cartesian product up to `MAX_URL_EXPANSION_LIMIT`.
-pub fn expand_url_patterns(input: &str) -> Vec<String> {
-    let mut current_urls = vec![input.to_string()];
+/// Byte range of an IPv6 literal host (`[::1]`), which is never a pattern.
+fn ipv6_host(url: &str) -> Option<std::ops::Range<usize>> {
+    let begin = url.find("://")? + 3;
+    let end = url[begin..]
+        .find(['/', '?', '#'])
+        .map_or(url.len(), |i| begin + i);
+    let host = url[begin..end].rfind('@').map_or(begin, |i| begin + i + 1);
+    let inner = url[host..end].strip_prefix('[')?;
+    let close = inner.find(']')?;
+    let address = inner[..close].split('%').next()?;
+    address.parse::<std::net::Ipv6Addr>().ok()?;
+    Some(host..host + close + 2)
+}
 
-    while let Some(candidate) = current_urls.first() {
-        let mut pattern_span = None;
-        let bytes = candidate.as_bytes();
-        let mut i = 0;
-        while i < bytes.len() {
-            let open_char = bytes[i];
-            if open_char == b'[' || open_char == b'{' {
-                let close_char = if open_char == b'[' { b']' } else { b'}' };
-                if let Some(close_offset) = bytes[i + 1..].iter().position(|&b| b == close_char) {
-                    let close_idx = i + 1 + close_offset;
-                    let inner = &candidate[i + 1..close_idx];
-                    if let Some(expanded) = expand_single_pattern(inner) {
-                        pattern_span = Some((i, close_idx, expanded));
-                        break;
-                    }
-                }
-            }
+/// Index of the bracket that closes the one at `open`.
+fn closing_bracket(bytes: &[u8], open: usize) -> Option<usize> {
+    let close = if bytes[open] == b'[' { b']' } else { b'}' };
+    let mut depth = 0usize;
+    let mut i = open;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
             i += 1;
-        }
-
-        let (open_idx, close_idx, _) = match pattern_span {
-            Some(span) => span,
-            None => break,
-        };
-
-        let mut next_urls = Vec::new();
-        for url in current_urls {
-            let prefix = &url[..open_idx];
-            let inner = &url[open_idx + 1..close_idx];
-            let suffix = &url[close_idx + 1..];
-
-            if let Some(items) = expand_single_pattern(inner) {
-                for item in items {
-                    if next_urls.len() >= MAX_URL_EXPANSION_LIMIT {
-                        break;
-                    }
-                    let mut s = String::with_capacity(prefix.len() + item.len() + suffix.len());
-                    s.push_str(prefix);
-                    s.push_str(&item);
-                    s.push_str(suffix);
-                    next_urls.push(s);
-                }
-            } else {
-                next_urls.push(url);
-            }
-            if next_urls.len() >= MAX_URL_EXPANSION_LIMIT {
-                break;
+        } else if bytes[i] == bytes[open] {
+            depth += 1;
+        } else if bytes[i] == close {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i);
             }
         }
-        current_urls = next_urls;
+        i += 1;
     }
+    None
+}
 
-    current_urls
+fn parse_glob(url: &str) -> Result<Vec<GlobPart>, String> {
+    let bytes = url.as_bytes();
+    let ipv6 = ipv6_host(url);
+    let mut parts = Vec::new();
+    let mut literal = String::new();
+    // Start of the not yet copied text.
+    let mut copied = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if let Some(host) = &ipv6
+            && i == host.start
+        {
+            i = host.end;
+            continue;
+        }
+        match bytes[i] {
+            b'\\' if matches!(bytes.get(i + 1), Some(b'[' | b']' | b'{' | b'}' | b'\\')) => {
+                literal.push_str(&url[copied..i]);
+                // Keep the escaped character, drop the backslash.
+                copied = i + 1;
+                i += 2;
+            }
+            b'[' | b'{' => {
+                let Some(close) = closing_bracket(bytes, i) else {
+                    i += 1;
+                    continue;
+                };
+                let content = &url[i + 1..close];
+                if content.contains('"') {
+                    // JSON, e.g. `?filter={"a":1,"b":2}`.
+                    i = close + 1;
+                } else if content.contains(['[', '{']) {
+                    i += 1;
+                } else if let Some(group) = parse_glob_group(content)? {
+                    literal.push_str(&url[copied..i]);
+                    parts.push(GlobPart::Literal(std::mem::take(&mut literal)));
+                    parts.push(group);
+                    i = close + 1;
+                    copied = i;
+                } else {
+                    i += 1;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    literal.push_str(&url[copied..]);
+    parts.push(GlobPart::Literal(literal));
+    Ok(parts)
+}
+
+/// Expand the patterns of one URL (`--glob`): ranges `[01-10]`, `[a-z]`,
+/// `[1-9:2]` and lists `[us,eu]` or `{us,eu}`; several patterns give every
+/// combination. `\[`, `\{` and `\\` stand for the character itself.
+///
+/// Only `http`, `https`, `ftp` and `sftp` URLs are touched; anything else
+/// (magnets, local paths) comes back unchanged.
+///
+/// # Errors
+///
+/// More than [`MAX_URL_EXPANSION_LIMIT`] URLs, or a range that cannot be
+/// expanded (step 0, mixed case, numbers over 64 bits).
+pub fn expand_url_patterns(url: &str) -> Result<Vec<String>, String> {
+    let supported = url.split_once("://").is_some_and(|(scheme, _)| {
+        ["http", "https", "ftp", "sftp"]
+            .iter()
+            .any(|s| scheme.eq_ignore_ascii_case(s))
+    });
+    if !supported {
+        return Ok(vec![url.to_string()]);
+    }
+    let parts = parse_glob(url)?;
+    // The size of the product, before anything is built.
+    parts
+        .iter()
+        .try_fold(1usize, |total, part| {
+            total
+                .checked_mul(part.count())
+                .filter(|n| *n <= MAX_URL_EXPANSION_LIMIT)
+        })
+        .ok_or_else(too_many_urls)?;
+    let mut urls = vec![String::new()];
+    for part in &parts {
+        if let GlobPart::Literal(text) = part {
+            urls.iter_mut().for_each(|u| u.push_str(text));
+        } else {
+            urls = urls
+                .iter()
+                .flat_map(|prefix| (0..part.count()).map(move |i| prefix.clone() + &part.item(i)))
+                .collect();
+        }
+    }
+    Ok(urls)
+}
+
+/// [`expand_url_patterns`] over a whole batch; the limit applies to the total.
+///
+/// # Errors
+///
+/// Same as [`expand_url_patterns`].
+pub fn expand_url_list(urls: &[String]) -> Result<Vec<String>, String> {
+    let mut all = Vec::new();
+    for url in urls {
+        let expanded = expand_url_patterns(url)
+            .map_err(|e| format!("{}: {e}", crate::queue::redact_url(url)))?;
+        all.extend(expanded);
+        if all.len() > MAX_URL_EXPANSION_LIMIT {
+            return Err(too_many_urls());
+        }
+    }
+    Ok(all)
 }
 
 /// URLs listed in a batch file: one per line, blank lines and `#` comments
-/// ignored. Wildcard patterns like `[01-10]` or `[a-z]` are expanded.
+/// ignored.
 pub fn parse_url_list(text: &str) -> Vec<String> {
     text.lines()
         .map(str::trim)
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
-        .flat_map(expand_url_patterns)
+        .map(str::to_string)
         .collect()
 }
 
@@ -1457,6 +1770,94 @@ pub fn parse_extra_headers(raw: &[String]) -> Vec<(String, String)> {
         .collect()
 }
 
+/// When a queued download should start, as Unix seconds (`kget queue add
+/// --at`, the MCP `start_at` argument). Accepted forms:
+///
+/// - `HH:MM` — the next occurrence of that local time (today, or tomorrow
+///   when it has passed), like `kget --at`; never in the past.
+/// - `YYYY-MM-DD HH:MM[:SS]` (also with `T` instead of the space) — local time.
+/// - RFC 3339 with an offset (`2026-12-20T03:00:00-03:00`).
+///
+/// A full date that is not in the future is an error. A local time skipped
+/// by a DST jump starts one hour later; an ambiguous one (clocks going back)
+/// is the earlier of the two.
+pub fn parse_start_time(spec: &str) -> Result<u64, BoxError> {
+    parse_start_time_at(spec, &chrono::Local::now())
+}
+
+/// [`parse_start_time`] relative to `now` (its time zone is the local one).
+pub fn parse_start_time_at<Tz: chrono::TimeZone>(
+    spec: &str,
+    now: &chrono::DateTime<Tz>,
+) -> Result<u64, BoxError> {
+    use chrono::{NaiveDateTime, NaiveTime};
+
+    let spec = spec.trim();
+    let tz = now.timezone();
+    let resolve = |naive: NaiveDateTime| {
+        tz.from_local_datetime(&naive)
+            .earliest()
+            .or_else(|| {
+                tz.from_local_datetime(&(naive + chrono::Duration::hours(1)))
+                    .earliest()
+            })
+            .map(|t| t.timestamp())
+            .ok_or_else(|| {
+                BoxError::from(format!("'{spec}' does not exist in the local time zone"))
+            })
+    };
+
+    let ts = if let Ok(time) = NaiveTime::parse_from_str(spec, "%H:%M") {
+        let mut date = now.date_naive();
+        if now.time() >= time {
+            date = date.succ_opt().ok_or("Invalid date")?;
+        }
+        resolve(date.and_time(time))?
+    } else {
+        let local = [
+            "%Y-%m-%d %H:%M",
+            "%Y-%m-%d %H:%M:%S",
+            "%Y-%m-%dT%H:%M",
+            "%Y-%m-%dT%H:%M:%S",
+        ]
+        .iter()
+        .find_map(|f| NaiveDateTime::parse_from_str(spec, f).ok());
+        let ts = match local {
+            Some(naive) => resolve(naive)?,
+            None => chrono::DateTime::parse_from_rfc3339(spec)
+                .map_err(|_| {
+                    format!(
+                        "Invalid time '{spec}'. Expected HH:MM, \"YYYY-MM-DD HH:MM\" or an RFC 3339 timestamp"
+                    )
+                })?
+                .timestamp(),
+        };
+        if ts <= now.timestamp() {
+            return Err(format!("The time '{spec}' is in the past").into());
+        }
+        ts
+    };
+    u64::try_from(ts).map_err(|_| format!("The time '{spec}' is out of range").into())
+}
+
+/// `YYYY-MM-DD HH:MM` in local time for a Unix timestamp (seconds).
+pub fn format_local_time(ts: u64) -> String {
+    use chrono::TimeZone;
+    i64::try_from(ts)
+        .ok()
+        .and_then(|t| chrono::Local.timestamp_opt(t, 0).single())
+        .map(|t| t.format("%Y-%m-%d %H:%M").to_string())
+        .unwrap_or_else(|| ts.to_string())
+}
+
+/// Unix time of the next occurrence of `time` (`HH:MM`, local time), the
+/// form `kget --at` takes.
+pub fn next_start_time(time: &str) -> Result<u64, BoxError> {
+    chrono::NaiveTime::parse_from_str(time.trim(), "%H:%M")
+        .map_err(|_| format!("Invalid time '{time}'. Expected HH:MM (24-hour)"))?;
+    parse_start_time(time)
+}
+
 /// Sleep until the next occurrence of `time` (format `HH:MM`, local time).
 ///
 /// Uses the system time zone (including on Windows) and re-checks the clock
@@ -1517,6 +1918,114 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_local_torrent_goes_to_the_history_as_an_absolute_path() {
+        // cargo runs tests in the crate root, where Cargo.toml exists.
+        let local = DownloadJob::new("Cargo.toml");
+        let url = history_url(&local, Protocol::Torrent);
+        assert!(Path::new(&url).is_absolute(), "{url}");
+        assert!(url.ends_with("Cargo.toml"));
+        // Links and missing files stay as typed.
+        for u in [
+            "magnet:?xt=urn:btih:abc",
+            "https://x.y/a.torrent",
+            "missing.torrent",
+        ] {
+            assert_eq!(history_url(&DownloadJob::new(u), Protocol::Torrent), u);
+        }
+        assert_eq!(history_url(&local, Protocol::Http), "Cargo.toml");
+    }
+
+    #[test]
+    fn ftp_and_sftp_stop_cleanly_on_cancel() {
+        // The CLI's first Ctrl+C then cancels them (keeping the `.part`)
+        // instead of exiting at once.
+        assert!(is_cancel_aware(Protocol::Ftp));
+        assert!(is_cancel_aware(Protocol::Sftp));
+        assert!(!is_cancel_aware(Protocol::Metalink));
+    }
+
+    #[test]
+    fn the_cancel_message_says_when_a_rerun_needs_c() {
+        let job = |url: &str, advanced: bool, resume: bool, overwrite| {
+            let mut j = DownloadJob::new(url.to_string());
+            j.advanced = advanced;
+            j.resume = resume;
+            j.overwrite = overwrite;
+            j
+        };
+        let o = OverwritePolicy::Overwrite;
+        let needs_c = [
+            job("https://h/a.bin", false, false, o),
+            job("ftp://h/a.bin", false, false, o),
+            job("sftp://h/a.bin", false, false, o),
+        ];
+        for j in &needs_c {
+            assert!(!resumes_on_rerun(j), "{}", j.url);
+            assert!(cancelled_message(j).contains("with -c"), "{}", j.url);
+        }
+        let resumes = [
+            job("https://h/a.bin", true, false, o),
+            job("https://h/a.bin", false, true, o),
+            job("ftp://h/a.bin", false, true, o),
+            job("ftp://h/a.bin", false, false, OverwritePolicy::Rename),
+            job("hf://org/model", false, false, o),
+        ];
+        for j in &resumes {
+            assert!(resumes_on_rerun(j), "{}", j.url);
+            assert!(!cancelled_message(j).contains("-c"), "{}", j.url);
+        }
+    }
+
+    #[test]
+    fn start_time_parsing() {
+        use chrono::{FixedOffset, TimeZone};
+        let tz = FixedOffset::west_opt(3 * 3600).unwrap();
+        let now = tz.with_ymd_and_hms(2026, 12, 15, 10, 0, 0).unwrap();
+        let at =
+            |y, mo, d, h, mi| tz.with_ymd_and_hms(y, mo, d, h, mi, 0).unwrap().timestamp() as u64;
+
+        // HH:MM is the next occurrence: later today, else tomorrow.
+        assert_eq!(
+            parse_start_time_at("23:30", &now).unwrap(),
+            at(2026, 12, 15, 23, 30)
+        );
+        assert_eq!(
+            parse_start_time_at("09:59", &now).unwrap(),
+            at(2026, 12, 16, 9, 59)
+        );
+        assert_eq!(
+            parse_start_time_at("10:00", &now).unwrap(),
+            at(2026, 12, 16, 10, 0)
+        );
+
+        // Full dates, local or with an offset.
+        let want = at(2026, 12, 20, 3, 0);
+        for spec in [
+            "2026-12-20 03:00",
+            "2026-12-20T03:00",
+            " 2026-12-20 03:00:00 ",
+            "2026-12-20T06:00:00Z",
+            "2026-12-20T03:00:00-03:00",
+        ] {
+            assert_eq!(parse_start_time_at(spec, &now).unwrap(), want, "{spec}");
+        }
+
+        // A full date in the past (or exactly now) is rejected.
+        for spec in [
+            "2026-12-15 09:59",
+            "2026-12-15 10:00",
+            "2020-01-01T00:00:00Z",
+        ] {
+            let err = parse_start_time_at(spec, &now).unwrap_err().to_string();
+            assert!(err.contains("in the past"), "{spec}: {err}");
+        }
+        for spec in ["", "25:00", "tomorrow", "2026-13-01 00:00", "12:00pm"] {
+            let err = parse_start_time_at(spec, &now).unwrap_err().to_string();
+            assert!(err.contains("Invalid time"), "{spec}: {err}");
+        }
+    }
+
+    #[test]
     fn checksum_spec_parsing() {
         let (algo, hex) = parse_checksum_spec("md5:ABCDEF").unwrap();
         assert_eq!(algo, ChecksumAlgorithm::Md5);
@@ -1552,74 +2061,138 @@ mod tests {
         assert_eq!(jobs[2].output.as_deref(), Some("out"));
     }
 
+    fn glob(url: &str) -> Vec<String> {
+        expand_url_patterns(url).unwrap()
+    }
+
+    fn under(paths: &[&str]) -> Vec<String> {
+        paths.iter().map(|p| format!("https://h/{p}")).collect()
+    }
+
     #[test]
-    fn wildcard_url_expansion() {
-        // Plain URL unchanged
-        assert_eq!(
-            expand_url_patterns("https://example.com/file.zip"),
-            vec!["https://example.com/file.zip"]
-        );
+    fn glob_ranges_and_lists() {
+        for (pattern, want) in [
+            ("f[01-03]", &["f01", "f02", "f03"][..]),
+            ("f[1-5:2]", &["f1", "f3", "f5"]),
+            ("f[10-08]", &["f10", "f09", "f08"]),
+            ("f[3-1]", &["f3", "f2", "f1"]),
+            ("f[a-c]", &["fa", "fb", "fc"]),
+            ("f[C-A:2]", &["fC", "fA"]),
+            ("{us,eu}/f", &["us/f", "eu/f"]),
+            ("[a-b][1-2]", &["a1", "a2", "b1", "b2"]),
+            (
+                "f[18446744073709551614-18446744073709551615]",
+                &["f18446744073709551614", "f18446744073709551615"],
+            ),
+            (
+                "f[0-18446744073709551615:18446744073709551615]",
+                &["f0", "f18446744073709551615"],
+            ),
+        ] {
+            assert_eq!(
+                glob(&format!("https://h/{pattern}")),
+                under(want),
+                "{pattern}"
+            );
+        }
+    }
 
-        // Numeric range with padding
+    #[test]
+    fn glob_patterns_of_different_lengths() {
+        for (pattern, want) in [
+            ("[us,asia]/f[1-2]", ["us/f1", "us/f2", "asia/f1", "asia/f2"]),
+            ("[asia,us]/f[1-2]", ["asia/f1", "asia/f2", "us/f1", "us/f2"]),
+            ("[9-10]/f[1-2]", ["9/f1", "9/f2", "10/f1", "10/f2"]),
+            ("[10-9]/f[1-2]", ["10/f1", "10/f2", "9/f1", "9/f2"]),
+        ] {
+            assert_eq!(
+                glob(&format!("https://h/{pattern}")),
+                under(&want),
+                "{pattern}"
+            );
+            let zipped: Vec<String> = under(&want).iter().map(|u| format!("{u}.zip")).collect();
+            assert_eq!(
+                glob(&format!("https://h/{pattern}.zip")),
+                zipped,
+                "{pattern}"
+            );
+        }
+    }
+
+    #[test]
+    fn glob_leaves_other_text_alone() {
+        for input in [
+            "magnet:?xt=urn:btih:abc&dn=Show [01-03]",
+            "/tmp/Show [01-03].torrent",
+            "C:\\dir\\[1-2].meta4",
+            "file[1-2]",
+            "hf://org/repo[1-2]",
+            "http://[::1]/f",
+            "http://user@[2001:db8::1-2]:8080/f",
+            "https://h/f?filter={\"a\":1,\"b\":2}",
+            "https://h/f?filter=[{\"a\":[1,2]}]",
+            "https://h/f[abc]",
+            "https://h/f[]",
+            "https://h/f[1-]",
+            "https://h/f[-1-3]",
+            "https://h/f[1-2",
+            "https://h/a\\b",
+        ] {
+            // `[2001:db8::1-2]` is not an address, but not a range either.
+            assert_eq!(glob(input), [input], "{input}");
+        }
         assert_eq!(
-            expand_url_patterns("https://example.com/file[01-03].zip"),
-            vec![
-                "https://example.com/file01.zip",
-                "https://example.com/file02.zip",
-                "https://example.com/file03.zip"
+            glob("http://[fe80::1%25eth0]:81/f[1-2]"),
+            [
+                "http://[fe80::1%25eth0]:81/f1",
+                "http://[fe80::1%25eth0]:81/f2"
             ]
         );
+    }
 
-        // Numeric range with step
+    #[test]
+    fn glob_escapes() {
         assert_eq!(
-            expand_url_patterns("https://example.com/item_[1-5:2].tar"),
-            vec![
-                "https://example.com/item_1.tar",
-                "https://example.com/item_3.tar",
-                "https://example.com/item_5.tar"
-            ]
+            glob(r"https://h/a\[1-2]\{x,y}\\/f[1-2]"),
+            under(&[r"a[1-2]{x,y}\/f1", r"a[1-2]{x,y}\/f2"])
         );
+    }
 
-        // Alphabetic range
-        assert_eq!(
-            expand_url_patterns("https://example.com/chunk_[a-c].bin"),
-            vec![
-                "https://example.com/chunk_a.bin",
-                "https://example.com/chunk_b.bin",
-                "https://example.com/chunk_c.bin"
-            ]
+    #[test]
+    fn glob_rejects_bad_ranges() {
+        for pattern in ["[1-5:0]", "[1-5:x]", "[a-Z]", "[1-99999999999999999999]"] {
+            assert!(
+                expand_url_patterns(&format!("https://h/{pattern}")).is_err(),
+                "{pattern}"
+            );
+        }
+    }
+
+    #[test]
+    fn glob_limit_is_an_error() {
+        assert_eq!(glob("https://h/[1-10000]").len(), 10_000);
+        assert_eq!(glob("https://h/[1-100]/[1-100]").len(), 10_000);
+        for pattern in [
+            "[1-10001]",
+            "[0-18446744073709551615]",
+            "[1-101]/[1-100]",
+            "[1-10000]/[1-10000]/[1-10000]/[1-10000]/[1-10000]/[1-10000]",
+        ] {
+            let err = expand_url_patterns(&format!("https://h/{pattern}")).unwrap_err();
+            assert!(err.contains("10000"), "{pattern}: {err}");
+        }
+        let batch = under(&["a[1-6000]", "b[1-6000]"]);
+        assert!(
+            expand_url_list(&batch).is_err(),
+            "the limit is for the batch"
         );
+    }
 
-        // Set / alternatives
+    #[test]
+    fn batch_lists_are_not_expanded_by_default() {
         assert_eq!(
-            expand_url_patterns("https://example.com/[us,eu]/file.iso"),
-            vec![
-                "https://example.com/us/file.iso",
-                "https://example.com/eu/file.iso"
-            ]
-        );
-
-        // Cartesian product of multiple brackets
-        assert_eq!(
-            expand_url_patterns("https://example.com/[a-b][1-2].dat"),
-            vec![
-                "https://example.com/a1.dat",
-                "https://example.com/a2.dat",
-                "https://example.com/b1.dat",
-                "https://example.com/b2.dat"
-            ]
-        );
-
-        // Batch parsing integrates expansion
-        let batch_urls =
-            parse_url_list("https://example.com/part[01-02].rar\nhttps://other.com/a.zip");
-        assert_eq!(
-            batch_urls,
-            vec![
-                "https://example.com/part01.rar",
-                "https://example.com/part02.rar",
-                "https://other.com/a.zip"
-            ]
+            parse_url_list("https://h/f?ids=[1,2,3]\n# c\nhttps://h/p[1-2]"),
+            under(&["f?ids=[1,2,3]", "p[1-2]"])
         );
     }
 

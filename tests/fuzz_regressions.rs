@@ -91,3 +91,8 @@ fn checksum_spec() {
 fn url_list() {
     run("url_list", kget::fuzz_api::url_list);
 }
+
+#[test]
+fn url_glob() {
+    run("url_glob", kget::fuzz_api::url_glob);
+}

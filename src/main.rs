@@ -56,9 +56,15 @@ struct Args {
     #[command(subcommand)]
     command: Option<Command>,
 
-    /// Run the download through the background daemon (started if needed)
+    /// Run the download through the background daemon (started if needed).
+    /// The first Ctrl+C stops following and leaves the job in the daemon
     #[arg(long = "via-daemon")]
     via_daemon: bool,
+
+    /// Expand patterns in URLs: [01-10], [a-z], [1-9:2], {us,eu} (at most 10000 URLs;
+    /// -O is then a directory; \[ and \{ are literal brackets)
+    #[arg(long = "glob", conflicts_with = "via_daemon")]
+    glob: bool,
 
     /// URL file for the download
     #[arg(default_value_t = String::new())]
@@ -189,6 +195,10 @@ struct Args {
     #[arg(long = "doctor")]
     doctor: bool,
 
+    /// Check whether a newer KGet is available (asks GitHub) and exit
+    #[arg(long = "check-update")]
+    check_update: bool,
+
     /// Use GUI mode
     #[arg(long = "gui")]
     gui: bool,
@@ -245,7 +255,10 @@ struct Args {
     #[arg(long = "extract")]
     extract: bool,
 
-    /// Schedule the download to start at a specific local time (HH:MM, 24-hour)
+    /// Schedule the download to start at a specific local time (HH:MM, 24-hour).
+    /// This terminal waits until then; with --via-daemon the daemon keeps the
+    /// schedule, and the first Ctrl+C stops following and leaves the job
+    /// scheduled (manage it with `kget queue list` / `kget queue cancel <id>`)
     #[arg(long = "at")]
     at: Option<String>,
 
@@ -368,6 +381,18 @@ enum Command {
     /// Native-messaging host for the browser extension (started by the browser)
     #[command(hide = true)]
     NativeHost(NativeHostArgs),
+    /// Update KGet to the latest release, the way it was installed
+    Update(UpdateArgs),
+}
+
+#[derive(clap::Args, Debug)]
+struct UpdateArgs {
+    /// Only show what would be done; change nothing
+    #[arg(long = "check")]
+    check: bool,
+    /// Print JSON Lines events instead of text
+    #[arg(long = "jsonl")]
+    jsonl: bool,
 }
 
 #[derive(clap::Args, Debug)]
@@ -412,6 +437,8 @@ enum DaemonAction {
     },
     /// Stop the daemon; unfinished jobs resume on the next start
     Stop,
+    /// Make the running daemon reread config.json (rules, tags, bandwidth); running jobs go on
+    Reload,
 }
 
 #[derive(clap::Subcommand, Debug)]
@@ -452,6 +479,39 @@ enum QueueAction {
     Rm {
         /// Job id
         id: u64,
+    },
+    /// Metered-network mode: show it, or turn it on or off
+    Throttle {
+        /// on or off (omit to show the bandwidth state)
+        #[arg(value_parser = ["on", "off"])]
+        state: Option<String>,
+        /// Pause the queue instead of limiting it
+        #[arg(long = "pause", conflicts_with = "limit")]
+        pause: bool,
+        /// Limit the whole queue to this rate per second (500K, 2M)
+        #[arg(long = "limit", value_name = "RATE")]
+        limit: Option<String>,
+        /// Print JSON
+        #[arg(long = "json")]
+        json: bool,
+    },
+    /// What to do when the queue finishes: shut down, sleep or run a command
+    #[command(name = "when-done")]
+    WhenDone {
+        /// shutdown, sleep, command, off, or cancel (stops a countdown);
+        /// omit to show the setting
+        #[arg(value_parser = ["shutdown", "sleep", "command", "off", "cancel"])]
+        action: Option<String>,
+        /// For `command`: the program and its arguments, run without a
+        /// shell. One quoted string is split into words (quotes group,
+        /// nothing is expanded); put arguments that start with `-` after `--`
+        command: Vec<String>,
+        /// Keep the setting after it fires (default: once, then off)
+        #[arg(long = "always")]
+        always: bool,
+        /// Print JSON
+        #[arg(long = "json")]
+        json: bool,
     },
     /// Print job events as they happen (until the given jobs finish)
     Watch {
@@ -566,6 +626,10 @@ struct QueueAddArgs {
     /// Torrent: seed for this long (30m, 2h; bare number = minutes)
     #[arg(long = "seed-time", value_name = "DURATION")]
     seed_time: Option<String>,
+    /// Start at this local time: HH:MM (next occurrence) or "YYYY-MM-DD HH:MM";
+    /// the daemon keeps the schedule even after the terminal is closed
+    #[arg(long = "at", value_name = "TIME")]
+    at: Option<String>,
 }
 
 impl QueueAddArgs {
@@ -623,7 +687,12 @@ impl QueueAddArgs {
             self.seed_ratio.as_deref(),
             self.seed_time.as_deref(),
         )?;
-        Ok(SubmitParams::from_job(&job, &std::env::current_dir()?))
+        let mut params = SubmitParams::from_job(&job, &std::env::current_dir()?);
+        params.scheduled_at = match self.at.as_deref() {
+            Some(at) => Some(runner::parse_start_time(at)?),
+            None => None,
+        };
+        Ok(params)
     }
 }
 
@@ -690,6 +759,7 @@ fn run_command(cmd: &Command) -> Result<i32, BoxError> {
         Command::Daemon(d) => match &d.action {
             Some(DaemonAction::Status { json }) => daemon_cli::status(*json),
             Some(DaemonAction::Stop) => daemon_cli::stop(),
+            Some(DaemonAction::Reload) => daemon_cli::reload(),
             None if d.foreground => {
                 let options = kget::daemon::DaemonOptions {
                     download_dir: d.download_dir.clone(),
@@ -725,6 +795,18 @@ fn run_command(cmd: &Command) -> Result<i32, BoxError> {
             QueueAction::Resume { id } => daemon_cli::job_action("resume", *id, false),
             QueueAction::Rm { id } => daemon_cli::job_action("remove", *id, false),
             QueueAction::Watch { ids, json } => daemon_cli::watch(ids, *json),
+            QueueAction::Throttle {
+                state,
+                pause,
+                limit,
+                json,
+            } => daemon_cli::throttle(state.as_deref(), *pause, limit.as_deref(), *json),
+            QueueAction::WhenDone {
+                action,
+                command,
+                always,
+                json,
+            } => daemon_cli::when_done(action.as_deref(), command, *always, *json),
         },
         // Handled in `real_main` (needs the global flags).
         Command::Tui(t) => launch_tui(Config::load()?, t),
@@ -743,6 +825,8 @@ fn run_command(cmd: &Command) -> Result<i32, BoxError> {
             Ok(0)
         }
         Command::NativeHost(n) => native_host_command(n),
+        // Handled in `real_main` (needs the global flags).
+        Command::Update(u) => Ok(cli::self_update(&Config::load()?, u.jsonl, u.check)),
     }
 }
 
@@ -919,13 +1003,55 @@ fn main() {
     std::process::exit(code);
 }
 
+/// Stack for building the clap command (see [`on_parse_stack`]).
+const PARSE_STACK: usize = 8 * 1024 * 1024;
+
+/// Run `f` on a thread with [`PARSE_STACK`] bytes of stack and return its
+/// result (a panic is re-raised here; the thread failing to start is an
+/// error).
+///
+/// The code clap's derive generates to build the command keeps every
+/// argument in its own stack slot in debug builds: `Args`, `QueueAction` and
+/// `QueueAddArgs` nest to about 1 MiB, the whole main-thread stack on
+/// Windows. Only the build moves; the rest stays on the main thread, where
+/// the GUI must run.
+fn on_parse_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> std::io::Result<T> {
+    let thread = std::thread::Builder::new()
+        .name("kget-args".into())
+        .stack_size(PARSE_STACK)
+        .spawn(f)?;
+    Ok(thread
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
+}
+
+/// For listings that only print (`--history`, `--rules list`): when stdout
+/// is closed early (`kget --history | head`), end quietly as other Unix
+/// tools do, instead of panicking on the failed print. Rust ignores SIGPIPE;
+/// this restores the default for this process only. Never used by modes
+/// that download or serve a socket.
+fn quit_quietly_on_a_closed_stdout() {
+    #[cfg(unix)]
+    // SAFETY: setting a signal disposition to SIG_DFL installs no handler
+    // and has no other effect on this process's state.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
+}
+
 fn real_main() -> Result<i32, BoxError> {
-    let args = Args::parse();
+    let args = on_parse_stack(Args::parse)?;
     if let Some(Command::Tui(t)) = &args.command {
         // Global flags (`--proxy`, `--limit`…) apply to in-process downloads.
         let mut config = Config::load()?;
         args.overrides().apply(&mut config);
         return launch_tui(config, t);
+    }
+    if let Some(Command::Update(u)) = &args.command {
+        // Global flags (`--proxy`, `--jsonl`) apply to the update too.
+        let mut config = Config::load()?;
+        args.overrides().apply(&mut config);
+        return Ok(cli::self_update(&config, args.jsonl || u.jsonl, u.check));
     }
     if let Some(cmd) = &args.command {
         return run_command(cmd);
@@ -933,8 +1059,13 @@ fn real_main() -> Result<i32, BoxError> {
     let mut config = Config::load()?;
 
     if args.doctor {
-        cli::print_doctor(&config);
+        cli::doctor(&config, args.jsonl);
         return Ok(0);
+    }
+
+    if args.check_update {
+        args.overrides().apply(&mut config);
+        return Ok(cli::check_update(&config, args.jsonl));
     }
 
     if let Some(cmd) = &args.credentials {
@@ -945,11 +1076,28 @@ fn real_main() -> Result<i32, BoxError> {
 
     if let Some(cmd) = &args.rules {
         let parts: Vec<&str> = cmd.iter().map(String::as_str).collect();
+        if matches!(parts.first(), Some(&"list") | Some(&"test")) {
+            quit_quietly_on_a_closed_stdout();
+        }
         let opts = kget::rules::CommandOptions {
             ai: args.ai,
             apply: args.apply,
         };
+        // These commands save config.json: never over a file that does not
+        // parse (that would save the defaults and, with a daemon running,
+        // hand them to it at once).
+        let mut config = Config::load_strict()
+            .map_err(|e| format!("{e}; fix it before changing the rules (nothing was changed)"))?;
+        let before = serde_json::to_string(&config.rules).ok();
+        let enabled_before = config.rules_enabled;
         kget::rules::command(&parts, &mut config, opts)?;
+        // add/remove/enable/disable/suggest --apply saved config.json: a
+        // running daemon picks the change up without a restart.
+        if serde_json::to_string(&config.rules).ok() != before
+            || config.rules_enabled != enabled_before
+        {
+            daemon_cli::notify_config_changed();
+        }
         return Ok(0);
     }
 
@@ -970,6 +1118,7 @@ fn real_main() -> Result<i32, BoxError> {
 
     // History commands (don't require a URL)
     if args.history {
+        quit_quietly_on_a_closed_stdout();
         cli::print_history(
             &args.history_filter().query()?,
             args.history_json,
@@ -1016,13 +1165,22 @@ fn run_cli(args: &Args, config: Config) -> Result<i32, BoxError> {
     let cancel = Arc::new(AtomicBool::new(false));
     // Whether the current download stops cleanly on Ctrl+C (others exit immediately).
     let cancel_aware = Arc::new(AtomicBool::new(true));
+    // `--via-daemon`: the first Ctrl+C only stops following the job, which
+    // stays in the daemon (see `download_via_daemon`).
+    let detaches = args.via_daemon && args.batch.is_none();
     {
         let c = cancel.clone();
         let aware = cancel_aware.clone();
+        let jsonl = args.jsonl;
         let _ = ctrlc::set_handler(move || {
             // Second Ctrl+C, or a protocol that cannot stop cleanly: exit now.
             if c.swap(true, Ordering::SeqCst) || !aware.load(Ordering::SeqCst) {
-                std::process::exit(130);
+                // Let a resume-state save in progress finish first.
+                kget::config::exit_after_pending_writes(130, std::time::Duration::from_secs(2));
+            }
+            // Connecting or logging in can take a while to notice the cancel.
+            if !jsonl && !detaches {
+                eprintln!("\nStopping... partial data is kept (press Ctrl+C again to quit now).");
             }
         });
     }
@@ -1031,20 +1189,45 @@ fn run_cli(args: &Args, config: Config) -> Result<i32, BoxError> {
     // Ask for missing passwords on the terminal (never in --jsonl mode).
     ctx.credential_prompts = true;
 
-    let job = args.job()?;
+    let mut job = args.job()?;
+    // Expanded before `--at` waits, so a bad pattern is reported at once.
+    let expanded = if args.glob && args.batch.is_none() {
+        runner::expand_url_patterns(&job.url)?
+    } else {
+        Vec::new()
+    };
+    if let [only] = expanded.as_slice() {
+        job.url.clone_from(only);
+    }
 
     if args.via_daemon && args.batch.is_none() {
-        if let Some(ref at_time) = args.at {
-            runner::wait_until(at_time, args.quiet)?;
-        }
         let mut job = job;
         job.url = absolute_source(&job.url);
-        let params = SubmitParams::from_job(&job, &std::env::current_dir()?);
-        return daemon_cli::download_via_daemon(&params, args.quiet || args.jsonl);
+        let mut params = SubmitParams::from_job(&job, &std::env::current_dir()?);
+        if let Some(ref at_time) = args.at {
+            // The daemon keeps the schedule, so closing the terminal does not lose it.
+            params.scheduled_at = Some(runner::next_start_time(at_time)?);
+        }
+        let output = if args.jsonl {
+            daemon_cli::ViaDaemonOutput::Jsonl
+        } else if args.quiet {
+            daemon_cli::ViaDaemonOutput::Quiet
+        } else {
+            daemon_cli::ViaDaemonOutput::Text
+        };
+        return daemon_cli::download_via_daemon(&params, output, &ctx.cancel);
     }
 
     // Scheduled start (applies to both batch and single-URL)
     if let Some(ref at_time) = args.at {
+        if args.batch.is_none() && !args.jsonl && !args.quiet {
+            runner::next_start_time(at_time)?;
+            if daemon_cli::daemon_running() {
+                eprintln!(
+                    "A KGet daemon is running; add --via-daemon to keep this schedule if the terminal closes."
+                );
+            }
+        }
         runner::wait_until(at_time, args.quiet || args.jsonl)?;
     }
 
@@ -1052,25 +1235,25 @@ fn run_cli(args: &Args, config: Config) -> Result<i32, BoxError> {
         return run_batch(batch_file, args, &job, &ctx);
     }
 
-    let expanded_urls = runner::expand_url_patterns(&job.url);
-    if expanded_urls.len() > 1 {
+    if expanded.len() > 1 {
         let output_dir = PathBuf::from(utils::expand_tilde(args.output.as_deref().unwrap_or(".")));
-        let (_, failed) = runner::run_urls(
-            expanded_urls,
-            &output_dir,
-            args.jobs,
-            &job,
-            &ctx,
-            args.jsonl,
-        )?;
+        let (_, failed) =
+            runner::run_urls(expanded, &output_dir, args.jobs, &job, &ctx, args.jsonl)?;
         if ctx.cancel.load(Ordering::SeqCst) {
             return Ok(130);
         }
         return Ok(if failed > 0 { 1 } else { 0 });
     }
 
-    runner::run_job(&job, &ctx, &args.reporter())?;
-    Ok(0)
+    match runner::run_job(&job, &ctx, &args.reporter()) {
+        Ok(_) => Ok(0),
+        Err(e) if matches!(e.downcast_ref::<KgetError>(), Some(KgetError::Cancelled)) => {
+            // Plain HTTP and WebDAV start over without -c: say so.
+            eprintln!("{}", runner::cancelled_message(&job));
+            Ok(130)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 fn run_batch(
@@ -1090,7 +1273,10 @@ fn run_batch(
             .map_err(|e| format!("Cannot read batch file '{}': {}", batch_file, e))?
     };
 
-    let urls = runner::parse_url_list(&content);
+    let mut urls = runner::parse_url_list(&content);
+    if args.glob {
+        urls = runner::expand_url_list(&urls)?;
+    }
     if urls.is_empty() {
         if !args.jsonl {
             println!("Batch file contains no URLs.");
@@ -1134,50 +1320,13 @@ fn launch_tui(_config: Config, _t: &TuiArgs) -> Result<i32, BoxError> {
 
 #[cfg(feature = "gui")]
 fn launch_gui(_args: &Args, config: Config) -> Result<i32, BoxError> {
-    use kget::app::{DownloadCommand, WorkerToGuiMessage, spawn_download_worker};
-    use std::sync::mpsc::{self, Receiver as MpscReceiver, Sender as MpscSender};
-
     #[cfg(windows)]
     detach_owned_console();
 
-    let (download_tx, download_rx_worker): (
-        MpscSender<DownloadCommand>,
-        MpscReceiver<DownloadCommand>,
-    ) = mpsc::channel();
-    let (status_tx_worker, status_rx_gui): (
-        MpscSender<WorkerToGuiMessage>,
-        MpscReceiver<WorkerToGuiMessage>,
-    ) = mpsc::channel();
-
-    spawn_download_worker(config, download_rx_worker, status_tx_worker);
-
-    let mut native_options = eframe::NativeOptions::default();
-    native_options.viewport.inner_size = Some(egui::Vec2::new(980.0, 680.0));
-    native_options.viewport.min_inner_size = Some(egui::Vec2::new(820.0, 560.0));
-    native_options.viewport.resizable = Some(true);
-
-    // Embed logo in binary so it works in .app bundle
-    let logo_bytes = include_bytes!("../logo.png");
-    if let Ok(img) = image::load_from_memory(logo_bytes) {
-        let rgba_img = img.into_rgba8();
-        let (width, height) = rgba_img.dimensions();
-        let rgba = rgba_img.into_raw();
-        let icon = egui::IconData {
-            rgba,
-            width,
-            height,
-        };
-        native_options.viewport.icon = Some(std::sync::Arc::new(icon));
-    }
-
-    if let Err(e) = eframe::run_native(
-        "KGet Downloader",
-        native_options,
-        Box::new(move |cc| {
-            egui_extras::install_image_loaders(&cc.egui_ctx);
-            Ok(Box::new(gui::KGetGui::new(cc, download_tx, status_rx_gui)))
-        }),
-    ) {
+    let result = gui::run(config, None);
+    // A rule's command started by the app does not outlive it.
+    kget::process::kill_running();
+    if let Err(e) = result {
         eprintln!("Failed to launch GUI: {e}");
         return Err("Failed to launch GUI".into());
     }
@@ -1191,7 +1340,7 @@ fn launch_gui(args: &Args, _config: Config) -> Result<i32, BoxError> {
         eprintln!("GUI support was not compiled in. Rebuild with `--features gui` to enable it.");
         return Err("GUI not available (compile with --features gui)".into());
     }
-    Args::command().print_help()?;
+    on_parse_stack(|| Args::command().print_help())??;
     Ok(0)
 }
 

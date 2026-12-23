@@ -153,6 +153,7 @@ where
     B::Error: Send + Sync + 'static,
 {
     let mut app = App::new(source.label());
+    app.daemon = source.is_daemon();
     app.sync(&source.snapshot());
     let mut last_sample = Instant::now();
 
@@ -172,6 +173,12 @@ where
         }
         if last_sample.elapsed() >= Duration::from_secs(1) {
             app.sample_speed();
+            if source.is_daemon() {
+                // An older daemon has no when-done: nothing to show.
+                app.when_done = source.when_done().ok().filter(|s| {
+                    s.pending.is_some() || s.setting.action != kget::when_done::WhenDoneAction::Off
+                });
+            }
             last_sample = Instant::now();
         }
 

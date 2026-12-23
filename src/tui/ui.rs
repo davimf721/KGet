@@ -4,7 +4,7 @@
 //! used, and the selection is shown reversed, so the UI reads the same on
 //! light and dark themes.
 
-use super::state::{App, Focus, JobRow, Mode, Tab};
+use super::state::{App, Focus, JobRow, Mode, Tab, unix_now};
 use kget::jobs::DownloadState;
 use kget::queue::{EntryStatus, HistoryEntry};
 use ratatui::Frame;
@@ -120,8 +120,14 @@ fn render_title(f: &mut Frame, app: &App, area: Rect) {
         Layout::horizontal([Constraint::Length(7), Constraint::Min(0)]).areas(tabs_area);
     f.render_widget(Paragraph::new(title), name_area);
     f.render_widget(tabs, rest);
+    let badge = app
+        .when_done
+        .as_ref()
+        .and_then(|w| when_done_badge(w, unix_now()))
+        .map(|b| format!("{b}  "))
+        .unwrap_or_default();
     let mut info = format!(
-        "↓ {}/s  {} active  {} jobs  ({})  ? help ",
+        "{badge}↓ {}/s  {} active  {} jobs  ({})  ? help ",
         size(app.total_speed()),
         app.active_count(),
         app.jobs.len(),
@@ -130,7 +136,7 @@ fn render_title(f: &mut Frame, app: &App, area: Rect) {
     if info.chars().count() > info_area.width as usize {
         // Narrow terminal: drop the source description.
         info = format!(
-            "↓ {}/s  {} active  ? help ",
+            "{badge}↓ {}/s  {} active  ? help ",
             size(app.total_speed()),
             app.active_count()
         );
@@ -139,6 +145,27 @@ fn render_title(f: &mut Frame, app: &App, area: Rect) {
         Paragraph::new(info).alignment(ratatui::layout::Alignment::Right),
         info_area,
     );
+}
+
+/// Short when-done state for the title bar: `shut down in 42 s` during the
+/// countdown, `when done: sleep` while armed, nothing when off.
+pub fn when_done_badge(w: &kget::when_done::WhenDoneStatus, now: u64) -> Option<String> {
+    use kget::when_done::WhenDoneAction;
+    let name = |a: WhenDoneAction| match a {
+        WhenDoneAction::Shutdown => "shut down",
+        WhenDoneAction::Sleep => "sleep",
+        WhenDoneAction::Command => "run command",
+        WhenDoneAction::Off => "nothing",
+    };
+    if let Some(p) = w.pending {
+        return Some(format!(
+            "{} in {} s",
+            name(p.action),
+            p.at.saturating_sub(now)
+        ));
+    }
+    (w.setting.action != WhenDoneAction::Off)
+        .then(|| format!("when done: {}", name(w.setting.action)))
 }
 
 fn render_footer(f: &mut Frame, app: &App, area: Rect) {
@@ -192,14 +219,19 @@ fn render_queue(f: &mut Frame, app: &App, area: Rect) {
         return;
     }
     let header = Row::new(["#", "State", "Progress", "Speed", "ETA", "Name"]).style(bold());
+    let now = unix_now();
     let rows: Vec<Row> = app
         .jobs
         .iter()
         .map(|j| {
             Row::new(vec![
                 Cell::from(j.id.to_string()),
-                Cell::from(Span::styled(j.state.as_str(), state_style(j.state))),
-                Cell::from(progress_cell(j)),
+                Cell::from(Span::styled(j.state_label(now), state_style(j.state))),
+                // A scheduled job shows its start time where progress will be.
+                Cell::from(match j.starts_at(now) {
+                    Some(at) => kget::runner::format_local_time(at),
+                    None => progress_cell(j),
+                }),
                 Cell::from(if j.state.is_active() {
                     format!("{}/s", size(j.speed_bps))
                 } else {
@@ -271,7 +303,7 @@ fn render_detail(f: &mut Frame, app: &App, area: Rect) {
                 j.protocol.clone()
             }),
             Span::styled("  State ", bold()),
-            Span::styled(j.state.as_str(), state_style(j.state)),
+            Span::styled(j.state_label(unix_now()), state_style(j.state)),
             Span::raw(match (j.bytes, j.total) {
                 (b, Some(t)) => format!("  {} / {}", size(b), size(t)),
                 (b, None) if b > 0 => format!("  {}", size(b)),
@@ -279,6 +311,9 @@ fn render_detail(f: &mut Frame, app: &App, area: Rect) {
             }),
         ]),
     ];
+    if let Some(at) = j.starts_at(unix_now()) {
+        lines.push(kv("Starts", &kget::runner::format_local_time(at)));
+    }
     if let Some(s) = &j.status {
         lines.push(kv("Status", s));
     }
@@ -537,7 +572,10 @@ pub const HELP: &[(&str, &str)] = &[
     ("/", "history: search URL or file name"),
     ("f", "history: cycle status filter"),
     ("mouse", "click to select, wheel to scroll"),
-    ("q / ctrl-c", "quit (active downloads are paused)"),
+    (
+        "q / ctrl-c",
+        "quit (unfinished downloads are paused; a daemon's keep going)",
+    ),
     ("?", "this help"),
 ];
 
@@ -688,6 +726,32 @@ mod tests {
     }
 
     #[test]
+    fn a_scheduled_job_shows_its_start_time() {
+        let at = 4_000_000_000; // year 2096: always in the future
+        let when = kget::runner::format_local_time(at);
+        let mut app = App::new("daemon");
+        let mut job = info(7, "https://example.com/night.iso", DownloadState::Queued);
+        job.scheduled_at = Some(at);
+        app.sync(&[job]);
+        let lines = screen(&app, 80, 24);
+        let all = lines.join("\n");
+        let row = format!("│7    scheduled  {when}");
+        assert!(lines[3].starts_with(&row), "{all}");
+        assert!(all.contains("State scheduled"), "{all}");
+        assert!(all.contains(&format!("Starts {when}")), "{all}");
+
+        // Once it runs, the job is no longer shown as scheduled.
+        let mut job = info(7, "https://example.com/night.iso", DownloadState::Running);
+        job.scheduled_at = Some(at);
+        app.sync(&[job]);
+        let all = screen(&app, 80, 24).join("\n");
+        assert!(
+            !all.contains("scheduled") && !all.contains("Starts"),
+            "{all}"
+        );
+    }
+
+    #[test]
     fn torrent_details_render() {
         let mut app = sample_app();
         app.selected = 1;
@@ -764,5 +828,30 @@ mod tests {
         assert_eq!(eta(3661), "1h 1m");
         assert_eq!(scroll_offset(10, 5), 6);
         assert_eq!(scroll_offset(2, 5), 0);
+    }
+
+    #[test]
+    fn when_done_badge_shows_the_countdown_or_the_setting() {
+        use kget::when_done::{Pending, WhenDone, WhenDoneAction, WhenDoneStatus};
+        let mut st = WhenDoneStatus::default();
+        assert_eq!(when_done_badge(&st, 0), None);
+        st.setting = WhenDone {
+            action: WhenDoneAction::Sleep,
+            command: Vec::new(),
+            always: false,
+        };
+        assert_eq!(when_done_badge(&st, 0).as_deref(), Some("when done: sleep"));
+        st.pending = Some(Pending {
+            action: WhenDoneAction::Shutdown,
+            at: 160,
+        });
+        assert_eq!(
+            when_done_badge(&st, 100).as_deref(),
+            Some("shut down in 60 s")
+        );
+        let mut app = sample_app();
+        app.when_done = Some(st);
+        let text = screen(&app, 140, 20).join("\n");
+        assert!(text.contains("shut down in"), "{text}");
     }
 }
