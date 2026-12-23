@@ -44,6 +44,12 @@ pub enum KgetError {
     /// A checksum sidecar file could not be fetched or parsed.
     SidecarError(String),
 
+    /// The server refused the login (FTP reply 530, no SFTP authentication
+    /// method accepted). Asking the user for a user name and password may
+    /// help; trying again with the same ones does not. HTTP and WebDAV
+    /// report a refused login as [`KgetError::Http`] with status 401.
+    AuthFailed(String),
+
     /// Catch-all for errors that don't fit a more specific variant.
     Other(String),
 }
@@ -63,6 +69,7 @@ impl fmt::Display for KgetError {
             KgetError::NotFound(url) => write!(f, "HTTP 404 Not Found: {url}"),
             KgetError::Http { status, url } => write!(f, "HTTP error {status} for {url}"),
             KgetError::SidecarError(e) => write!(f, "Checksum sidecar error: {e}"),
+            KgetError::AuthFailed(e) => write!(f, "Login refused: {e}"),
             KgetError::Other(e) => write!(f, "{e}"),
         }
     }
@@ -111,6 +118,7 @@ impl KgetError {
             KgetError::NotFound(_) => "http_404".into(),
             KgetError::Http { status, .. } => format!("http_{status}"),
             KgetError::SidecarError(_) => "sidecar".into(),
+            KgetError::AuthFailed(_) => "auth_failed".into(),
             KgetError::Other(_) => "error".into(),
         }
     }

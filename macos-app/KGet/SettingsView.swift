@@ -555,10 +555,20 @@ struct NewDownloadSheet: View {
             outputPath   = downloadManager.defaultDownloadPath.path
             verifyChecksum = downloadManager.verifyISOIntegrity
             useAdvancedMode = downloadManager.useAdvancedByDefault
-            if let clip = NSPasteboard.general.string(forType: .string),
+            if let link = downloadManager.incomingLink {
+                url = link
+                downloadManager.incomingLink = nil
+            } else if let clip = NSPasteboard.general.string(forType: .string),
                clip.hasPrefix("http") || clip.hasPrefix("magnet:") || clip.hasPrefix("ftp:") {
                 url = clip
             }
+        }
+        // Another link while the sheet is open replaces the one shown.
+        .onChange(of: downloadManager.incomingLink) { link in
+            guard let link else { return }
+            url = link
+            validationError = nil
+            downloadManager.incomingLink = nil
         }
     }
 

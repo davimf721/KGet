@@ -16,7 +16,8 @@
 //! SHA-256. `--include` / `--exclude` take `fnmatch`-style globs, like
 //! `huggingface_hub`'s `allow_patterns` / `ignore_patterns`.
 //!
-//! Files go to `./<repo-name>/` by default, or with `--hf-cache` into the
+//! Files go to `./<repo-name>/` by default (one file goes to `./<file-name>`,
+//! like a plain URL), or with `--hf-cache` into the
 //! standard hub cache (`$HF_HUB_CACHE`, `$HF_HOME/hub` or
 //! `~/.cache/huggingface/hub`: `blobs/`, `snapshots/<commit>/` symlinks and
 //! `refs/`) so `transformers` and `huggingface_hub` reuse them.

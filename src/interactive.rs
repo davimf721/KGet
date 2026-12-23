@@ -143,7 +143,7 @@ fn install_ctrlc(cancel: Arc<AtomicBool>, cancel_aware: Arc<AtomicBool>) {
         } else if n == 0 {
             eprintln!("\nThis transfer can't be paused cleanly. Press Ctrl+C again to quit KGet.");
         } else {
-            std::process::exit(130);
+            kget::config::exit_after_pending_writes(130, std::time::Duration::from_secs(2));
         }
     });
 }
@@ -821,38 +821,9 @@ pub(crate) fn open_with_system(path: &Path, reveal: bool) -> Result<(), BoxError
     if !path.exists() {
         return Err(format!("{} does not exist", path.display()).into());
     }
-    #[cfg(target_os = "macos")]
-    {
-        let mut cmd = std::process::Command::new("open");
-        if reveal {
-            cmd.arg("-R");
-        }
-        cmd.arg(path).spawn()?;
-    }
-    #[cfg(windows)]
-    {
-        if reveal {
-            use std::os::windows::process::CommandExt;
-            // explorer parses its own command line; quote the path ourselves.
-            std::process::Command::new("explorer")
-                .raw_arg(format!("/select,\"{}\"", path.display()))
-                .spawn()?;
-        } else {
-            std::process::Command::new("cmd")
-                .args(["/C", "start", ""])
-                .arg(path)
-                .spawn()?;
-        }
-    }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        let target = if reveal {
-            path.parent().unwrap_or(path).to_path_buf()
-        } else {
-            path.to_path_buf()
-        };
-        std::process::Command::new("xdg-open").arg(target).spawn()?;
-    }
+    use kget::system_open::{Action, open};
+    let action = if reveal { Action::Reveal } else { Action::Open };
+    open(action, path.as_os_str())?;
     Ok(())
 }
 

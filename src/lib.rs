@@ -93,6 +93,7 @@
 // Core modules
 pub mod advanced_download;
 pub mod app;
+pub mod bandwidth;
 pub mod builder;
 pub mod checksum;
 pub mod cli;
@@ -114,13 +115,20 @@ pub mod metalink;
 pub mod native_host;
 pub mod optimization;
 pub mod organize;
+pub mod process;
 pub mod progress;
 pub mod protocol;
 pub mod queue;
 pub mod remuxer;
 pub mod rules;
 pub mod runner;
+pub mod self_update;
+pub mod single_instance;
+pub mod source;
+pub mod system_open;
+pub mod update;
 pub mod utils;
+pub mod when_done;
 
 // Protocol modules
 pub mod ftp;
@@ -151,7 +159,7 @@ pub use utils::{
 };
 
 // Re-exports: Protocol helpers
-pub use remuxer::{RemuxOptions, is_ffmpeg_available, remux_lossless};
+pub use remuxer::{RemuxOptions, RemuxOutcome, is_ffmpeg_available, remux_lossless};
 pub use webdav::is_webdav_url;
 pub use ytdlp::{is_video_url, ytdlp_available, ytdlp_binary};
 

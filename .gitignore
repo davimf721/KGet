@@ -24,3 +24,6 @@ dmg_assets/*.svg
 
 # UniFFI output (scripts/gen-bindings.sh, scripts/build-xcframework.sh)
 bindings/
+
+# Python bytecode (scripts/changelog.py)
+__pycache__/

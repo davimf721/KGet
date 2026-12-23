@@ -9,6 +9,13 @@
 //! The file is private to the owner (`0600`): snapshots contain the full job,
 //! including URL credentials and HTTP headers needed to resume it. The schema
 //! is versioned with `PRAGMA user_version` like `history.db`.
+//!
+//! Daemon settings that must survive a restart (metered mode) live in the
+//! `settings` table (schema v3, KGet 1.9) as JSON values.
+//!
+//! The snapshot (`info`) is the source of truth. `state` and `scheduled_at`
+//! (schema v2, KGet 1.9) mirror it so other tools can query the queue, e.g.
+//! the upcoming scheduled jobs, without parsing JSON.
 
 use crate::jobs::{JobId, JobInfo};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -31,7 +38,20 @@ const MIGRATIONS: &[&str] = &[
         updated_at  INTEGER NOT NULL
     );
     CREATE INDEX IF NOT EXISTS jobs_state ON jobs(state, updated_at);",
+    // v2: start time of scheduled jobs (KGet 1.9); NULL = start when queued.
+    // Rows saved before keep NULL: their snapshots have no scheduled_at.
+    "ALTER TABLE jobs ADD COLUMN scheduled_at INTEGER;
+    CREATE INDEX IF NOT EXISTS jobs_scheduled ON jobs(scheduled_at)
+        WHERE scheduled_at IS NOT NULL;",
+    // v3: daemon settings kept across restarts (KGet 1.9), JSON values.
+    "CREATE TABLE IF NOT EXISTS settings (
+        key    TEXT PRIMARY KEY,
+        value  TEXT NOT NULL
+    );",
 ];
+
+/// `settings` key of the metered-mode state.
+pub const METERED_SETTING: &str = "metered";
 
 /// Handle on `jobs.db`.
 pub struct JobStore {
@@ -86,13 +106,16 @@ impl JobStore {
     /// Insert or replace the snapshot of a job.
     pub fn save(&self, info: &JobInfo) -> Result<(), BoxError> {
         self.conn.execute(
-            "INSERT INTO jobs (id, state, info, updated_at) VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(id) DO UPDATE SET state = ?2, info = ?3, updated_at = ?4",
+            "INSERT INTO jobs (id, state, info, updated_at, scheduled_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(id) DO UPDATE
+             SET state = ?2, info = ?3, updated_at = ?4, scheduled_at = ?5",
             params![
                 info.id as i64,
                 info.state.as_str(),
                 serde_json::to_string(info)?,
-                super::unix_now() as i64
+                super::unix_now() as i64,
+                info.scheduled_at.map(|t| t as i64)
             ],
         )?;
         Ok(())
@@ -132,6 +155,35 @@ impl JobStore {
         Ok(out)
     }
 
+    /// A saved setting (JSON text).
+    pub fn setting(&self, key: &str) -> Result<Option<String>, BoxError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                params![key],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Save a setting (JSON text).
+    pub fn set_setting(&self, key: &str, value: &str) -> Result<(), BoxError> {
+        self.conn.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = ?2",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    /// Schema version of the open database.
+    pub fn schema_version(&self) -> Result<i32, BoxError> {
+        Ok(self
+            .conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))?)
+    }
+
     /// Delete completed/failed/cancelled jobs beyond the newest `keep`.
     pub fn prune_finished(&self, keep: usize) -> Result<usize, BoxError> {
         Ok(self.conn.execute(
@@ -164,7 +216,64 @@ mod tests {
             path: None,
             error: None,
             handed_off: false,
+            scheduled_at: None,
+            metered_pause: false,
         }
+    }
+
+    #[test]
+    fn migrates_a_1_8_database_and_stores_the_schedule() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("jobs.db");
+        // A queue written by KGet 1.8: schema v1, snapshot without scheduled_at.
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(MIGRATIONS[0]).unwrap();
+            conn.pragma_update(None, "user_version", 1).unwrap();
+            let mut old = serde_json::to_value(info(4, DownloadState::Queued)).unwrap();
+            old.as_object_mut().unwrap().remove("scheduled_at");
+            conn.execute(
+                "INSERT INTO jobs (id, state, info, updated_at) VALUES (4, 'queued', ?1, 1)",
+                params![old.to_string()],
+            )
+            .unwrap();
+        }
+        let s = JobStore::open(&path).unwrap();
+        assert_eq!(s.schema_version().unwrap(), MIGRATIONS.len() as i32);
+        let all = s.load_all().unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].id, 4);
+        assert_eq!(all[0].scheduled_at, None);
+
+        let mut job = info(5, DownloadState::Queued);
+        job.scheduled_at = Some(1_900_000_000);
+        s.save(&job).unwrap();
+        let column = |id: i64| -> Option<i64> {
+            s.conn
+                .query_row(
+                    "SELECT scheduled_at FROM jobs WHERE id = ?1",
+                    params![id],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
+        assert_eq!(column(4), None);
+        assert_eq!(column(5), Some(1_900_000_000));
+        assert_eq!(s.get(5).unwrap().unwrap().scheduled_at, Some(1_900_000_000));
+        drop(s);
+        // Opening again does not run the migration twice.
+        let s = JobStore::open(&path).unwrap();
+        assert_eq!(s.load_all().unwrap().len(), 2);
+        // v3: settings.
+        assert_eq!(s.setting(METERED_SETTING).unwrap(), None);
+        s.set_setting(METERED_SETTING, r#"{"on":true}"#).unwrap();
+        s.set_setting(METERED_SETTING, r#"{"on":false}"#).unwrap();
+        drop(s);
+        let s = JobStore::open(&path).unwrap();
+        assert_eq!(
+            s.setting(METERED_SETTING).unwrap().as_deref(),
+            Some(r#"{"on":false}"#)
+        );
     }
 
     #[test]

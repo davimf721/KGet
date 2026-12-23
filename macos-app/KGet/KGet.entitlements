@@ -2,6 +2,12 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+    <!-- The app does not run in the App Sandbox: there is no
+         com.apple.security.app-sandbox key, so the network and file keys
+         below have no effect (KGE-107). They stay for the day the app is
+         sandboxed. The Share Extension is sandboxed, with its own
+         ShareExtension/ShareExtension.entitlements. -->
+
     <!-- Network Access -->
     <key>com.apple.security.network.client</key>
     <true/>

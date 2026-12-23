@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <!-- macOS registers an app extension only when it runs in the App
+         Sandbox; without this key pkd drops it and "KGet" never shows in the
+         Share menu. The extension only hands the link to the app through a
+         kget:// URL, so it needs no other entitlement (no network). -->
+    <key>com.apple.security.app-sandbox</key>
+    <true/>
+</dict>
+</plist>
