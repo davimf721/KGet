@@ -190,6 +190,23 @@ fn a_failure_shows_ffmpeg_output_and_leaves_files_alone() {
 }
 
 #[test]
+fn a_format_that_is_not_an_extension_is_rejected() {
+    let dir = with_input("v.ts");
+    for format in ["a/b", "../mp4", ""] {
+        let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("kget"));
+        cmd.env("KGET_CONFIG_DIR", dir.path().join("config"))
+            .env("KGET_KEYCHAIN", "off")
+            .env("KGET_FFMPEG_PATH", fake_ffmpeg())
+            .current_dir(dir.path())
+            .args(["--remux", format, "v.ts"])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("Invalid --remux format"));
+    }
+    assert_eq!(files(&dir), ["v.ts"]);
+}
+
+#[test]
 fn urls_and_missing_files_are_rejected() {
     let dir = TempDir::new().unwrap();
     let log = dir.path().join("args.log");

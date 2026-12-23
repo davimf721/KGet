@@ -1009,6 +1009,12 @@ fn remux(args: &Args, format: &str) -> Result<i32, BoxError> {
     if args.url.is_empty() {
         return Err("--remux requires an input file path".into());
     }
+    if format.is_empty() || !format.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return Err(format!(
+            "Invalid --remux format '{format}': use a file extension like mp4 or mkv"
+        )
+        .into());
+    }
     let input = std::path::Path::new(&args.url);
     let output = match &args.output {
         Some(out) => PathBuf::from(utils::expand_tilde(out)),
