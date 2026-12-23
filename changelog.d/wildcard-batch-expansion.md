@@ -13,4 +13,5 @@
 ### es
 - **Patrones en URLs:** con `--glob`, `[01-10]`, `[a-z]`, `[1-9:2]` y `{us,eu}` en URLs http,
   https, ftp y sftp se convierten en varias descargas, también en archivos de `--batch`. Más
-  de 10000 URLs es un error antes de descargar nada; `\[` y `\{` representan llaves literales.
+  de 10000 URLs es un error antes de descargar nada; `\[` y `\{` representan corchetes y llaves
+  literales.
