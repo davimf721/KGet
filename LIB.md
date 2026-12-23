@@ -12,16 +12,16 @@ verification.
 
 ```toml
 [dependencies]
-Kget = "1.8.0"
+Kget = "1.9.1"
 
 # Optional: built-in torrent client
-Kget = { version = "1.8.0", features = ["torrent-native"] }
+Kget = { version = "1.9.1", features = ["torrent-native"] }
 
 # Optional: async API
-Kget = { version = "1.8.0", features = ["async"] }
+Kget = { version = "1.9.1", features = ["async"] }
 
 # Library only: skip the terminal UI (the `tui` default feature), keep the keychain
-Kget = { version = "1.8.0", default-features = false, features = ["keychain"] }
+Kget = { version = "1.9.1", default-features = false, features = ["keychain"] }
 ```
 
 Default features are `keychain` (OS credential store) and `tui` (the `kget tui`
@@ -153,12 +153,13 @@ println!("{:.1} MB/s avg", result.avg_speed_bps as f64 / 1e6);
 
 ```rust
 pub enum KgetError {
-    Network(reqwest::Error),
+    Network(String),
     Io(std::io::Error),
     ChecksumMismatch { algorithm: String, expected: String, got: String },
     Protocol(String),
     Cancelled,
     NotFound(String),
+    Http { status: u16, url: String },
     SidecarError(String),
     Other(String),
 }
@@ -440,6 +441,9 @@ if is_video_url(url) {
 (`-x --audio-format m4a`), `Custom(format)`; `VideoQuality::parse("720p")`.
 yt-dlp is found via `KGET_YTDLP_PATH`, `ytdlp_path` in `config.json`, `PATH`,
 then `/opt/homebrew/bin`, `/usr/local/bin`, `/opt/local/bin`, `~/.local/bin`.
+ffmpeg is found in `KGET_FFMPEG_PATH`, then next to that yt-dlp, then the same way
+(see `ytdlp::ffmpeg_binary`, cached per process) and passed with `--ffmpeg-location`;
+without it, a format that needs no merge is used.
 Use `download_video_with_cancel` to stop it with an `AtomicBool`.
 
 ## Magnet Links
@@ -484,9 +488,10 @@ download_metalink(
 ```
 
 `download_metalink` parses the RFC 5854 manifest, sorts mirrors by `priority`
-(lowest first), tries each in order, and verifies the strongest hash it lists
-(SHA-256, then SHA-512, then MD5) after a successful download. A corrupted
-mirror (hash mismatch) is deleted and the next mirror is tried automatically.
+(lowest first) and downloads different chunks from all of them at once, dropping
+mirrors that fail. It then verifies one of the listed hashes (SHA-256, else
+SHA-512, else MD5). If the parallel download fails or the hash does not match,
+the mirrors are tried one by one in order.
 `download_metalink_with_status` takes an extra status callback that receives a
 `kget::events::verifying_status` message before each hash is computed.
 

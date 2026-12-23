@@ -7,16 +7,19 @@
 
 use super::paths::PathPolicy;
 use super::protocol::{
-    self, HistoryParams, IdParams, ListParams, RpcError, SubmitParams, SubscribeParams, WaitParams,
-    codes, parse_params, redact_info,
+    self, HistoryParams, IdParams, ListParams, RpcError, SubmitParams, SubscribeParams,
+    ThrottleParams, WaitParams, codes, parse_params, redact_info,
 };
 use super::store::JobStore;
+use super::when_done::{Step, WhenDoneCell};
 use super::{Logger, PROTOCOL_VERSION};
+use crate::bandwidth::MeteredState;
 use crate::jobs::{DownloadState, JobEvent, JobId, JobManager};
 use crate::protocol::Protocol;
 use crate::queue::{DownloadHistory, redact_url};
 use crate::runner::{self, DownloadJob};
 use crate::utils;
+use crate::when_done::{LastRun, WhenDone, WhenDoneAction};
 use crate::ytdlp::VideoQuality;
 use crate::{OverwritePolicy, events::JsonEvent};
 use serde_json::{Value, json};
@@ -63,6 +66,11 @@ struct ServiceInner {
     shutdown: Arc<AtomicBool>,
     /// Serializes `submit` so two jobs never reserve the same file name
     submit_lock: Mutex<()>,
+    /// The configuration came from `config.json`, so `config.reload` may
+    /// reread it. Off for a configuration handed in by an embedder.
+    config_reload: AtomicBool,
+    /// What to do when the queue finishes (`when_done.*`)
+    when_done: WhenDoneCell,
 }
 
 impl std::fmt::Debug for Service {
@@ -106,8 +114,18 @@ impl Service {
                 transport: Mutex::new("in-process".into()),
                 shutdown: Arc::new(AtomicBool::new(false)),
                 submit_lock: Mutex::new(()),
+                config_reload: AtomicBool::new(false),
+                when_done: WhenDoneCell::default(),
             }),
         }
+    }
+
+    /// Let `config.reload` replace the configuration with `config.json`.
+    /// Only for a manager whose configuration was read from that file: a
+    /// service is built with reload refused, so a client of the socket
+    /// cannot swap a configuration an embedder handed in.
+    pub fn allow_config_reload(&self) {
+        self.inner.config_reload.store(true, Ordering::Relaxed);
     }
 
     /// The job manager.
@@ -138,17 +156,46 @@ impl Service {
         &self.inner.logger
     }
 
-    /// Restore the jobs saved in the store into the manager. Returns how
-    /// many were restored.
+    /// The when-done state (see [`crate::when_done`]).
+    pub fn when_done(&self) -> &WhenDoneCell {
+        &self.inner.when_done
+    }
+
+    /// Restore metered mode and the jobs saved in the store into the
+    /// manager. Returns how many jobs were restored.
     pub fn restore_saved(&self) -> usize {
         let Some(store) = &self.inner.store else {
             return 0;
         };
-        let saved = {
+        let (saved, metered, when_done) = {
             let store = store.lock().unwrap_or_else(|e| e.into_inner());
             let _ = store.prune_finished(super::store::MAX_FINISHED);
-            store.load_all().unwrap_or_default()
+            let metered = store
+                .setting(super::store::METERED_SETTING)
+                .ok()
+                .flatten()
+                .and_then(|v| serde_json::from_str::<MeteredState>(&v).ok());
+            let when_done = store
+                .setting(super::when_done::SETTING)
+                .ok()
+                .flatten()
+                .and_then(|v| serde_json::from_str::<WhenDone>(&v).ok());
+            (store.load_all().unwrap_or_default(), metered, when_done)
         };
+        if let Some(setting) = when_done.filter(|w| w.action != WhenDoneAction::Off)
+            && self.inner.when_done.set(setting).is_ok()
+        {
+            self.logger().info(&format!(
+                "when the queue finishes: {}",
+                self.inner.when_done.setting().describe()
+            ));
+        }
+        // Before the jobs, so none starts unthrottled in between.
+        if let Some(state) = metered.filter(|m| m.on) {
+            self.inner.manager.set_metered(state);
+            self.logger()
+                .info(&format!("metered mode is on ({})", state.mode.as_str()));
+        }
         let mut n = 0;
         for info in saved {
             let id = info.id;
@@ -181,6 +228,38 @@ impl Service {
                     };
                     // A panic while saving one event is logged and skipped;
                     // persistence carries on with the next one.
+                    // A rule's command: its result and output go to the log.
+                    if let JobEvent::Download {
+                        id,
+                        event:
+                            JsonEvent::RuleCommand {
+                                rule,
+                                ok,
+                                message,
+                                output,
+                                ..
+                            },
+                    } = &event
+                    {
+                        let mut line = format!("job {id}: rule '{rule}' command: {message}");
+                        if !output.is_empty() {
+                            line.push_str(&format!("\n{output}"));
+                        }
+                        if *ok {
+                            logger.info(&line);
+                        } else {
+                            logger.warn(&line);
+                        }
+                    }
+                    if let JobEvent::State { id, state, error } = &event
+                        && let Some((ok, line)) = end_line(*id, *state, error.as_deref())
+                    {
+                        if ok {
+                            logger.info(&line);
+                        } else {
+                            logger.warn(&line);
+                        }
+                    }
                     let result = crate::guard::catch(|| {
                         let store = crate::guard::lock(&store);
                         match &event {
@@ -237,10 +316,17 @@ impl Service {
             "version" => Ok(self.version()),
             "submit" => {
                 let params: SubmitParams = parse_params(params)?;
+                let at = params.scheduled_at;
+                self.check_schedule(at)?;
                 let job = self.build_job(params)?;
                 let url = redact_url(&job.url);
-                let id = m.submit(job);
-                self.logger().info(&format!("submit job {id}: {url}"));
+                let id = m.submit_scheduled(job, at);
+                match at {
+                    Some(at) => self
+                        .logger()
+                        .info(&format!("submit job {id} scheduled at {at}: {url}")),
+                    None => self.logger().info(&format!("submit job {id}: {url}")),
+                }
                 self.snapshot(id)
             }
             "list" => {
@@ -297,6 +383,36 @@ impl Service {
                 Ok(json!({ "entries": entries, "total": total }))
             }
             "config.get" => Ok(self.config_json()),
+            "config.reload" => self.reload_config(),
+            "throttle.get" => Ok(self.throttle_json()),
+            "throttle.set" => {
+                let p: ThrottleParams = parse_params_required(params)?;
+                self.set_throttle(p)?;
+                Ok(self.throttle_json())
+            }
+            "when_done.get" => Ok(self.when_done_json(None)),
+            "when_done.set" => {
+                let p: WhenDone = parse_params_required(params)?;
+                self.inner
+                    .when_done
+                    .set(p)
+                    .map_err(RpcError::invalid_params)?;
+                self.save_when_done()?;
+                let setting = self.inner.when_done.setting();
+                self.logger().info(&format!(
+                    "when the queue finishes: {}",
+                    log_setting(&setting)
+                ));
+                Ok(self.when_done_json(None))
+            }
+            "when_done.cancel" => {
+                let cancelled = self.inner.when_done.cancel();
+                if cancelled {
+                    self.logger()
+                        .info("when-done countdown cancelled by a client");
+                }
+                Ok(self.when_done_json(Some(cancelled)))
+            }
             "shutdown" => {
                 self.logger().info("shutdown requested by a client");
                 self.inner.shutdown.store(true, Ordering::SeqCst);
@@ -307,6 +423,165 @@ impl Service {
                 format!("'{method}' is only available on a daemon connection"),
             )),
             other => Err(RpcError::method_not_found(other)),
+        }
+    }
+
+    fn when_done_json(&self, cancelled: Option<bool>) -> Value {
+        let mut status = self.inner.when_done.status();
+        status.cancelled = cancelled;
+        serde_json::to_value(status).unwrap_or(Value::Null)
+    }
+
+    /// Save the when-done setting for the next start.
+    fn save_when_done(&self) -> Result<(), RpcError> {
+        if let Some(store) = &self.inner.store {
+            let json = serde_json::to_string(&self.inner.when_done.setting())
+                .map_err(RpcError::internal)?;
+            crate::guard::lock(store)
+                .set_setting(super::when_done::SETTING, &json)
+                .map_err(RpcError::internal)?;
+        }
+        Ok(())
+    }
+
+    /// The queue has finished: no job is queued (scheduled ones included),
+    /// running, verifying or paused.
+    pub fn queue_idle(&self) -> bool {
+        self.inner.manager.list().iter().all(|j| {
+            matches!(
+                j.state,
+                DownloadState::Completed | DownloadState::Failed | DownloadState::Cancelled
+            )
+        })
+    }
+
+    /// Watch the queue and fire the when-done action until the handle is
+    /// stopped (see [`crate::when_done`]).
+    pub fn start_when_done(&self) -> Option<PersistHandle> {
+        let rx = self.inner.manager.subscribe();
+        // Paused jobs, so that removing the last one (`remove` accepts a
+        // paused job and only sends `Removed`) also ends the queue. Removing
+        // a job that had already finished does not count.
+        let mut paused: HashSet<JobId> = self
+            .inner
+            .manager
+            .list()
+            .into_iter()
+            .filter(|j| j.state == DownloadState::Paused)
+            .map(|j| j.id)
+            .collect();
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        let service = self.clone();
+        let thread = std::thread::Builder::new()
+            .name("kget-daemon-when-done".into())
+            .spawn(move || {
+                while !flag.load(Ordering::SeqCst) {
+                    let finished = match rx.recv_timeout(Duration::from_millis(250)) {
+                        Ok(JobEvent::State { id, state, .. }) => {
+                            if state == DownloadState::Paused {
+                                paused.insert(id);
+                            } else {
+                                paused.remove(&id);
+                            }
+                            matches!(
+                                state,
+                                DownloadState::Completed
+                                    | DownloadState::Failed
+                                    | DownloadState::Cancelled
+                            )
+                        }
+                        Ok(JobEvent::Removed { id }) => paused.remove(&id),
+                        Ok(_) | Err(RecvTimeoutError::Timeout) => false,
+                        Err(RecvTimeoutError::Disconnected) => break,
+                    };
+                    let cell = &service.inner.when_done;
+                    let now = super::unix_now();
+                    if finished && let Some(step) = cell.on_finished(service.queue_idle(), now) {
+                        service.when_done_step(step);
+                    }
+                    if cell.has_pending()
+                        && let Some(step) = cell.on_tick(service.queue_idle(), now)
+                    {
+                        service.when_done_step(step);
+                    }
+                }
+            })
+            .ok()?;
+        Some(PersistHandle { stop, thread })
+    }
+
+    /// Carry out a when-done step: log it, save the setting, and start the
+    /// command or the shutdown on its own thread.
+    fn when_done_step(&self, step: Step) {
+        let log = self.logger();
+        // The setting may have been used up (once) or re-armed.
+        if let Err(e) = self.save_when_done() {
+            log.warn(&format!("cannot save the when-done setting: {e}"));
+        }
+        let (what, setting) = match step {
+            Step::Countdown(p) => {
+                log.warn(&format!(
+                    "the queue has finished: {} in {} s; `kget queue when-done cancel` stops it",
+                    if p.action == WhenDoneAction::Sleep {
+                        "sleep"
+                    } else {
+                        "shutting down"
+                    },
+                    p.at.saturating_sub(super::unix_now())
+                ));
+                return;
+            }
+            Step::Aborted(action) => {
+                log.info(&format!(
+                    "a download started again: no {}; when-done stays armed",
+                    action.as_str()
+                ));
+                return;
+            }
+            Step::Run(setting) => {
+                log.info(&format!(
+                    "the queue has finished: running {}",
+                    log_setting(&setting)
+                ));
+                (WhenDoneAction::Command, Some(setting))
+            }
+            Step::Power(action) => {
+                log.warn(&format!("the queue has finished: {} now", action.as_str()));
+                (action, None)
+            }
+        };
+        let service = self.clone();
+        let started = std::thread::Builder::new()
+            .name("kget-when-done-action".into())
+            .spawn(move || {
+                let result = match &setting {
+                    Some(setting) => crate::when_done::run_command(setting),
+                    None => crate::when_done::power(what),
+                };
+                // A refusal (no permission, tests) goes to daemon.log, never
+                // silently.
+                match &result {
+                    Ok(msg) => service
+                        .logger()
+                        .info(&format!("when-done {}: {msg}", what.as_str())),
+                    Err(msg) => service
+                        .logger()
+                        .error(&format!("when-done {} failed: {msg}", what.as_str())),
+                }
+                let (ok, message) = match result {
+                    Ok(m) => (true, m),
+                    Err(m) => (false, m),
+                };
+                service.inner.when_done.record(LastRun {
+                    action: what,
+                    at: super::unix_now(),
+                    ok,
+                    message,
+                });
+            });
+        if let Err(e) = started {
+            log.error(&format!("cannot start the when-done action: {e}"));
         }
     }
 
@@ -329,6 +604,74 @@ impl Service {
             "allow_outside_download_dir": self.inner.policy.allows_outside(),
             "methods": protocol::METHODS,
         })
+    }
+
+    fn throttle_json(&self) -> Value {
+        serde_json::to_value(self.inner.manager.bandwidth_status()).unwrap_or(Value::Null)
+    }
+
+    /// Switch metered mode and save it for the next start.
+    fn set_throttle(&self, p: ThrottleParams) -> Result<(), RpcError> {
+        let config = self.inner.manager.config().bandwidth.metered;
+        let state = if p.on {
+            let mut s = MeteredState::on(&config);
+            if let Some(mode) = p.mode {
+                s.mode = mode;
+            }
+            if let Some(limit) = p.limit {
+                if limit == 0 {
+                    return Err(RpcError::invalid_params(
+                        "limit must be greater than 0; use mode 'pause' to stop the queue",
+                    ));
+                }
+                s.limit = limit;
+            }
+            s
+        } else {
+            MeteredState::default()
+        };
+        self.inner.manager.set_metered(state);
+        self.logger().info(&format!(
+            "metered mode {}",
+            if state.on { state.mode.as_str() } else { "off" }
+        ));
+        if let Some(store) = &self.inner.store {
+            let json = serde_json::to_string(&state).map_err(RpcError::internal)?;
+            crate::guard::lock(store)
+                .set_setting(super::store::METERED_SETTING, &json)
+                .map_err(RpcError::internal)?;
+        }
+        Ok(())
+    }
+
+    /// `config.reload`: reread `config.json` and use it for jobs started from
+    /// now on (rules, tags, bandwidth and the profile timer through
+    /// [`JobManager::set_config`]); running jobs go on. The `daemon` section
+    /// (download directory, writes outside it, concurrency) stays as the
+    /// daemon started, with its command-line overrides: it decides the path
+    /// policy, which does not change while running. A file that cannot be
+    /// read or parsed changes nothing. Refused unless
+    /// [`allow_config_reload`](Self::allow_config_reload) was called.
+    fn reload_config(&self) -> Result<Value, RpcError> {
+        if !self.inner.config_reload.load(Ordering::Relaxed) {
+            return Err(RpcError::new(
+                codes::INVALID_STATE,
+                "This daemon was started with an explicit configuration, not config.json; \
+                 it does not reload config.json",
+            ));
+        }
+        let mut fresh = crate::config::Config::load_strict().map_err(|e| {
+            RpcError::new(
+                codes::INVALID_STATE,
+                format!("{e}; the daemon keeps its current configuration"),
+            )
+        })?;
+        fresh.daemon = self.inner.manager.config().daemon;
+        let rules = fresh.rules.len();
+        self.inner.manager.set_config(fresh);
+        self.logger()
+            .info(&format!("config.json reloaded ({rules} rule(s))"));
+        Ok(self.config_json())
     }
 
     fn config_json(&self) -> Value {
@@ -509,6 +852,26 @@ impl Service {
         Ok(job)
     }
 
+    /// Reject a `scheduled_at` in the past (beyond the grace) or too far
+    /// ahead, measured on the manager's clock.
+    fn check_schedule(&self, at: Option<u64>) -> Result<(), RpcError> {
+        let Some(at) = at else {
+            return Ok(());
+        };
+        let now = self.inner.manager.now();
+        if at.saturating_add(protocol::SCHEDULE_PAST_GRACE_SECS) < now {
+            return Err(RpcError::invalid_params(format!(
+                "scheduled_at {at} is in the past (now {now}); omit it to start now"
+            )));
+        }
+        if at > now.saturating_add(protocol::SCHEDULE_MAX_AHEAD_SECS) {
+            return Err(RpcError::invalid_params(format!(
+                "scheduled_at {at} is more than a year ahead; it is in Unix seconds, not milliseconds"
+            )));
+        }
+        Ok(())
+    }
+
     /// Output files of jobs that are not finished.
     fn reserved_paths(&self) -> HashSet<PathBuf> {
         self.inner
@@ -565,6 +928,20 @@ impl PersistHandle {
     pub fn stop(self) {
         self.stop.store(true, Ordering::SeqCst);
         let _ = self.thread.join();
+    }
+}
+
+/// The setting for `daemon.log`: the program of a command, not its
+/// arguments (they may carry a token).
+fn log_setting(setting: &WhenDone) -> String {
+    match setting.action {
+        WhenDoneAction::Command => format!(
+            "command {} ({} argument(s), {})",
+            setting.command.first().map(String::as_str).unwrap_or("?"),
+            setting.command.len().saturating_sub(1),
+            if setting.always { "always" } else { "once" }
+        ),
+        _ => setting.describe(),
     }
 }
 
@@ -663,8 +1040,104 @@ fn validate_headers(headers: Vec<(String, String)>) -> Result<Vec<(String, Strin
     Ok(headers)
 }
 
+/// The log line for a job that ended (completed, failed or cancelled), and
+/// whether it ended well. URLs in the error lose their credentials.
+fn end_line(id: JobId, state: DownloadState, error: Option<&str>) -> Option<(bool, String)> {
+    match state {
+        DownloadState::Completed => Some((true, format!("job {id} completed"))),
+        DownloadState::Cancelled => Some((true, format!("job {id} cancelled"))),
+        DownloadState::Failed => Some((
+            false,
+            match error {
+                Some(e) => format!("job {id} failed: {}", redact_urls_in(e)),
+                None => format!("job {id} failed"),
+            },
+        )),
+        _ => None,
+    }
+}
+
+/// `text` with every URL in it passed through [`redact_url`] and cut at its
+/// query or fragment (`?...`): a signed URL (`?X-Amz-Signature=`,
+/// `?token=`) carries its secret there, and the log is meant to be shared.
+fn redact_urls_in(text: &str) -> String {
+    text.split(' ')
+        .map(|word| {
+            let Some(scheme_end) = word.find("://") else {
+                return word.to_string();
+            };
+            // The scheme starts after the last character that cannot be in one.
+            let start = word[..scheme_end]
+                .rfind(|c: char| !(c.is_ascii_alphanumeric() || "+-.".contains(c)))
+                .map_or(0, |p| p + 1);
+            let rest = &word[start..];
+            let end = rest
+                .find([')', '(', ',', ';', '"', '\'', '>', '<'])
+                .unwrap_or(rest.len());
+            let mut url = redact_url(&rest[..end]);
+            if let Some(i) = url.find(['?', '#']) {
+                let mark = if url[i..].starts_with('?') {
+                    "?..."
+                } else {
+                    "#..."
+                };
+                url.truncate(i);
+                url.push_str(mark);
+            }
+            format!("{}{url}{}", &word[..start], &rest[end..])
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn the_log_says_how_a_job_ended_without_credentials() {
+        assert_eq!(
+            end_line(3, DownloadState::Completed, None),
+            Some((true, "job 3 completed".into()))
+        );
+        assert_eq!(
+            end_line(4, DownloadState::Cancelled, None),
+            Some((true, "job 4 cancelled".into()))
+        );
+        assert_eq!(end_line(5, DownloadState::Running, None), None);
+        assert_eq!(end_line(5, DownloadState::Paused, None), None);
+        let (ok, line) = end_line(
+            6,
+            DownloadState::Failed,
+            Some(
+                "HTTP 404 Not Found: https://me:x@h.example/a.bin (url \"ftp://u:p@f.example/x\")",
+            ),
+        )
+        .unwrap();
+        assert!(!ok);
+        assert_eq!(
+            line,
+            "job 6 failed: HTTP 404 Not Found: https://h.example/a.bin (url \"ftp://f.example/x\")"
+        );
+        assert_eq!(redact_urls_in("no url here: a/b"), "no url here: a/b");
+        // A signed URL keeps its secret in the query: the log never has it.
+        let (_, line) = end_line(
+            7,
+            DownloadState::Failed,
+            Some(
+                "error sending request for url (https://b.s3.example/x.iso?X-Amz-Signature=abc&X-Amz-Credential=def)",
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            line,
+            "job 7 failed: error sending request for url (https://b.s3.example/x.iso?...)"
+        );
+        assert!(!line.contains("X-Amz"), "{line}");
+        assert_eq!(
+            redact_urls_in("see https://h.example/p#frag-token now"),
+            "see https://h.example/p#... now"
+        );
+    }
     use super::*;
     use crate::runner::RunContext;
 
@@ -763,6 +1236,20 @@ mod tests {
         assert_eq!(s.build_job(p).unwrap_err().code, codes::INVALID_PARAMS);
     }
 
+    /// A service handed its configuration (an embedder, `DaemonOptions::config`)
+    /// never swaps it for `config.json` on a client's `config.reload`.
+    #[test]
+    fn reload_is_refused_for_a_configuration_handed_in() {
+        let (s, _dir) = service();
+        let mut config = crate::Config::default();
+        config.rules_enabled = !config.rules_enabled;
+        s.manager().set_config(config.clone());
+        let err = s.handle("config.reload", Value::Null).unwrap_err();
+        assert_eq!(err.code, codes::INVALID_STATE);
+        assert!(err.message.contains("explicit configuration"), "{err}");
+        assert_eq!(s.manager().config().rules_enabled, config.rules_enabled);
+    }
+
     #[test]
     fn organized_jobs_stay_inside_the_download_dir() {
         let (s, dir) = service();
@@ -776,7 +1263,7 @@ mod tests {
         // The built-in "Disk Images" rule picks a folder under base_dir.
         let mut job = job;
         let mut ctx = RunContext::new(crate::Config::default());
-        let tags = crate::organize::apply_rules(
+        let (tags, _) = crate::organize::rules_for(
             &mut job,
             &mut ctx,
             &crate::runner::Reporter::quiet(),
@@ -833,6 +1320,195 @@ mod tests {
         );
     }
 
+    /// A manager on a fake clock (Unix seconds) shared with the test.
+    fn clocked_manager(t0: u64) -> (JobManager, Arc<std::sync::atomic::AtomicU64>) {
+        let m = JobManager::new(crate::Config::default());
+        m.set_record_history(false);
+        let clock = Arc::new(std::sync::atomic::AtomicU64::new(t0));
+        let c = clock.clone();
+        m.set_clock(move || c.load(Ordering::SeqCst));
+        (m, clock)
+    }
+
+    const NOW: u64 = 1_800_000_000;
+    /// Refused connection: a job that starts fails at once, offline.
+    const DEAD_URL: &str = "http://127.0.0.1:9/f.bin";
+
+    #[test]
+    fn submit_validates_scheduled_at() {
+        let dir = tempfile::tempdir().unwrap();
+        let (m, _clock) = clocked_manager(NOW);
+        let s = Service::new(m, PathPolicy::new(dir.path(), false).unwrap());
+        let submit = |at: u64| s.handle("submit", json!({"url": DEAD_URL, "scheduled_at": at}));
+
+        // In the past beyond the grace, or absurdly far ahead (milliseconds).
+        let past = submit(NOW - protocol::SCHEDULE_PAST_GRACE_SECS - 1).unwrap_err();
+        assert_eq!(past.code, codes::INVALID_PARAMS);
+        assert!(past.message.contains("in the past"), "{}", past.message);
+        let ms = submit(NOW * 1000).unwrap_err();
+        assert_eq!(ms.code, codes::INVALID_PARAMS);
+        assert!(s.manager().list().is_empty(), "a rejected job was queued");
+
+        // Within the grace: accepted and started now.
+        let job = submit(NOW - 5).unwrap();
+        assert_eq!(job["scheduled_at"], NOW - 5);
+        let id = job["id"].as_u64().unwrap();
+        let done = s.manager().wait(id, Some(Duration::from_secs(30))).unwrap();
+        assert!(done.started_at.is_some());
+
+        // In the future: queued, waiting, visible in the snapshot and list.
+        let job = submit(NOW + 3600).unwrap();
+        assert_eq!(job["state"], "queued");
+        assert_eq!(job["scheduled_at"], NOW + 3600);
+        assert!(job["started_at"].is_null());
+        let listed = s.handle("list", json!({"states": ["queued"]})).unwrap();
+        assert_eq!(listed["jobs"][0]["scheduled_at"], NOW + 3600);
+
+        // Cancel before the time: it never starts.
+        let id = job["id"].as_u64().unwrap();
+        let cancelled = s.handle("cancel", json!({"id": id})).unwrap();
+        assert_eq!(cancelled["state"], "cancelled");
+        assert!(cancelled["started_at"].is_null());
+    }
+
+    #[test]
+    fn schedules_survive_a_restart_without_firing_early() {
+        let config = tempfile::tempdir().unwrap();
+        let downloads = tempfile::tempdir().unwrap();
+        let db = config.path().join("jobs.db");
+        let policy = || PathPolicy::new(downloads.path(), false).unwrap();
+        let logger = || Arc::new(Logger::disabled());
+
+        // First daemon: two scheduled jobs; one will be cancelled.
+        let (m, _clock) = clocked_manager(NOW);
+        let s = Service::with_store(m, policy(), JobStore::open(&db).unwrap(), logger());
+        let persist = s.start_persistence().unwrap();
+        let submit = |at: u64| -> u64 {
+            s.handle("submit", json!({"url": DEAD_URL, "scheduled_at": at}))
+                .unwrap()["id"]
+                .as_u64()
+                .unwrap()
+        };
+        let soon = submit(NOW + 600);
+        let later = submit(NOW + 7200);
+        let dropped = submit(NOW + 900);
+        s.handle("cancel", json!({"id": dropped})).unwrap();
+        // What `kget daemon stop` does: pause the active jobs, then save.
+        persist.stop();
+        let active: HashSet<JobId> = s
+            .manager()
+            .list()
+            .into_iter()
+            .filter(|j| !j.state.is_finished())
+            .map(|j| j.id)
+            .collect();
+        assert_eq!(active.len(), 2);
+        for id in &active {
+            s.manager().pause(*id).unwrap();
+        }
+        s.save_for_restart(&active);
+        drop(s);
+
+        // Second daemon, 5 minutes later: nothing is due yet.
+        let (m, clock) = clocked_manager(NOW + 300);
+        let s = Service::with_store(m, policy(), JobStore::open(&db).unwrap(), logger());
+        assert_eq!(s.restore_saved(), 3);
+        let m = s.manager();
+        for (id, at) in [(soon, NOW + 600), (later, NOW + 7200)] {
+            let info = m.get(id).unwrap();
+            assert_eq!(info.state, DownloadState::Queued, "job {id}");
+            assert_eq!(info.scheduled_at, Some(at));
+            assert!(info.started_at.is_none(), "job {id} started early");
+        }
+        assert_eq!(m.get(dropped).unwrap().state, DownloadState::Cancelled);
+        assert_eq!(m.running(), 0);
+
+        // At the first job's time only that one starts.
+        clock.store(NOW + 600, Ordering::SeqCst);
+        m.poll_schedule();
+        assert!(
+            m.wait(soon, Some(Duration::from_secs(30)))
+                .unwrap()
+                .started_at
+                .is_some()
+        );
+        let later_info = m.get(later).unwrap();
+        assert!(later_info.started_at.is_none());
+        assert!(later_info.is_waiting_for_schedule(m.now()));
+        // The cancelled job stays cancelled even after its time.
+        clock.store(NOW + 1000, Ordering::SeqCst);
+        m.poll_schedule();
+        assert!(m.get(dropped).unwrap().started_at.is_none());
+    }
+
+    #[test]
+    fn throttle_switches_metered_mode_and_survives_a_restart() {
+        let config = tempfile::tempdir().unwrap();
+        let downloads = tempfile::tempdir().unwrap();
+        let db = config.path().join("jobs.db");
+        let open = || {
+            let m = JobManager::new(crate::Config::default());
+            m.set_record_history(false);
+            Service::with_store(
+                m,
+                PathPolicy::new(downloads.path(), false).unwrap(),
+                JobStore::open(&db).unwrap(),
+                Arc::new(Logger::disabled()),
+            )
+        };
+
+        let s = open();
+        let st = s.handle("throttle.get", Value::Null).unwrap();
+        assert_eq!(st["metered"]["on"], false);
+        assert!(st["limit"].is_null() && st["profile"].is_null());
+
+        // Defaults come from the config (256 KiB/s in limit mode).
+        let st = s.handle("throttle.set", json!({"on": true})).unwrap();
+        assert_eq!(st["metered"]["mode"], "limit");
+        assert_eq!(st["limit"], crate::bandwidth::DEFAULT_METERED_LIMIT);
+        let st = s
+            .handle("throttle.set", json!({"on": true, "mode": "pause"}))
+            .unwrap();
+        assert_eq!(st["paused"], true);
+        for bad in [
+            json!({}),
+            json!({"on": true, "limit": 0}),
+            json!({"on": true, "mode": "slow"}),
+            json!({"on": true, "x": 1}),
+        ] {
+            assert_eq!(
+                s.handle("throttle.set", bad.clone()).unwrap_err().code,
+                codes::INVALID_PARAMS,
+                "{bad}"
+            );
+        }
+        drop(s);
+
+        // Next start: still paused, so a restored job does not start.
+        let s = open();
+        s.restore_saved();
+        assert!(s.manager().metered().pauses());
+        let id = s.handle("submit", json!({"url": DEAD_URL})).unwrap()["id"]
+            .as_u64()
+            .unwrap();
+        s.manager().poll_schedule();
+        assert!(s.manager().get(id).unwrap().started_at.is_none());
+
+        let st = s.handle("throttle.set", json!({"on": false})).unwrap();
+        assert_eq!(st["metered"]["on"], false);
+        assert!(
+            s.manager()
+                .wait(id, Some(Duration::from_secs(30)))
+                .unwrap()
+                .started_at
+                .is_some()
+        );
+        drop(s);
+        let s = open();
+        s.restore_saved();
+        assert!(!s.manager().metered().on);
+    }
+
     #[test]
     fn unknown_methods_and_ids() {
         let (s, _dir) = service();
@@ -850,5 +1526,184 @@ mod tests {
         );
         let v = s.handle("version", Value::Null).unwrap();
         assert_eq!(v["protocol"], PROTOCOL_VERSION);
+    }
+
+    fn wait_until(what: &str, mut ok: impl FnMut() -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while !ok() {
+            assert!(std::time::Instant::now() < deadline, "timed out: {what}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// A job that fails at once: nothing listens on port 9 of localhost.
+    fn submit_failing(s: &Service) -> JobId {
+        let v = s
+            .handle(
+                "submit",
+                json!({"url": "http://127.0.0.1:9/x.bin", "retries": 1, "timeout": 2}),
+            )
+            .unwrap();
+        v["id"].as_u64().unwrap()
+    }
+
+    #[test]
+    fn when_done_set_validates_and_survives_a_restart() {
+        let config = tempfile::tempdir().unwrap();
+        let downloads = tempfile::tempdir().unwrap();
+        let db = config.path().join("jobs.db");
+        let open = || {
+            let m = JobManager::new(crate::Config::default());
+            m.set_record_history(false);
+            Service::with_store(
+                m,
+                PathPolicy::new(downloads.path(), false).unwrap(),
+                JobStore::open(&db).unwrap(),
+                Arc::new(Logger::disabled()),
+            )
+        };
+        let s = open();
+        let st = s.handle("when_done.get", Value::Null).unwrap();
+        assert_eq!(st["setting"]["action"], "off");
+        assert!(st["pending"].is_null());
+        for bad in [
+            json!({}),
+            json!({"action": "reboot"}),
+            json!({"action": "command"}),
+            json!({"action": "command", "command": []}),
+            json!({"action": "shutdown", "command": ["x"]}),
+            json!({"action": "sleep", "x": 1}),
+        ] {
+            let e = s.handle("when_done.set", bad.clone());
+            assert_eq!(e.unwrap_err().code, codes::INVALID_PARAMS, "{bad}");
+        }
+        let st = s
+            .handle(
+                "when_done.set",
+                json!({"action": "command", "command": ["notify-send", "done"], "always": true}),
+            )
+            .unwrap();
+        assert_eq!(st["setting"]["command"], json!(["notify-send", "done"]));
+        let st = s.handle("when_done.cancel", Value::Null).unwrap();
+        assert_eq!(st["cancelled"], false);
+        drop(s);
+
+        let s = open();
+        s.restore_saved();
+        let st = s.handle("when_done.get", Value::Null).unwrap();
+        assert_eq!(st["setting"]["action"], "command");
+        assert_eq!(st["setting"]["always"], true);
+        assert!(protocol::METHODS.contains(&"when_done.set"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_finished_queue_runs_the_command_once() {
+        let (s, dir) = service();
+        let marker = dir.path().join("queue-done");
+        let watch = s.start_when_done().unwrap();
+        s.handle(
+            "when_done.set",
+            json!({"action": "command", "command": ["touch", marker.to_str().unwrap()]}),
+        )
+        .unwrap();
+        submit_failing(&s);
+        wait_until("the command ran", || marker.exists());
+        wait_until("the run was recorded", || {
+            s.when_done().status().last.is_some()
+        });
+        let st = s.when_done().status();
+        assert!(st.last.as_ref().unwrap().ok, "{st:?}");
+        // Once: the setting is back to off and the next queue does nothing.
+        assert_eq!(st.setting.action, WhenDoneAction::Off);
+        std::fs::remove_file(&marker).unwrap();
+        let id = submit_failing(&s);
+        wait_until("the second job failed", || {
+            s.manager().get(id).unwrap().state == DownloadState::Failed
+        });
+        std::thread::sleep(Duration::from_millis(600));
+        assert!(!marker.exists());
+        watch.stop();
+    }
+
+    /// `remove` accepts a paused job and sends only `Removed`: removing
+    /// the last paused job ends the queue too. Removing a job that had
+    /// already finished does not fire.
+    #[cfg(unix)]
+    #[test]
+    fn removing_the_last_paused_job_finishes_the_queue() {
+        let (s, dir) = service();
+        let marker = dir.path().join("queue-done");
+        let watch = s.start_when_done().unwrap();
+        let done = submit_failing(&s);
+        wait_until("the first job failed", || {
+            s.manager().get(done).unwrap().state == DownloadState::Failed
+        });
+        // A job that never starts: scheduled an hour ahead, then paused.
+        let at = super::super::unix_now() + 3600;
+        let v = s
+            .handle(
+                "submit",
+                json!({"url": "http://127.0.0.1:9/y.bin", "scheduled_at": at}),
+            )
+            .unwrap();
+        let held = v["id"].as_u64().unwrap();
+        s.handle("pause", json!({"id": held})).unwrap();
+        s.handle(
+            "when_done.set",
+            json!({"action": "command", "command": ["touch", marker.to_str().unwrap()]}),
+        )
+        .unwrap();
+        // Removing the finished job: the paused one still waits.
+        s.handle("remove", json!({"id": done})).unwrap();
+        std::thread::sleep(Duration::from_millis(600));
+        assert!(!marker.exists());
+        s.handle("remove", json!({"id": held})).unwrap();
+        wait_until("the command ran", || marker.exists());
+        watch.stop();
+    }
+
+    #[test]
+    fn shutdown_counts_down_and_tests_never_power_off() {
+        if std::env::var_os(crate::when_done::POWER_COMMAND_ENV).is_some() {
+            return;
+        }
+        let (s, _dir) = service();
+        s.when_done().set_countdown(Duration::ZERO);
+        let watch = s.start_when_done().unwrap();
+        s.handle("when_done.set", json!({"action": "shutdown"}))
+            .unwrap();
+        submit_failing(&s);
+        wait_until("the shutdown was tried", || {
+            s.when_done().status().last.is_some()
+        });
+        // The test gate refused it; the refusal is recorded, not hidden.
+        let last = s.when_done().status().last.unwrap();
+        assert_eq!(last.action, WhenDoneAction::Shutdown);
+        assert!(!last.ok);
+        assert!(
+            last.message.contains("never shuts down"),
+            "{}",
+            last.message
+        );
+        watch.stop();
+    }
+
+    #[test]
+    fn a_countdown_can_be_cancelled() {
+        let (s, _dir) = service();
+        let watch = s.start_when_done().unwrap();
+        s.handle("when_done.set", json!({"action": "sleep"}))
+            .unwrap();
+        submit_failing(&s);
+        wait_until("the countdown started", || s.when_done().has_pending());
+        let st = s.handle("when_done.get", Value::Null).unwrap();
+        assert_eq!(st["pending"]["action"], "sleep");
+        let st = s.handle("when_done.cancel", Value::Null).unwrap();
+        assert_eq!(st["cancelled"], true);
+        assert!(st["pending"].is_null());
+        assert_eq!(st["setting"]["action"], "off");
+        assert!(s.when_done().status().last.is_none());
+        watch.stop();
     }
 }

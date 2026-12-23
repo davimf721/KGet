@@ -76,6 +76,11 @@ impl Logger {
     pub fn warn(&self, msg: &str) {
         self.log("WARN", msg);
     }
+
+    /// `ERROR` line.
+    pub fn error(&self, msg: &str) {
+        self.log("ERROR", msg);
+    }
 }
 
 fn open_append(path: &Path) -> Option<File> {

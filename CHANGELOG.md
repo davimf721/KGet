@@ -7,6 +7,393 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0.html),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.9.1] - 2026-12-18
+
+### Added
+- **`kget update`:** updates KGet the way it was installed. Homebrew, Scoop and `cargo install` run their own
+  upgrade; winget is used when it has the package, else the `.msi` is downloaded and started; the `.deb` is installed
+  with `sudo apt-get`; an AppImage, the macOS app and a binary copied by hand are replaced in place, and the old
+  version is removed. Every downloaded file is checked against the release's `SHA256SUMS` first. `kget update --check`
+  only shows what it would do; `--jsonl` prints events. A copy it did not install (a build in `target/`, Nix, an rpm
+  package, a global Scoop install, a `kget` inside another program's AppImage or app) is left alone, with what to run
+  instead.
+- **Install on Windows with Scoop:** `scoop bucket add kget https://github.com/davimf721/scoop-kget`, then
+  `scoop install kget`, installs the `kget` command and the desktop app (Start menu, under Scoop Apps). It does not
+  register `kget://` links. A winget package (`winget install davimf721.KGet`, the MSI with `kget://` links) is in
+  review at microsoft/winget-pkgs#509773.
+
+### Changed
+- **Torrent file selection:** the README and the desktop guide explain why a file left out with `--select` (or
+  **Choose files...**) can still appear with its full size: the piece it shares with a chosen file is written into it.
+  It takes only that piece of disk space on APFS, ext4, Btrfs and NTFS, and its full size on exFAT, FAT32 or HFS+.
+
+### Fixed
+- **Videos from the macOS app:** opened from the Finder, the app found yt-dlp but not ffmpeg, so a video came as
+  two files (picture and sound) and KGet reported a file that did not exist. KGet now finds ffmpeg next to yt-dlp
+  and in the same places as yt-dlp, and passes it on. Without ffmpeg it downloads a format that comes as one file,
+  says so, and `kget --doctor` shows where ffmpeg is. A download that reports a missing file now fails with the
+  reason.
+- **Scoop install note:** it said the browser extension uses `kget://` links. The extension uses native messaging;
+  the note now says to run `kget native-host install` for it.
+- **Torrents:** the built-in client could say "Download complete" before downloading anything, right after it checked
+  the files already on disk, leaving the chosen files empty. A torrent now counts as done only when librqbit is past
+  that check and the chosen files are complete.
+
+## [1.9.0] - 2026-12-17
+
+### Added
+- **Desktop app for Linux and Windows in every release:** `kget-<version>-linux-x64-gui` (with a `.tar.gz`) and
+  `kget-<version>-windows-x64-gui.exe` (with a `.zip`). It is a separate `kget-gui` executable, so the CLI downloads
+  stay the same size. On Windows it opens without a console window. The Linux build runs on Ubuntu 22.04, Debian 12
+  or newer (x86_64, X11 or Wayland); its folder picker uses xdg-desktop-portal (or `zenity`), and its error dialogs need
+  `zenity`.
+- `kget-gui <url>` opens with the URL already filled in, which also covers dropping a file on the app. Startup errors,
+  including a bad argument, appear in a dialog.
+- Building with `--features gui` now also produces `kget-gui`; `kget --gui` keeps working.
+- **Windows installer:** `KGet-<version>-windows-x64.msi` installs KGet into Program Files with a Start menu
+  shortcut, adds `kget` to PATH (optional, on by default), registers `kget://` links and uninstalls from Apps and
+  features. It is not code-signed yet, so SmartScreen may ask for confirmation.
+- `kget-gui` accepts `kget://download?url=<percent-encoded URL>` and `kget://host/path` links, the same ones the macOS
+  app reads, and fills in the URL they point to.
+- **Linux packages in every release:** `KGet-<version>-x86_64.AppImage` runs on any x86_64 distribution with glibc
+  2.35 or newer (`chmod +x` and open it), and `kget_<version>_amd64.deb` installs `kget` and `kget-gui` on Debian 12,
+  Ubuntu 22.04 and newer, with an app menu entry, the KGet icon and `kget://` links. The `.deb` declares the libraries
+  the app loads (X11, Wayland, xkbcommon, OpenGL) and recommends `zenity`.
+- **Tray icon for the desktop app on Linux and Windows:** its menu shows how many downloads are active and offers
+  Open KGet, Pause All and Quit KGet; a left click opens the window. Paused downloads show a Resume button that
+  continues from the partial file.
+- Closing the window keeps KGet running in the tray, and downloads continue. On Linux this needs a tray host
+  (KDE, Xfce, Cinnamon, MATE and Ubuntu's GNOME have one); on GNOME without the AppIndicator extension, closing the
+  window quits KGet as before. The Linux tray needs no GTK or libappindicator. macOS is unchanged.
+- **Notifications** when a download finishes or fails, also while the window is closed.
+- **One app per user:** opening KGet again (menu, desktop file, a link) shows the running app's window instead of
+  starting a second one, and passes along the URL it was opened with.
+- `kget-gui --doctor` prints the same diagnostics as `kget --doctor`.
+- **Download KGet** at the top of the README and of the release notes: one row per system with the file to get (macOS
+  DMG, Windows installer, Linux AppImage or .deb, command line) and how to install it. Each release also carries
+  `KGet-macOS.dmg`, `KGet-windows-x64.msi`, `KGet-x86_64.AppImage` and `kget_amd64.deb`, copies without the version
+  in the name, so the README links (`releases/latest/download/...`) always open the latest version.
+- **Scheduled downloads in the daemon queue:** `kget queue add <url> --at "HH:MM"` (the next time the clock shows it)
+  or `--at "2026-12-20 03:00"` (local time). The daemon keeps the job and starts it at that time, even after the
+  terminal is closed. The time survives a daemon restart and the job never starts early. Cancel the job before its time
+  and it never starts. `kget queue list` shows scheduled jobs as `scheduled` with their start time.
+- A full date in the past is rejected. When a scheduled time passes while the daemon is stopped, the job starts as soon
+  as the daemon starts again.
+- **Daemon protocol:** `submit` accepts `scheduled_at` (Unix seconds) and every job snapshot has a `scheduled_at`
+  field (`null` when not scheduled). A waiting job is still in the `queued` state, so existing clients keep working.
+  `submit` rejects a time more than 60 seconds in the past or more than a year ahead. A daemon from an older KGet that
+  is still running after an upgrade cannot schedule; `kget queue add --at` then says to restart it.
+- **MCP:** the `download` tool accepts `start_at` (`HH:MM`, `YYYY-MM-DD HH:MM` or RFC 3339) and job results include
+  `scheduled_at`. Scheduling needs the daemon: without one, `start_at` is refused, because the schedule would be lost
+  when the session ends.
+- **Bandwidth profiles by time of day:** `bandwidth.profiles` in `config.json` sets a global limit for the whole queue
+  per local time range, for example 2 MiB/s from 08:00 to 18:00 and no limit otherwise. A range can cross midnight
+  (`23:00` to `06:00`). When ranges overlap, the lowest limit wins. The daemon switches ranges on time, and running
+  downloads change speed without restarting. Applies to HTTP(S) (also `-a`, `hf://` and `ollama://`), FTP and SFTP;
+  torrents and yt-dlp are not limited.
+- **Metered network mode:** `kget queue throttle on` limits the whole queue (256 KiB/s by default, or
+  `--limit 500K`), `kget queue throttle on --pause` pauses it, and `kget queue throttle off` resumes the jobs that it
+  paused. The mode overrides the profiles and survives a daemon restart.
+- `kget queue list` and `kget --doctor` show the profile in force and the metered mode. `--doctor` also reports invalid
+  profile times.
+- **Daemon protocol:** new methods `throttle.get` and `throttle.set`. A job paused by metered mode has
+  `metered_pause: true` in its snapshot. Existing methods and fields are unchanged.
+- `kget --via-daemon --at "HH:MM"` hands the schedule to the daemon instead of waiting in the terminal, so closing it
+  no longer loses the download. It still follows the job to the end with the same exit codes; the first Ctrl+C stops
+  following and leaves the job scheduled (`kget queue list`, `kget queue cancel <id>`).
+- `kget --at` without `--via-daemon` still waits in the terminal; when a daemon is running, it prints a hint to add
+  `--via-daemon`.
+- The terminal UI (`kget tui`) shows a scheduled job as `scheduled`, with its start time in the list and the details.
+- **kget-ffi:** `JobSnapshot` has `scheduled_at`, so native apps can show when a queued job starts.
+- **Desktop app uses the daemon's queue:** when `kget daemon` is running, the desktop app sends its downloads there,
+  so they go on after the window and the app close, and they are back in the list when the app opens again (also
+  downloads added with `kget queue add`). Without a daemon the app runs downloads itself, as before. The sidebar says
+  which one is in use, and the app warns when the chosen folder is outside the daemon's download folder.
+- **Scheduled downloads in the desktop app:** the "Start" field takes `03:00` (the next time the clock shows it) or a
+  date and time; the card shows when the download starts. Resume and Retry keep that time. With a daemon the time
+  survives a restart.
+- **Bandwidth in the desktop app:** the sidebar shows the limit in force, its time-of-day profile and when it changes,
+  and a "Metered network" switch (saved by the daemon; without one it lasts while the app runs).
+- **History tab in the desktop app:** searches and filters `history.db` with the same filters as `kget --history`
+  (text, status, order, type or extensions, domain, protocol, tags, since and until, e.g. `7d`), and each entry can
+  be opened, shown in its folder, downloaded again or removed from the history (the file stays).
+- **Desktop app, drops and paste:** dropping a `.torrent`, `.meta4` or `.metalink` file on the window, or a link
+  file (`.url`, `.desktop`, `.webloc`, or a text file with a link), fills the URL field. Ctrl+V anywhere outside a text
+  field does the same with a copied link. Drops work on Windows and on Linux under X11. Links dragged straight from a
+  browser are not received on Linux or Windows, and on Wayland no drop reaches the app (a limit of the window library);
+  use Ctrl+V or the clipboard monitor there.
+- **Clipboard monitor in the desktop app:** "Suggest copied links" in the sidebar offers to download links copied
+  while KGet is open. It is off by default and saved as `gui.clipboard_monitor` in the config.
+- **Torrent files in the desktop app:** "Choose files..." under the URL field of a magnet link or `.torrent` lists the
+  files, numbered as `kget --list-files` shows them, and downloads only the ticked ones (like `--select`). A magnet
+  link first asks the swarm for the list, which can take a while; Cancel stops it.
+- **Swarm statistics in the desktop app:** the "Swarm" button on a torrent card shows the peers (connected, connecting,
+  known), seeders and leechers, download and upload speed, bytes downloaded and uploaded, ratio and seeding limits,
+  seeding time, files selected and the trackers, as far as the torrent client reports them.
+- **Rules and tags in the desktop app:** a "Rules & Tags" tab turns organizing and the built-in rules on and off, lists
+  the smart rules in order, and adds, edits, moves, disables and deletes them, with the same keys and checks as
+  `kget --rules add`. It also tests where a URL would go, like `kget --rules test`. Changes are saved in `config.json`,
+  and a running daemon uses them for its next downloads. A "Tags" field adds tags to a download, like `--tag`.
+- **JSONL for daemon downloads:** `kget --via-daemon --jsonl` (with or without `--at`) now prints the download
+  events (`started`, `progress`, `saved`, `completed`, `error`, ...) in the same shape as a local download, plus two
+  new events: `queued` (first line, with the daemon `job_id` and `scheduled_at`) and `detached` (last line when Ctrl+C
+  stops following, with the job's `state`). Before, it printed nothing. The protocol stays `"v":1`.
+- **The daemon picks up config changes without a restart:** `kget daemon reload` makes the running daemon reread
+  `config.json` (rules, tags, bandwidth limits and profiles) for the jobs it starts from then on; running jobs go on.
+  `kget --rules add/remove/enable/disable` and the desktop app's Rules & Tags tab do it for you when a daemon is
+  running. A `config.json` that is empty or cannot be read is refused and the daemon keeps its current settings, and
+  `kget --rules` no longer saves over such a file. For clients, the daemon has a new `config.reload` method (protocol
+  version 1, additive).
+- **Desktop app accepts every link the CLI does:** `hf://`, `ollama://` and video pages can be added from the form.
+  A link the engine cannot download now fails on its card with the reason, instead of being refused by the form.
+- **Desktop app shows the whole error:** hovering the error on a card shows all of it, and a Copy error button copies
+  it.
+- **Settings in the desktop app:** a Settings tab sets the proxy (type, host, port, user name), the speed limit,
+  the connections per download, the torrent listening port and the downloads folder. They are saved in `config.json`,
+  as `kget --save-config` saves them; the proxy password goes to the system keychain, never to the file. A save is
+  refused, and the tab reloads, when `config.json` changed outside the app since the tab read it. With the daemon,
+  the tab says to restart it to use the new settings.
+- The desktop app remembers the downloads folder: the one chosen with Browse or in Settings is saved as
+  `gui.download_dir` and used at the next start. Without it, the app starts in `daemon.download_dir`, else the
+  system Downloads folder.
+- **Unfinished downloads come back in the desktop app:** when downloads run in the app (no daemon), the unfinished
+  ones are kept in `gui-downloads.json` in the config folder and listed again at the next start. Resume or Retry
+  continues each one from its partial file. The list never holds a password, and the daemon's jobs stay in the
+  daemon's own queue.
+- **Log in from the desktop app:** when an FTP, SFTP, WebDAV or HTTP server refuses the login, the app asks for a
+  user name and password and starts the download again with them. The password can be saved in the system keychain,
+  under the same name `kget --credentials add` uses, so passwords saved by the CLI are offered too. A new password
+  is saved only once the server accepts it.
+- `--jsonl` and the daemon report a login refused by an FTP or SFTP server with the error code `auth_failed` (HTTP
+  and WebDAV keep `http_401`).
+- **Desktop app, when the queue finishes:** with the daemon, the sidebar shows what happens when the queue finishes,
+  and **Change** picks nothing, shut down, sleep or a command, once or every time. A shutdown or sleep counting down
+  shows on top of every tab with **Cancel**, and the app asks the system to draw attention to its window.
+- `DownloadCommand::SetWhenDone` and `DownloadCommand::CancelWhenDone`, answered with the new
+  `WorkerToGuiMessage::WhenDone` (sent only with a daemon that has the setting).
+- **When the queue finishes:** `kget queue when-done shutdown|sleep|command "<cmd>"|off` tells the daemon what to do
+  once no download is left queued, scheduled, running or paused. Shutdown and sleep wait for a 60-second countdown
+  that `kget queue when-done cancel` stops; the command runs without a shell and is stopped after 10 minutes. It fires
+  once by default (`--always` keeps it), survives a daemon restart and shows in `kget queue list`, the TUI and
+  `kget --doctor`. When the system refuses (no permission), the reason goes to `daemon.log`.
+- The daemon protocol has `when_done.get`, `when_done.set` and `when_done.cancel`, and `JobSource` has `when_done`,
+  `set_when_done` and `cancel_when_done` for the desktop app. The MCP server and the browser extension do not offer
+  them.
+- **Desktop app, new version notice:** when a newer KGet is out, the status bar says "KGet X is available" and opens
+  its release page in the browser; **×** hides it until the next start. The app asks at most once a day, on its own
+  thread, and **Updates** in Settings turns the check off (`gui.check_updates`, on by default).
+- **Update notice:** `kget --check-update` says whether a newer KGet is available, with the link to the release; with
+  `--jsonl` it prints one `update` event (`current`, `latest`, `newer`, `url`). It asks GitHub through the configured
+  proxy and gives up after 3 seconds; offline, it ends at once with a clear message and exit code 1. `kget --doctor`
+  shows the same line. The command line never checks on its own.
+- For the desktop app, `kget::update::check_daily` asks at most once a day (the last attempt is kept in
+  `update-check.json` in the config directory); `gui.check_updates` in `config.json` turns it off.
+- **Desktop app, a rule's command:** the Rules & Tags form has **Run** (the program and its arguments on one line,
+  with `{path}`, `{name}`, `{url}` and `{size}`, and a preview of the list it reads) and **Run time limit**, checked
+  like `kget --rules add`. A download's card says when a rule's command ran, or, in a warning color, why it failed.
+- `WorkerToGuiMessage::RuleCommand` carries the `rule_command` event to frontends.
+- **A rule can run a command after the download:** the `run` action of a smart rule (`"run": ["program", "arg",
+  ...]` in `config.json`, or `kget --rules add ... 'run=program {path}'`) runs a command once the file is saved, with
+  `{path}`, `{name}`, `{url}` (credentials removed) and `{size}` replaced in its arguments. It runs with no shell, no
+  stdin and a time limit (`run_timeout`, 600 seconds by default), from the command line, the daemon and the desktop
+  app. A non-zero exit is a warning, never a failed download; its result is a `rule_command` event in `--jsonl` and a
+  line in the daemon's log. Only `config.json` sets the command: the MCP server, the browser extension and the
+  daemon's socket cannot. `kget --rules list` and `--doctor` show it.
+- **Desktop app guide:** `docs/DESKTOP.md` (also in Portuguese and Spanish) explains how to install and use the
+  Linux and Windows app: adding downloads, scheduling and bandwidth, the tray, history, torrents, rules, Settings,
+  logging in to servers, unfinished downloads after a restart, the daemon and `kget://` links. The README points to
+  it.
+- **`kget --doctor --jsonl`:** the diagnostics as one JSON line (`"event":"doctor"`), for scripts and support
+  tools. Both forms show a rule's command as its program and number of arguments, and the proxy without its
+  password.
+
+### Changed
+- The `kget-<version>-linux-x64` CLI is now built on Ubuntu 22.04 (glibc 2.35), like the desktop app, so it also runs
+  on Ubuntu 22.04 and Debian 12.
+- The daemon's queue database (`jobs.db`) moves to schema version 3, with a `scheduled_at` column and a `settings`
+  table. The upgrade happens automatically on the first start and keeps the queued jobs.
+- Commands that talk to the daemon (`kget queue ...`, the TUI, MCP and the desktop app) fail after 10 seconds when the
+  daemon does not answer (stopped or frozen) instead of waiting forever. The desktop app then runs new downloads
+  itself.
+- **Commands KGet runs never outlive it:** a rule's `run` command and the when-done command are stopped, with
+  everything they started, at their time limit, when the download is cancelled (the first Ctrl+C), and when KGet
+  quits (a second Ctrl+C, the daemon stopping or the app closing; a process group on Linux and macOS, a Job Object
+  on Windows). A viewer a command leaves
+  open after it exits is kept, and holds nothing: the output goes to temporary files, so the daemon keeps no thread
+  per open viewer.
+- **macOS app, links from other apps:** a `kget://` link, a `magnet:` or WebDAV link, or a `.torrent` file opened with
+  KGet now fills in the New Download sheet and brings the app forward; the download starts when you click Download, as
+  in the Linux and Windows app. The app also passes the link to `kget-bin` after all of its options, and refuses a
+  link that starts with `-`.
+- **Rule commands:** `kget --rules add` warns when the command's program is not found (usually a path with spaces
+  without quotes), and `rules add`, `--rules list` and `--doctor` say that a rule's command runs only with
+  `--organize` while organizing is off.
+- **Daemon log:** `daemon.log` records when each job completes, fails (with the error; URLs lose their credentials,
+  query and fragment) or is cancelled.
+- **Turbo mode (`-a`) text output:** it shows only the progress bar and a final line, like a simple download. The
+  `PROGRESS:` lines and the startup details (file size, range support, chunk count) are gone from stdout. Scripts
+  that read `PROGRESS:` should use `--jsonl`, whose `progress` and `status` events are unchanged.
+
+### Fixed
+- **A second Ctrl+C no longer cuts a save short.** When it quits at once (the macOS app pauses with one signal and
+  cancels with a second), KGet first lets a resume-state or config save in progress finish, for at most 2 s, so no
+  temporary file is left behind. The `.kget` resume state was already replaced atomically; in turbo mode (`-a`) the
+  downloaded data and then the state are now flushed to disk before the swap, so after a crash or power loss the state
+  never counts bytes the `.part` file lost.
+- Windows: `kget-gui.exe` has the KGet icon built in, so Explorer, the taskbar and shortcuts no longer show the
+  generic program icon. The icon's sizes below 256 px are now BMP, as Windows recommends.
+- **Pause and cancel stop FTP and SFTP downloads mid-file.** Before, they only took effect when the file ended. Now
+  the transfer stops within a second (also when an FTP server stops sending, or on a slow SFTP link), the `.part` file
+  is kept, and resuming continues from where it stopped. Ctrl+C in the CLI now cancels an FTP or SFTP download cleanly
+  instead of exiting at once.
+- The desktop app no longer crashes when a download's error, its link or a copied link is long and has non-ASCII
+  characters (for example an accented file name) where the text is shortened.
+- `kget --via-daemon` without `--at`: the first Ctrl+C said "Stopping... partial data is kept" but did nothing, and
+  only a second Ctrl+C quit. It now stops following at once (exit 130), the download keeps running in the daemon, and
+  the message says so and shows `kget queue list` and `kget queue cancel <id>`.
+- Desktop app: closing the window (when no tray keeps KGet running) or choosing Quit KGet in the tray now asks first
+  if local downloads are running, instead of stopping them at once. With the daemon nothing is asked, since its
+  downloads continue.
+- Desktop app: a link sent to the open app (a second launch, a `kget://` link) now shows the Downloads tab with the
+  link in its URL field; from History, Rules or Settings it used to stay hidden.
+- Desktop app: with the daemon, the Settings tab no longer says to restart it: saving already makes it reread
+  `config.json`. The quit question now says that unfinished downloads are listed again at the next start.
+- **FTP and SFTP check `--sha256`:** the expected SHA-256 was taken on trust for FTP and SFTP downloads (and for
+  videos and Ollama models): the download was reported as verified with the typed value, which then went into the
+  history, and `--dedupe` could replace the new file with a hard link to a different one that had that hash. The
+  file is now hashed and compared, a mismatch fails and removes it as over HTTP, and the history only keeps hashes
+  that were computed. This affects the command line, the desktop app, the daemon and the MCP server.
+- A checksum mismatch is reported with one `verified` event (`"ok": false`) in `--jsonl`, not two.
+- With `--no-clobber`, a file that already exists is kept as it is: it is not checked against `--sha256` (nor
+  removed), and neither the event stream nor the history claims a checksum for it.
+- **macOS app, Share menu:** the Share Extension was never in the app. Its build failed (an app extension starts in
+  `NSExtensionMain`, not `main`) and the error was hidden, so "Share > KGet" was missing since it was added. It now
+  builds, it is signed with the App Sandbox (macOS ignores an extension without it) and the app is signed around it,
+  and a failure stops the build.
+- **Resume hint:** after Ctrl+C, a plain HTTP, WebDAV, FTP or SFTP download that would start over says to run the
+  same command with `-c`, instead of promising that the same command resumes it.
+- **Closed output:** `kget --doctor`, `--history` and `--rules list` end quietly when their output is closed early
+  (`| head`) instead of crashing.
+- **Checksums:** a failed SHA-256 check no longer reports "Integrity check finished" before the error.
+- **`kget queue list`:** the ID column lines up with its header.
+- `kget mcp` without `--root` now lets the agent write where the running daemon saves downloads, also when the daemon
+  was started with `kget daemon --download-dir`; before, it took the folder from `config.json` (often `~/Downloads`).
+- `kget tui`: a job waiting for its start time no longer counts as active, and with the daemon `q` quits at once (its
+  jobs keep going) instead of saying they will be paused.
+- The history keeps a local `.torrent` or `.meta4` file as an absolute path, so a retry works from another folder.
+- `-a` with a WebDAV link now says that turbo is not used for WebDAV, instead of ignoring it.
+- macOS app: a `kget://` link opened while KGet is already open now goes to the open window, instead of opening a
+  second one.
+- macOS app: Share > KGet from Safari opens KGet with the link in the New Download sheet. Before, the extension read
+  only one of the forms a shared link can come in, and closed without opening anything.
+
+### Developer
+- CI and the release workflow pull their containers (Ubuntu 22.04, and Arch Linux for the AUR check) from
+  `public.ecr.aws/docker/library/`, AWS's mirror of the Docker official images (same digests), instead of Docker
+  Hub, whose limit on anonymous pulls per IP made the Linux desktop app and package jobs fail on shared runners.
+- CI builds a test DMG of the macOS app for each pull request that changes `macos-app/`, `src/` or the app build,
+  and keeps it 7 days as the run's `macos-dmg-test` artifact: download it from the run's Summary page and try the
+  change without building on a Mac. Nothing is released or tagged. The build steps are shared with the release DMG
+  (`.github/actions/macos-dmg`).
+- CI builds `kget-gui` on Linux and Windows and checks that it reports its version.
+- CI builds the Windows installer, installs it silently, checks the files, the Start menu shortcut, PATH and the
+  `kget://` registration, then uninstalls it and checks that they are gone. The release runs the same check.
+- CI builds the `.deb` and the AppImage, installs the `.deb` on a clean Ubuntu 22.04 (files, `desktop-file-validate`,
+  the `kget://` handler, both programs' `--version`, removal) and runs the extracted AppImage. The release runs the
+  same check before publishing.
+- CI runs the desktop app's unit tests on Linux and Windows.
+- CI opens the desktop app: on Linux under Xvfb in the Ubuntu 22.04 container, on Windows with Mesa's software
+  OpenGL. It checks that the "KGet Downloader" window appears, that the app is still running 5 seconds later and
+  that a second launch hands over to it, then closes it. `--version` and `--doctor` run first.
+- The release workflow can sign the macOS app with a Developer ID certificate (hardened runtime, secure timestamp)
+  and notarize and staple both the app and the DMG, with an App Store Connect API key. It runs only when the five
+  `APPLE_*` repository secrets are set and is skipped without an error when none is; packaging/README.md lists them
+  and how to get each. No secret is set yet, so the DMG is unchanged.
+- New `kget::source` module: the `JobSource` trait with `LocalSource` (a `JobManager` in this process) and
+  `DaemonSource` (the daemon's queue), moved from the terminal UI so the desktop app and future frontends share it.
+  It adds `submit_at`, `get`, `bandwidth`, `set_metered`, `download_dir`, `is_daemon`, `is_connected` and
+  `connect_or_local`.
+- **Breaking for library users of `kget::app`:** `DownloadCommand` and `WorkerToGuiMessage` are now
+  `#[non_exhaustive]`, so a `match` needs a `_` arm (later additions will not break it again).
+  `DownloadCommand::Start` has a `scheduled_at` field. New commands: `Resume`, `Remove`, `SetMetered`. New messages:
+  `Queued`, `Started`, `Attached`, `Removed`, `Forgotten`, `Backend`, `Bandwidth`, `Notice`.
+  `WorkerToGuiMessage::job_id()` returns `None` for messages about the app; `id()` returns 0 for them. A finished job
+  stays in the queue until the frontend sends `Remove`.
+- `DaemonClient` gives up on a request after 10 seconds (`with_timeout` changes it; `wait` adds its own timeout) with
+  the new client-side error code `codes::TIMEOUT`. The event stream has no timeout.
+- `kget::app`: `DownloadCommand::Start` has an `options` field, `StartOptions` (tags and torrent options). It is
+  `#[non_exhaustive]`: build it from `StartOptions::default()`, so settings added later go there without breaking
+  code that builds `Start`. `StartOptions::of(&job)` reads them back from a job. `DownloadCommand::ConfigChanged`
+  hands a changed `config.json` to the worker, through the new `JobSource::set_config`.
+- **Changelog fragments:** a pull request adds its entry as `changelog.d/<card>.md`, in English, Portuguese and
+  Spanish, instead of editing the three CHANGELOGs, so entries from parallel PRs no longer conflict.
+  `scripts/changelog.py assemble X.Y.Z` writes them into the CHANGELOGs when a release is prepared, CI checks their
+  format, and `release.sh --dry-run` shows the result and refuses to release while fragments are waiting.
+- CI runs `cargo clippy --all-targets --features gui -- -D warnings` in the Linux desktop app job, so the desktop app
+  code, including its Linux-only tray and D-Bus parts, is linted too.
+- Every release attaches `KGet-<version>-package-manifests.tar.gz` with ready-to-submit manifests for winget (the
+  MSI), Scoop (the Windows executables) and the AUR (`kget-bin`, from the .deb), filled with the release's URLs and
+  SHA-256 by `scripts/package-manifests.py`. Nothing is submitted automatically; `packaging/README.md` describes each
+  step. CI checks the manifests against the winget and Scoop schemas, runs `winget validate`, and builds, checks
+  (`namcap`) and installs the AUR package in Arch Linux.
+- `./release.sh --rehearse` runs the whole Release workflow on the current branch without publishing: every build,
+  package and installer test runs, and a final job checks the files the release would publish (names, `SHA256SUMS`,
+  notes, package-manager manifests) against `scripts/release-files.sh`. No tag, GitHub release, crates.io or Homebrew
+  step runs; the files stay as workflow artifacts. Only the job that creates the release has write permission.
+- Tests no longer open anything with the system: a magnet-link test used to start the system's torrent handler (KGet.app
+  on a Mac) on every `cargo test`. Every call that opens a link, file or folder with the system now goes through one
+  check. `KGET_OPEN_COMMAND` replaces the system opener (`none`, `record:<file>` to write what would be opened, `fail`,
+  or `system`), and when `KGET_TEST` is set, which `.cargo/config.toml` does for everything cargo runs, kget refuses to
+  open anything unless `KGET_OPEN_COMMAND` allows it.
+- `Config::set_values` writes several settings to `config.json` in one write, all or none, keeping keys it does
+  not know; `Config::gui_download_dir` gives the folder the desktop app starts in.
+- `kget::app`: `StartOptions::login` (a `Login` with user name and password) and the
+  `WorkerToGuiMessage::LoginRequired` message, sent before the `Error` of a download whose server refused the login.
+
+### Upgrade notes
+- Library users: `KgetError` has a new variant, `AuthFailed`. `KgetError` is not `#[non_exhaustive]`, so a `match`
+  on it without a `_` arm no longer compiles; add an arm for `AuthFailed` (or a `_` arm).
+
+## [1.8.2] - 2026-12-15
+
+### Fixed
+- On Windows, opening a file, folder or link (the REPL `open` command, the desktop app, magnet links without a torrent
+  backend, the Transmission web page) now uses the Windows shell API directly instead of `cmd.exe`, so file names with
+  characters such as `&`, `^` or `%` open correctly.
+
+## [1.8.1] - 2026-12-14
+
+Maintenance release: updated dependencies and a new release process. Download features and behavior are the same as
+in 1.8.0.
+
+### Changed
+- **Releases are built and published only by GitHub Actions:** the binaries, the macOS DMG, the crates.io package and
+  the Homebrew formula all come from the same workflow run.
+- **Homebrew:** the formula now lives only in the tap. Install with `brew install davimf721/kget/kget`.
+
+### Security
+- Updated four dependencies that had published security advisories (RustSec): `libsqlite3-sys` (through `rusqlite`),
+  `libz-sys`, `serde_json` and `url`. We did not determine whether KGet itself was affected by them.
+
+### Developer
+- Development builds take less disk space: in a measurement on an Apple Silicon Mac, `target/` after `cargo build` went
+  from 1.5 GB to under 1 GB. Backtraces still show file and line for KGet code. To inspect variables in a debugger, set
+  `CARGO_PROFILE_DEV_DEBUG=full`.
+- `scripts/clean-space.sh` shows how much disk space the builds use and offers to delete them. It deletes nothing
+  without confirmation.
+- By default, `release.sh` compiles nothing: it checks that `main` is ready and starts the Release workflow.
+  `--local-build` builds the macOS files without publishing them. Pushing a tag no longer starts a release, and
+  `build-cross.sh` was removed.
+- CI checks the crates.io package with `cargo publish --dry-run`.
+- Documentation updated for 1.8, including the library examples in Portuguese and Spanish that no longer compiled.
+
+### Upgrade notes
+- **Library (possibly breaking):** `rusqlite` went from 0.40 to 0.41. If your project uses the `Kget` crate together
+  with another version of `rusqlite`, Cargo may refuse to build because only one version of `libsqlite3-sys` can be
+  linked. Move your project to `rusqlite` 0.41.
+- **Library:** your project has its own `Cargo.lock`, so run `cargo update` to get the newer `libz-sys`, `serde_json`
+  and `url` too.
+
 ## [1.8.0] - 2026-10-23
 
 ### Added

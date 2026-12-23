@@ -521,6 +521,10 @@ pub struct JobSnapshot {
     pub error: Option<String>,
     /// The data was handed to an external application (system torrent client)
     pub handed_off: bool,
+    /// When a queued job is due to start (Unix seconds); `None` for a job
+    /// that starts as soon as a slot is free. A scheduled job stays `Queued`
+    /// until then.
+    pub scheduled_at: Option<u64>,
 }
 
 impl From<JobInfo> for JobSnapshot {
@@ -538,6 +542,7 @@ impl From<JobInfo> for JobSnapshot {
             path: info.path,
             error: info.error,
             handed_off: info.handed_off,
+            scheduled_at: info.scheduled_at,
         }
     }
 }
@@ -642,6 +647,17 @@ pub enum JobEventRecord {
     },
     /// The file was written to its final location
     Saved { id: u64, path: String, bytes: u64 },
+    /// A matching rule's `run` command finished; `ok` is false when it could
+    /// not start, failed or ran out of time (the download still succeeded)
+    RuleCommand {
+        id: u64,
+        rule: String,
+        program: String,
+        ok: bool,
+        exit_code: Option<i32>,
+        message: String,
+        output: String,
+    },
     /// The transfer finished successfully
     Completed { id: u64 },
     /// The transfer failed
@@ -671,6 +687,7 @@ impl JobEventRecord {
             | JobEventRecord::TorrentStats { id, .. }
             | JobEventRecord::Rule { id, .. }
             | JobEventRecord::Duplicate { id, .. }
+            | JobEventRecord::RuleCommand { id, .. }
             | JobEventRecord::Saved { id, .. }
             | JobEventRecord::Completed { id }
             | JobEventRecord::Error { id, .. }
@@ -798,6 +815,22 @@ fn download_event(id: u64, event: JsonEvent) -> JobEventRecord {
             sha256,
         },
         JsonEvent::Saved { path, bytes } => JobEventRecord::Saved { id, path, bytes },
+        JsonEvent::RuleCommand {
+            rule,
+            program,
+            ok,
+            exit_code,
+            message,
+            output,
+        } => JobEventRecord::RuleCommand {
+            id,
+            rule,
+            program,
+            ok,
+            exit_code,
+            message,
+            output,
+        },
         JsonEvent::Completed => JobEventRecord::Completed { id },
         JsonEvent::Error {
             code,

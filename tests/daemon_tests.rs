@@ -493,11 +493,15 @@ async fn mcp_uses_a_running_daemon() {
     tokio::task::spawn_blocking(move || {
         let dirs = Dirs::new();
         let _daemon = Daemon::start(&dirs, &[], &[]);
+        let when = (chrono::Local::now() + chrono::Duration::days(2))
+            .format("%Y-%m-%d %H:%M")
+            .to_string();
         let input = [
             json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}),
             json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
             json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"download","arguments":{"url": url, "dir": "agent"}}}),
             json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_config","arguments":{}}}),
+            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"download","arguments":{"url": format!("{url}?later"), "dir": "agent", "start_at": when}}}),
         ]
         .iter()
         .map(|v| format!("{v}\n"))
@@ -516,7 +520,7 @@ async fn mcp_uses_a_running_daemon() {
         stdin.write_all(input.as_bytes()).unwrap();
         let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
         let mut answers = std::collections::HashMap::new();
-        while answers.len() < 3 {
+        while answers.len() < 4 {
             let msg: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
             if let Some(id) = msg["id"].as_u64() {
                 answers.insert(id, msg);
@@ -528,9 +532,1139 @@ async fn mcp_uses_a_running_daemon() {
         assert_eq!(dl["isError"], false, "{dl}");
         assert_eq!(dl["structuredContent"]["state"], "completed");
         assert_eq!(answers[&3]["result"]["structuredContent"]["backend"], "daemon");
-        // The job lives in the daemon.
-        assert_eq!(client(&dirs).list().unwrap().len(), 1);
+        let sched = &answers[&4]["result"];
+        assert_eq!(sched["isError"], false, "{sched}");
+        assert_eq!(sched["structuredContent"]["state"], "queued");
+        let sched_id = sched["structuredContent"]["id"].as_u64().unwrap();
+        // The jobs live in the daemon: the schedule outlives the MCP session.
+        let c = client(&dirs);
+        assert_eq!(c.list().unwrap().len(), 2);
+        let kept = c.get(sched_id).unwrap();
+        assert_eq!(kept["state"], "queued");
+        assert!(kept["scheduled_at"].as_u64().is_some(), "{kept}");
+        assert!(kept["started_at"].is_null());
     })
     .await
     .unwrap();
+}
+
+/// Run `kget queue …` against the test daemon; returns (success, stdout, stderr).
+fn queue_cli(dirs: &Dirs, args: &[&str]) -> (bool, String, String) {
+    let out = dirs
+        .command()
+        .arg("queue")
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .expect("run kget queue");
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scheduled_jobs_survive_a_restart_and_start_on_time() {
+    let server = MockServer::start().await;
+    mount(&server, "night.iso", b"night").await;
+    mount(&server, "soon.bin", b"soon").await;
+    let uri = server.uri();
+
+    tokio::task::spawn_blocking(move || {
+        let dirs = Dirs::new();
+        let daemon = Daemon::start(&dirs, &[], &[]);
+        let night_url = format!("{uri}/night.iso");
+
+        // A full date in the past is rejected and nothing is queued.
+        let (ok, _, err) = queue_cli(
+            &dirs,
+            &["add", &night_url, "--at", "2020-01-01 00:00", "--no-start"],
+        );
+        assert!(!ok);
+        assert!(err.contains("in the past"), "{err}");
+        assert!(client(&dirs).list().unwrap().is_empty());
+
+        // Two days ahead (local time), through the CLI.
+        let when = (chrono::Local::now() + chrono::Duration::days(2))
+            .format("%Y-%m-%d %H:%M")
+            .to_string();
+        let (ok, out, err) = queue_cli(&dirs, &["add", &night_url, "--at", &when, "--no-start"]);
+        assert!(ok, "{out}{err}");
+        assert!(
+            out.contains("Scheduled job 1") && out.contains(&when),
+            "{out}"
+        );
+        let (ok, out, _) = queue_cli(&dirs, &["list"]);
+        assert!(ok);
+        assert!(
+            out.contains("scheduled") && out.contains(&format!("at {when}")),
+            "{out}"
+        );
+        let job = client(&dirs).get(1).unwrap();
+        assert_eq!(job["state"], "queued");
+        let at = job["scheduled_at"].as_u64().unwrap();
+
+        // Restart: the schedule is kept and nothing starts early.
+        daemon.shutdown(&dirs);
+        let daemon = Daemon::start(&dirs, &[], &[]);
+        let c = client(&dirs);
+        let job = c.get(1).unwrap();
+        assert_eq!(job["state"], "queued", "{job}");
+        assert_eq!(job["scheduled_at"], at);
+        assert!(job["started_at"].is_null(), "{job}");
+
+        // Cancel before the time.
+        let (ok, out, err) = queue_cli(&dirs, &["cancel", "1"]);
+        assert!(ok, "{out}{err}");
+        let job = c.get(1).unwrap();
+        assert_eq!(job["state"], "cancelled");
+        assert!(job["started_at"].is_null());
+
+        // Two seconds ahead over JSON-RPC: the daemon starts it by itself,
+        // with no client waiting, and not before its time.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let mut p = SubmitParams::new(format!("{uri}/soon.bin"));
+        p.scheduled_at = Some(now + 2);
+        let soon = c.submit(&p).unwrap();
+        assert_eq!(soon["state"], "queued");
+        let id = soon["id"].as_u64().unwrap();
+        drop(c);
+        let c = client(&dirs);
+        let done = wait_state(&c, id, &["completed", "failed"]);
+        assert_eq!(done["state"], "completed", "{done}");
+        assert!(done["started_at"].as_u64().unwrap() >= now + 2, "{done}");
+        assert_eq!(
+            std::fs::read(done["path"].as_str().unwrap()).unwrap(),
+            b"soon"
+        );
+
+        // Past times over JSON-RPC are rejected too.
+        let mut p = SubmitParams::new(format!("{uri}/soon.bin"));
+        p.scheduled_at = Some(now - 3600);
+        assert_eq!(c.submit(&p).unwrap_err().code, codes::INVALID_PARAMS);
+        daemon.shutdown(&dirs);
+    })
+    .await
+    .unwrap();
+
+    // The cancelled night job never reached the server.
+    let night_hits = server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| r.url.path() == "/night.iso")
+        .count();
+    assert_eq!(night_hits, 0);
+}
+
+#[test]
+fn bandwidth_profiles_and_metered_mode_through_the_cli() {
+    let dirs = Dirs::new();
+    std::fs::write(
+        dirs.config.join("config.json"),
+        json!({"bandwidth": {"profiles": [
+            {"name": "always", "start": "00:00", "end": "00:00", "limit": 1048576},
+            {"name": "broken", "start": "8am", "end": "18:00", "limit": 1}
+        ]}})
+        .to_string(),
+    )
+    .unwrap();
+    let daemon = Daemon::start(&dirs, &[], &[]);
+
+    let (ok, out, err) = queue_cli(&dirs, &["list"]);
+    assert!(ok, "{out}{err}");
+    assert!(
+        out.contains("Bandwidth: profile 'always' (00:00-00:00), 1 MiB/s"),
+        "{out}"
+    );
+    let st = client(&dirs).call("throttle.get", Value::Null).unwrap();
+    assert_eq!(st["limit"], 1048576);
+    assert_eq!(st["profile"]["name"], "always");
+
+    // Metered mode wins over the profile.
+    let (ok, out, err) = queue_cli(&dirs, &["throttle", "on", "--limit", "100K"]);
+    assert!(ok, "{out}{err}");
+    assert!(out.contains("metered mode, 100 KiB/s"), "{out}");
+    let (ok, _, err) = queue_cli(&dirs, &["throttle", "on", "--limit", "0"]);
+    assert!(!ok && err.contains("above 0"), "{err}");
+    let (ok, _, err) = queue_cli(&dirs, &["throttle", "off", "--pause"]);
+    assert!(!ok && err.contains("only go with `on`"), "{err}");
+
+    let doctor = dirs.command().arg("--doctor").output().unwrap();
+    let text = String::from_utf8_lossy(&doctor.stdout);
+    assert!(
+        text.contains("always") && text.contains("(in force now)"),
+        "{text}"
+    );
+    assert!(text.contains("problem: profile 'broken'"), "{text}");
+    assert!(
+        text.contains("Daemon:   Bandwidth: metered mode, 100 KiB/s"),
+        "{text}"
+    );
+
+    // Metered mode survives a restart; off returns to the profile.
+    daemon.shutdown(&dirs);
+    let daemon = Daemon::start(&dirs, &[], &[]);
+    let (ok, out, _) = queue_cli(&dirs, &["throttle"]);
+    assert!(ok && out.contains("metered mode, 100 KiB/s"), "{out}");
+    let (ok, out, _) = queue_cli(&dirs, &["throttle", "off"]);
+    assert!(ok && out.contains("profile 'always'"), "{out}");
+    let (ok, out, _) = queue_cli(&dirs, &["throttle", "on", "--pause", "--json"]);
+    assert!(ok, "{out}");
+    let st: Value = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!(st["paused"], true);
+    daemon.shutdown(&dirs);
+}
+
+/// `HH:MM` two minutes ago: `kget --at` reads it as tomorrow, so the job
+/// never starts during the test.
+fn time_spec_tomorrow() -> String {
+    (chrono::Local::now() - chrono::Duration::minutes(2))
+        .format("%H:%M")
+        .to_string()
+}
+
+/// A `kget` client run whose stdout lines arrive on a channel and whose
+/// stderr goes to a file.
+struct ClientRun {
+    child: Child,
+    lines: std::sync::mpsc::Receiver<String>,
+    stderr: PathBuf,
+    _stderr_dir: TempDir,
+}
+
+impl ClientRun {
+    fn spawn(dirs: &Dirs, args: &[&str]) -> Self {
+        let stderr_dir = TempDir::new().unwrap();
+        let stderr = stderr_dir.path().join("stderr");
+        std::fs::create_dir_all(&dirs.downloads).unwrap();
+        let mut child = dirs
+            .command()
+            .args(args)
+            .current_dir(&dirs.downloads)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(std::fs::File::create(&stderr).unwrap())
+            .spawn()
+            .expect("spawn kget");
+        let out = child.stdout.take().unwrap();
+        let (tx, lines) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(out).lines().map_while(Result::ok) {
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            child,
+            lines,
+            stderr,
+            _stderr_dir: stderr_dir,
+        }
+    }
+
+    /// Wait for a stdout line that contains `needle`.
+    fn expect_line(&self, needle: &str) -> String {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut seen = Vec::new();
+        while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+            match self.lines.recv_timeout(left) {
+                Ok(line) if line.contains(needle) => return line,
+                Ok(line) => seen.push(line),
+                Err(_) => break,
+            }
+        }
+        panic!(
+            "no line with {needle:?}; stdout: {seen:?}; stderr: {}",
+            self.stderr()
+        );
+    }
+
+    fn stderr(&self) -> String {
+        std::fs::read_to_string(&self.stderr).unwrap_or_default()
+    }
+
+    /// Exit code, waiting at most `max`.
+    #[cfg(unix)]
+    fn exit_code(&mut self, max: Duration) -> i32 {
+        let deadline = Instant::now() + max;
+        loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                return status.code().unwrap_or(-1);
+            }
+            if Instant::now() > deadline {
+                let _ = self.child.kill();
+                panic!(
+                    "kget did not exit within {max:?}; stderr: {}",
+                    self.stderr()
+                );
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[cfg(unix)]
+    fn interrupt(&self) {
+        let ok = Command::new("kill")
+            .args(["-INT", &self.child.id().to_string()])
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "kill -INT failed");
+    }
+}
+
+impl Drop for ClientRun {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Wait until the daemon has `count` jobs.
+#[cfg(unix)]
+fn wait_jobs(c: &DaemonClient, count: usize) -> Vec<Value> {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let jobs = c.list().unwrap();
+        if jobs.len() >= count {
+            return jobs;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the daemon has {} jobs",
+            jobs.len()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// `kget --via-daemon --at` hands the schedule to the daemon instead of
+/// waiting in this terminal. It follows the job to the end (exit 1 when the
+/// job is cancelled); the first Ctrl+C detaches with 130 and the job stays
+/// scheduled.
+#[cfg(unix)]
+#[test]
+fn via_daemon_at_hands_the_schedule_to_the_daemon() {
+    let dirs = Dirs::new();
+    let daemon = Daemon::start(&dirs, &[], &[]);
+    let c = client(&dirs);
+    let spec = time_spec_tomorrow();
+    let expected = kget::runner::next_start_time(&spec).unwrap();
+    let when = kget::runner::format_local_time(expected);
+    let out = dirs.downloads.join("night.iso");
+    let out = out.to_str().unwrap();
+    // Never fetched: the job never starts.
+    let url = "http://127.0.0.1:9/night.iso";
+    let args = ["--via-daemon", "--at", &spec, "-O", out, url];
+
+    // Ctrl+C detaches: exit 130 at once, the job stays scheduled.
+    let mut run = ClientRun::spawn(&dirs, &args);
+    run.expect_line(&format!("Scheduled job 1 for {when}"));
+    let job = c.get(1).unwrap();
+    assert_eq!(job["state"], "queued", "{job}");
+    assert_eq!(job["scheduled_at"].as_u64(), Some(expected), "{job}");
+    let sent = Instant::now();
+    run.interrupt();
+    assert_eq!(run.exit_code(Duration::from_secs(5)), 130);
+    assert!(
+        sent.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        sent.elapsed()
+    );
+    let err = run.stderr();
+    assert!(
+        err.contains(&format!("Detached: job 1 stays scheduled for {when}"))
+            && err.contains("kget queue cancel 1")
+            && err.contains("kget queue list"),
+        "{err}"
+    );
+    assert!(!err.contains("Stopping"), "{err}");
+    let job = c.get(1).unwrap();
+    assert_eq!(job["state"], "queued", "{job}");
+    assert_eq!(job["scheduled_at"].as_u64(), Some(expected), "{job}");
+
+    // It follows the job to the end: cancelling it in the daemon ends the run with 1.
+    let mut run = ClientRun::spawn(&dirs, &args);
+    run.expect_line("Scheduled job 2 for");
+    c.call("cancel", json!({"id": 2})).unwrap();
+    assert_eq!(run.exit_code(Duration::from_secs(10)), 1);
+
+    // --quiet prints nothing, but detaches and follows the same way.
+    let quiet = ["--quiet", "--via-daemon", "--at", &spec, "-O", out, url];
+    let mut run = ClientRun::spawn(&dirs, &quiet);
+    wait_jobs(&c, 3);
+    let sent = Instant::now();
+    run.interrupt();
+    assert_eq!(run.exit_code(Duration::from_secs(5)), 130);
+    assert!(
+        sent.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        sent.elapsed()
+    );
+    assert!(run.stderr().contains("Detached: job 3"), "{}", run.stderr());
+    assert_eq!(c.get(3).unwrap()["state"], "queued");
+
+    let mut run = ClientRun::spawn(&dirs, &quiet);
+    wait_jobs(&c, 4);
+    c.call("cancel", json!({"id": 4})).unwrap();
+    assert_eq!(run.exit_code(Duration::from_secs(10)), 1);
+    assert!(
+        run.lines.try_iter().next().is_none(),
+        "--quiet printed to stdout"
+    );
+
+    daemon.shutdown(&dirs);
+}
+
+/// Without --via-daemon, `kget --at` still waits in this terminal; with a
+/// daemon running it only prints a hint.
+#[test]
+fn plain_at_hints_at_a_running_daemon_and_waits_here() {
+    let dirs = Dirs::new();
+    let spec = time_spec_tomorrow();
+    let out = dirs.downloads.join("x.iso");
+    let args = [
+        "--at",
+        &spec,
+        "-O",
+        out.to_str().unwrap(),
+        "http://127.0.0.1:9/x.iso",
+    ];
+    let hint = "A KGet daemon is running; add --via-daemon";
+
+    // No daemon: no hint.
+    let run = ClientRun::spawn(&dirs, &args);
+    run.expect_line("waiting");
+    assert!(!run.stderr().contains(hint), "{}", run.stderr());
+    drop(run);
+
+    let daemon = Daemon::start(&dirs, &[], &[]);
+    let run = ClientRun::spawn(&dirs, &args);
+    run.expect_line("waiting");
+    assert!(run.stderr().contains(hint), "{}", run.stderr());
+    drop(run);
+    // The job stayed in this process: nothing reached the daemon.
+    assert!(client(&dirs).list().unwrap().is_empty());
+
+    // --jsonl and --quiet runs print no hint.
+    for flag in ["--jsonl", "--quiet"] {
+        let mut flagged = vec![flag];
+        flagged.extend(args);
+        let run = ClientRun::spawn(&dirs, &flagged);
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(!run.stderr().contains(hint), "{flag}: {}", run.stderr());
+    }
+    daemon.shutdown(&dirs);
+}
+
+/// `kget --via-daemon` without --at: the first Ctrl+C stops following, the
+/// download keeps running in the daemon, and the message says so (KGE-91).
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn via_daemon_ctrl_c_detaches_a_running_download() {
+    let server = MockServer::start().await;
+    // The response takes 60 s, so the job is still running when Ctrl+C comes.
+    Mock::given(method("GET"))
+        .and(path("/slow.iso"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_bytes(b"slow".to_vec())
+                .set_delay(Duration::from_secs(60)),
+        )
+        .mount(&server)
+        .await;
+    let url = format!("{}/slow.iso", server.uri());
+
+    tokio::task::spawn_blocking(move || {
+        let dirs = Dirs::new();
+        let daemon = Daemon::start(&dirs, &[], &[]);
+        let c = client(&dirs);
+        let out = dirs.downloads.join("slow.iso");
+        let out = out.to_str().unwrap().to_string();
+
+        for (id, quiet) in [(1, false), (2, true)] {
+            let mut args = vec!["--via-daemon", "-O", out.as_str(), url.as_str()];
+            if quiet {
+                args.insert(0, "--quiet");
+            }
+            let mut run = ClientRun::spawn(&dirs, &args);
+            wait_jobs(&c, id as usize);
+            wait_state(&c, id, &["running"]);
+            let sent = Instant::now();
+            run.interrupt();
+            assert_eq!(run.exit_code(Duration::from_secs(5)), 130, "quiet={quiet}");
+            assert!(
+                sent.elapsed() < Duration::from_secs(2),
+                "quiet={quiet}: {:?}",
+                sent.elapsed()
+            );
+            let err = run.stderr();
+            assert!(
+                err.contains(&format!("Detached: job {id} keeps running in the daemon"))
+                    && err.contains(&format!("kget queue cancel {id}"))
+                    && err.contains("kget queue list"),
+                "quiet={quiet}: {err}"
+            );
+            assert!(!err.contains("Stopping"), "quiet={quiet}: {err}");
+            assert!(!err.contains("Scheduled"), "quiet={quiet}: {err}");
+            assert_eq!(c.get(id).unwrap()["state"], "running", "quiet={quiet}");
+            c.call("cancel", json!({"id": id})).unwrap();
+        }
+        daemon.shutdown(&dirs);
+    })
+    .await
+    .unwrap();
+}
+
+/// Parse `--jsonl` stdout; every line must be a `"v":1` event.
+fn jsonl_lines(stdout: &str) -> Vec<Value> {
+    stdout
+        .lines()
+        .map(|l| {
+            let v: Value = serde_json::from_str(l).unwrap_or_else(|e| panic!("{e}: {l}"));
+            assert_eq!(v["v"], 1, "{l}");
+            assert!(v["event"].is_string(), "{l}");
+            v
+        })
+        .collect()
+}
+
+/// Sorted keys of an event, to compare shapes.
+fn keys(v: &Value) -> Vec<String> {
+    let mut k: Vec<String> = v.as_object().unwrap().keys().cloned().collect();
+    k.sort();
+    k
+}
+
+/// `kget --via-daemon --at ... --jsonl` (KGE-93): the first line names the
+/// daemon job and its start time; after Ctrl+C the last line is `detached`.
+#[cfg(unix)]
+#[test]
+fn via_daemon_jsonl_names_the_job_and_reports_the_detach() {
+    let dirs = Dirs::new();
+    let daemon = Daemon::start(&dirs, &[], &[]);
+    let spec = time_spec_tomorrow();
+    let expected = kget::runner::next_start_time(&spec).unwrap();
+    let out = dirs.downloads.join("night.iso");
+    let args = [
+        "--jsonl",
+        "--via-daemon",
+        "--at",
+        &spec,
+        "-O",
+        out.to_str().unwrap(),
+        "http://127.0.0.1:9/night.iso",
+    ];
+    let mut run = ClientRun::spawn(&dirs, &args);
+    let first = run.expect_line("\"event\"");
+    let queued = &jsonl_lines(&first)[0];
+    assert_eq!(queued["event"], "queued", "{first}");
+    assert_eq!(queued["job_id"], 1, "{first}");
+    assert_eq!(queued["scheduled_at"].as_u64(), Some(expected), "{first}");
+
+    run.interrupt();
+    assert_eq!(run.exit_code(Duration::from_secs(5)), 130);
+    let rest: Vec<String> = run.lines.try_iter().collect();
+    let events = jsonl_lines(&rest.join("\n"));
+    let last = events.last().expect("a detached line");
+    assert_eq!(last["event"], "detached", "{rest:?}");
+    assert_eq!(last["job_id"], 1, "{rest:?}");
+    assert_eq!(last["state"], "queued", "{rest:?}");
+    assert_eq!(last["scheduled_at"].as_u64(), Some(expected), "{rest:?}");
+    // The event replaces the human message.
+    assert!(!run.stderr().contains("Detached"), "{}", run.stderr());
+    assert_eq!(client(&dirs).get(1).unwrap()["state"], "queued");
+    daemon.shutdown(&dirs);
+}
+
+/// A download through the daemon prints the same JSONL events, in the same
+/// shape, as the same download run locally; only `queued` is added.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn via_daemon_jsonl_matches_a_local_download() {
+    let server = MockServer::start().await;
+    mount(&server, "ok.bin", b"hello daemon jsonl").await;
+    let uri = server.uri();
+
+    tokio::task::spawn_blocking(move || {
+        let dirs = Dirs::new();
+        let daemon = Daemon::start(&dirs, &[], &[]);
+        let local_dir = TempDir::new().unwrap();
+        let run = |via_daemon: bool, name: &str| {
+            let dir = if via_daemon {
+                dirs.downloads.clone()
+            } else {
+                local_dir.path().to_path_buf()
+            };
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut cmd = dirs.command();
+            cmd.arg("--jsonl");
+            if via_daemon {
+                cmd.arg("--via-daemon");
+            }
+            let out = cmd
+                .args(["-O", dir.join(name).to_str().unwrap()])
+                .arg(format!("{uri}/{name}"))
+                .current_dir(&dir)
+                .stdin(Stdio::null())
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+            (out.status.code(), jsonl_lines(&stdout))
+        };
+
+        for (name, ok) in [("ok.bin", true), ("missing.bin", false)] {
+            let (local_code, local) = run(false, name);
+            let (daemon_code, daemon_events) = run(true, name);
+            assert_eq!(daemon_code, local_code, "{name}");
+            assert_eq!(daemon_code, Some(if ok { 0 } else { 1 }), "{name}");
+
+            let queued = &daemon_events[0];
+            assert_eq!(queued["event"], "queued", "{daemon_events:?}");
+            assert!(queued["job_id"].as_u64().is_some(), "{queued}");
+            assert!(queued["scheduled_at"].is_null(), "{queued}");
+
+            let kinds = |evs: &[Value]| -> Vec<String> {
+                evs.iter()
+                    .map(|e| e["event"].as_str().unwrap().to_string())
+                    .filter(|k| k != "progress" && k != "status")
+                    .collect()
+            };
+            assert_eq!(
+                kinds(&daemon_events[1..]),
+                kinds(&local),
+                "{name}: daemon {daemon_events:?}\nlocal {local:?}"
+            );
+            for ev in &daemon_events[1..] {
+                if let Some(twin) = local.iter().find(|l| l["event"] == ev["event"]) {
+                    assert_eq!(keys(ev), keys(twin), "{name}: {ev} vs {twin}");
+                }
+            }
+            let last = daemon_events.last().unwrap();
+            if ok {
+                assert_eq!(last["event"], "completed", "{daemon_events:?}");
+            } else {
+                assert_eq!(last["event"], "error", "{daemon_events:?}");
+                let local_err = local.last().unwrap();
+                assert_eq!(last["code"], local_err["code"], "{last} vs {local_err}");
+            }
+        }
+        daemon.shutdown(&dirs);
+    })
+    .await
+    .unwrap();
+}
+
+/// A daemon job that ends without a download event (cancelled or paused
+/// while it waits for its time) still ends the --jsonl stream with an
+/// `error` line; a cancel has the same code and message as a local one.
+#[cfg(unix)]
+#[test]
+fn via_daemon_jsonl_always_ends_with_a_terminal_event() {
+    let dirs = Dirs::new();
+    let daemon = Daemon::start(&dirs, &[], &[]);
+    let c = client(&dirs);
+    let spec = time_spec_tomorrow();
+    let out = dirs.downloads.join("later.iso");
+    let args = [
+        "--jsonl",
+        "--via-daemon",
+        "--at",
+        &spec,
+        "-O",
+        out.to_str().unwrap(),
+        "http://127.0.0.1:9/later.iso",
+    ];
+    for (id, method, code, message) in [
+        (1, "cancel", "cancelled", "Download cancelled"),
+        (
+            2,
+            "pause",
+            "paused",
+            "The job was paused in the daemon queue",
+        ),
+    ] {
+        let mut run = ClientRun::spawn(&dirs, &args);
+        let first = run.expect_line("\"queued\"");
+        assert_eq!(jsonl_lines(&first)[0]["job_id"], id, "{first}");
+        c.call(method, json!({ "id": id })).unwrap();
+        assert_eq!(run.exit_code(Duration::from_secs(10)), 1, "{method}");
+        let rest: Vec<String> = run.lines.try_iter().collect();
+        let events = jsonl_lines(&rest.join("\n"));
+        assert_eq!(
+            events.last(),
+            Some(
+                &json!({"v": 1, "event": "error", "code": code, "message": message, "retryable": false})
+            ),
+            "{method}: {rest:?}"
+        );
+    }
+    daemon.shutdown(&dirs);
+}
+
+/// The desktop app's worker (KGE-82): with a daemon running, a download
+/// started from the app goes on after the app closes and is there when the
+/// app opens again; scheduling, metered mode and remove go to the daemon.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gui_worker_uses_the_daemon_queue_across_sessions() {
+    use kget::app::{
+        ATTACHED_ID_BASE, DownloadCommand, WorkerToGuiMessage, spawn_download_worker_with_source,
+    };
+    use kget::jobs::DownloadState;
+    use kget::source::DaemonSource;
+    use std::sync::mpsc;
+
+    let server = MockServer::start().await;
+    let body = vec![3u8; 300_000];
+    mount(&server, "gui.bin", &body).await;
+    let url = format!("{}/gui.bin", server.uri());
+    let never = format!("{}/later.bin", server.uri());
+
+    tokio::task::spawn_blocking(move || {
+        let dirs = Dirs::new();
+        let daemon = Daemon::start(&dirs, &[], &[]);
+        let open = || {
+            let source = DaemonSource::with_client(client(&dirs)).unwrap();
+            let (cmd_tx, cmd_rx) = mpsc::channel();
+            let (msg_tx, msg_rx) = mpsc::channel();
+            let worker = spawn_download_worker_with_source(
+                Box::new(source),
+                kget::Config::default(),
+                cmd_rx,
+                msg_tx,
+            );
+            (cmd_tx, msg_rx, worker)
+        };
+        let next = |rx: &mpsc::Receiver<WorkerToGuiMessage>,
+                    what: &dyn Fn(&WorkerToGuiMessage) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            loop {
+                let left = deadline.saturating_duration_since(Instant::now());
+                let m = rx.recv_timeout(left).expect("message from the worker");
+                if what(&m) {
+                    return m;
+                }
+            }
+        };
+        let start = |id, url: &str, name: &str, scheduled_at| DownloadCommand::Start {
+            id,
+            url: url.to_string(),
+            output_path: dirs.downloads.join(name).to_string_lossy().into_owned(),
+            is_advanced: false,
+            verify_iso: false,
+            expected_sha256: None,
+            scheduled_at,
+            options: kget::app::StartOptions::default(),
+        };
+
+        // First session: one download now, one at a later time.
+        let (tx, rx, worker) = open();
+        let backend = next(&rx, &|m| matches!(m, WorkerToGuiMessage::Backend { .. }));
+        assert!(
+            matches!(&backend, WorkerToGuiMessage::Backend { daemon: true, .. }),
+            "{backend}"
+        );
+        // The daemon saves only inside its folder, and says so.
+        let WorkerToGuiMessage::Backend {
+            download_dir: Some(daemon_dir),
+            ..
+        } = &backend
+        else {
+            panic!("no download_dir in {backend}");
+        };
+        assert!(dirs.downloads.ends_with(daemon_dir.file_name().unwrap()));
+        let outside = tempfile::tempdir().unwrap();
+        tx.send(DownloadCommand::Start {
+            id: 9,
+            url: url.clone(),
+            output_path: outside.path().join("x.bin").to_string_lossy().into_owned(),
+            is_advanced: false,
+            verify_iso: false,
+            expected_sha256: None,
+            scheduled_at: None,
+            options: kget::app::StartOptions::default(),
+        })
+        .unwrap();
+        let refused = next(&rx, &|m| matches!(m, WorkerToGuiMessage::Error { id: 9, .. }));
+        let WorkerToGuiMessage::Error { message, .. } = refused else {
+            unreachable!()
+        };
+        assert!(
+            message.starts_with("KGet's daemon only saves inside ")
+                && message.contains("--allow-outside-download-dir"),
+            "{message}"
+        );
+        let later = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 3600;
+        tx.send(start(1, &url, "gui.bin", None)).unwrap();
+        tx.send(start(2, &never, "later.bin", Some(later))).unwrap();
+        next(&rx, &|m| {
+            matches!(m, WorkerToGuiMessage::Queued { id: 2, scheduled_at: Some(at) } if *at == later)
+        });
+        // Close the app: the daemon's jobs must not be cancelled.
+        drop(tx);
+        worker.join().unwrap();
+
+        let c = client(&dirs);
+        let done = wait_state(&c, 1, &["completed"]);
+        assert_eq!(std::fs::read(done["path"].as_str().unwrap()).unwrap(), body);
+        assert_eq!(c.get(2).unwrap()["state"], "queued");
+
+        // Second session: both jobs come back, under ids the worker picks.
+        let (tx, rx, worker) = open();
+        let mut attached = Vec::new();
+        while attached.len() < 2 {
+            if let WorkerToGuiMessage::Attached { id, info } =
+                next(&rx, &|m| matches!(m, WorkerToGuiMessage::Attached { .. }))
+            {
+                assert!(id >= ATTACHED_ID_BASE);
+                attached.push((id, info));
+            }
+        }
+        let (_, finished) = attached.iter().find(|(_, i)| i.job.url == url).unwrap();
+        assert_eq!(finished.state, DownloadState::Completed);
+        assert!(finished.path.is_some());
+        let (waiting_id, waiting) = attached.iter().find(|(_, i)| i.job.url == never).unwrap();
+        assert_eq!(waiting.scheduled_at, Some(later));
+
+        // Metered mode is the daemon's.
+        tx.send(DownloadCommand::SetMetered { on: true }).unwrap();
+        next(&rx, &|m| {
+            matches!(m, WorkerToGuiMessage::Bandwidth { status } if status.metered.on)
+        });
+        assert_eq!(c.call("throttle.get", Value::Null).unwrap()["metered"]["on"], true);
+        tx.send(DownloadCommand::SetMetered { on: false }).unwrap();
+        next(&rx, &|m| {
+            matches!(m, WorkerToGuiMessage::Bandwidth { status } if !status.metered.on)
+        });
+
+        // Pause and Resume keep the daemon's job: same id, same start time.
+        tx.send(DownloadCommand::PauseAll).unwrap();
+        next(&rx, &|m| matches!(m, WorkerToGuiMessage::Paused { id } if id == waiting_id));
+        assert_eq!(c.get(2).unwrap()["state"], "paused");
+        tx.send(DownloadCommand::Resume { id: *waiting_id }).unwrap();
+        next(&rx, &|m| matches!(m, WorkerToGuiMessage::Queued { id, .. } if id == waiting_id));
+        let resumed = c.get(2).unwrap();
+        assert_eq!(resumed["state"], "queued");
+        assert_eq!(resumed["scheduled_at"], later);
+
+        // Remove takes the scheduled job out of the daemon's queue.
+        tx.send(DownloadCommand::Remove { id: *waiting_id }).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while c.get(2).is_ok() {
+            assert!(Instant::now() < deadline, "scheduled job still in the queue");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        drop(tx);
+        worker.join().unwrap();
+        daemon.shutdown(&dirs);
+    })
+    .await
+    .unwrap();
+}
+
+/// KGE-97: a rule added with `kget --rules add` applies to the daemon's next
+/// job without a restart (the CLI tells the running daemon to reload), and a
+/// broken config.json does not wipe what the daemon has.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rules_added_by_the_cli_apply_to_the_next_job_without_restart() {
+    let server = MockServer::start().await;
+    mount(&server, "data.bin", &[1u8; 4096]).await;
+    let url = format!("{}/data.bin", server.uri());
+
+    tokio::task::spawn_blocking(move || {
+        let dirs = Dirs::new();
+        let daemon = Daemon::start(&dirs, &[], &[]);
+        let c = client(&dirs);
+        assert!(
+            c.call("version", Value::Null).unwrap()["methods"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("config.reload"))
+        );
+
+        for args in [
+            &["--rules", "add", "name=bins", "ext=bin", "folder=Bins"][..],
+            &["--rules", "enable"][..],
+        ] {
+            let out = dirs.command().args(args).output().unwrap();
+            assert!(out.status.success(), "{args:?}: {out:?}");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                stdout.contains("running KGet daemon now uses"),
+                "{args:?}: {stdout}"
+            );
+        }
+
+        let job = c.submit(&SubmitParams::new(url)).unwrap();
+        let id = job["id"].as_u64().unwrap();
+        let done = wait_state(&c, id, &["completed", "failed"]);
+        assert_eq!(done["state"], "completed", "{done}");
+        assert!(
+            dirs.downloads.join("Bins").join("data.bin").is_file(),
+            "the rule did not apply: {done}"
+        );
+
+        // A broken or empty file (an editor truncates before it writes):
+        // reload fails and the daemon keeps its rules; `--rules add` refuses
+        // to save over it, so nothing reaches the daemon.
+        let file = dirs.config.join("config.json");
+        for broken in ["{ not json", ""] {
+            std::fs::write(&file, broken).unwrap();
+            let out = dirs.command().args(["daemon", "reload"]).output().unwrap();
+            assert!(!out.status.success(), "{broken:?}: {out:?}");
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains("keeps its current configuration"),
+                "{broken:?}: {out:?}"
+            );
+            let out = dirs
+                .command()
+                .args(["--rules", "add", "name=isos", "ext=iso", "folder=Isos"])
+                .output()
+                .unwrap();
+            assert!(!out.status.success(), "{broken:?}: {out:?}");
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains("nothing was changed"),
+                "{broken:?}: {out:?}"
+            );
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), broken);
+            let cfg = c.call("config.get", Value::Null).unwrap();
+            assert_eq!(cfg["config"]["rules"].as_array().unwrap().len(), 1, "{cfg}");
+            assert_eq!(cfg["config"]["rules"][0]["name"], "bins", "{cfg}");
+            assert_eq!(cfg["config"]["rules_enabled"], true, "{cfg}");
+        }
+
+        daemon.shutdown(&dirs);
+
+        // No daemon: `daemon reload` says so with exit code 3.
+        let out = dirs.command().args(["daemon", "reload"]).output().unwrap();
+        assert_eq!(out.status.code(), Some(3), "{out:?}");
+    })
+    .await
+    .unwrap();
+}
+
+/// KGE-97: the desktop app saves a rule and sends `ConfigChanged`; its worker
+/// has the real daemon reload `config.json` (no notice to restart), and the
+/// daemon's next job follows the rule.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_desktop_app_has_the_daemon_reload_its_rules() {
+    use kget::app::{DownloadCommand, WorkerToGuiMessage, spawn_download_worker_with_source};
+    use kget::source::DaemonSource;
+    use std::sync::mpsc;
+
+    let server = MockServer::start().await;
+    mount(&server, "app.bin", &[2u8; 4096]).await;
+    let url = format!("{}/app.bin", server.uri());
+
+    tokio::task::spawn_blocking(move || {
+        let dirs = Dirs::new();
+        let daemon = Daemon::start(&dirs, &[], &[]);
+        let c = client(&dirs);
+        let source = DaemonSource::with_client(client(&dirs)).unwrap();
+        let (tx, cmd_rx) = mpsc::channel();
+        let (msg_tx, rx) = mpsc::channel();
+        let _worker = spawn_download_worker_with_source(
+            Box::new(source),
+            kget::Config::default(),
+            cmd_rx,
+            msg_tx,
+        );
+
+        // What the Rules & Tags tab does: save config.json, then tell the
+        // worker. The file is written while the daemon runs.
+        let mut config = kget::Config::default();
+        let (rule, _) =
+            kget::rules::parse_rule_spec(&["name=apps", "ext=bin", "folder=Apps"]).unwrap();
+        config.rules.push(rule);
+        config.rules_enabled = true;
+        std::fs::write(
+            dirs.config.join("config.json"),
+            serde_json::to_string_pretty(&config).unwrap(),
+        )
+        .unwrap();
+        tx.send(DownloadCommand::ConfigChanged {
+            config: Box::new(config),
+        })
+        .unwrap();
+        // The worker handles commands in order: everything it says about
+        // ConfigChanged comes before the answer to the Resume of a job it
+        // does not have (Forgotten).
+        tx.send(DownloadCommand::Resume { id: 777 }).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match rx.recv_timeout(left).expect("message from the worker") {
+                WorkerToGuiMessage::Notice { text } => panic!("unexpected notice: {text}"),
+                WorkerToGuiMessage::Forgotten { id: 777 } => break,
+                _ => {}
+            }
+        }
+        let cfg = c.call("config.get", Value::Null).unwrap();
+        assert_eq!(cfg["config"]["rules"][0]["name"], "apps", "{cfg}");
+
+        let job = c.submit(&SubmitParams::new(url)).unwrap();
+        let id = job["id"].as_u64().unwrap();
+        let done = wait_state(&c, id, &["completed", "failed"]);
+        assert_eq!(done["state"], "completed", "{done}");
+        assert!(
+            dirs.downloads.join("Apps").join("app.bin").is_file(),
+            "the rule did not apply: {done}"
+        );
+
+        drop(tx);
+        daemon.shutdown(&dirs);
+    })
+    .await
+    .unwrap();
+}
+
+/// `kget queue when-done`: a `command` runs once when the queue finishes,
+/// then the setting is off; `shutdown` goes through the test gate
+/// (`KGET_POWER_COMMAND=record:`), so nothing is ever shut down.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn when_done_runs_the_command_once_and_never_powers_off_in_tests() {
+    let server = MockServer::start().await;
+    mount(&server, "a.bin", b"first").await;
+    mount(&server, "b.bin", b"second").await;
+    let dirs = Dirs::new();
+    let record = dirs.config.join("power.txt");
+    let marker = dirs.config.join("queue done");
+    let gate = format!("record:{}", record.display());
+    let daemon = Daemon::start(
+        &dirs,
+        &[
+            ("KGET_POWER_COMMAND", gate.as_str()),
+            ("KGET_WHEN_DONE_COUNTDOWN", "1"),
+        ],
+        &[],
+    );
+
+    let (ok, out, err) = queue_cli(&dirs, &["when-done"]);
+    assert!(ok && out.contains("When done: nothing"), "{out}{err}");
+    // Bad combinations are refused before reaching the daemon.
+    for bad in [
+        &["when-done", "off", "--always"][..],
+        &["when-done", "shutdown", "now"][..],
+        &["when-done", "command"][..],
+        &["when-done", "command", "'unbalanced"][..],
+    ] {
+        let (ok, _, err) = queue_cli(&dirs, bad);
+        assert!(!ok, "{bad:?} was accepted: {err}");
+    }
+
+    // Several words after `--` are taken as they are: no shell, so the
+    // space in the file name needs no quoting.
+    let m = marker.to_str().unwrap();
+    let (ok, out, err) = queue_cli(&dirs, &["when-done", "command", "--", "touch", m]);
+    assert!(ok, "{out}{err}");
+    assert!(out.contains("When done: run touch"), "{out}");
+    let (ok, out, _) = queue_cli(&dirs, &["list"]);
+    assert!(ok && out.contains("When done: run touch"), "{out}");
+
+    let c = client(&dirs);
+    let id = c
+        .submit(&SubmitParams::new(format!("{}/a.bin", server.uri())))
+        .unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    wait_state(&c, id, &["completed"]);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !marker.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "the when-done command did not run"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let st = c.call("when_done.get", Value::Null).unwrap();
+        if !st["last"].is_null() {
+            assert_eq!(st["last"]["ok"], true, "{st}");
+            assert_eq!(st["setting"]["action"], "off", "{st}");
+            break;
+        }
+        assert!(Instant::now() < deadline, "no last run: {st}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // Shutdown: the countdown ends and the gate records it instead.
+    let (ok, out, err) = queue_cli(&dirs, &["when-done", "shutdown"]);
+    assert!(ok && out.contains("shut down (once)"), "{out}{err}");
+    let doctor = dirs.command().arg("--doctor").output().unwrap();
+    let text = String::from_utf8_lossy(&doctor.stdout);
+    assert!(text.contains("When done: shut down (once)"), "{text}");
+    let id = c
+        .submit(&SubmitParams::new(format!("{}/b.bin", server.uri())))
+        .unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    wait_state(&c, id, &["completed"]);
+    // The action thread writes the record, then daemon.log, then the last
+    // run: wait for the last step, so the other two are already there.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let st = c.call("when_done.get", Value::Null).unwrap();
+        if st["last"]["action"] == "shutdown" {
+            assert_eq!(st["last"]["ok"], true, "{st}");
+            break;
+        }
+        assert!(Instant::now() < deadline, "the shutdown did not run: {st}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(std::fs::read_to_string(&record).unwrap(), "shutdown\n");
+    let log = std::fs::read_to_string(dirs.config.join("daemon.log")).unwrap();
+    assert!(log.contains("when-done shutdown: recorded in"), "{log}");
+    let (ok, out, _) = queue_cli(&dirs, &["when-done"]);
+    assert!(ok && out.contains("When done: nothing"), "{out}");
+    assert!(out.contains("Last run: shutdown"), "{out}");
+    daemon.shutdown(&dirs);
+}
+
+/// Without `KGET_POWER_COMMAND`, a test daemon refuses to shut down and
+/// says so in daemon.log.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn when_done_shutdown_is_refused_in_tests_and_logged() {
+    let server = MockServer::start().await;
+    mount(&server, "c.bin", b"third").await;
+    let dirs = Dirs::new();
+    let mut cmd_env = vec![("KGET_WHEN_DONE_COUNTDOWN", "0")];
+    // The developer's shell must not turn the gate off for this test.
+    cmd_env.push(("KGET_POWER_COMMAND", ""));
+    let daemon = Daemon::start(&dirs, &cmd_env, &[]);
+    let c = client(&dirs);
+    c.call("when_done.set", json!({"action": "sleep"})).unwrap();
+    let id = c
+        .submit(&SubmitParams::new(format!("{}/c.bin", server.uri())))
+        .unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    wait_state(&c, id, &["completed"]);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let st = c.call("when_done.get", Value::Null).unwrap();
+        if !st["last"].is_null() {
+            assert_eq!(st["last"]["ok"], false, "{st}");
+            break;
+        }
+        assert!(Instant::now() < deadline, "no last run: {st}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let log = std::fs::read_to_string(dirs.config.join("daemon.log")).unwrap();
+    assert!(
+        log.contains("ERROR") && log.contains("when-done sleep failed"),
+        "{log}"
+    );
+    daemon.shutdown(&dirs);
 }

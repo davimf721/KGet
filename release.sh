@@ -1,667 +1,298 @@
 #!/usr/bin/env bash
 #
-# KGet release orchestrator
-# =========================
-# Builds release artifacts, publishes crates.io, pushes git state, and creates
-# a GitHub release with assets. Designed to fail early before irreversible work.
+# KGet release helper
+# ===================
+# Releases are built and published by GitHub Actions (.github/workflows/release.yml).
+# This script compiles nothing: it checks that origin/main is ready and starts
+# that workflow. The workflow creates the tag once every build has passed, so
+# do not create or push the tag by hand.
 #
 # Usage:
-#   ./release.sh                 # full release, asks for confirmation
-#   ./release.sh --yes           # full release without prompt
-#   ./release.sh --dry-run       # validate and show planned actions; no build, commit, push, publish, or GitHub write
-#   ./release.sh --build-only    # build artifacts only
-#   ./release.sh --github-only   # create/upload GitHub release from existing artifacts
-#   ./release.sh --crates-only   # publish crates.io only
-#   ./release.sh --skip-tests    # skip verification tests/checks
-#   ./release.sh --skip-cross    # skip Linux/Windows cross builds
-#   ./release.sh --reuse-assets  # do not rebuild assets that already exist
-#   ./release.sh --force-tag     # move existing tag to HEAD
+#   ./release.sh                 # validate, ask for confirmation, start the Release workflow
+#   ./release.sh --dry-run       # validate only; changes nothing, locally or on GitHub
+#   ./release.sh --local-build   # build the macOS CLI and DMG on this Mac; publishes nothing
+#   ./release.sh --rehearse      # run the whole Release workflow on the current branch with
+#                                # dry_run: builds and checks every file, publishes nothing,
+#                                # creates no tag (the branch must be pushed)
+#   ./release.sh --help
 #
-# Required for full release:
-#   cargo, rustup, git, gh authenticated, crates.io token/login
-#   macOS app: swift, xcrun, codesign, hdiutil
-#   cross-platform binaries: cross+Docker or cargo-zigbuild+zig
-#   Homebrew tap: SSH access to git@github.com:davimf721/homebrew-kget.git
-#
-# Optional environment:
-#   KGET_RELEASE_INCLUDE_UNTRACKED=true  # include untracked files in the release commit
-#   KGET_STALE_VERSION_REGEX='...'       # extra visible stale-version guard
+# Requires: git, curl, python3 and an authenticated gh. --local-build needs macOS, cargo and Xcode.
 
 set -euo pipefail
 
-GREEN='\033[0;32m'
-RED='\033[0;31m'
-YELLOW='\033[1;33m'
-BLUE='\033[0;34m'
-BOLD='\033[1m'
-NC='\033[0m'
-
-info()    { echo -e "${BLUE}==>${NC} ${BOLD}$*${NC}"; }
-success() { echo -e "${GREEN}✓${NC} $*"; }
-warn()    { echo -e "${YELLOW}⚠${NC}  $*"; }
-error()   { echo -e "${RED}✗${NC} $*" >&2; }
-die()     { error "$*"; exit 1; }
-sep()     { echo -e "${BLUE}$(printf '─%.0s' {1..64})${NC}"; }
-
-run() {
-    if $DRY_RUN; then
-        echo "DRY RUN: $*"
-    else
-        "$@"
-    fi
-}
-
-DO_BUILD=true
-DO_GITHUB=true
-DO_CRATES=true
-DO_CROSS=true
-DO_TESTS=true
-DRY_RUN=false
-YES=false
-FORCE_TAG=false
-REUSE_ASSETS=false
+REPO="davimf721/KGet"
+BRANCH="main"
+WORKFLOW="release.yml"
 REMOTE="${KGET_RELEASE_REMOTE:-origin}"
-BRANCH="${KGET_RELEASE_BRANCH:-main}"
-RELEASE_DIR="release"
-INCLUDE_UNTRACKED="${KGET_RELEASE_INCLUDE_UNTRACKED:-false}"
 
+info() { echo "==> $*"; }
+ok()   { echo "ok:      $*"; }
+warn() { echo "warning: $*"; }
+die()  { echo "error: $*" >&2; exit 1; }
+
+# Validation problems are collected so one run shows all of them.
+PROBLEMS=0
+problem() { echo "FAILED:  $*" >&2; PROBLEMS=$((PROBLEMS + 1)); }
+
+usage() { sed -n '/^# Usage:/,/^# Requires/p' "$0" | sed 's/^# \{0,1\}//'; }
+
+DRY_RUN=false
+LOCAL_BUILD=false
+REHEARSE=false
 for arg in "$@"; do
     case "$arg" in
-        --yes|-y)       YES=true ;;
-        --dry-run)      DRY_RUN=true ;;
-        --build-only)   DO_GITHUB=false; DO_CRATES=false ;;
-        --github-only)  DO_BUILD=false; DO_CRATES=false; DO_TESTS=false ;;
-        --crates-only)  DO_BUILD=false; DO_GITHUB=false; DO_CROSS=false ;;
-        --skip-tests)   DO_TESTS=false ;;
-        --skip-cross)   DO_CROSS=false ;;
-        --reuse-assets) REUSE_ASSETS=true ;;
-        --force-tag)    FORCE_TAG=true ;;
-        --help|-h)
-            sed -n '/^# Usage:/,/^# Required/p' "$0" | sed 's/^# \{0,1\}//'
-            exit 0 ;;
-        *) die "Unknown argument: $arg. Use --help." ;;
+        --dry-run)     DRY_RUN=true ;;
+        --local-build) LOCAL_BUILD=true ;;
+        --rehearse)    REHEARSE=true ;;
+        --help|-h)     usage; exit 0 ;;
+        *)             die "Unknown argument: $arg. Use --help." ;;
     esac
 done
 
-VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-[ -n "$VERSION" ] || die "Could not read version from Cargo.toml"
+cd "$(dirname "$0")"
+
+# First `version = "..."` of a Cargo.toml (the [package] one).
+cargo_version() { sed -n 's/^version = "\(.*\)"/\1/p' "$1" | head -n 1; }
+
+# Version of package $1 in Cargo.lock.
+lock_version() {
+    awk -v name="name = \"$1\"" '
+        $0 == name { found = 1; next }
+        found { gsub(/^version = "|"$/, ""); print; exit }
+    ' Cargo.lock
+}
+
+# Value of the <string> that follows <key>$2</key> in plist $1.
+plist_value() {
+    awk -v key="<key>$2</key>" '
+        index($0, key) { found = 1; next }
+        found { gsub(/^[[:space:]]*<string>|<\/string>.*$/, ""); print; exit }
+    ' "$1"
+}
+
+json_version() { sed -n 's/^  "version": "\(.*\)",\{0,1\}$/\1/p' "$1" | head -n 1; }
+
+VERSION=$(cargo_version Cargo.toml)
+[[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "Cargo.toml version '$VERSION' is not X.Y.Z"
 TAG="v${VERSION}"
-NOTES_FILE="$RELEASE_DIR/RELEASE_NOTES-${VERSION}.md"
-SUMS_FILE="$RELEASE_DIR/SHA256SUMS-${VERSION}.txt"
 
-MAC_DMG="$RELEASE_DIR/KGet-${VERSION}-macOS-Native.dmg"
-MAC_CLI="$RELEASE_DIR/kget-${VERSION}-macos-arm64"
-LINUX_X64="$RELEASE_DIR/kget-${VERSION}-linux-x64"
-LINUX_STATIC="$RELEASE_DIR/kget-${VERSION}-linux-x64-static"
-LINUX_ARM64="$RELEASE_DIR/kget-${VERSION}-linux-arm64"
-WINDOWS_X64="$RELEASE_DIR/kget-${VERSION}-windows-x64.exe"
+local_build() {
+    local cli="release/kget-${VERSION}-macos-arm64"
+    if $DRY_RUN; then
+        echo "DRY RUN: would compile the Rust CLI and the app, writing $cli and release/KGet-${VERSION}-macOS-Native.dmg"
+        return
+    fi
+    [ "$(uname -s)" = Darwin ] || die "--local-build only works on macOS"
+    info "Local build of KGet ${VERSION}; nothing will be published"
+    ./build-native-macos.sh
+    cp target/release/kget "$cli"
+    ok "Local artifacts are in release/"
+}
 
-USE_CROSS=false
-USE_ZIGBUILD=false
-STALE_VERSION_REGEX="${KGET_STALE_VERSION_REGEX:-}"
-if [ -z "$STALE_VERSION_REGEX" ] && [ "$VERSION" = "1.6.3" ]; then
-    STALE_VERSION_REGEX="v1\\.6\\.2|Version 1\\.6\\.2|KGet v1\\.6\\.2|1\\.6\\.1"
+check_version() { # file, found version
+    if [ "$2" = "$VERSION" ]; then
+        ok "$1 is at ${VERSION}"
+    else
+        problem "$1 is at '${2}', expected ${VERSION}"
+    fi
+}
+
+# Entries wait in changelog.d/ until the version-bump PR runs
+# `scripts/changelog.py assemble X.Y.Z`; a fragment left there would be missing
+# from the release notes. --dry-run also shows what assemble would write.
+check_changelog_fragments() {
+    local out pending
+    if ! command -v python3 > /dev/null; then
+        problem "python3 is needed to check changelog.d/"
+        return
+    fi
+    if ! out=$(python3 scripts/changelog.py check 2>&1); then
+        problem "changelog.d/ has malformed fragments:"
+        echo "$out" | sed 's/^/         /' >&2
+        return
+    fi
+    # The script decides what counts (README.md, .DS_Store and backups do not).
+    pending=$(python3 scripts/changelog.py list | wc -l | tr -d ' ')
+    if [ "$pending" = 0 ]; then
+        ok "No changelog fragments waiting in changelog.d/"
+        return
+    fi
+    problem "$pending changelog fragment(s) in changelog.d/ are not in the CHANGELOGs; run 'scripts/changelog.py assemble ${VERSION}' in the version-bump PR"
+    if $DRY_RUN; then
+        info "Preview: what 'scripts/changelog.py assemble ${VERSION}' would write"
+        python3 scripts/changelog.py preview --version "$VERSION" | sed 's/^/    /'
+    fi
+}
+
+check_version_files() {
+    local plist key file stale
+    check_version crates/kget-ffi/Cargo.toml "$(cargo_version crates/kget-ffi/Cargo.toml)"
+    check_version "Cargo.lock (Kget)" "$(lock_version Kget)"
+    check_version "Cargo.lock (kget-ffi)" "$(lock_version kget-ffi)"
+    check_version browser-extension/manifest.json "$(json_version browser-extension/manifest.json)"
+    for plist in macos-app/KGet/Info.plist macos-app/ShareExtension/Info.plist; do
+        for key in CFBundleShortVersionString CFBundleVersion; do
+            check_version "$plist ($key)" "$(plist_value "$plist" "$key")"
+        done
+    done
+
+    # The workflow takes the release notes from this section.
+    if awk -v heading="## [${VERSION}]" '
+        index($0, heading) == 1 { on = 1; next }
+        on && /^## \[/ { exit }
+        on && NF { found = 1; exit }
+        END { exit !found }
+    ' CHANGELOG.md; then
+        ok "CHANGELOG.md has notes for ${VERSION}"
+    else
+        problem "CHANGELOG.md has no notes under '## [${VERSION}]'"
+    fi
+    check_changelog_fragments
+
+    # Visible version in the docs: worth fixing, but it does not break a release.
+    for file in README.md translations/README.*.md; do
+        grep -qxF "# KGet v${VERSION}" "$file" || warn "$file does not have the title '# KGet v${VERSION}'"
+    done
+    for file in README.md LIB.md translations/README.*.md translations/LIB.*.md; do
+        stale=$(grep -E '^Kget = .*"[0-9]+\.[0-9.]+"' "$file" | grep -vF "\"${VERSION}\"" || true)
+        [ -z "$stale" ] || warn "$file has a Kget dependency example that is not at ${VERSION}"
+    done
+}
+
+check_git() {
+    local changes refs remote_head
+    if ! changes=$(git status --porcelain --untracked-files=no); then
+        problem "git status failed"
+    elif [ -n "$changes" ]; then
+        problem "The working tree has uncommitted changes"
+    else
+        ok "No uncommitted changes"
+    fi
+    # The workflow builds what is on GitHub, so untracked files cannot leak into
+    # a release; they are only shown in case one was meant to be committed.
+    if [ -n "$(git ls-files --others --exclude-standard)" ]; then
+        warn "There are untracked files; they will not be part of the release"
+    fi
+
+    # ls-remote instead of fetch: nothing is written to the local repository.
+    if ! refs=$(git ls-remote "$REMOTE" "refs/heads/${BRANCH}" "refs/tags/${TAG}"); then
+        problem "Could not read ${REMOTE}"
+        return
+    fi
+    remote_head=$(awk -v ref="refs/heads/${BRANCH}" '$2 == ref { print $1 }' <<< "$refs")
+    if [ "$HEAD_SHA" = "$remote_head" ]; then
+        ok "HEAD is ${REMOTE}/${BRANCH} (${HEAD_SHA})"
+    else
+        problem "HEAD (${HEAD_SHA}) is not ${REMOTE}/${BRANCH} (${remote_head:-not found}); merge and pull first"
+    fi
+    if grep -qF "refs/tags/${TAG}" <<< "$refs"; then
+        problem "Tag ${TAG} already exists on ${REMOTE}"
+    elif git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+        problem "Tag ${TAG} exists locally; the workflow creates it, so delete it with: git tag -d ${TAG}"
+    else
+        ok "Tag ${TAG} does not exist yet"
+    fi
+}
+
+check_github() {
+    local ci running releases
+    if ! gh auth status >/dev/null 2>&1; then
+        problem "gh is not authenticated (run: gh auth login)"
+        return
+    fi
+
+    # Latest CI run of this exact commit on main.
+    if ! ci=$(gh run list -R "$REPO" --workflow ci.yml --branch "$BRANCH" --commit "$HEAD_SHA" \
+        --limit 1 --json status,conclusion --jq '.[] | .status + "/" + .conclusion'); then
+        problem "Could not read the CI runs"
+    elif [ "$ci" = "completed/success" ]; then
+        ok "CI passed on ${HEAD_SHA}"
+    else
+        problem "CI is not green on ${HEAD_SHA}: ${ci:-no run found}"
+    fi
+
+    if ! running=$(gh run list -R "$REPO" --workflow "$WORKFLOW" --limit 20 --json status \
+        --jq '[.[] | select(.status != "completed")] | length'); then
+        problem "Could not read the Release runs"
+    elif [ "$running" = 0 ]; then
+        ok "No Release run in progress"
+    else
+        problem "A Release run is already in progress"
+    fi
+
+    # Includes drafts, which have no tag yet.
+    if ! releases=$(gh release list -R "$REPO" --limit 1000 --json tagName --jq '.[].tagName'); then
+        problem "Could not read the GitHub releases"
+    elif grep -qxF "$TAG" <<< "$releases"; then
+        problem "GitHub release ${TAG} already exists (maybe as a draft)"
+    else
+        ok "GitHub release ${TAG} does not exist yet"
+    fi
+}
+
+check_crates_io() {
+    local status
+    # Anything but a clear "not found" counts as a failure.
+    status=$(curl -sS -o /dev/null -w '%{http_code}' -A "release-check/1.0" \
+        "https://crates.io/api/v1/crates/Kget/${VERSION}") || true
+    case "$status" in
+        404) ok "Kget ${VERSION} is not on crates.io yet" ;;
+        200) problem "Kget ${VERSION} is already on crates.io" ;;
+        *)   problem "Could not check crates.io (HTTP ${status:-none})" ;;
+    esac
+}
+
+if $LOCAL_BUILD; then
+    local_build
+    exit 0
 fi
 
-print_plan() {
-    echo ""
-    echo -e "${BOLD}KGet Release ${VERSION}${NC}"
-    sep
-    echo "  Tag         : $TAG"
-    echo "  Branch      : $BRANCH"
-    echo "  Remote      : $REMOTE"
-    echo "  Build       : $DO_BUILD"
-    echo "  Cross       : $DO_CROSS"
-    echo "  Tests       : $DO_TESTS"
-    echo "  crates.io   : $DO_CRATES"
-    echo "  GitHub      : $DO_GITHUB"
-    echo "  Reuse assets: $REUSE_ASSETS"
-    echo "  Untracked   : $INCLUDE_UNTRACKED"
-    echo "  Dry run     : $DRY_RUN"
-    sep
-    echo ""
-}
-
-require_cmd() {
-    command -v "$1" >/dev/null 2>&1 || die "$1 not found"
-}
-
-detect_cross_tool() {
-    if ! $DO_BUILD || ! $DO_CROSS; then
-        return
-    fi
-
-    if command -v cross >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
-        USE_CROSS=true
-        success "Cross tool: cross + Docker"
-    elif command -v cargo-zigbuild >/dev/null 2>&1 && command -v zig >/dev/null 2>&1; then
-        USE_ZIGBUILD=true
-        success "Cross tool: cargo-zigbuild + zig"
-    else
-        die "Need cross+Docker or cargo-zigbuild+zig for Linux/Windows artifacts. Use --skip-cross only for non-full releases."
-    fi
-}
-
-preflight() {
-    info "Running preflight checks..."
-    require_cmd git
-    require_cmd cargo
-    require_cmd rustup
-
-    [ -f Cargo.toml ] || die "Run this script from the repository root"
-    git rev-parse --is-inside-work-tree >/dev/null || die "Not inside a git repository"
-
-    CURRENT_BRANCH=$(git branch --show-current)
-    [ "$CURRENT_BRANCH" = "$BRANCH" ] || die "Current branch is '$CURRENT_BRANCH', expected '$BRANCH'"
-
-    if $DO_GITHUB; then
-        require_cmd gh
-        if ! $DRY_RUN; then
-            gh auth status >/dev/null || die "gh is not authenticated"
-        fi
-    fi
-
-    if $DO_CRATES && ! $DRY_RUN; then
-        cargo login --help >/dev/null || die "cargo login unavailable"
-    fi
-
-    if $DO_BUILD; then
-        require_cmd shasum
-        require_cmd tar
-        require_cmd zip
-        if [[ "$(uname -s)" == "Darwin" ]]; then
-            require_cmd swift
-            require_cmd xcrun
-            require_cmd codesign
-            require_cmd hdiutil
-        else
-            die "macOS app build requires running the full release on macOS"
-        fi
-    fi
-
-    detect_cross_tool
-
-    if ! grep -q "^## \\[${VERSION}\\]" CHANGELOG.md; then
-        die "CHANGELOG.md has no section for ${VERSION}"
-    fi
-
-    if [ -n "$STALE_VERSION_REGEX" ] && rg -n "$STALE_VERSION_REGEX" \
-        README.md LIB.md Cargo.toml macos-app/KGet macos-app/ShareExtension \
-        translations/README.pt-BR.md translations/README.es.md \
-        translations/LIB.pt-br.md translations/LIB.es.md >/tmp/kget_stale_versions.log 2>&1; then
-        cat /tmp/kget_stale_versions.log
-        die "Found stale visible version references"
-    fi
-
-    if $DO_GITHUB && ! $DRY_RUN; then
-        git fetch "$REMOTE" "$BRANCH" --tags
-        git push --dry-run "$REMOTE" "$BRANCH" >/dev/null || die "Dry-run push failed"
-    fi
-
-    success "Preflight OK"
-}
-
-confirm_release() {
-    if $DRY_RUN || $YES || { ! $DO_CRATES && ! $DO_GITHUB; }; then
-        return
-    fi
-
-    echo -n "Proceed with publishing KGet ${VERSION}? Type '${VERSION}' to continue: "
-    read -r answer
-    [ "$answer" = "$VERSION" ] || die "Aborted"
-}
-
-commit_release_state() {
-    if ! $DO_GITHUB; then
-        warn "Skipping release commit"
-        return
-    fi
-
-    info "Committing release state..."
-    local untracked
-    untracked=$(git ls-files --others --exclude-standard)
-
+# Rehearsal: the Release workflow with dry_run on the current branch, as it is
+# on GitHub. It passes no tag; the workflow then publishes nothing (see the
+# dry_run guards in release.yml) and keeps the files as the run's artifacts.
+if $REHEARSE; then
+    command -v gh >/dev/null 2>&1 || die "gh not found"
+    REF=$(git rev-parse --abbrev-ref HEAD)
+    [ "$REF" != HEAD ] || die "Detached HEAD: check out the branch to rehearse"
+    git fetch --quiet "$REMOTE" "$REF" 2>/dev/null || die "Branch $REF is not on $REMOTE; push it first"
+    [ "$(git rev-parse HEAD)" = "$(git rev-parse FETCH_HEAD)" ] ||
+        die "$REF differs from $REMOTE/$REF; push (or pull) first so the rehearsal runs what you have"
+    REHEARSAL=(gh workflow run "$WORKFLOW" -R "$REPO" --ref "$REF" -f dry_run=true)
     if $DRY_RUN; then
-        git status --short
-        if [ -n "$untracked" ] && [ "$INCLUDE_UNTRACKED" != "true" ]; then
-            warn "DRY RUN: untracked files would block release commit unless ignored or KGET_RELEASE_INCLUDE_UNTRACKED=true is set"
-        fi
-        warn "DRY RUN: would stage tracked changes and commit if needed"
-        return
+        echo "DRY RUN: would run: ${REHEARSAL[*]}"
+        exit 0
     fi
-
-    if [ -n "$untracked" ] && [ "$INCLUDE_UNTRACKED" != "true" ]; then
-        echo "$untracked"
-        die "Untracked files present. Ignore them, commit them separately, or set KGET_RELEASE_INCLUDE_UNTRACKED=true."
-    fi
-
-    if [ "$INCLUDE_UNTRACKED" = "true" ]; then
-        git add -A
-    else
-        git add -u
-    fi
-    if git diff --cached --quiet; then
-        success "No changes to commit"
-    else
-        git commit -m "chore: release ${VERSION}"
-        success "Committed release ${VERSION}"
-    fi
-}
-
-prepare_tag() {
-    if ! $DO_GITHUB; then
-        warn "Skipping git tag"
-        return
-    fi
-
-    info "Preparing tag ${TAG}..."
-    local head_commit
-    head_commit=$(git rev-parse HEAD)
-
-    if git rev-parse "$TAG" >/dev/null 2>&1; then
-        local tag_commit
-        tag_commit=$(git rev-list -n 1 "$TAG")
-        if [ "$tag_commit" = "$head_commit" ]; then
-            warn "Tag ${TAG} already exists at HEAD"
-        elif $FORCE_TAG; then
-            run git tag -fa "$TAG" -m "KGet ${VERSION}"
-        else
-            die "Tag ${TAG} exists at ${tag_commit}, not HEAD ${head_commit}. Use --force-tag."
-        fi
-    else
-        run git tag -a "$TAG" -m "KGet ${VERSION}"
-    fi
-}
-
-verify() {
-    if ! $DO_TESTS; then
-        warn "Skipping tests/checks"
-        return
-    fi
-
-    info "Running focused verification..."
-    export CARGO_INCREMENTAL=0
-    cargo check --locked
-    cargo check --locked --features gui
-    cargo test --locked --test unit_tests --test cli_tests --test torrent_tests
-    cargo test --locked --test mock_server_tests
-    cargo publish --dry-run
-    success "Verification OK"
-}
-
-need_asset() {
-    local path="$1"
-    ! $REUSE_ASSETS || [ ! -s "$path" ]
-}
-
-build_macos() {
-    info "Building macOS release artifacts..."
-    mkdir -p "$RELEASE_DIR"
-
-    if $DRY_RUN; then
-        warn "DRY RUN: would build $MAC_CLI and $MAC_DMG"
-        return
-    fi
-
-    if need_asset "$MAC_DMG" || need_asset "$MAC_CLI"; then
-        cargo build --release --features torrent-native
-        cp target/release/kget "$MAC_CLI"
-        chmod +x "$MAC_CLI"
-        KGET_SKIP_RUST_BUILD=true bash build-native-macos.sh
-    else
-        warn "Reusing existing macOS artifacts"
-    fi
-
-    [ -s "$MAC_DMG" ] || die "Missing macOS DMG: $MAC_DMG"
-    [ -s "$MAC_CLI" ] || die "Missing macOS CLI: $MAC_CLI"
-    success "macOS artifacts ready"
-}
-
-build_target() {
-    local target="$1"
-    local output="$2"
-    local label="$3"
-    local ext=""
-    [[ "$target" == *windows* ]] && ext=".exe"
-
-    if $REUSE_ASSETS && [ -s "$output" ]; then
-        warn "Reusing $output"
-        return
-    fi
-
-    if $DRY_RUN; then
-        warn "DRY RUN: would build ${label} into $output"
-        return
-    fi
-
-    info "Building ${label}..."
-    if $USE_CROSS; then
-        CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" cross build --release --target "$target"
-    else
-        CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" cargo zigbuild --release --target "$target"
-    fi
-
-    local src="target/${target}/release/kget${ext}"
-    [ -s "$src" ] || die "Build finished but binary missing: $src"
-    cp "$src" "$output"
-    chmod +x "$output" 2>/dev/null || true
-    success "$output"
-}
-
-build_cross_artifacts() {
-    if ! $DO_CROSS; then
-        warn "Skipping Linux/Windows builds"
-        return
-    fi
-
-    info "Installing Rust targets..."
-    if $DRY_RUN; then
-        warn "DRY RUN: would install Rust cross targets and build Linux/Windows binaries"
-        return
-    fi
-
-    rustup target add x86_64-unknown-linux-gnu x86_64-unknown-linux-musl \
-        aarch64-unknown-linux-gnu x86_64-pc-windows-gnu >/dev/null
-
-    build_target "x86_64-unknown-linux-gnu" "$LINUX_X64" "Linux x64"
-    build_target "x86_64-unknown-linux-musl" "$LINUX_STATIC" "Linux x64 static"
-    build_target "aarch64-unknown-linux-gnu" "$LINUX_ARM64" "Linux ARM64"
-    build_target "x86_64-pc-windows-gnu" "$WINDOWS_X64" "Windows x64"
-}
-
-package_assets() {
-    info "Packaging assets..."
-
-    if $DRY_RUN; then
-        warn "DRY RUN: would package archives and write $SUMS_FILE"
-        return
-    fi
-
-    local mac_cli_archive="$RELEASE_DIR/kget-${VERSION}-macos-arm64.tar.gz"
-    local linux_x64_archive="$RELEASE_DIR/kget-${VERSION}-linux-x64.tar.gz"
-    local linux_static_archive="$RELEASE_DIR/kget-${VERSION}-linux-x64-static.tar.gz"
-    local linux_arm64_archive="$RELEASE_DIR/kget-${VERSION}-linux-arm64.tar.gz"
-    local windows_archive="$RELEASE_DIR/kget-${VERSION}-windows-x64.zip"
-
-    tar -czf "$mac_cli_archive" -C "$RELEASE_DIR" "$(basename "$MAC_CLI")"
-    if $DO_CROSS; then
-        tar -czf "$linux_x64_archive" -C "$RELEASE_DIR" "$(basename "$LINUX_X64")"
-        tar -czf "$linux_static_archive" -C "$RELEASE_DIR" "$(basename "$LINUX_STATIC")"
-        tar -czf "$linux_arm64_archive" -C "$RELEASE_DIR" "$(basename "$LINUX_ARM64")"
-        (cd "$RELEASE_DIR" && zip -q "$(basename "$windows_archive")" "$(basename "$WINDOWS_X64")")
-    fi
-
-    rm -f "$SUMS_FILE"
-    for f in "$RELEASE_DIR"/kget-"${VERSION}"-* \
-             "$RELEASE_DIR"/KGet-"${VERSION}"-*; do
-        [ -f "$f" ] && shasum -a 256 "$f" >> "$SUMS_FILE"
-    done
-
-    [ -s "$SUMS_FILE" ] || die "No checksums generated"
-    success "Checksums: $SUMS_FILE"
-}
-
-build_assets() {
-    if ! $DO_BUILD; then
-        warn "Skipping build phase"
-        return
-    fi
-
-    mkdir -p "$RELEASE_DIR"
-    build_macos
-    build_cross_artifacts
-    package_assets
-}
-
-make_release_notes() {
-    info "Generating release notes..."
-    mkdir -p "$RELEASE_DIR"
-
-    if $DRY_RUN; then
-        warn "DRY RUN: would generate $NOTES_FILE"
-        return
-    fi
-
-    awk -v version="$VERSION" '
-        /^## \[/ {
-            if ($0 ~ "^## \\[" version "\\]") {
-                in_section = 1
-            } else if (in_section) {
-                exit
-            }
-        }
-        in_section { print }
-    ' CHANGELOG.md | sed "1s/.*/# KGet ${VERSION}/" > "$NOTES_FILE"
-
-    [ -s "$NOTES_FILE" ] || die "Could not extract notes for ${VERSION}"
-
-    {
-        echo ""
-        echo "## Downloads"
-        for f in "$RELEASE_DIR"/KGet-"${VERSION}"-* "$RELEASE_DIR"/kget-"${VERSION}"-*; do
-            [ -f "$f" ] && echo "- \`$(basename "$f")\`"
-        done
-        echo "- \`SHA256SUMS-${VERSION}.txt\`: checksums for all release assets."
-        echo ""
-        echo "## Install"
-        echo ""
-        echo "**Homebrew (macOS / Linux):**"
-        echo '```bash'
-        echo "brew tap davimf721/kget"
-        echo "brew install kget"
-        echo '```'
-        echo ""
-        echo "**Rust / crates.io:**"
-        echo '```bash'
-        echo "cargo install Kget --version ${VERSION}"
-        echo '```'
-    } >> "$NOTES_FILE"
-
-    success "$NOTES_FILE"
-}
-
-publish_crates() {
-    if ! $DO_CRATES; then
-        warn "Skipping crates.io publish"
-        return
-    fi
-
-    info "Publishing Kget ${VERSION} to crates.io..."
-    if $DRY_RUN; then
-        cargo publish --dry-run
-    else
-        cargo publish
-    fi
-    success "crates.io publish complete"
-}
-
-push_git() {
-    if ! $DO_GITHUB; then
-        warn "Skipping git push"
-        return
-    fi
-
-    info "Pushing commit and tag..."
-    run git push "$REMOTE" "$BRANCH"
-    if $FORCE_TAG; then
-        run git push "$REMOTE" "refs/tags/${TAG}" --force
-    else
-        run git push "$REMOTE" "refs/tags/${TAG}"
-    fi
-    success "Git push complete"
-}
-
-create_github_release() {
-    if ! $DO_GITHUB; then
-        warn "Skipping GitHub release"
-        return
-    fi
-
-    info "Creating GitHub release ${TAG}..."
-
-    if $DRY_RUN; then
-        warn "DRY RUN: would create release $TAG and upload release assets"
-        return
-    fi
-
-    local assets=()
-    for f in "$RELEASE_DIR"/KGet-"${VERSION}"-* \
-             "$RELEASE_DIR"/kget-"${VERSION}"-* \
-             "$SUMS_FILE"; do
-        [ -f "$f" ] && assets+=("$f")
-    done
-
-    [ ${#assets[@]} -gt 0 ] || die "No release assets found"
-
-    if gh release view "$TAG" >/dev/null 2>&1; then
-        if $FORCE_TAG; then
-            warn "GitHub release exists; deleting and recreating ${TAG}"
-            gh release delete "$TAG" --yes
-        else
-            die "GitHub release ${TAG} already exists. Use --force-tag to replace it."
-        fi
-    fi
-
-    gh release create "$TAG" \
-        --title "KGet ${VERSION}" \
-        --notes-file "$NOTES_FILE" \
-        "${assets[@]}"
-
-    success "GitHub release: https://github.com/davimf721/KGet/releases/tag/${TAG}"
-}
-
-update_homebrew_formula() {
-    if ! $DO_GITHUB; then
-        warn "Skipping Homebrew formula update (--github disabled)"
-        return
-    fi
-
-    if $DRY_RUN; then
-        warn "DRY RUN: would fetch tarball SHA256, update Formula/kget.rb, and push to homebrew-kget tap"
-        return
-    fi
-
-    info "Updating Formula/kget.rb for ${TAG}..."
-    local tarball_url="https://github.com/davimf721/KGet/archive/refs/tags/${TAG}.tar.gz"
-
-    # Retry up to 10 times — GitHub CDN may take a few seconds after tag push
-    local sha=""
-    for i in $(seq 1 10); do
-        sha=$(curl -fsSL "$tarball_url" 2>/dev/null | shasum -a 256 | awk '{print $1}')
-        [ -n "$sha" ] && break
-        warn "Attempt $i: tarball not yet available, retrying in 5s…"
-        sleep 5
-    done
-
-    if [ -z "$sha" ]; then
-        warn "Could not compute tarball SHA256 — update Formula/kget.rb manually"
-        return
-    fi
-
-    # Update tarball URL to new version tag
-    sed -i.bak -E "s|refs/tags/v[0-9]+\.[0-9]+\.[0-9]+\.tar\.gz|refs/tags/${TAG}.tar.gz|g" Formula/kget.rb
-    # Update bottle root_url to new version tag
-    sed -i.bak -E "s|releases/download/v[0-9]+\.[0-9]+\.[0-9]+\"|releases/download/${TAG}\"|g" Formula/kget.rb
-    # Update sha256 — handles both PLACEHOLDER and an existing 64-char hex hash
-    sed -i.bak -E "s/sha256 \"(PLACEHOLDER_SHA256|[a-f0-9]{64})\"/sha256 \"${sha}\"/" Formula/kget.rb
-    rm -f Formula/kget.rb.bak
-
-    git add Formula/kget.rb
-    if ! git diff --cached --quiet; then
-        git commit -m "chore: update Homebrew formula to ${VERSION}"
-        git push "$REMOTE" "$BRANCH"
-        success "Formula/kget.rb committed (SHA256: ${sha})"
-    else
-        success "Formula/kget.rb already up to date"
-    fi
-
-    push_formula_to_tap
-}
-
-push_formula_to_tap() {
-    local tap_repo="git@github.com:davimf721/homebrew-kget.git"
-    local tap_dir
-    tap_dir=$(mktemp -d)
-
-    info "Pushing formula to davimf721/homebrew-kget tap..."
-
-    if ! git clone --depth=1 "$tap_repo" "$tap_dir" 2>/dev/null; then
-        warn "Could not clone homebrew-kget tap — copy Formula/kget.rb to the tap manually"
-        rm -rf "$tap_dir"
-        return
-    fi
-
-    # Tap stores the formula at root level as kget.rb
-    cp Formula/kget.rb "$tap_dir/kget.rb"
-
-    git -C "$tap_dir" add kget.rb
-    if git -C "$tap_dir" diff --cached --quiet; then
-        success "homebrew-kget tap already up to date"
-        rm -rf "$tap_dir"
-        return
-    fi
-
-    git -C "$tap_dir" \
-        -c "user.name=$(git config user.name)" \
-        -c "user.email=$(git config user.email)" \
-        commit -m "chore: release ${VERSION}"
-    git -C "$tap_dir" push origin HEAD
-    success "homebrew-kget tap updated: https://github.com/davimf721/homebrew-kget"
-
-    rm -rf "$tap_dir"
-}
-
-final_push_verify() {
-    if ! $DO_GITHUB || $DRY_RUN; then
-        return
-    fi
-
-    info "Final remote verification..."
-    git fetch "$REMOTE" "$BRANCH" --tags >/dev/null
-    local local_head remote_head
-    local_head=$(git rev-parse HEAD)
-    remote_head=$(git rev-parse "${REMOTE}/${BRANCH}")
-    [ "$local_head" = "$remote_head" ] || die "Remote ${REMOTE}/${BRANCH} is not at local HEAD"
-    git ls-remote --tags "$REMOTE" "$TAG" | grep -q "$TAG" || die "Remote tag ${TAG} missing"
-    success "Remote branch and tag verified"
-}
-
-print_summary() {
-    sep
-    echo -e "${GREEN}${BOLD}KGet ${VERSION} release flow complete${NC}"
-    sep
-    echo "Artifacts:"
-    if [ -d "$RELEASE_DIR" ]; then
-        local found=false
-        while IFS= read -r -d '' artifact; do
-            found=true
-            ls -lh "$artifact" | awk '{print "  " $9 " (" $5 ")"}'
-        done < <(find "$RELEASE_DIR" -maxdepth 1 -type f -name "*${VERSION}*" -print0)
-        $found || echo "  none yet"
-    else
-        echo "  none yet"
-    fi
-    echo ""
-    if $DO_GITHUB && ! $DRY_RUN; then
-        echo "GitHub : https://github.com/davimf721/KGet/releases/tag/${TAG}"
-        echo "Tap    : https://github.com/davimf721/homebrew-kget"
-    fi
-    if $DO_CRATES && ! $DRY_RUN; then
-        echo "crates : https://crates.io/crates/Kget/${VERSION}"
-    fi
-}
-
-print_plan
-preflight
-confirm_release
-commit_release_state
-prepare_tag
-verify
-build_assets
-make_release_notes
-push_git
-publish_crates
-create_github_release
-update_homebrew_formula
-final_push_verify
-print_summary
+    "${REHEARSAL[@]}"
+    ok "Rehearsal of $REF started (nothing is published): https://github.com/${REPO}/actions/workflows/${WORKFLOW}"
+    exit 0
+fi
+
+command -v git >/dev/null 2>&1 || die "git not found"
+command -v gh >/dev/null 2>&1 || die "gh not found"
+command -v curl >/dev/null 2>&1 || die "curl not found"
+HEAD_SHA=$(git rev-parse HEAD)
+
+info "Checking KGet ${VERSION}"
+check_version_files
+check_git
+check_github
+check_crates_io
+[ "$PROBLEMS" -eq 0 ] || die "${PROBLEMS} check(s) failed; nothing was started"
+
+# `commit` makes the workflow stop if main moved after these checks.
+DISPATCH=(gh workflow run "$WORKFLOW" -R "$REPO" --ref "$BRANCH" -f "tag=${TAG}" -f "commit=${HEAD_SHA}")
+
+if $DRY_RUN; then
+    echo "DRY RUN: would run: ${DISPATCH[*]}"
+    exit 0
+fi
+
+echo
+echo "This publishes KGet ${VERSION} from ${HEAD_SHA}: GitHub release, crates.io and Homebrew tap."
+echo "A version published to crates.io cannot be replaced."
+printf "Type '%s' to start the Release workflow: " "$VERSION"
+read -r answer || answer=""
+[ "$answer" = "$VERSION" ] || die "Aborted; nothing was started"
+
+"${DISPATCH[@]}"
+ok "Release workflow started: https://github.com/${REPO}/actions/workflows/${WORKFLOW}"

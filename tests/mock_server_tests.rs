@@ -732,7 +732,7 @@ mod turbo {
     use super::*;
     use kget::http::HttpVersion;
     use kget::{AdvancedDownloader, Config, Optimizer, ProxyConfig};
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, Condvar, Mutex};
     use std::time::Duration;
     use wiremock::{Request, Respond};
 
@@ -753,15 +753,43 @@ mod turbo {
         Optimizer::from_config(cfg)
     }
 
-    /// Serves any `Range` of `body` and records every range it was asked for.
-    /// Requests whose range starts at `slow_start` are delayed; once
-    /// `fail_after` ranges were served, every further request gets a 403.
+    /// A one-shot signal between two mock servers.
+    #[derive(Default)]
+    struct Gate {
+        open: Mutex<bool>,
+        changed: Condvar,
+    }
+
+    impl Gate {
+        fn open(&self) {
+            *self.open.lock().unwrap() = true;
+            self.changed.notify_all();
+        }
+
+        /// Block until the gate opens. The limit only keeps a broken engine
+        /// from hanging the test; it is shorter than the client's timeout.
+        fn wait(&self) {
+            let open = self.open.lock().unwrap();
+            let _ = self
+                .changed
+                .wait_timeout_while(open, Duration::from_secs(30), |open| !*open)
+                .unwrap();
+        }
+    }
+
+    /// Serves any `Range` of `body` and records every range it was asked for
+    /// (a request without `Range` counts as the whole body).
+    /// Requests whose range starts at `slow_start` are delayed.
     #[derive(Clone)]
     struct Ranges {
         body: Arc<Vec<u8>>,
         seen: Arc<Mutex<Vec<(u64, u64)>>>,
         slow_start: Option<(u64, Duration)>,
-        fail_after: Option<usize>,
+        /// Answer request number `n` (from 0) with a 403 and open the gate.
+        fail_nth: Option<(usize, Arc<Gate>)>,
+        /// Answer nothing until this gate opens. Blocks the server's thread,
+        /// which is fine because every `MockServer` has its own.
+        wait_for: Option<Arc<Gate>>,
     }
 
     impl Ranges {
@@ -770,7 +798,8 @@ mod turbo {
                 body: Arc::new(body.to_vec()),
                 seen: Arc::default(),
                 slow_start: None,
-                fail_after: None,
+                fail_nth: None,
+                wait_for: None,
             }
         }
 
@@ -807,15 +836,23 @@ mod turbo {
                 .and_then(|v| v.strip_prefix("bytes="))
                 .and_then(|v| v.split_once('-'))
                 .and_then(|(a, b)| Some((a.parse::<u64>().ok()?, b.parse::<u64>().ok()? + 1)));
+            let nth = {
+                let mut seen = self.seen.lock().unwrap();
+                seen.push(range.unwrap_or((0, len)));
+                seen.len() - 1
+            };
+            if let Some((n, gate)) = &self.fail_nth
+                && *n == nth
+            {
+                gate.open();
+                return ResponseTemplate::new(403);
+            }
+            if let Some(gate) = &self.wait_for {
+                gate.wait();
+            }
             let Some((start, end)) = range else {
                 return ResponseTemplate::new(200).set_body_bytes(self.body.to_vec());
             };
-            let mut seen = self.seen.lock().unwrap();
-            let fail = self.fail_after.is_some_and(|n| seen.len() >= n);
-            seen.push((start, end));
-            if fail {
-                return ResponseTemplate::new(403);
-            }
             let end = end.min(len);
             let mut t = ResponseTemplate::new(206)
                 .set_body_bytes(self.body[start as usize..end as usize].to_vec())
@@ -832,6 +869,48 @@ mod turbo {
 
     fn run(dl: AdvancedDownloader) -> Result<(), String> {
         dl.download().map_err(|e| e.to_string())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn turbo_follows_a_shared_limit_that_changes_mid_download() {
+        let server = MockServer::start().await;
+        let body = pattern(512 * 1024);
+        let ranges = Ranges::new(&body);
+        ranges.mount(&server, "/lim.bin").await;
+
+        let dir = TempDir::new().unwrap();
+        let out = dir.path().join("lim.bin");
+        // 128 KiB/s for both connections together: about 4 s for the file.
+        let limiter = kget::bandwidth::RateLimiter::new(Some(128 * 1024));
+        let dl = AdvancedDownloader::new(
+            format!("{}/lim.bin", server.uri()),
+            out.to_string_lossy().into_owned(),
+            true,
+            ProxyConfig::default(),
+            optimizer(2).with_limiter(Some(limiter.clone())),
+        )
+        .unwrap();
+        let lift = limiter.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(1));
+            lift.set_limit(None);
+        });
+        let start = std::time::Instant::now();
+        tokio::task::spawn_blocking(move || run(dl))
+            .await
+            .unwrap()
+            .unwrap();
+        let took = start.elapsed();
+        // Limited at first, and fast as soon as the limit went away.
+        assert!(
+            took >= Duration::from_millis(900),
+            "the limit was ignored: {took:?}"
+        );
+        assert!(
+            took < Duration::from_secs(3),
+            "the new limit was not followed: {took:?}"
+        );
+        assert_eq!(fs::read(&out).unwrap(), body);
     }
 
     #[tokio::test]
@@ -924,17 +1003,21 @@ mod turbo {
     async fn metalink_mirror_failing_mid_download_is_dropped() {
         let bad = MockServer::start().await;
         let good = MockServer::start().await;
-        // Two workers are assigned deterministically: worker 0 starts on the
-        // primary (bad) source and worker 1 starts on the mirror.  Delay the
-        // mirror's first range so the primary receives another range and its
-        // mid-download failure is actually exercised, rather than allowing a
-        // fast mirror to finish every remaining chunk first.
+        // Worker 0 uses the primary (bad) source and worker 1 the mirror, but
+        // either may claim the first chunk, and a fast mirror could finish all
+        // the others before the primary gets a second request. So the mirror
+        // serves nothing until the primary has failed: worker 1 is stuck on
+        // one of the four chunks and worker 0 must ask the primary for two.
         let body = pattern(20 * MIB);
+        let failed = Arc::new(Gate::default());
         let mut flaky = Ranges::new(&body);
-        flaky.fail_after = Some(1); // serves one range, then 403 forever
+        // Only the second request fails. If the engine kept using this source
+        // the extra requests would succeed and be counted below, instead of
+        // looping on errors forever.
+        flaky.fail_nth = Some((1, failed.clone()));
         flaky.mount(&bad, "/m.bin").await;
         let mut healthy = Ranges::new(&body);
-        healthy.slow_start = Some((4 * MIB as u64, Duration::from_millis(500)));
+        healthy.wait_for = Some(failed);
         healthy.mount(&good, "/m.bin").await;
 
         let dir = TempDir::new().unwrap();
@@ -980,15 +1063,21 @@ mod turbo {
 
         assert_eq!(fs::read(out_dir.join("m.bin")).unwrap(), body);
         let (bad_seen, good_seen) = (flaky.seen(), healthy.seen());
-        assert!(
-            bad_seen.len() >= 2,
-            "the bad mirror served and then failed: {bad_seen:?}"
+        // One range served, one failed, then nothing: neither the parallel
+        // engine nor a one-mirror-at-a-time retry went back to it.
+        assert_eq!(
+            bad_seen.len(),
+            2,
+            "the bad mirror served, failed and was dropped: {bad_seen:?}"
         );
-        // Parallel path: the good mirror never had to fetch the whole file.
-        let good_bytes: u64 = good_seen.iter().map(|(s, e)| e - s).sum();
+        // Only starts are compared: work stealing may shorten a range.
         assert!(
-            good_bytes < body.len() as u64,
-            "the healthy mirror only fetched what the bad one did not: {good_seen:?}"
+            good_seen.iter().any(|r| r.0 == bad_seen[1].0),
+            "the healthy mirror took over the failed range: {good_seen:?}"
+        );
+        assert!(
+            good_seen.iter().all(|r| r.0 != bad_seen[0].0),
+            "the range served by the bad mirror was kept: {good_seen:?}"
         );
     }
 
@@ -1063,6 +1152,163 @@ mod turbo {
         assert!(
             dir.path().join("c.bin.kget").exists(),
             "state kept for resume"
+        );
+    }
+}
+
+// ============================================================================
+// Login typed in the desktop app (KGE-100)
+// ============================================================================
+
+/// Neutral stand-in for a password typed in the app.
+const HTTP_FIXTURE: &str = "kge-100-http-fixture";
+
+/// An HTTP or WebDAV server that answers 401 asks the app for a login
+/// (`LoginRequired`); the login typed there goes out as an
+/// `Authorization: Basic` header and the download works (HTTP simple and
+/// turbo, WebDAV).
+#[tokio::test(flavor = "multi_thread")]
+async fn the_app_logs_in_to_an_http_server_that_answers_401() {
+    use kget::app::{DownloadCommand, Login, StartOptions, WorkerToGuiMessage as M};
+    let server = MockServer::start().await;
+    let body = b"behind basic auth".to_vec();
+    let login = Login {
+        user: "alice".into(),
+        password: HTTP_FIXTURE.into(),
+    };
+    // The exact header the app sends for this login.
+    let mut probe = kget::runner::DownloadJob::new("http://example.com/");
+    assert!(login.apply(&mut probe));
+    let (_, basic) = probe.headers[0].clone();
+    Mock::given(path("/secret.bin"))
+        .and(header("authorization", basic.as_str()))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_bytes(body.clone())
+                .insert_header("content-length", body.len().to_string()),
+        )
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(path("/secret.bin"))
+        .respond_with(ResponseTemplate::new(401).insert_header("www-authenticate", "Basic"))
+        .mount(&server)
+        .await;
+
+    let url = format!("{}/secret.bin", server.uri());
+    let dir = TempDir::new().unwrap();
+    let result = tokio::task::spawn_blocking(move || {
+        let manager = kget::jobs::JobManager::with_concurrency(kget::Config::default(), 2);
+        manager.set_record_history(false);
+        let (tx, rx_worker) = std::sync::mpsc::channel();
+        let (tx_gui, rx) = std::sync::mpsc::channel();
+        let _worker = kget::app::spawn_download_worker_with_manager(manager, rx_worker, tx_gui);
+        let ends = |want: u64| loop {
+            let m = rx
+                .recv_timeout(std::time::Duration::from_secs(30))
+                .expect("a message from the worker");
+            if m.job_id() == Some(want)
+                && matches!(
+                    m,
+                    M::LoginRequired { .. } | M::Error { .. } | M::Completed { .. }
+                )
+            {
+                return m;
+            }
+        };
+        // WebDAV runs over the same server (webdav:// is plain HTTP).
+        let webdav = url.replacen("http://", "webdav://", 1);
+        let mut id = 0;
+        for (url, advanced) in [(&url, false), (&url, true), (&webdav, false)] {
+            for with_login in [false, true] {
+                id += 1;
+                let out = dir.path().join(format!("secret-{id}.bin"));
+                let mut options = StartOptions::default();
+                options.login = with_login.then(|| login.clone());
+                tx.send(DownloadCommand::Start {
+                    id,
+                    url: url.clone(),
+                    output_path: out.to_string_lossy().into_owned(),
+                    is_advanced: advanced,
+                    verify_iso: false,
+                    expected_sha256: None,
+                    scheduled_at: None,
+                    options,
+                })
+                .unwrap();
+                let m = ends(id);
+                if with_login {
+                    assert!(
+                        matches!(m, M::Completed { .. }),
+                        "{url} turbo {advanced}: {m}"
+                    );
+                    assert_eq!(fs::read(&out).unwrap(), body);
+                } else {
+                    assert!(
+                        matches!(m, M::LoginRequired { .. }),
+                        "turbo {advanced}: {m}"
+                    );
+                }
+            }
+        }
+    })
+    .await;
+    result.unwrap();
+}
+
+/// `--no-clobber` over HTTP (simple and turbo) keeps an existing file
+/// without downloading it: a typed `--sha256` is never reported as verified
+/// nor recorded as the file's hash (KGE-105).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_clobber_never_claims_a_typed_sha256() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/kept.bin"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"server copy".to_vec()))
+        .mount(&server)
+        .await;
+    let typed = "ab".repeat(32);
+    for turbo in [false, true] {
+        let dir = TempDir::new().unwrap();
+        let config = dir.path().join("config");
+        let mine = dir.path().join("kept.bin");
+        fs::write(&mine, b"the user's own file").unwrap();
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_kget"));
+        cmd.env("KGET_CONFIG_DIR", &config)
+            .env("KGET_KEYCHAIN", "off")
+            .arg(format!("{}/kept.bin", server.uri()))
+            .arg("-O")
+            .arg(&mine)
+            .args(["--no-clobber", "--sha256", &typed, "--jsonl"])
+            .stdin(std::process::Stdio::null());
+        if turbo {
+            cmd.arg("-a");
+        }
+        let out = cmd.output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "turbo={turbo}: {stdout}");
+        assert_eq!(fs::read(&mine).unwrap(), b"the user's own file");
+        assert!(
+            !stdout.contains("\"verified\""),
+            "turbo={turbo}: a kept file was reported as verified: {stdout}"
+        );
+        let hist = std::process::Command::new(env!("CARGO_BIN_EXE_kget"))
+            .env("KGET_CONFIG_DIR", &config)
+            .env("KGET_KEYCHAIN", "off")
+            .args(["--history", "--json"])
+            .output()
+            .unwrap();
+        let entries: Vec<serde_json::Value> = serde_json::from_slice(&hist.stdout).unwrap();
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert!(
+            entries[0]["sha256"].is_null(),
+            "turbo={turbo}: {}",
+            entries[0]
+        );
+        assert!(
+            entries[0]["checksum_ok"].is_null(),
+            "turbo={turbo}: {}",
+            entries[0]
         );
     }
 }

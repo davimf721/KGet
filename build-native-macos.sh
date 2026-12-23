@@ -163,7 +163,9 @@ if [ -f "logo.png" ]; then
     cp "logo.png" "${TEMP_APP}/Contents/Resources/logo.png"
 fi
 
-# Copy Info.plist
+# Copy Info.plist. Keep it XML (PlistBuddy below keeps the format): `kget update`
+# reads CFBundleIdentifier from it as text, and treats an app with a binary
+# Info.plist as not KGet's, so it would stop updating the app.
 cp "$SWIFT_PROJECT_DIR/Info.plist" "${TEMP_APP}/Contents/Info.plist"
 
 # Replace placeholders in Info.plist
@@ -187,38 +189,39 @@ print_step "Building Share Extension..."
 
 SHARE_EXT_DIR="macos-app/ShareExtension"
 SHARE_EXT_BUNDLE="${TEMP_APP}/Contents/PlugIns/KGetShareExtension.appex"
+SHARE_EXT_ENTITLEMENTS="${SHARE_EXT_DIR}/ShareExtension.entitlements"
 
 mkdir -p "${SHARE_EXT_BUNDLE}/Contents/MacOS"
 mkdir -p "${SHARE_EXT_BUNDLE}/Contents/Resources"
 
-# Compile the Share Extension as a standalone executable
-swiftc \
+# An app extension has no main(): it starts in NSExtensionMain, as Xcode links
+# it, and -application-extension keeps it to the APIs extensions may use.
+# Without these the link fails ("_main" undefined), and until KGE-107 that
+# failure was hidden, so the 1.8.x apps shipped without the extension. It is
+# part of the app: a failure stops the build.
+if ! swiftc \
     -module-cache-path "$SWIFT_MODULE_CACHE" \
     -module-name KGetShareExtension \
     -O \
     -target arm64-apple-macos13.0 \
     -sdk "$(xcrun --show-sdk-path)" \
     -parse-as-library \
+    -application-extension \
     -emit-executable \
+    -Xlinker -e -Xlinker _NSExtensionMain \
     -o "${SHARE_EXT_BUNDLE}/Contents/MacOS/KGetShareExtension" \
     "${SHARE_EXT_DIR}/ShareViewController.swift" \
-    2>/dev/null || {
-        print_warning "Share Extension compilation failed — skipping (non-fatal)"
-    }
-
-if [ -f "${SHARE_EXT_BUNDLE}/Contents/MacOS/KGetShareExtension" ]; then
-    # Copy and version the extension Info.plist
-    cp "${SHARE_EXT_DIR}/Info.plist" "${SHARE_EXT_BUNDLE}/Contents/Info.plist"
-    /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${VERSION}" "${SHARE_EXT_BUNDLE}/Contents/Info.plist"
-    /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${VERSION}" "${SHARE_EXT_BUNDLE}/Contents/Info.plist"
-    # Ad-hoc sign the extension
-    codesign --force --sign - "${SHARE_EXT_BUNDLE}" 2>/dev/null || true
-    print_success "Share Extension built and embedded!"
-else
-    # Remove empty bundle dir if build failed
-    rm -rf "${SHARE_EXT_BUNDLE}"
-    print_warning "Share Extension not embedded (build failed)"
+    "${SHARE_EXT_DIR}/SharedLink.swift"; then
+    print_error "Share Extension build failed!"
+    exit 1
 fi
+
+# Copy and version the extension Info.plist. It is signed in step 5, with its
+# own entitlements, before the app that contains it.
+cp "${SHARE_EXT_DIR}/Info.plist" "${SHARE_EXT_BUNDLE}/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${VERSION}" "${SHARE_EXT_BUNDLE}/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${VERSION}" "${SHARE_EXT_BUNDLE}/Contents/Info.plist"
+print_success "Share Extension built and embedded!"
 
 # ============================================================================
 # STEP 4: Create app icon
@@ -262,17 +265,48 @@ xattr -cr "${TEMP_APP}" 2>/dev/null || true
 # Check for Developer ID certificate
 CERT_NAME=$(security find-identity -v -p codesigning | grep "Developer ID Application" | head -1 | awk -F'"' '{print $2}') || true
 
+# Inside out, without --deep: --deep would sign the Share Extension again
+# with the app's entitlements, which have no App Sandbox, and macOS registers
+# an extension only when it is sandboxed.
 if [ -n "$CERT_NAME" ]; then
-    codesign --force --deep --sign "$CERT_NAME" \
-        --options runtime \
-        --entitlements "$SWIFT_PROJECT_DIR/KGet.entitlements" \
-        "${TEMP_APP}"
-    
-    print_success "App signed with: $CERT_NAME"
+    # Developer ID: a secure timestamp on every piece, as notarization
+    # requires (the app below, the DMG in release.yml).
+    SIGN=(codesign --force --sign "$CERT_NAME" --options runtime --timestamp)
 else
     # Ad-hoc signing for local use
-    codesign --force --deep --sign - "${TEMP_APP}"
+    SIGN=(codesign --force --sign -)
+fi
+"${SIGN[@]}" "${TEMP_APP}/Contents/MacOS/kget-bin"
+"${SIGN[@]}" --entitlements "$SHARE_EXT_ENTITLEMENTS" "${SHARE_EXT_BUNDLE}"
+"${SIGN[@]}" --entitlements "$SWIFT_PROJECT_DIR/KGet.entitlements" "${TEMP_APP}"
+codesign --verify --strict --deep --verbose=2 "${TEMP_APP}"
+
+# The release must carry the extension, sandboxed (KGE-107).
+# (plutil cannot read this key: its key paths split on the dots.)
+SHARE_EXT_SIGNED="${TEMP_BUILD_DIR}/share-extension-entitlements.plist"
+codesign -d --entitlements - --xml "${SHARE_EXT_BUNDLE}" > "$SHARE_EXT_SIGNED" 2>/dev/null || true
+if [ "$(/usr/libexec/PlistBuddy -c "Print :com.apple.security.app-sandbox" "$SHARE_EXT_SIGNED" 2>/dev/null)" != "true" ]; then
+    print_error "The Share Extension is not signed with the App Sandbox entitlement!"
+    exit 1
+fi
+
+if [ -n "$CERT_NAME" ]; then
+    print_success "App signed with: $CERT_NAME"
+else
     print_warning "Ad-hoc signed (no Developer ID found)"
+fi
+
+# With a Developer ID and an App Store Connect API key (release.yml sets these
+# from the APPLE_API_* secrets), notarize the app itself and staple its ticket,
+# so the copy in /Applications opens without a network check too. This comes
+# after the App Sandbox check above, so only an app that passed it is sent.
+# The DMG is notarized afterwards by release.yml.
+if [ -n "$CERT_NAME" ] && [ -n "${KGET_NOTARY_KEY:-}" ]; then
+    print_step "Notarizing the app..."
+    ditto -c -k --keepParent "${TEMP_APP}" "${TEMP_BUILD_DIR}/${APP_NAME}.zip"
+    bash scripts/notarize.sh "${TEMP_BUILD_DIR}/${APP_NAME}.zip" "${TEMP_APP}"
+    rm -f "${TEMP_BUILD_DIR}/${APP_NAME}.zip"
+    print_success "App notarized and stapled!"
 fi
 
 # Move signed app to final location
