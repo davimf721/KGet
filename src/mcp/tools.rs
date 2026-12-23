@@ -90,7 +90,7 @@ pub fn definitions() -> Vec<Value> {
         json!({
             "name": "download",
             "title": "Download a file",
-            "description": "Download a URL into the allowed download directory. Supports http(s), ftp(s), sftp, webdav(s), magnet links, .torrent and Metalink URLs, video pages (YouTube etc., via yt-dlp), Hugging Face repositories/files (hf://org/repo[/file]) and Ollama models (ollama://name:tag, saved as plain files). With wait=true (default) the call returns when the download finishes, with the saved path; with wait=false it returns a job id immediately — poll it with `download_status`. Existing files are never overwritten unless overwrite='overwrite': a free name like 'file (1).zip' is chosen. Give `checksum` to verify integrity.",
+            "description": "Download a URL into the allowed download directory. Supports http(s), ftp(s), sftp, webdav(s), magnet links, .torrent and Metalink URLs, video pages (YouTube etc., via yt-dlp), Hugging Face repositories/files (hf://org/repo[/file]) and Ollama models (ollama://name:tag, saved as plain files). With wait=true (default) the call returns when the download finishes, with the saved path; with wait=false it returns a job id immediately — poll it with `download_status`. Existing files are never overwritten unless overwrite='overwrite': a free name like 'file (1).zip' is chosen. Give `checksum` to verify integrity. Give `start_at` to schedule the download for later (it then returns at once with the job id).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -113,7 +113,8 @@ pub fn definitions() -> Vec<Value> {
                     "select": { "type": "string", "description": "Torrents only: file numbers to download, 1-based as listed in the torrent, e.g. '1,3-5'." },
                     "select_glob": { "type": "array", "items": { "type": "string" }, "description": "Torrents only: download just the files whose path matches one of these patterns, e.g. [\"*.mkv\"]." },
                     "seed_ratio": { "type": "number", "exclusiveMinimum": 0, "description": "Torrents only: keep seeding after the download until this upload/size ratio." },
-                    "seed_time_secs": { "type": "integer", "minimum": 0, "description": "Torrents only: keep seeding after the download for this many seconds." }
+                    "seed_time_secs": { "type": "integer", "minimum": 0, "description": "Torrents only: keep seeding after the download for this many seconds." },
+                    "start_at": { "type": "string", "description": "Start the download later instead of now: 'HH:MM' (the next time the user's local clock shows it), 'YYYY-MM-DD HH:MM' (user's local time) or an RFC 3339 timestamp. Must be in the future. Needs the KGet daemon (the schedule must outlive this session); without one the call fails. The job waits in the queue as 'queued' with scheduled_at set; wait is ignored." }
                 },
                 "required": ["url"],
                 "additionalProperties": false
@@ -123,7 +124,7 @@ pub fn definitions() -> Vec<Value> {
         json!({
             "name": "download_status",
             "title": "Download status",
-            "description": "Get the state (queued, running, verifying, paused, cancelled, completed, failed), progress, saved path and error of one download job.",
+            "description": "Get the state (queued, running, verifying, paused, cancelled, completed, failed), progress, saved path, error and scheduled start (scheduled_at, Unix seconds; a queued job waits for it) of one download job.",
             "inputSchema": id_schema(),
             "annotations": { "readOnlyHint": true, "openWorldHint": false }
         }),
@@ -303,6 +304,7 @@ fn job_view(job: &Value) -> Value {
         "speed_bps": p["speed_bps"],
         "eta_secs": p["eta_secs"],
         "error": job["error"],
+        "scheduled_at": job["scheduled_at"],
     })
 }
 
@@ -310,6 +312,15 @@ fn job_result(job: &Value) -> ToolResult {
     let view = job_view(job);
     let state = view["state"].as_str().unwrap_or("unknown");
     let mut summary = format!("Job {} is {state}", view["id"]);
+    if state == "queued"
+        && let Some(at) = view["scheduled_at"].as_u64()
+        && at > crate::daemon::unix_now()
+    {
+        summary.push_str(&format!(
+            ", scheduled to start at {} local time",
+            crate::runner::format_local_time(at)
+        ));
+    }
     if let Some(p) = view["path"].as_str() {
         summary.push_str(&format!(" ({p})"));
     }
@@ -395,9 +406,24 @@ fn download(ctx: &ToolContext, args: &Value) -> Result<ToolResult, RpcError> {
         select_glob: str_list_arg(args, "select_glob")?,
         seed_ratio: args.get("seed_ratio").and_then(Value::as_f64),
         seed_time_secs: args.get("seed_time_secs").and_then(Value::as_u64),
+        scheduled_at: match str_arg(args, "start_at") {
+            Some(at) => Some(
+                crate::runner::parse_start_time(at)
+                    .map_err(|e| RpcError::invalid_params(format!("start_at: {e}")))?,
+            ),
+            None => None,
+        },
         ..SubmitParams::default()
     };
-    let wait = args.get("wait").and_then(Value::as_bool).unwrap_or(true);
+    // An in-process queue ends with this session: a schedule kept there would
+    // be lost silently when the client disconnects.
+    if params.scheduled_at.is_some() && ctx.backend.mode() != "daemon" {
+        return Err(RpcError::invalid_params(
+            "start_at needs the KGet daemon, which keeps scheduled downloads after this session ends. Ask the user to start it with `kget daemon` (or run the MCP server with `kget mcp --start-daemon`), or download now without start_at.",
+        ));
+    }
+    let wait =
+        params.scheduled_at.is_none() && args.get("wait").and_then(Value::as_bool).unwrap_or(true);
     let timeout = args
         .get("timeout_secs")
         .and_then(Value::as_u64)
@@ -410,11 +436,25 @@ fn download(ctx: &ToolContext, args: &Value) -> Result<ToolResult, RpcError> {
     } else {
         None
     };
-    let job = ctx.backend.call(
-        "submit",
-        serde_json::to_value(&params).map_err(RpcError::internal)?,
-    )?;
+    let job = ctx
+        .backend
+        .call(
+            "submit",
+            serde_json::to_value(&params).map_err(RpcError::internal)?,
+        )
+        .map_err(crate::daemon::protocol::explain_old_daemon)?;
     let id = job["id"].as_u64().unwrap_or(0);
+    if let Some(at) = params.scheduled_at {
+        let mut r = job_result(&job);
+        r.summary = format!(
+            "Scheduled job {id} to start at {} local time; it saves to {}. Check it with download_status.",
+            crate::runner::format_local_time(at),
+            job_view(&job)["path"]
+                .as_str()
+                .unwrap_or("the download directory")
+        );
+        return Ok(r);
+    }
     if !wait {
         let mut r = job_result(&job);
         r.summary = format!(

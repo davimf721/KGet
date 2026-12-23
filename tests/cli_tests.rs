@@ -124,6 +124,30 @@ fn test_cli_torrent_flag() {
         .stdout(predicate::str::contains("--torrent"));
 }
 
+/// Windows gives the main thread 1 MiB of stack; building the clap command
+/// in a debug build needs about that much, so it runs on its own thread.
+/// The same limit on Unix reproduces the overflow without that thread.
+#[cfg(unix)]
+#[test]
+fn test_cli_runs_with_a_one_mib_main_stack() {
+    let bin = assert_cmd::cargo::cargo_bin!("kget");
+    for args in ["-h", "queue throttle -h", "--version"] {
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!("ulimit -s 1024 && exec \"$0\" {args}"))
+            .arg(bin)
+            .env("KGET_CONFIG_DIR", tempfile::tempdir().unwrap().path())
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "kget {args} with a 1 MiB stack: {:?}\n{}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
 #[test]
 fn test_cli_ftp_flag() {
     kget()
@@ -287,17 +311,127 @@ fn test_cli_native_torrent_backend_available() {
 // Magnet Link Detection
 // ============================================================================
 
+/// Without a torrent backend, a magnet link is handed to the system's
+/// handler. KGET_OPEN_COMMAND records that instead of starting it (on a Mac
+/// with KGet.app installed, this test used to open a KGet window per run).
+#[cfg(not(feature = "torrent-native"))]
 #[test]
 fn test_cli_magnet_link_detection() {
-    // Test that magnet links are recognized (will fail to download but shouldn't crash)
-    let result = kget()
-        .args(["-q", "magnet:?xt=urn:btih:invalidhash"])
-        .timeout(std::time::Duration::from_secs(5))
-        .assert();
+    let dir = test_config_dir().join("magnet-handoff");
+    std::fs::create_dir_all(&dir).unwrap();
+    let record = dir.join("opened.txt");
+    let _ = std::fs::remove_file(&record);
+    let magnet = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=test";
+    kget_in(&dir)
+        .env("KGET_OPEN_COMMAND", format!("record:{}", record.display()))
+        .args(["-q", magnet])
+        .timeout(std::time::Duration::from_secs(20))
+        .assert()
+        .success();
+    assert_eq!(
+        std::fs::read_to_string(&record).unwrap(),
+        format!("open\t{magnet}\n")
+    );
+}
 
-    // Should either fail gracefully or timeout - not crash
-    // The important thing is no panic
-    let _ = result;
+/// A magnet link with characters that are syntax for cmd.exe reaches the
+/// system opener as one intact target.
+#[cfg(not(feature = "torrent-native"))]
+#[test]
+fn magnet_with_special_characters_reaches_the_opener_intact() {
+    let dir = test_config_dir().join("magnet-special");
+    std::fs::create_dir_all(&dir).unwrap();
+    let record = dir.join("opened.txt");
+    let _ = std::fs::remove_file(&record);
+    let magnet = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=a^b%PATH%|c&calc";
+    kget_in(&dir)
+        .env("KGET_OPEN_COMMAND", format!("record:{}", record.display()))
+        .args(["-q", magnet])
+        .timeout(std::time::Duration::from_secs(20))
+        .assert()
+        .success();
+    assert_eq!(
+        std::fs::read_to_string(&record).unwrap(),
+        format!("open\t{magnet}\n")
+    );
+}
+
+/// A file name a server could choose (`&`, `^`, `%` and spaces, all valid
+/// on Windows) reaches the system opener intact from the REPL's `open` and
+/// `reveal`.
+#[test]
+fn repl_open_passes_a_special_file_name_intact() {
+    let dir = test_config_dir().join("open-special");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("report&calc ^x %PATH% y.txt");
+    std::fs::write(&file, b"x").unwrap();
+    let record = dir.join("opened.txt");
+    let _ = std::fs::remove_file(&record);
+    let path = file.display().to_string();
+    kget_in(&dir)
+        .env("KGET_OPEN_COMMAND", format!("record:{}", record.display()))
+        .arg("--interactive")
+        .write_stdin(format!("open '{path}'\nreveal '{path}'\nexit\n"))
+        .timeout(std::time::Duration::from_secs(20))
+        .assert()
+        .success();
+    assert_eq!(
+        std::fs::read_to_string(&record).unwrap(),
+        format!("open\t{path}\nreveal\t{path}\n")
+    );
+}
+
+/// A relative name reaches the opener as an absolute path, so a name that
+/// starts with `-` is never read as an option and a bare name is never
+/// looked up in a search path.
+#[test]
+fn repl_open_makes_a_relative_name_absolute() {
+    let dir = test_config_dir().join("open-relative");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("-aCalculator");
+    std::fs::write(&file, b"x").unwrap();
+    let record = dir.join("opened.txt");
+    let _ = std::fs::remove_file(&record);
+    kget_in(&dir)
+        .env("KGET_OPEN_COMMAND", format!("record:{}", record.display()))
+        .current_dir(&dir)
+        .arg("--interactive")
+        .write_stdin("open -aCalculator\nexit\n")
+        .timeout(std::time::Duration::from_secs(20))
+        .assert()
+        .success();
+    let line = std::fs::read_to_string(&record).unwrap();
+    let opened = line
+        .strip_prefix("open\t")
+        .and_then(|l| l.strip_suffix('\n'))
+        .unwrap_or_else(|| panic!("{line:?}"));
+    let opened = std::path::Path::new(opened);
+    assert!(opened.is_absolute(), "{line:?}");
+    assert_eq!(
+        opened.canonicalize().unwrap(),
+        file.canonicalize().unwrap(),
+        "{line:?}"
+    );
+}
+
+/// The guard: in a test run (KGET_TEST, set by .cargo/config.toml) kget
+/// refuses to start the system opener unless KGET_OPEN_COMMAND allows it.
+#[cfg(not(feature = "torrent-native"))]
+#[test]
+fn test_cli_magnet_refuses_the_system_opener_in_tests() {
+    let dir = test_config_dir().join("magnet-guard");
+    std::fs::create_dir_all(&dir).unwrap();
+    kget_in(&dir)
+        .env("KGET_TEST", "1")
+        .env_remove("KGET_OPEN_COMMAND")
+        .args([
+            "-q",
+            "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+        ])
+        .timeout(std::time::Duration::from_secs(20))
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("KGET_OPEN_COMMAND"));
 }
 
 // ============================================================================
@@ -556,6 +690,86 @@ fn doctor_reports_environment() {
         .stdout(predicate::str::contains("KGet"))
         .stdout(predicate::str::contains("yt-dlp"))
         .stdout(predicate::str::contains("Features"));
+}
+
+/// `--doctor --jsonl` prints one `doctor` event and no text.
+#[test]
+fn doctor_jsonl_is_one_json_event() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = kget_in(dir.path())
+        .env("KGET_TEST", "1")
+        .args(["--doctor", "--jsonl"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 1, "{stdout}");
+    let v: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+    assert_eq!(v["v"], 1);
+    assert_eq!(v["event"], "doctor");
+    assert_eq!(v["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(
+        v["config_dir"].as_str().map(std::path::PathBuf::from),
+        Some(dir.path().to_path_buf())
+    );
+    assert!(v["features"]["keychain"].is_boolean());
+    assert_eq!(v["rules"]["organizing"], false);
+    assert!(v["tools"].as_array().is_some_and(|t| t.len() == 3));
+    // Tests never reach GitHub: the check reports why it did not run.
+    assert!(v["update"]["error"].is_string(), "{v}");
+    assert_eq!(v["daemon"]["running"], false);
+    assert!(v["proxy"].is_null());
+
+    // A proxy shows without its user and password, in both forms.
+    std::fs::write(
+        dir.path().join("config.json"),
+        r#"{"proxy": {"enabled": true, "url": "http://u:x@proxy.example:8080"}}"#,
+    )
+    .unwrap();
+    for jsonl in [true, false] {
+        let mut cmd = kget_in(dir.path());
+        cmd.env("KGET_TEST", "1").arg("--doctor");
+        if jsonl {
+            cmd.arg("--jsonl");
+        }
+        let out = String::from_utf8(cmd.output().unwrap().stdout).unwrap();
+        assert!(out.contains("proxy.example:8080"), "{out}");
+        assert!(!out.contains("u:x@"), "{out}");
+    }
+}
+
+/// `kget --doctor | head` once panicked on the closed pipe ("failed
+/// printing to stdout"); now it ends quietly, and so do the listings.
+#[cfg(unix)]
+#[test]
+fn a_closed_stdout_ends_doctor_and_listings_quietly() {
+    use std::process::Stdio;
+    let dir = tempfile::tempdir().unwrap();
+    // --history and --rules list had the same panic.
+    let runs: [&[&str]; 4] = [
+        &["--doctor"],
+        &["--doctor", "--jsonl"],
+        &["--history"],
+        &["--rules", "list"],
+    ];
+    for args in runs {
+        let mut cmd = std::process::Command::new(assert_cmd::cargo::cargo_bin!("kget"));
+        cmd.env("KGET_CONFIG_DIR", dir.path())
+            .env("KGET_KEYCHAIN", "off")
+            .env("KGET_TEST", "1")
+            .args(args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cmd.spawn().unwrap();
+        // Close the reading end before kget writes anything.
+        drop(child.stdout.take());
+        let out = child.wait_with_output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!stderr.contains("panicked"), "{args:?}: {stderr}");
+        // A listing may end by SIGPIPE, as `ls | head` does; never code 101.
+        assert_ne!(out.status.code(), Some(101), "{args:?}: {stderr}");
+    }
 }
 
 #[test]
@@ -1008,4 +1222,272 @@ fn jsonl_extract_emits_extracting_phase() {
     assert!(events[phase].get("algorithm").is_none());
     let saved = event_index(&events, |e| e["event"] == "saved");
     assert!(phase < saved);
+}
+
+/// yt-dlp never replaces a video that is already there and reports the old
+/// file as saved: a wrong `--sha256` must not remove it, with or without
+/// `--no-clobber`. A video it does write is still checked (KGE-105).
+#[cfg(unix)]
+#[test]
+fn a_video_ytdlp_kept_is_never_removed_by_the_checksum() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::TempDir::new().unwrap();
+    let fake = dir.path().join("yt-dlp");
+    std::fs::write(
+        &fake,
+        "#!/bin/sh\n\
+         if [ -n \"$KGET_FAKE_WRITE\" ]; then printf 'fresh' > \"$KGET_FAKE_VIDEO\"; fi\n\
+         echo \"KGETSAVED $KGET_FAKE_VIDEO\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let videos = dir.path().join("videos");
+    std::fs::create_dir_all(&videos).unwrap();
+    let video = videos.join("clip.mp4");
+    let wrong = "0".repeat(64);
+    let run = |extra: &[&str], write: bool| {
+        let mut cmd = kget_in(&dir.path().join("config"));
+        cmd.env("KGET_YTDLP_PATH", &fake)
+            .env("KGET_FAKE_VIDEO", &video)
+            .args(["--ytdlp", "https://video.invalid/watch?v=1", "-O"])
+            .arg(&videos)
+            .args(["--sha256", &wrong, "--jsonl"])
+            .args(extra);
+        if write {
+            cmd.env("KGET_FAKE_WRITE", "1");
+        }
+        let out = cmd.output().unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+        )
+    };
+
+    for extra in [&[][..], &["--no-clobber"][..]] {
+        std::fs::write(&video, b"the user's video").unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        std::fs::File::options()
+            .write(true)
+            .open(&video)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        let (ok, stdout) = run(extra, false);
+        assert!(ok, "{extra:?}: {stdout}");
+        assert_eq!(
+            std::fs::read(&video).unwrap(),
+            b"the user's video",
+            "{extra:?}"
+        );
+        assert!(!stdout.contains("\"verified\""), "{extra:?}: {stdout}");
+    }
+
+    // A video yt-dlp wrote now is checked: the wrong hash fails and removes it.
+    std::fs::remove_file(&video).unwrap();
+    let (ok, stdout) = run(&[], true);
+    assert!(!ok, "{stdout}");
+    assert!(stdout.contains("checksum_mismatch"), "{stdout}");
+    assert!(!video.exists());
+}
+
+/// yt-dlp gets the ffmpeg from `KGET_FFMPEG_PATH`, or else the one next to
+/// it; and a file it reports but never wrote is an error (KGE-45).
+#[cfg(unix)]
+#[test]
+fn a_video_uses_the_right_ffmpeg_and_fails_when_the_file_is_missing() {
+    use std::os::unix::fs::PermissionsExt;
+    let exe = |p: &std::path::Path, body: &str| {
+        std::fs::write(p, body).unwrap();
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    let dir = tempfile::TempDir::new().unwrap();
+    let tools = dir.path().join("tools");
+    std::fs::create_dir_all(&tools).unwrap();
+    let fake = tools.join("yt-dlp");
+    let args = dir.path().join("args.txt");
+    exe(
+        &fake,
+        "#!/bin/sh\n\
+         for a in \"$@\"; do echo \"$a\"; done > \"$KGET_FAKE_ARGS\"\n\
+         echo 'KGETSAVED /nonexistent/kge-45/clip.mp4'\n",
+    );
+    let next_to_ytdlp = tools.join("ffmpeg");
+    exe(&next_to_ytdlp, "#!/bin/sh\n");
+    let explicit = dir.path().join("my-ffmpeg");
+    exe(&explicit, "#!/bin/sh\n");
+
+    let run = |ffmpeg_env: Option<&std::path::Path>| {
+        let mut cmd = kget_in(&dir.path().join("config"));
+        cmd.env("KGET_YTDLP_PATH", &fake)
+            .env("KGET_FAKE_ARGS", &args)
+            .env_remove("KGET_FFMPEG_PATH")
+            .args(["--ytdlp", "https://video.invalid/watch?v=1", "-O"])
+            .arg(dir.path().join("videos"))
+            .arg("--jsonl");
+        if let Some(p) = ffmpeg_env {
+            cmd.env("KGET_FFMPEG_PATH", p);
+        }
+        let out = cmd.output().unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let args = std::fs::read_to_string(&args).unwrap();
+        (out.status.success(), text, args)
+    };
+    let location = |args: &str| {
+        let lines: Vec<&str> = args.lines().collect();
+        let i = lines
+            .iter()
+            .position(|l| *l == "--ffmpeg-location")
+            .expect(args);
+        lines[i + 1].to_string()
+    };
+
+    let (ok, text, got) = run(Some(&explicit));
+    assert!(!ok, "{text}");
+    assert!(
+        text.contains("/nonexistent/kge-45/clip.mp4") && text.contains("does not exist"),
+        "{text}"
+    );
+    assert_eq!(location(&got), explicit.to_str().unwrap(), "{got}");
+    assert!(got.contains("--merge-output-format"), "{got}");
+
+    let (ok, text, got) = run(None);
+    assert!(!ok, "{text}");
+    assert_eq!(location(&got), next_to_ytdlp.to_str().unwrap(), "{got}");
+}
+
+/// Text a turbo download used to write in text mode that reads like debug
+/// output. A terminal can put it right after the progress bar, on the same
+/// line, so the check looks anywhere in the output.
+const TURBO_DEBUG_TEXT: [&str; 7] = [
+    "PROGRESS:",
+    "Starting advanced download",
+    "Querying server",
+    "Total file size",
+    "Server supports range requests",
+    " chunks with ",
+    "File size verified",
+];
+
+fn assert_no_turbo_debug_lines(output: &str) {
+    for text in TURBO_DEBUG_TEXT {
+        assert!(!output.contains(text), "{text:?} in:\n{output}");
+    }
+}
+
+/// About 1.5 MB at 512 KiB/s (`TURBO_LIMIT`). The limiter lets the first
+/// second's worth through at once, so the rest takes about two seconds: long
+/// enough for the ticker that wrote the old `PROGRESS:` lines every 0.5 s.
+fn turbo_body() -> Vec<u8> {
+    b"kget turbo text output ".repeat(64 * 1024)
+}
+
+const TURBO_LIMIT: &str = "524288";
+
+#[test]
+fn turbo_text_output_has_no_debug_lines_in_a_pipe() {
+    let body = turbo_body();
+    let base = serve_body(body.clone());
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("{base}/turbo.bin");
+    let out = kget_in(dir.path())
+        .current_dir(dir.path())
+        .args(["-a", "-l", TURBO_LIMIT, &url])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}\n{stderr}");
+    assert_eq!(std::fs::read(dir.path().join("turbo.bin")).unwrap(), body);
+    assert_no_turbo_debug_lines(&stdout);
+    assert_no_turbo_debug_lines(&stderr);
+    assert!(
+        stdout.contains("Advanced download completed successfully!"),
+        "{stdout}"
+    );
+
+    // --jsonl keeps its status events.
+    let dir = tempfile::tempdir().unwrap();
+    let events = jsonl_events(dir.path(), &["--jsonl", "-a", &url]);
+    assert!(
+        events.iter().any(|e| e["event"] == "status"
+            && e["message"]
+                .as_str()
+                .is_some_and(|m| m.starts_with("File size verified"))),
+        "{events:#?}"
+    );
+}
+
+/// Runs kget with a pseudo-terminal as stdin, stdout and stderr, so the
+/// progress bar draws, and returns everything it wrote.
+#[cfg(unix)]
+fn kget_in_a_terminal(dir: &std::path::Path, args: &[&str]) -> (bool, String) {
+    use std::io::Read;
+    use std::os::fd::FromRawFd;
+    let (mut master, mut slave) = (0, 0);
+    // SAFETY: openpty writes two new descriptors; the null pointers ask for
+    // no name, default termios and default window size.
+    let rc = unsafe {
+        libc::openpty(
+            &mut master,
+            &mut slave,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    assert_eq!(rc, 0, "openpty failed");
+    // SAFETY: both descriptors were just opened and are owned here.
+    let (master, slave) = unsafe {
+        (
+            std::fs::File::from_raw_fd(master),
+            std::fs::File::from_raw_fd(slave),
+        )
+    };
+    let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin!("kget"))
+        .env("KGET_CONFIG_DIR", dir)
+        .env("KGET_KEYCHAIN", "off")
+        .current_dir(dir)
+        .args(args)
+        .stdin(slave.try_clone().unwrap())
+        .stdout(slave.try_clone().unwrap())
+        .stderr(slave)
+        .spawn()
+        .unwrap();
+    let reader = std::thread::spawn(move || {
+        let mut master = master;
+        let mut all = Vec::new();
+        let mut buf = [0u8; 4096];
+        // The read fails with EIO once the child closes the terminal.
+        while let Ok(n) = master.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            all.extend_from_slice(&buf[..n]);
+        }
+        all
+    });
+    let ok = child.wait().unwrap().success();
+    let all = reader.join().unwrap();
+    (ok, String::from_utf8_lossy(&all).into_owned())
+}
+
+#[cfg(unix)]
+#[test]
+fn turbo_text_output_has_no_debug_lines_in_a_terminal() {
+    let body = turbo_body();
+    let base = serve_body(body.clone());
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("{base}/turbo.bin");
+    let (ok, output) = kget_in_a_terminal(dir.path(), &["-a", "-l", TURBO_LIMIT, &url]);
+    assert!(ok, "{output}");
+    assert_eq!(std::fs::read(dir.path().join("turbo.bin")).unwrap(), body);
+    assert_no_turbo_debug_lines(&output);
+    assert!(
+        output.contains("Advanced download completed successfully!"),
+        "{output}"
+    );
 }

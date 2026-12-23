@@ -110,6 +110,58 @@ docker run --rm -it \
 
 - El montaje de volumen (`-v "$(pwd)":/work`) te permite editar archivos en el host y compilar/probar dentro del contenedor, manteniendo consistencia con CI y otros contribuidores.
 
+## Espacio en disco y `target/`
+
+Los builds ocupan varios GB, y cada worktree de git tiene su propio `target/`. Para
+ver cuánto se usa y elegir qué borrar (macOS/Linux):
+
+```bash
+./scripts/clean-space.sh --dry-run   # solo lista
+./scripts/clean-space.sh             # lista y pregunta antes de borrar nada
+```
+
+Deja `target/` donde Cargo lo crea, dentro del checkout. Si el disco interno es
+pequeño, pon el checkout entero en un disco externo con formato APFS (macOS) u otro
+sistema de archivos nativo. Evita exFAT: macOS crea archivos `._*` en él, lo que puede
+romper builds. `build-native-macos.sh` lee `target/release` directamente, así que no
+funciona con `CARGO_TARGET_DIR` apuntando a otro lugar.
+
+## Entradas del changelog
+
+No edites `CHANGELOG.md` ni los CHANGELOGs traducidos en un pull request. En su lugar,
+añade un fragmento: un archivo en `changelog.d/` con el nombre de la tarjeta o de la rama
+(por ejemplo `changelog.d/kge-75.md`), con la entrada en inglés, portugués y español. Cada
+PR escribe su propio archivo, así que las entradas del changelog nunca entran en
+conflicto. El formato está en [changelog.d/README.md](../changelog.d/README.md);
+compruébalo con `python3 scripts/changelog.py check` y mira el resultado con
+`python3 scripts/changelog.py preview`. El CI ejecuta la misma comprobación.
+
+## Publicar una versión (mantenedores)
+
+GitHub Actions compila y publica todas las versiones. No se compila nada en tu
+máquina y no hace falta Docker.
+
+1. Abre un PR que ponga la nueva versión en `Cargo.toml`, `crates/kget-ffi/Cargo.toml`, `Cargo.lock`,
+   `macos-app/KGet/Info.plist`, `macos-app/ShareExtension/Info.plist`,
+   `browser-extension/manifest.json`,
+   y ejecute `python3 scripts/changelog.py assemble X.Y.Z` (con `--date AAAA-MM-DD` para otro
+   día). Escribe los fragmentos en los tres CHANGELOGs como la sección `## [X.Y.Z]`, que se
+   convierte en las notas de la release, y borra los fragmentos. Para un párrafo de
+   introducción bajo el título, añade antes un fragmento con la sección `Intro`.
+   `./release.sh --dry-run` rechaza la release mientras haya fragmentos pendientes y muestra
+   lo que escribiría `assemble`.
+2. Fusiónalo y espera a que el CI pase en `main`.
+3. Con `main` actualizada, ejecuta `./release.sh --dry-run` para comprobarlo todo y luego
+   `./release.sh`. Pide confirmación e inicia el workflow Release.
+4. El workflow compila todas las plataformas, crea el tag `vX.Y.Z` y la release en GitHub,
+   publica en crates.io y actualiza el tap de Homebrew.
+
+No crees ni envíes el tag por tu cuenta: el workflow solo lo crea cuando todos los
+builds han pasado. Si crates.io o Homebrew falla después de publicar la release, usa
+"Re-run failed jobs" en esa ejecución.
+
+Para probar un build de macOS sin publicar, usa `./release.sh --local-build`.
+
 ## Guías de Estilo
 
 ### Mensajes de Commit de Git

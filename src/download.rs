@@ -556,6 +556,7 @@ pub fn download_to_path(
                     started_at,
                     optimizer.speed_limit,
                 );
+                optimizer.pace(n as u64, cancelled);
             }
         })();
         // Flush even after a read error so `downloaded` matches the file.
@@ -1004,12 +1005,12 @@ pub fn verify_file_sha256(
     }
     let hash = hex::encode(hasher.finalize());
 
-    send("Integrity check finished.");
     send(&format!("SHA256: {}", hash));
 
     if let Some(expected_hash) = expected_hash {
         let expected_hash = expected_hash.trim().to_ascii_lowercase();
         if hash != expected_hash {
+            // No "finished" first: the check failed.
             return Err(Box::new(KgetError::ChecksumMismatch {
                 algorithm: "sha256".into(),
                 expected: expected_hash,
@@ -1018,6 +1019,40 @@ pub fn verify_file_sha256(
         }
         send("SHA256 matches expected hash.");
     }
+    send("Integrity check finished.");
 
     Ok(hash)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    fn messages(expected: Option<&str>) -> (bool, Vec<String>) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f.bin");
+        std::fs::write(&path, b"abc").unwrap();
+        let seen = Mutex::new(Vec::new());
+        let cb = |m: String| seen.lock().unwrap().push(m);
+        let ok = verify_file_sha256(&path, expected, Some(&cb)).is_ok();
+        (ok, seen.into_inner().unwrap())
+    }
+
+    #[test]
+    fn a_failed_check_never_says_it_finished() {
+        let abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let (ok, seen) = messages(Some(abc));
+        assert!(ok);
+        assert_eq!(
+            seen.last().map(String::as_str),
+            Some("Integrity check finished.")
+        );
+        assert!(seen.iter().any(|m| m == "SHA256 matches expected hash."));
+
+        let (ok, seen) = messages(Some(&"0".repeat(64)));
+        assert!(!ok);
+        assert!(!seen.iter().any(|m| m.contains("finished")), "{seen:?}");
+        assert!(seen.iter().any(|m| m == &format!("SHA256: {abc}")));
+    }
 }

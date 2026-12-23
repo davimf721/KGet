@@ -26,6 +26,8 @@ struct Behavior {
     fail_first_with: Option<u16>,
     /// Extra response headers
     headers: Vec<(&'static str, &'static str)>,
+    /// Send the body in 16 KiB pieces with this pause between them
+    chunk_delay: Option<Duration>,
 }
 
 struct Server {
@@ -129,7 +131,19 @@ fn serve(body: Vec<u8>, b: Behavior) -> Server {
                             slice = &slice[..t.min(slice.len())];
                         }
                     }
-                    let _ = stream.write_all(slice);
+                    match b.chunk_delay {
+                        Some(delay) => {
+                            for piece in slice.chunks(16 * 1024) {
+                                if stream.write_all(piece).is_err() {
+                                    return;
+                                }
+                                std::thread::sleep(delay);
+                            }
+                        }
+                        None => {
+                            let _ = stream.write_all(slice);
+                        }
+                    }
                     let _ = stream.flush();
                 });
             }
@@ -645,4 +659,141 @@ fn builder_does_not_retry_404() {
         .unwrap_err();
     assert!(matches!(err, kget::KgetError::NotFound(_)), "{err:?}");
     assert_eq!(hits.load(Ordering::SeqCst), 1, "404 is permanent");
+}
+
+/// Two Ctrl+C in a row while turbo mode saves its `.kget` (the macOS app
+/// pauses with one SIGINT and cancels with a second): the state on disk is
+/// always whole and true, no temporary file is left, and `-c` finishes the
+/// file correctly. The signals land at a different moment each round, so
+/// they hit the periodic saves as well as the final one.
+#[cfg(unix)]
+#[test]
+fn two_sigints_during_a_turbo_state_save_leave_a_valid_kget() {
+    use std::process::{Command, Stdio};
+
+    let body = pattern(6 * 1024 * 1024);
+    let server = serve(
+        body.clone(),
+        Behavior {
+            ranges: true,
+            chunk_delay: Some(Duration::from_millis(20)),
+            ..Default::default()
+        },
+    );
+    let dir = TempDir::new().unwrap();
+    let out = dir.path().join("big.bin");
+    let part = kget::download::part_path_for(&out);
+    let mut state_path = out.clone().into_os_string();
+    state_path.push(".kget");
+    let state_path = std::path::PathBuf::from(state_path);
+    let kget = |extra: &[&str]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_kget"));
+        cmd.env("KGET_CONFIG_DIR", dir.path().join("config"))
+            .env("KGET_KEYCHAIN", "off")
+            .args(["-a", "-c", "-q"])
+            .args(extra)
+            .arg(format!("{}/big.bin", server.base))
+            .arg("-O")
+            .arg(&out)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        cmd
+    };
+    // The first launch of a new binary can take seconds on macOS.
+    assert!(kget(&["--version"]).status().unwrap().success());
+
+    // Bytes marked done in the saved state, if it parses.
+    let saved_done = || -> Option<u64> {
+        let state: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&state_path).ok()?).ok()?;
+        Some(
+            state["chunks"]
+                .as_array()?
+                .iter()
+                .filter_map(|c| c["done"].as_u64())
+                .sum(),
+        )
+    };
+
+    let mut rounds_with_progress = 0;
+    for round in 0..8u64 {
+        let before = saved_done().unwrap_or(0);
+        let mut child = kget(&[]).spawn().unwrap();
+        // Signal once this run has saved progress of its own, at a
+        // different point of the 1 s save cycle each round.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while saved_done().unwrap_or(0) <= before && child.try_wait().unwrap().is_none() {
+            assert!(
+                Instant::now() < deadline,
+                "round {round}: no progress saved"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(round * 130));
+        // Either kill may find the process gone: the first SIGINT can end it
+        // (or the download can finish) before the second. The child is not
+        // reaped until `wait` below, so its pid cannot be reused meanwhile;
+        // macOS still answers ESRCH for an exited, unreaped process, so the
+        // kills' own status says nothing. The exit code and the .kget below
+        // are what this test checks.
+        Command::new("sh")
+            .arg("-c")
+            .arg(format!(
+                "kill -INT {0} 2>/dev/null; sleep 0.00{1}; kill -INT {0} 2>/dev/null; exit 0",
+                child.id(),
+                round % 4
+            ))
+            .status()
+            .unwrap();
+        let status = child.wait().unwrap();
+        if out.exists() {
+            break; // finished before the signals
+        }
+        assert_eq!(status.code(), Some(130), "round {round}");
+
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "round {round}: {leftovers:?}");
+
+        let Ok(raw) = std::fs::read(&state_path) else {
+            continue; // cancelled before the first save
+        };
+        let state: serde_json::Value = serde_json::from_slice(&raw)
+            .unwrap_or_else(|e| panic!("round {round}: .kget is not JSON ({e})"));
+        let total = state["total_size"].as_u64().unwrap();
+        assert_eq!(total, body.len() as u64);
+        let on_disk = std::fs::read(&part).unwrap();
+        let mut next = 0;
+        for c in state["chunks"].as_array().unwrap() {
+            let (start, end, done) = (
+                c["start"].as_u64().unwrap(),
+                c["end"].as_u64().unwrap(),
+                c["done"].as_u64().unwrap(),
+            );
+            assert_eq!(start, next, "round {round}: chunks tile the file");
+            assert!(done <= end - start);
+            let (a, b) = (start as usize, (start + done) as usize);
+            assert!(
+                on_disk.get(a..b) == Some(&body[a..b]),
+                "round {round}: bytes {a}..{b} marked done are not in the .part"
+            );
+            next = end;
+        }
+        assert_eq!(next, total, "round {round}: chunks tile the file");
+        rounds_with_progress += 1;
+    }
+    assert!(
+        rounds_with_progress >= 4,
+        "only {rounds_with_progress} rounds"
+    );
+
+    let finished = kget(&[]).status().unwrap();
+    assert!(finished.success());
+    assert_eq!(std::fs::read(&out).unwrap(), body);
+    assert!(!state_path.exists() && !part.exists());
 }

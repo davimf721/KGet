@@ -511,44 +511,9 @@ fn is_connection_error(e: &RpcError) -> bool {
 /// Open `path` with its default application, or select it in the file
 /// manager (`select`). Returns whether a process was started.
 fn launch_file_manager(path: &Path, select: bool) -> bool {
-    use std::process::{Command, Stdio};
-    let mut cmd;
-    if cfg!(target_os = "macos") {
-        cmd = Command::new("open");
-        if select {
-            cmd.arg("-R");
-        }
-        cmd.arg(path);
-    } else if cfg!(windows) {
-        cmd = Command::new("explorer");
-        if select {
-            #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt;
-                cmd.raw_arg(format!("/select,\"{}\"", path.display()));
-            }
-        } else {
-            cmd.arg(path);
-        }
-    } else {
-        cmd = Command::new("xdg-open");
-        let target = if select {
-            path.parent().unwrap_or(path)
-        } else {
-            path
-        };
-        cmd.arg(target);
-    }
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    match cmd.spawn() {
-        Ok(mut child) => {
-            std::thread::spawn(move || child.wait());
-            true
-        }
-        Err(_) => false,
-    }
+    use crate::system_open::{Action, open};
+    let action = if select { Action::Reveal } else { Action::Open };
+    matches!(open(action, path.as_os_str()), Ok(true))
 }
 
 /// `kget native-host <caller…>`: check the caller and serve stdin/stdout.

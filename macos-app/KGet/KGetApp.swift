@@ -20,6 +20,10 @@ struct KGetApp: App {
                 .onOpenURL { url in
                     handleURL(url)
                 }
+                // A link goes to the window already open, instead of making a
+                // new one each time; with none open, SwiftUI still makes one
+                // (KGE-113).
+                .handlesExternalEvents(preferring: ["*"], allowing: ["*"])
         }
         .commands {
             CommandGroup(replacing: .newItem) {
@@ -43,30 +47,9 @@ struct KGetApp: App {
         }
     }
     
+    /// Links from outside the app only fill in the New Download sheet.
     private func handleURL(_ url: URL) {
-        if url.scheme == "kget" {
-            // Share Extension sends: kget://download?url=<percent-encoded original URL>
-            if url.host == "download",
-               let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
-               let urlParam = components.queryItems?.first(where: { $0.name == "url" })?.value {
-                downloadManager.startDownload(url: urlParam)
-                return
-            }
-            // Legacy: kget://host/path -> https://host/path
-            var comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
-            comps?.scheme = "https"
-            if let downloadURL = comps?.url {
-                downloadManager.startDownload(url: downloadURL.absoluteString)
-            }
-        } else if url.scheme == "magnet" {
-            downloadManager.startDownload(url: url.absoluteString)
-        } else if url.scheme == "webdav" || url.scheme == "webdavs" {
-            downloadManager.startDownload(url: url.absoluteString)
-        } else if url.isFileURL && url.pathExtension.lowercased() == "torrent" {
-            downloadManager.startDownload(url: url.path)
-        } else if url.isFileURL {
-            downloadManager.startDownload(url: url.path)
-        }
+        downloadManager.offerLink(url)
     }
 }
 
@@ -91,18 +74,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
         return false // Keep running in menu bar
     }
     
-    func application(_ application: NSApplication, open urls: [URL]) {
-        for url in urls {
-            if url.isFileURL && url.pathExtension.lowercased() == "torrent" {
-                // .torrent files are handled by the native torrent client
-                DownloadManager.shared.startDownload(url: url.path)
-            } else if url.scheme == "magnet" {
-                // Use KGet's native torrent client for magnet links
-                DownloadManager.shared.startDownload(url: url.absoluteString)
-            }
-        }
-    }
-    
+    // No application(_:open:) here: with it, SwiftUI hands the links to the
+    // delegate instead of the window group's onOpenURL, which also opens the
+    // window when the app runs only in the menu bar (KGE-108).
+
     // Handle notifications when app is in foreground
     func userNotificationCenter(_ center: UNUserNotificationCenter, 
                                 willPresent notification: UNNotification,

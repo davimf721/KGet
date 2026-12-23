@@ -34,7 +34,7 @@ use crate::events::{FileEntry, FileProgressEntry, JsonEvent, Phase, SpeedMeter};
 use crate::ftp::FtpDownloader;
 use crate::metalink;
 use crate::optimization::Optimizer;
-use crate::organize::{Preempted, apply_rules, check_duplicate, dedupe_after};
+use crate::organize::{Preempted, check_duplicate, dedupe_after, rules_for};
 use crate::protocol::{self, Protocol};
 use crate::queue::{DownloadHistory, EntryStatus, HistoryEntry};
 use crate::sftp::SftpDownloader;
@@ -214,6 +214,9 @@ pub struct RunContext {
     /// stdin/stderr are not terminals, so background jobs never block on a
     /// prompt.
     pub credential_prompts: bool,
+    /// Global limit shared with other jobs (set by the job queue; `None` =
+    /// only the configured per-download limit)
+    pub limiter: Option<crate::bandwidth::RateLimiter>,
 }
 
 impl RunContext {
@@ -225,6 +228,7 @@ impl RunContext {
             cancel_aware: None,
             record_history: true,
             credential_prompts: false,
+            limiter: None,
         }
     }
 
@@ -328,11 +332,35 @@ pub fn is_cancel_aware(proto: Protocol) -> bool {
         proto,
         Protocol::Http
             | Protocol::WebDav
+            | Protocol::Ftp
+            | Protocol::Sftp
             | Protocol::Torrent
             | Protocol::Video
             | Protocol::HuggingFace
             | Protocol::Ollama
     )
+}
+
+/// Whether running the same job again continues the `.part` a cancelled run
+/// left. Turbo HTTP always resumes, FTP and SFTP do unless the file is
+/// overwritten, and plain HTTP and WebDAV only with `resume` (`-c`); the
+/// other protocols resume on their own.
+pub fn resumes_on_rerun(job: &DownloadJob) -> bool {
+    match job.protocol() {
+        Protocol::Http => job.advanced || job.resume,
+        Protocol::WebDav => job.resume,
+        Protocol::Ftp | Protocol::Sftp => job.resume || job.overwrite != OverwritePolicy::Overwrite,
+        _ => true,
+    }
+}
+
+/// What the CLI prints after a cancelled `job`: how to resume it.
+pub fn cancelled_message(job: &DownloadJob) -> &'static str {
+    if resumes_on_rerun(job) {
+        "Download cancelled; run the same command again to resume."
+    } else {
+        "Download cancelled; run the same command again with -c to resume (without it the download starts over)."
+    }
 }
 
 // ============================================================================
@@ -353,10 +381,11 @@ pub fn run_job(
     // Smart rules may change the destination, tags and per-download settings.
     let mut job = job.clone();
     let mut ruled_ctx = ctx.clone();
-    let (tags, rule_check) = match apply_rules(&mut job, &mut ruled_ctx, reporter, proto) {
-        Ok(tags) => (tags, Ok(())),
-        Err(e) => (job.tags.clone(), Err(e)),
-    };
+    let (tags, rule_command, rule_check) =
+        match rules_for(&mut job, &mut ruled_ctx, reporter, proto) {
+            Ok((tags, run)) => (tags, run, Ok(())),
+            Err(e) => (job.tags.clone(), None, Err(e)),
+        };
     let job = &job;
     let ctx = &ruled_ctx;
     reporter.emit(&JsonEvent::Started {
@@ -383,6 +412,22 @@ pub fn run_job(
     let started = std::time::Instant::now();
     let mut content_sha: Option<String> = None;
     let mut skipped = false;
+    // `--no-clobber` kept an existing file: it was not downloaded, so it is
+    // neither checked nor removed, and no checksum is claimed for it.
+    let mut kept = false;
+    // A checksum was computed (or checked by the engine) for this file.
+    let mut checked = false;
+    let job_started = std::time::SystemTime::now();
+    // The file `--no-clobber` would keep, when its name is known up front.
+    let existing = (job.overwrite == OverwritePolicy::Skip)
+        .then(|| {
+            absolute(&utils::resolve_output_path(
+                job.output.clone(),
+                &job.url,
+                "download",
+            ))
+        })
+        .filter(|p| p.exists());
     let result = match rule_check.and_then(|()| check_duplicate(job, ctx, reporter, proto)) {
         Err(e) => Err(e),
         Ok(Some(Preempted::Skipped(path))) => {
@@ -393,16 +438,33 @@ pub fn run_job(
             content_sha = sha;
             Ok(Outcome::Saved(Some(path)))
         }
-        Ok(None) => dispatch(job, ctx, reporter, proto, &creds).and_then(|outcome| {
-            // Checksums and dedupe apply to single files, not hf:// directories.
-            if let Outcome::Saved(Some(path)) = &outcome
-                && path.is_file()
-            {
-                let verified = post_verify(job, ctx, reporter, path)?;
-                content_sha = dedupe_after(job, reporter, path, verified);
-            }
-            Ok(outcome)
-        }),
+        Ok(None) => {
+            let result = dispatch(job, ctx, reporter, proto, &creds, &mut kept);
+            result.and_then(|outcome| {
+                // Checksums and dedupe apply to single files, not hf:// directories.
+                if let Outcome::Saved(Some(path)) = &outcome
+                    && path.is_file()
+                {
+                    // The HTTP engine (also WebDAV) skips an existing file
+                    // under --no-clobber without saying so, and yt-dlp never
+                    // replaces one: it is the file that existed before the
+                    // job, or (for a name the server or yt-dlp chose) one
+                    // not modified since well before it started.
+                    kept = kept
+                        || ((job.overwrite == OverwritePolicy::Skip || proto == Protocol::Video)
+                            && (existing.as_deref() == Some(path.as_path())
+                                || untouched_since(path, job_started)));
+                    if kept {
+                        note_kept(job, reporter, path);
+                    } else {
+                        let verified = post_verify(job, ctx, reporter, proto, path)?;
+                        checked = has_checksum(job);
+                        content_sha = dedupe_after(job, reporter, path, verified);
+                    }
+                }
+                Ok(outcome)
+            })
+        }
     };
     // Offer to save / save accepted passwords once the progress output is done.
     creds.finish();
@@ -410,7 +472,18 @@ pub fn run_job(
     let cancelled = ctx.cancelled();
     if ctx.record_history && !skipped && !matches!(proto, Protocol::Metalink) {
         let elapsed = started.elapsed();
-        record_history(job, proto, &result, cancelled, elapsed, &tags, content_sha);
+        record_history(
+            job,
+            proto,
+            &result,
+            cancelled,
+            elapsed,
+            &tags,
+            FileCheck {
+                sha256: content_sha,
+                checked,
+            },
+        );
     }
 
     match &result {
@@ -434,6 +507,26 @@ pub fn run_job(
                     path: p.to_string_lossy().into_owned(),
                     bytes,
                 });
+                // The rule's command, for a file this job saved or linked
+                // (not one --no-clobber kept or a skipped duplicate).
+                if let Some(cmd) = &rule_command
+                    && !skipped
+                    && !kept
+                    && !cancelled
+                {
+                    let path = std::path::absolute(p).unwrap_or_else(|_| p.clone());
+                    let values = crate::rules::command::Values {
+                        path: &path,
+                        url: &job.url,
+                        size: bytes,
+                    };
+                    // The command stops on a cancel (the first Ctrl+C in
+                    // the CLI), whatever the protocol was.
+                    if let Some(flag) = &ctx.cancel_aware {
+                        flag.store(true, Ordering::SeqCst);
+                    }
+                    crate::rules::command::run_after(cmd, &values, &ctx.cancel, reporter);
+                }
             }
             reporter.emit(&JsonEvent::Completed);
         }
@@ -535,6 +628,14 @@ fn torrent_progress(stats: &crate::events::TorrentStats) -> JsonEvent {
     }
 }
 
+/// What the history may say about the saved file's content.
+struct FileCheck {
+    /// SHA-256 computed from the file (never a typed one).
+    sha256: Option<String>,
+    /// A checksum asked for was checked.
+    checked: bool,
+}
+
 /// History entry for a finished job (best-effort; never fails the download).
 fn record_history(
     job: &DownloadJob,
@@ -543,14 +644,14 @@ fn record_history(
     cancelled: bool,
     elapsed: std::time::Duration,
     tags: &[String],
-    sha256: Option<String>,
+    check: FileCheck,
 ) {
     let output_dir = job
         .output
         .as_deref()
         .map(utils::expand_tilde)
         .unwrap_or_else(|| ".".into());
-    let mut entry = HistoryEntry::new(&job.url, &output_dir, job.sha256.as_deref());
+    let mut entry = HistoryEntry::new(&history_url(job, proto), &output_dir, job.sha256.as_deref());
     // `-o file.bin`: record that name, so a failed or cancelled entry can be
     // retried/resumed from the right `.part` file.
     if matches!(
@@ -589,25 +690,69 @@ fn record_history(
         Err(e) if matches!(e.downcast_ref(), Some(KgetError::ChecksumMismatch { .. })) => {
             Some(false)
         }
-        Ok(Outcome::Saved(_))
-            if job.sha256.is_some() || job.checksum.is_some() || job.checksum_url.is_some() =>
-        {
-            Some(true)
-        }
+        // Only a file that was checked (post_verify, or the HTTP engine);
+        // not a torrent, a directory, or a file kept by --no-clobber.
+        Ok(Outcome::Saved(Some(_))) if check.checked => Some(true),
         _ => None,
     };
     entry.tags = tags.to_vec();
     if status == EntryStatus::Completed {
-        entry.sha256 = sha256;
+        entry.sha256 = check.sha256;
     }
     let _ = DownloadHistory::append(entry, status, error_msg);
 }
 
-/// Optional checksum verification for `--checksum` / `--checksum-url`.
+/// `--sha256`, `--checksum` or `--checksum-url` was given.
+fn has_checksum(job: &DownloadJob) -> bool {
+    job.sha256.is_some() || job.checksum.is_some() || job.checksum_url.is_some()
+}
+
+/// `path` was last modified more than two seconds before `since`, so it
+/// existed before the job (the margin covers coarse file system clocks,
+/// such as FAT's two seconds).
+fn untouched_since(path: &Path, since: std::time::SystemTime) -> bool {
+    std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .is_ok_and(|t| t + std::time::Duration::from_secs(2) < since)
+}
+
+/// Say that an existing file was kept, and that its checksum was not
+/// checked when one was asked for.
+fn note_kept(job: &DownloadJob, reporter: &Reporter, path: &Path) {
+    if !has_checksum(job) {
+        return;
+    }
+    let message = format!(
+        "{} already exists and was kept (--no-clobber); its checksum was not checked",
+        path.display()
+    );
+    if reporter.events.is_some() {
+        reporter.emit(&JsonEvent::Status { message });
+    } else if !reporter.quiet {
+        println!("{message}");
+    }
+}
+
+/// Whether `proto`'s engine already compared the file with `--sha256`
+/// (and failed on a mismatch): the HTTP engine, which WebDAV and Hugging
+/// Face files also go through. Any other protocol (FTP, SFTP, video,
+/// Ollama...) is checked by [`post_verify`].
+fn engine_checks_sha256(proto: Protocol) -> bool {
+    matches!(
+        proto,
+        Protocol::Http | Protocol::WebDav | Protocol::HuggingFace
+    )
+}
+
+/// Checksum verification for `--checksum` / `--checksum-url`, and for
+/// `--sha256` when the engine did not check it ([`engine_checks_sha256`]).
+/// Returns the file's SHA-256 only when it was computed (here or by the
+/// engine), never a value that was only typed in.
 fn post_verify(
     job: &DownloadJob,
     ctx: &RunContext,
     reporter: &Reporter,
+    proto: Protocol,
     path: &Path,
 ) -> Result<Option<String>, BoxError> {
     let mut expected = job.checksum.clone();
@@ -639,16 +784,45 @@ fn post_verify(
             ))));
         }
     }
-    let Some((algo, want)) = expected else {
-        if let Some(h) = &job.sha256 {
-            reporter.emit(&JsonEvent::Verified {
-                algorithm: "sha256".into(),
-                hash: h.trim().to_ascii_lowercase(),
-                ok: true,
-            });
+    let typed_sha256 = job.sha256.as_ref().map(|h| h.trim().to_ascii_lowercase());
+    let mut checks: Vec<(ChecksumAlgorithm, String)> = expected.into_iter().collect();
+    if let Some(h) = &typed_sha256 {
+        if engine_checks_sha256(proto) {
+            // Checked by the engine, which fails on a mismatch.
+            if checks.is_empty() {
+                reporter.emit(&JsonEvent::Verified {
+                    algorithm: "sha256".into(),
+                    hash: h.clone(),
+                    ok: true,
+                });
+            }
+        } else if !checks
+            .iter()
+            .any(|(a, w)| *a == ChecksumAlgorithm::Sha256 && w.trim().eq_ignore_ascii_case(h))
+        {
+            checks.push((ChecksumAlgorithm::Sha256, h.clone()));
         }
-        return Ok(job.sha256.as_ref().map(|h| h.trim().to_ascii_lowercase()));
-    };
+    }
+    if checks.is_empty() {
+        return Ok(typed_sha256.filter(|_| engine_checks_sha256(proto)));
+    }
+    let mut sha256 = typed_sha256.filter(|_| engine_checks_sha256(proto));
+    for (algo, want) in checks {
+        if let Some(got) = verify_one(reporter, path, algo, &want)? {
+            sha256 = Some(got);
+        }
+    }
+    Ok(sha256)
+}
+
+/// Compute `algo` of `path` and compare it with `want`; a mismatch removes
+/// the file and fails. Returns the hash when it is a SHA-256.
+fn verify_one(
+    reporter: &Reporter,
+    path: &Path,
+    algo: ChecksumAlgorithm,
+    want: &str,
+) -> Result<Option<String>, BoxError> {
     if !reporter.quiet {
         println!("Verifying {}...", algo.name());
     }
@@ -659,12 +833,14 @@ fn post_verify(
     let got = compute_checksum(path, &algo)?;
     let want = want.trim().to_ascii_lowercase();
     let ok = got == want;
-    reporter.emit(&JsonEvent::Verified {
-        algorithm: algo.name().into(),
-        hash: got.clone(),
-        ok,
-    });
-    if !ok {
+    if ok {
+        // A mismatch is reported once, with the error, by `run_job`.
+        reporter.emit(&JsonEvent::Verified {
+            algorithm: algo.name().into(),
+            hash: got.clone(),
+            ok,
+        });
+    } else {
         let _ = std::fs::remove_file(path);
         return Err(Box::new(KgetError::ChecksumMismatch {
             algorithm: algo.name().into(),
@@ -711,9 +887,11 @@ fn dispatch(
     reporter: &Reporter,
     proto: Protocol,
     creds: &Arc<CredentialResolver>,
+    kept: &mut bool,
 ) -> Result<Outcome, BoxError> {
     let config = &ctx.config;
-    let optimizer = Optimizer::from_config(config.optimization.clone());
+    let optimizer =
+        Optimizer::from_config(config.optimization.clone()).with_limiter(ctx.limiter.clone());
     let jsonl = reporter.jsonl();
     let quiet = reporter.quiet || jsonl;
     let status = event_status(reporter);
@@ -785,6 +963,14 @@ fn dispatch(
                         )
                     }
                     VideoEvent::Saved(path) if !jsonl => println!("SAVED: {path}"),
+                    // Structured for --jsonl, so the apps can show it (KGE-45).
+                    VideoEvent::Log(l) if l == crate::ytdlp::FFMPEG_MISSING_NOTE => {
+                        if jsonl {
+                            status(l);
+                        } else if !quiet {
+                            eprintln!("Note: {l}");
+                        }
+                    }
                     VideoEvent::Log(l) if !quiet => println!("{l}"),
                     _ => {}
                 },
@@ -792,6 +978,14 @@ fn dispatch(
             Ok(Outcome::Saved(Some(PathBuf::from(saved))))
         }
         Protocol::WebDav => {
+            if job.advanced {
+                // Say so rather than ignore -a in silence (KGE-110).
+                let note = "Turbo (-a) is not used for WebDAV: downloading in one stream";
+                if reporter.events.is_none() && !quiet {
+                    eprintln!("Note: {note}");
+                }
+                status(note.into());
+            }
             let output = utils::resolve_output_path(job.output.clone(), &job.url, "webdav_output");
             let options = DownloadOptions {
                 expected_sha256: job.sha256.clone(),
@@ -839,11 +1033,13 @@ fn dispatch(
             )
             .with_config(config.ftp.clone())
             .with_credentials(creds.clone())
+            .with_cancel_token(ctx.cancel.clone())
             .with_resume(job.resume || job.overwrite != OverwritePolicy::Overwrite);
             if let Some(cb) = event_progress(reporter) {
                 dl = dl.with_progress_callback(cb);
             }
             if job.overwrite == OverwritePolicy::Skip && Path::new(&output).exists() {
+                *kept = true;
                 return Ok(Outcome::Saved(Some(absolute(&output))));
             }
             dl.download()?;
@@ -852,6 +1048,7 @@ fn dispatch(
         Protocol::Sftp => {
             let output = utils::resolve_output_path(job.output.clone(), &job.url, "sftp_output");
             if job.overwrite == OverwritePolicy::Skip && Path::new(&output).exists() {
+                *kept = true;
                 return Ok(Outcome::Saved(Some(absolute(&output))));
             }
             let mut dl = SftpDownloader::new(
@@ -863,6 +1060,7 @@ fn dispatch(
             )
             .with_key_path(config.sftp.key_path.clone())
             .with_credentials(creds.clone())
+            .with_cancel_token(ctx.cancel.clone())
             .with_resume(job.resume || job.overwrite != OverwritePolicy::Overwrite);
             if let Some(cb) = event_progress(reporter) {
                 dl = dl.with_progress_callback(cb);
@@ -982,6 +1180,7 @@ fn dispatch(
                         if !quiet {
                             println!("File already exists, skipping: {}", output_abs.display());
                         }
+                        *kept = true;
                         return Ok(Outcome::Saved(Some(output_abs)));
                     }
                     OverwritePolicy::Rename | OverwritePolicy::Overwrite => {}
@@ -1073,7 +1272,8 @@ fn transfer_options(
 ) -> crate::fetch::TransferOptions {
     crate::fetch::TransferOptions {
         proxy: ctx.config.proxy.clone(),
-        optimizer: Optimizer::from_config(ctx.config.optimization.clone()),
+        optimizer: Optimizer::from_config(ctx.config.optimization.clone())
+            .with_limiter(ctx.limiter.clone()),
         cancel: ctx.cancel.clone(),
         retries: job.retries,
         timeout: job.timeout,
@@ -1093,6 +1293,19 @@ fn report_model(done: &crate::fetch::ModelDownload, quiet: bool) {
             humansize::format_size(done.bytes, humansize::BINARY),
             done.path.display()
         );
+    }
+}
+
+/// The URL recorded in the history: a local `.torrent` or `.meta4` file as
+/// an absolute path, so a retry works from any folder (KGE-110).
+fn history_url(job: &DownloadJob, proto: Protocol) -> String {
+    let local_file = matches!(proto, Protocol::Torrent | Protocol::Metalink)
+        && !job.url.contains("://")
+        && Path::new(&job.url).is_file();
+    if local_file {
+        absolute(&job.url).to_string_lossy().into_owned()
+    } else {
+        job.url.clone()
     }
 }
 
@@ -1284,6 +1497,94 @@ pub fn parse_extra_headers(raw: &[String]) -> Vec<(String, String)> {
         .collect()
 }
 
+/// When a queued download should start, as Unix seconds (`kget queue add
+/// --at`, the MCP `start_at` argument). Accepted forms:
+///
+/// - `HH:MM` — the next occurrence of that local time (today, or tomorrow
+///   when it has passed), like `kget --at`; never in the past.
+/// - `YYYY-MM-DD HH:MM[:SS]` (also with `T` instead of the space) — local time.
+/// - RFC 3339 with an offset (`2026-12-20T03:00:00-03:00`).
+///
+/// A full date that is not in the future is an error. A local time skipped
+/// by a DST jump starts one hour later; an ambiguous one (clocks going back)
+/// is the earlier of the two.
+pub fn parse_start_time(spec: &str) -> Result<u64, BoxError> {
+    parse_start_time_at(spec, &chrono::Local::now())
+}
+
+/// [`parse_start_time`] relative to `now` (its time zone is the local one).
+pub fn parse_start_time_at<Tz: chrono::TimeZone>(
+    spec: &str,
+    now: &chrono::DateTime<Tz>,
+) -> Result<u64, BoxError> {
+    use chrono::{NaiveDateTime, NaiveTime};
+
+    let spec = spec.trim();
+    let tz = now.timezone();
+    let resolve = |naive: NaiveDateTime| {
+        tz.from_local_datetime(&naive)
+            .earliest()
+            .or_else(|| {
+                tz.from_local_datetime(&(naive + chrono::Duration::hours(1)))
+                    .earliest()
+            })
+            .map(|t| t.timestamp())
+            .ok_or_else(|| {
+                BoxError::from(format!("'{spec}' does not exist in the local time zone"))
+            })
+    };
+
+    let ts = if let Ok(time) = NaiveTime::parse_from_str(spec, "%H:%M") {
+        let mut date = now.date_naive();
+        if now.time() >= time {
+            date = date.succ_opt().ok_or("Invalid date")?;
+        }
+        resolve(date.and_time(time))?
+    } else {
+        let local = [
+            "%Y-%m-%d %H:%M",
+            "%Y-%m-%d %H:%M:%S",
+            "%Y-%m-%dT%H:%M",
+            "%Y-%m-%dT%H:%M:%S",
+        ]
+        .iter()
+        .find_map(|f| NaiveDateTime::parse_from_str(spec, f).ok());
+        let ts = match local {
+            Some(naive) => resolve(naive)?,
+            None => chrono::DateTime::parse_from_rfc3339(spec)
+                .map_err(|_| {
+                    format!(
+                        "Invalid time '{spec}'. Expected HH:MM, \"YYYY-MM-DD HH:MM\" or an RFC 3339 timestamp"
+                    )
+                })?
+                .timestamp(),
+        };
+        if ts <= now.timestamp() {
+            return Err(format!("The time '{spec}' is in the past").into());
+        }
+        ts
+    };
+    u64::try_from(ts).map_err(|_| format!("The time '{spec}' is out of range").into())
+}
+
+/// `YYYY-MM-DD HH:MM` in local time for a Unix timestamp (seconds).
+pub fn format_local_time(ts: u64) -> String {
+    use chrono::TimeZone;
+    i64::try_from(ts)
+        .ok()
+        .and_then(|t| chrono::Local.timestamp_opt(t, 0).single())
+        .map(|t| t.format("%Y-%m-%d %H:%M").to_string())
+        .unwrap_or_else(|| ts.to_string())
+}
+
+/// Unix time of the next occurrence of `time` (`HH:MM`, local time), the
+/// form `kget --at` takes.
+pub fn next_start_time(time: &str) -> Result<u64, BoxError> {
+    chrono::NaiveTime::parse_from_str(time.trim(), "%H:%M")
+        .map_err(|_| format!("Invalid time '{time}'. Expected HH:MM (24-hour)"))?;
+    parse_start_time(time)
+}
+
 /// Sleep until the next occurrence of `time` (format `HH:MM`, local time).
 ///
 /// Uses the system time zone (including on Windows) and re-checks the clock
@@ -1342,6 +1643,114 @@ pub fn wait_until(time: &str, quiet: bool) -> Result<(), BoxError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_local_torrent_goes_to_the_history_as_an_absolute_path() {
+        // cargo runs tests in the crate root, where Cargo.toml exists.
+        let local = DownloadJob::new("Cargo.toml");
+        let url = history_url(&local, Protocol::Torrent);
+        assert!(Path::new(&url).is_absolute(), "{url}");
+        assert!(url.ends_with("Cargo.toml"));
+        // Links and missing files stay as typed.
+        for u in [
+            "magnet:?xt=urn:btih:abc",
+            "https://x.y/a.torrent",
+            "missing.torrent",
+        ] {
+            assert_eq!(history_url(&DownloadJob::new(u), Protocol::Torrent), u);
+        }
+        assert_eq!(history_url(&local, Protocol::Http), "Cargo.toml");
+    }
+
+    #[test]
+    fn ftp_and_sftp_stop_cleanly_on_cancel() {
+        // The CLI's first Ctrl+C then cancels them (keeping the `.part`)
+        // instead of exiting at once.
+        assert!(is_cancel_aware(Protocol::Ftp));
+        assert!(is_cancel_aware(Protocol::Sftp));
+        assert!(!is_cancel_aware(Protocol::Metalink));
+    }
+
+    #[test]
+    fn the_cancel_message_says_when_a_rerun_needs_c() {
+        let job = |url: &str, advanced: bool, resume: bool, overwrite| {
+            let mut j = DownloadJob::new(url.to_string());
+            j.advanced = advanced;
+            j.resume = resume;
+            j.overwrite = overwrite;
+            j
+        };
+        let o = OverwritePolicy::Overwrite;
+        let needs_c = [
+            job("https://h/a.bin", false, false, o),
+            job("ftp://h/a.bin", false, false, o),
+            job("sftp://h/a.bin", false, false, o),
+        ];
+        for j in &needs_c {
+            assert!(!resumes_on_rerun(j), "{}", j.url);
+            assert!(cancelled_message(j).contains("with -c"), "{}", j.url);
+        }
+        let resumes = [
+            job("https://h/a.bin", true, false, o),
+            job("https://h/a.bin", false, true, o),
+            job("ftp://h/a.bin", false, true, o),
+            job("ftp://h/a.bin", false, false, OverwritePolicy::Rename),
+            job("hf://org/model", false, false, o),
+        ];
+        for j in &resumes {
+            assert!(resumes_on_rerun(j), "{}", j.url);
+            assert!(!cancelled_message(j).contains("-c"), "{}", j.url);
+        }
+    }
+
+    #[test]
+    fn start_time_parsing() {
+        use chrono::{FixedOffset, TimeZone};
+        let tz = FixedOffset::west_opt(3 * 3600).unwrap();
+        let now = tz.with_ymd_and_hms(2026, 12, 15, 10, 0, 0).unwrap();
+        let at =
+            |y, mo, d, h, mi| tz.with_ymd_and_hms(y, mo, d, h, mi, 0).unwrap().timestamp() as u64;
+
+        // HH:MM is the next occurrence: later today, else tomorrow.
+        assert_eq!(
+            parse_start_time_at("23:30", &now).unwrap(),
+            at(2026, 12, 15, 23, 30)
+        );
+        assert_eq!(
+            parse_start_time_at("09:59", &now).unwrap(),
+            at(2026, 12, 16, 9, 59)
+        );
+        assert_eq!(
+            parse_start_time_at("10:00", &now).unwrap(),
+            at(2026, 12, 16, 10, 0)
+        );
+
+        // Full dates, local or with an offset.
+        let want = at(2026, 12, 20, 3, 0);
+        for spec in [
+            "2026-12-20 03:00",
+            "2026-12-20T03:00",
+            " 2026-12-20 03:00:00 ",
+            "2026-12-20T06:00:00Z",
+            "2026-12-20T03:00:00-03:00",
+        ] {
+            assert_eq!(parse_start_time_at(spec, &now).unwrap(), want, "{spec}");
+        }
+
+        // A full date in the past (or exactly now) is rejected.
+        for spec in [
+            "2026-12-15 09:59",
+            "2026-12-15 10:00",
+            "2020-01-01T00:00:00Z",
+        ] {
+            let err = parse_start_time_at(spec, &now).unwrap_err().to_string();
+            assert!(err.contains("in the past"), "{spec}: {err}");
+        }
+        for spec in ["", "25:00", "tomorrow", "2026-13-01 00:00", "12:00pm"] {
+            let err = parse_start_time_at(spec, &now).unwrap_err().to_string();
+            assert!(err.contains("Invalid time"), "{spec}: {err}");
+        }
+    }
 
     #[test]
     fn checksum_spec_parsing() {
