@@ -1154,6 +1154,7 @@ fn real_main() -> Result<i32, BoxError> {
         if args.url.is_empty() {
             return Err("--preview-zip requires a URL or file path".into());
         }
+        quit_quietly_on_a_closed_stdout();
         args.overrides().apply(&mut config);
         return Ok(preview_zip(&args, config));
     }
