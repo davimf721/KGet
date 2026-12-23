@@ -1,0 +1,7 @@
+# Environment for everything cargo runs (cargo test, cargo run, ...).
+[env]
+# Marks a test run: kget refuses to open links, files or folders with the
+# system (open, xdg-open, explorer) unless KGET_OPEN_COMMAND says otherwise,
+# so no test starts KGet.app or another handler. See src/system_open.rs.
+# Under `cargo run`, set KGET_OPEN_COMMAND=system to try the real opener.
+KGET_TEST = "1"

@@ -88,27 +88,45 @@ pub fn serve_stdio(options: McpOptions) -> Result<(), BoxError> {
 /// The backend and path policy for `options`.
 pub fn build_backend(options: &McpOptions) -> Result<(Arc<dyn Backend>, PathPolicy), BoxError> {
     let config = Config::load()?;
-    let root = options
-        .root
-        .clone()
-        .unwrap_or_else(|| config.daemon.resolved_download_dir());
-    let policy = PathPolicy::new(&root, false)?;
-    let in_process = |config: Config| -> Arc<dyn Backend> {
+    let in_process = |config: Config| -> Result<(Arc<dyn Backend>, PathPolicy), BoxError> {
+        let root = options
+            .root
+            .clone()
+            .unwrap_or_else(|| config.daemon.resolved_download_dir());
+        let policy = PathPolicy::new(&root, false)?;
         let max = config.daemon.max_concurrent;
-        Arc::new(Service::new(
-            JobManager::with_concurrency(config, max),
-            policy.clone(),
-        ))
+        let service = Service::new(JobManager::with_concurrency(config, max), policy.clone());
+        Ok((Arc::new(service), policy))
     };
-    let backend: Arc<dyn Backend> = match options.mode {
-        BackendMode::InProcess => in_process(config),
-        BackendMode::Daemon => Arc::new(DaemonClient::ensure_running()?),
+    let daemon = |client: DaemonClient| -> Result<(Arc<dyn Backend>, PathPolicy), BoxError> {
+        let root = root_for_daemon(options.root.clone(), &client, &config);
+        Ok((Arc::new(client), PathPolicy::new(&root, false)?))
+    };
+    match options.mode {
+        BackendMode::InProcess => in_process(config.clone()),
+        BackendMode::Daemon => daemon(DaemonClient::ensure_running()?),
         BackendMode::Auto => match DaemonClient::connect_default() {
-            Ok(c) => Arc::new(c),
-            Err(_) => in_process(config),
+            Ok(c) => daemon(c),
+            Err(_) => in_process(config.clone()),
         },
-    };
-    Ok((backend, policy))
+    }
+}
+
+/// The directory an agent may write to through the daemon: `--root`, else
+/// the download directory of the running daemon (which may come from
+/// `kget daemon --download-dir`, not from `config.json`), else the
+/// configured one when the daemon does not say.
+fn root_for_daemon(root: Option<PathBuf>, daemon: &dyn Backend, config: &Config) -> PathBuf {
+    root.or_else(|| {
+        daemon
+            .call("version", json!({}))
+            .ok()?
+            .get("download_dir")?
+            .as_str()
+            .filter(|d| !d.is_empty())
+            .map(PathBuf::from)
+    })
+    .unwrap_or_else(|| config.daemon.resolved_download_dir())
 }
 
 /// Writes JSON-RPC messages, one per line, from any thread.
@@ -311,6 +329,54 @@ fn initialize_result(params: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A daemon that answers `version` with `answer` (or an error).
+    struct FakeDaemon(Option<Value>);
+
+    impl Backend for FakeDaemon {
+        fn call(&self, method: &str, _params: Value) -> Result<Value, RpcError> {
+            assert_eq!(method, "version");
+            self.0
+                .clone()
+                .ok_or_else(|| RpcError::new(codes::INTERNAL_ERROR, "down"))
+        }
+        fn subscribe(
+            &self,
+            _params: crate::daemon::protocol::SubscribeParams,
+        ) -> Result<std::sync::mpsc::Receiver<Value>, RpcError> {
+            unreachable!()
+        }
+        fn mode(&self) -> &'static str {
+            "daemon"
+        }
+    }
+
+    #[test]
+    fn the_daemon_backend_writes_where_the_running_daemon_does() {
+        let mut config = Config::default();
+        config.daemon.download_dir = Some("/from/config.json".into());
+        let daemon = FakeDaemon(Some(json!({"download_dir": "/daemon/--download-dir"})));
+        // Started with `kget daemon --download-dir`: config.json does not know.
+        assert_eq!(
+            root_for_daemon(None, &daemon, &config),
+            PathBuf::from("/daemon/--download-dir")
+        );
+        // --root still wins.
+        assert_eq!(
+            root_for_daemon(Some("/agent".into()), &daemon, &config),
+            PathBuf::from("/agent")
+        );
+        // A daemon that does not say (or fails) falls back to config.json.
+        for silent in [
+            FakeDaemon(None),
+            FakeDaemon(Some(json!({"download_dir": ""}))),
+        ] {
+            assert_eq!(
+                root_for_daemon(None, &silent, &config),
+                PathBuf::from("/from/config.json")
+            );
+        }
+    }
 
     #[test]
     fn version_negotiation() {

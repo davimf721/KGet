@@ -1,6 +1,6 @@
 <img width="1000" height="500" alt="KGet Banner" src="https://github.com/user-attachments/assets/d0888e3f-90a2-42d6-a9aa-b216dc36f1f4" />
 
-# KGet v1.8.0
+# KGet v1.9.1
 
 **Um gerenciador de downloads rápido e moderno escrito em Rust.**  
 HTTP/HTTPS · FTP/SFTP · WebDAV · BitTorrent · Metalink · yt-dlp · Hugging Face · Ollama · CLI · TUI · GUI · MCP · Biblioteca
@@ -8,10 +8,29 @@ HTTP/HTTPS · FTP/SFTP · WebDAV · BitTorrent · Metalink · yt-dlp · Hugging 
 [English](../README.md) | [Português](README.pt-BR.md) | [Español](README.es.md)
 
 
-> **1.8.0** coloca o KGet na era dos agentes: daemon com fila persistente, servidor MCP,
-> extensão de navegador, TUI, fontes de modelos de IA, downloads turbo HTTP/2 e histórico
-> SQLite — com extração de arquivos reforçada e credenciais no chaveiro do sistema.
-> Veja o [CHANGELOG](CHANGELOG.pt-BR.md).
+> A **1.9** leva o app de desktop ao Linux e ao Windows, com um instalador para cada sistema em todo release: um `.msi`,
+> um AppImage e um `.deb`. A fila do daemon ganha downloads agendados, perfis de banda por horário, o modo rede
+> limitada e uma ação para quando a fila termina, e uma regra pode rodar um comando depois do download.
+> No macOS, Compartilhar > KGet funciona no Safari, e os links abrem na janela que já está aberta.
+> `kget --doctor --jsonl` entrega o diagnóstico a scripts. Veja o [CHANGELOG](CHANGELOG.pt-BR.md).
+
+---
+
+## Baixar o KGet
+
+| Sistema | Download | Como instalar |
+|---------|----------|---------------|
+| macOS 13+ (Apple Silicon) | [KGet para macOS (.dmg)](https://github.com/davimf721/KGet/releases/latest/download/KGet-macOS.dmg) | Abra e arraste o KGet para Aplicativos |
+| Windows 10 / 11 (x64) | [Instalador do KGet (.msi)](https://github.com/davimf721/KGet/releases/latest/download/KGet-windows-x64.msi) | Execute; ele coloca o KGet no menu Iniciar. Não é assinado, então o SmartScreen pode perguntar: **Mais informações**, **Executar assim mesmo** |
+| Windows, com o Scoop | `scoop bucket add kget https://github.com/davimf721/scoop-kget` e depois `scoop install kget` | Instala o comando `kget` e o app (menu Iniciar, em Scoop Apps), sem precisar de administrador. Não registra os links `kget://` |
+| Windows, com o winget | `winget install davimf721.KGet` | **Em revisão, ainda não disponível:** [winget-pkgs#509773](https://github.com/microsoft/winget-pkgs/pull/509773). Instala o `.msi` acima, com os links `kget://` |
+| Linux x86_64, qualquer distro | [AppImage do KGet](https://github.com/davimf721/KGet/releases/latest/download/KGet-x86_64.AppImage) | `chmod +x KGet-x86_64.AppImage` e execute |
+| Debian, Ubuntu (x86_64) | [Pacote do KGet (.deb)](https://github.com/davimf721/KGet/releases/latest/download/kget_amd64.deb) | `sudo apt install ./kget_amd64.deb` |
+| Só a linha de comando | `brew install davimf721/kget/kget` ou `cargo install Kget` | Ou um binário único para o seu sistema na [última release](https://github.com/davimf721/KGet/releases/latest) |
+
+Os links apontam sempre para a última release. Os pacotes Linux precisam da glibc 2.35 ou mais nova (Ubuntu 22.04,
+Debian 12). Macs Intel: use a linha de comando (Homebrew). Checksums: `SHA256SUMS-<versão>.txt` na [release](https://github.com/davimf721/KGet/releases/latest).
+Para usar o app desktop sem instalar, ou um binário único da linha de comando, veja [Binários prontos](#binários-prontos).
 
 ---
 
@@ -69,7 +88,7 @@ A maioria das ferramentas de download é simples demais (clones de wget com cone
 
 ### GUIs
 - **App macOS nativo** — SwiftUI, sidebar `NavigationSplitView`, monitor de clipboard, drag-and-drop de URLs, sparkline de velocidade, aba de histórico, Share Extension, menu bar
-- **GUI multiplataforma egui** (`--gui`) — design inspirado no Apple, modo escuro/claro adaptativo, navegação em sidebar, barra de progresso com shimmer
+- **GUI multiplataforma egui** (`kget-gui`, ou `kget --gui`) — design inspirado no Apple, modo escuro/claro adaptativo, navegação em sidebar, barra de progresso com shimmer
 - **Interface de terminal** (`kget tui`) — fila, detalhes e histórico em tela cheia em qualquer terminal
 - **Extensão de navegador** — Chrome, Edge, Brave, Firefox: envie links (ou todos os downloads) para o KGet
 
@@ -88,18 +107,23 @@ A maioria das ferramentas de download é simples demais (clones de wget com cone
 ### Homebrew (macOS / Linux)
 
 ```bash
-brew tap davimf721/kget
-brew install kget                           # somente CLI
-brew install kget --with-gui                # com interface gráfica egui
-brew install kget --with-torrent            # com cliente BitTorrent nativo
-brew install kget --with-gui --with-torrent # todas as features opcionais
+brew install davimf721/kget/kget                           # somente CLI
+brew install davimf721/kget/kget --with-gui                # com interface gráfica egui
+brew install davimf721/kget/kget --with-torrent            # com cliente BitTorrent nativo
+brew install davimf721/kget/kget --with-gui --with-torrent # todas as features opcionais
 ```
 
 ### Binários prontos
 
 Baixe a versão mais recente em [Releases](https://github.com/davimf721/KGet/releases):
-- **macOS** — `KGet-1.8.0-macOS-Native.dmg` (app SwiftUI nativo, sem necessidade de Rust)
-- **Linux/Windows** — binário CLI ou GUI (veja os assets do release)
+- **App para macOS** — `KGet-1.9.1-macOS-Native.dmg` (app SwiftUI nativo para Apple Silicon, sem necessidade de Rust)
+- **Instalador para Windows** — `KGet-1.9.1-windows-x64.msi` (app desktop, atalho no menu Iniciar, `kget` no PATH opcional)
+- **Pacotes Linux** — `KGet-1.9.1-x86_64.AppImage` (qualquer distro) e `kget_1.9.1_amd64.deb` (Debian, Ubuntu); os dois precisam da glibc 2.35 ou mais nova
+- **App desktop sem instalar** — `kget-1.9.1-linux-x64-gui` / `.tar.gz` (Linux x86_64), `kget-1.9.1-windows-x64-gui.exe` / `.zip` (Windows x64)
+- **CLI para macOS** — `kget-1.9.1-macos-arm64` (Apple Silicon) / `kget-1.9.1-macos-x64` (Intel)
+- **CLI para Linux** — `kget-1.9.1-linux-x64`, `kget-1.9.1-linux-x64-static` (musl), `kget-1.9.1-linux-arm64`
+- **CLI para Windows** — `kget-1.9.1-windows-x64.exe` / `.zip`
+- Confira com `SHA256SUMS-1.9.1.txt`
 
 ### Via crates.io
 
@@ -120,7 +144,7 @@ sudo apt install -y libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
 git clone https://github.com/davimf721/KGet.git
 cd KGet
 cargo build --release --features gui
-./target/release/kget --gui
+./target/release/kget-gui        # ou ./target/release/kget --gui
 ```
 
 ---
@@ -195,6 +219,14 @@ Seleção, `--list-files` e `--seed-time` exigem o cliente nativo (`--features t
 Transmission suporta `--select` e `--seed-ratio`. Com `--jsonl`, eventos `torrent_stats` informam peers, seeders,
 velocidades, ratio e trackers.
 
+Com o cliente embutido, um arquivo que você não escolheu ainda pode aparecer na pasta do download, às vezes com o
+tamanho cheio: as peças de um torrent atravessam a fronteira entre arquivos, então a peça que ele divide com um arquivo
+escolhido também é gravada nele. Só essa peça ocupa espaço em sistemas de arquivos com arquivos esparsos (APFS, ext4,
+Btrfs, NTFS). Em exFAT, FAT32 (muitos pendrives e cartões de memória) ou HFS+ (discos externos antigos de Mac) o
+arquivo ocupa o tamanho cheio, então escolha uma pasta em outro sistema de arquivos ou reserve esse espaço. Os arquivos
+não escolhidos podem ser apagados quando o download e o compartilhamento terminarem: a peça dividida é necessária para
+semear ou conferir o torrent de novo.
+
 ### Downloads de vídeo
 
 ```bash
@@ -214,8 +246,11 @@ kget --ytdlp --quality audio https://www.youtube.com/watch?v=dQw4w9WgXcQ
 # Lote — uma URL por linha, # = comentário
 kget --batch urls.txt -O ~/Downloads/
 
-# Agendar para as 23h de hoje
+# Agendar para as 23h de hoje (este terminal espera até lá)
 kget --at "23:00" -a https://example.com/arquivo-grande.iso
+
+# O daemon guarda o agendamento e este terminal acompanha (Ctrl+C para de acompanhar; o job continua agendado)
+kget --via-daemon --at "23:00" -a https://example.com/arquivo-grande.iso
 ```
 
 ### Checksums e verificação
@@ -253,6 +288,7 @@ Filtros: `--status` (completed, failed, cancelled, handed_off), `--domain` (incl
 
 ```bash
 kget --rules add name=ISOs ext=iso domain=ubuntu.com,debian.org folder="ISOs/{domain}" tags=linux
+kget --rules add name=Avisar ext=iso 'run=/usr/local/bin/notify --file {path}'   # um comando depois de cada download
 kget --rules test https://releases.ubuntu.com/24.04/ubuntu.iso   # qual regra casa e para onde iria
 kget --rules enable                     # organiza todo download (ou --organize para uma execução)
 kget --rules enable builtins            # usa também as pastas embutidas Videos/Music/Images/…
@@ -269,6 +305,16 @@ regex/glob da URL, extensão, categoria, tipo MIME, tamanho ou protocolo, e pode
 obrigatório. `-O` sempre vence a pasta da regra. `--rules suggest --ai` exige `ANTHROPIC_API_KEY` e envia só
 contagens agregadas, depois da sua confirmação. Sem `--duplicates`, o KGet pergunta no terminal e baixa de novo
 nos outros casos.
+
+A ação `run` de uma regra (`"run": ["programa", "arg", ...]` no `config.json`) roda um comando quando o arquivo já
+está no lugar, trocando `{path}`, `{name}`, `{url}` (sem usuário e senha) e `{size}` nos argumentos. Roda sem shell, sem
+stdin e com tempo limite (`run_timeout`, 600 segundos por padrão), para um arquivo que o job salvou: não para um
+download que falhou nem para um arquivo mantido pelo `--no-clobber`. Um código de saída diferente de zero é um aviso
+(e um evento `rule_command` no `--jsonl`, e uma linha no log do daemon); o download continua bem-sucedido. Só o
+`config.json` define o comando: jobs enviados pelo servidor MCP, pela extensão do navegador ou pelo daemon não podem.
+No Windows, um `.bat` ou `.cmd` roda pelo `cmd.exe`; aponte para um `.exe` para evitar isso. O comando roda na pasta
+do arquivo. O `{name}` vem do servidor e pode começar com `-`, que um programa pode tomar por opção: prefira o
+`{path}`, que é absoluto.
 
 ### Senhas salvas (chaveiro)
 
@@ -303,10 +349,14 @@ mensagem clara. Downloads Metalink buscam chunks de todos os mirrors ao mesmo te
 ```bash
 kget daemon                          # inicia o daemon em segundo plano (--foreground para ficar em primeiro plano)
 kget queue add -a https://example.com/grande.iso --wait   # enfileira um download e acompanha
+kget queue add https://example.com/grande.iso --at "03:00"   # começa às 03:00, mesmo com o terminal fechado
+kget queue throttle on --limit 500K   # rede limitada: limita a fila inteira (--pause pausa; off volta aos perfis)
+kget queue when-done shutdown        # desliga quando a fila terminar (sleep, command "<cmd>", off, cancel; --always)
 kget queue list                      # também: status <id>, pause, resume, cancel, rm, watch [ids]
-kget https://example.com/arquivo.zip --via-daemon         # qualquer download pelo daemon
+kget https://example.com/arquivo.zip --via-daemon         # qualquer download pelo daemon (Ctrl+C o deixa rodando)
 kget daemon status                   # código de saída 3 se não estiver rodando
 kget daemon stop                     # jobs não terminados continuam no próximo início
+kget daemon reload                   # relê o config.json (regras, banda); o `kget --rules add/remove/...` já faz isso
 ```
 
 O daemon mantém uma fila persistente (`jobs.db`), roda `daemon.max_concurrent` jobs por vez (`-j`) e salva em
@@ -326,6 +376,14 @@ claude mcp add kget -- kget mcp --root ~/Downloads/agente # restringe o agente a
 `get_config`. Toda gravação (e todo arquivo lido por `verify_checksum`) fica dentro de `--root` (padrão: o diretório
 de downloads do daemon). Usa o daemon em execução, então os downloads sobrevivem à sessão do agente
 (`--start-daemon` inicia um; `--no-daemon` mantém tudo no próprio processo).
+
+### App de desktop (Linux e Windows)
+
+O `kget-gui` é uma janela para o mesmo motor: adicione links colando, arrastando ou copiando, agende, acompanhe em
+cards e veja o histórico, as regras e as configurações. Ele faz login em servidores FTP, SFTP, WebDAV e HTTP (com o
+keychain do sistema), lista de novo os downloads inacabados depois de reiniciar e usa o daemon quando ele está
+rodando. Instale pelo `.msi` do Windows, pelo `.deb` ou AppImage do Linux, ou pelos executáveis `-gui` simples do
+release. O [guia do app de desktop](DESKTOP.pt-BR.md) explica cada parte dele.
 
 ### Interface de terminal
 
@@ -388,7 +446,10 @@ Cada linha é um objeto JSON com `"v": 1` e um campo `event` (`rule`, `started`,
 `files`, `file_progress`, `torrent_stats`, `phase`, `verified`, `duplicate`, `saved`, `completed`, `error`). O evento `phase` indica
 verificação (`{"event":"phase","phase":"verifying","algorithm":"sha256"}`) ou extração
 (`{"event":"phase","phase":"extracting"}`). Use os campos estruturados, nunca o texto de `status`.
-Novos eventos e campos não mudam `"v"`; ignore os que não conhecer. Veja o formato completo no
+Novos eventos e campos não mudam `"v"`; ignore os que não conhecer. Com `--via-daemon`, os eventos do download
+vêm do daemon no mesmo formato, e mais dois identificam o job: `queued` (primeira linha, com `job_id` e
+`scheduled_at`) e `detached` (última linha quando Ctrl+C solta o job, com `job_id`, `state` e `scheduled_at`).
+Veja o formato completo no
 [README em inglês](../README.md#jsonl-events-for-scripts-and-agents).
 
 ### Todas as flags CLI
@@ -435,6 +496,8 @@ Rode `kget --help` para a lista completa.
 | `--dedupe` | Cria hard link para conteúdo idêntico já presente no histórico |
 | `--via-daemon` | Roda o download pelo daemon em segundo plano |
 | `--doctor` | Imprime diagnósticos e sai |
+| `--check-update` | Diz se há uma versão nova do KGet (consulta o GitHub, no máximo 3 s; com `--jsonl`, um evento `update`) |
+| `update [--check]` | Atualiza o KGet do jeito que ele foi instalado (Homebrew, Scoop, winget/.msi, cargo, .deb, AppImage, app do macOS ou binário solto), conferindo o SHA256 de cada arquivo; `--check` só mostra os passos |
 | `--ftp`, `--sftp`, `--webdav` | Força FTP / SFTP / WebDAV |
 | `--ytdlp` | Rotear pelo yt-dlp (auto-detectado para sites de vídeo) |
 | `--quality <q>` | Qualidade yt-dlp: `best`, `1080p`, `720p`, `480p`, `360p`, `audio` |
@@ -461,7 +524,7 @@ O KGet também é uma biblioteca Rust reutilizável. Adicione ao seu projeto:
 
 ```toml
 [dependencies]
-Kget = "1.8.0"
+Kget = "1.9.1"
 ```
 
 ### API Builder (recomendada)
@@ -528,11 +591,9 @@ RUSTFLAGS="--cfg reqwest_unstable" cargo build --release --features http3
 
 # App macOS nativo + DMG (requer Xcode)
 ./build-native-macos.sh
-
-# Cross-compilar Linux/Windows a partir do macOS (requer zig)
-brew install zig && cargo install cargo-zigbuild
-./build-cross.sh
 ```
+
+Os binários de Linux e Windows são compilados no GitHub Actions; veja o [CONTRIBUTING](CONTRIBUTING.pt-BR.md#publicar-uma-versão-mantenedores).
 
 ### Features
 

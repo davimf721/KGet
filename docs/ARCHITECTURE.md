@@ -12,9 +12,14 @@ commands and events instead of reimplementing download behavior.
 
 | Module | Responsibility |
 |--------|---------------|
-| `src/download.rs` | Single-stream HTTP/HTTPS download with retry, SHA-256 verification, `Content-Disposition` support, 408/429/5xx-vs-4xx retry policy; bodies are saved byte-for-byte (no transparent decompression) |
-| `src/advanced_download.rs` | Resumable multi-connection HTTP downloader (`AdvancedDownloader`); splits file into byte ranges, parallelises via rayon; global `TokenBucket` throttle; `ResumePolicy` enum |
-| `src/builder.rs` | `DownloadBuilder` + `BatchBuilder` — fluent entry points (`kget::builder()`, `kget::batch()`); `.download()`, `.spawn()`, `.download_to_bytes()`, `.download_async()` |
+| `src/download.rs` | Single-stream HTTP/HTTPS download with retry, SHA-256 verification, `Content-Disposition` support, 408/429/5xx-vs-4xx retry policy; bodies are saved byte-for-byte (no transparent decompression); `validate_filename` (separators, null bytes, >255 bytes, Windows reserved names) |
+| `src/advanced_download.rs` | Resumable multi-connection HTTP downloader (`AdvancedDownloader`); splits the file into byte ranges and downloads them as tokio tasks with async reqwest on a shared runtime; idle connections split the range that would finish last; several mirrors at once; global `TokenBucket` throttle; `ResumePolicy` enum |
+| `src/builder.rs` | `DownloadBuilder` + `BatchBuilder` — fluent entry points (`kget::builder()`, `kget::batch()`); `.download()`, `.spawn()`, `.download_to_bytes()`, `.download_async()`; `BatchBuilder::download_all` runs on a rayon pool |
+| `src/runner.rs` | `run_job(DownloadJob, RunContext, Reporter)` — the dispatcher behind every frontend: protocol, resume, checksum, smart rules, history, extraction; `--batch` runs on a rayon pool (with `builder.rs`, the only direct uses of rayon) |
+| `src/jobs.rs` | `JobManager` — in-process download queue with bounded concurrency, pause/resume and `JobEvent` subscribers |
+| `src/daemon/` | Background daemon: serves a `JobManager` over a local socket, persistent queue, client (see below) |
+| `src/mcp/` | MCP server for AI agents (see below) |
+| `src/native_host/` | Native-messaging host between the browser extension and the daemon |
 | `src/error.rs` | `KgetError` typed enum with `From` impls for `reqwest::Error`, `io::Error`, `Box<dyn Error>` |
 | `src/events.rs` | `DownloadEvent` channel variants (`Progress`, `Status`, `Completed`, `Error`) and `JsonEvent`, the versioned `--jsonl` protocol (see below) |
 | `src/http.rs` | Shared reqwest client construction: proxy (HTTP/HTTPS/SOCKS5, never silently bypassed), timeouts, user agent |
@@ -25,17 +30,21 @@ commands and events instead of reimplementing download behavior.
 | `src/webdav/mod.rs` | WebDAV adapter — rewrites `webdav(s)://` to `http(s)://`, extracts Basic auth credentials, re-exported `is_webdav_url()` |
 | `src/ytdlp/mod.rs` | yt-dlp integration — `is_video_url()`, `VideoQuality` enum, `download_video()`, `ytdlp_binary()` |
 | `src/torrent/` | Torrent support: `native.rs` (librqbit, `torrent-native` feature), `transmission.rs` (Transmission RPC, `torrent-transmission` feature), `external.rs`, `mod.rs` dispatcher |
-| `src/metalink/mod.rs` | Metalink RFC 5854 parser + `download_metalink()` — tries mirrors in priority order, SHA-256 verification |
+| `src/metalink/mod.rs` | Metalink RFC 5854 parser + `download_metalink()` — fetches chunks from all mirrors at once, then tries them one by one in priority order if that fails; verifies SHA-256, SHA-512 or MD5 |
+| `src/hf/`, `src/ollama/` | Hugging Face (`hf://`) and Ollama (`ollama://`) sources |
+| `src/fetch.rs` | Multi-file transfers shared by the AI model sources |
 | `src/queue.rs` | Persistent download history (`DownloadHistory`, `HistoryEntry`, `EntryStatus`, `HistoryQuery`, `HistoryStore`) backed by SQLite (`history.db`; `history.json` is migrated) |
-| `src/config.rs` | JSON config persisted to the OS config dir; owns proxy, optimization, torrent, yt-dlp settings |
-| `src/optimization.rs` | `Optimizer` selects connection count/strategy based on file type/size |
+| `src/rules/`, `src/organize.rs`, `src/dedupe.rs` | Smart rules (folders, tags, per-download settings) and duplicate detection |
+| `src/credentials.rs` | Passwords in the OS credential store (`keychain` feature) |
+| `src/config.rs` | JSON config persisted to the OS config dir; owns proxy, optimization, torrent, FTP/SFTP, yt-dlp, rules and daemon settings |
+| `src/optimization.rs` | `Optimizer` holds the speed limit and the connection count from the config |
 | `src/progress.rs` | indicatif progress bar factory |
-| `src/utils.rs` | Filename extraction, output path resolution, `validate_filename` (null bytes, path traversal, >255 bytes, Windows reserved names), `auto_extract` |
-| `src/app.rs` | `DownloadCommand`/`WorkerToGuiMessage` channel contract + `spawn_download_worker`; shared orchestration layer for all frontends |
+| `src/utils.rs` | Filename extraction and sanitizing (`sanitize_filename`), output path resolution, `auto_extract` |
+| `src/app.rs` | `DownloadCommand`/`WorkerToGuiMessage` channel contract + `spawn_download_worker`; thin adapter over `JobManager` used by the egui GUI |
 
 **Binary** (`src/main.rs`):
 - Parses CLI args with clap
-- Routes to: interactive REPL (`src/interactive.rs`), egui GUI (feature-gated, `src/gui.rs`), or CLI mode
+- Routes to: interactive REPL (`src/interactive.rs`), egui GUI (feature-gated, `src/gui.rs`), terminal UI (feature-gated, `src/tui/`), the `daemon`/`queue`/`mcp`/`native-host` subcommands, or CLI mode
 - JSONL event emission (`--jsonl` flag)
 - Batch download (`--batch`), scheduling (`--at "HH:MM"`), header injection (`-H`)
 
@@ -43,17 +52,63 @@ commands and events instead of reimplementing download behavior.
 - SwiftUI shell that spawns `kget-bin` (the Rust binary renamed)
 - Runs `kget-bin <url> --jsonl` and consumes the JSONL protocol; it never parses human-readable text
 - `DownloadManager.swift` drives the Rust process
-- `ContentView.swift` — `NavigationSplitView` main UI (v1.7.0 redesign)
-- `MenuBarView.swift` — menu bar extra with active download count
+- `ContentView.swift` — `NavigationSplitView` main UI
+- `MenuBarView.swift` — menu bar extra with a quick URL field and the active downloads
 - `SettingsView.swift` — settings panel with yt-dlp quality, auto-extract, advanced-by-default
 - `ShareExtension/ShareViewController.swift` — Share Extension encoding `kget://download?url=`
 
 **egui GUI** (`src/gui.rs`):
 - Feature-gated behind `gui`
+- `gui::run` opens the window; both `kget --gui` and the standalone `kget-gui` binary (`src/bin/kget-gui.rs`) call it. Linux and Windows releases ship `kget-gui`, which on Windows uses the GUI subsystem (no console window)
 - Apple-inspired system-adaptive design: `Colors` struct with `light()`/`dark()` palettes
 - Left `SidePanel` (180px): Library nav + per-category count badges + dark/light toggle
 - Download cards: 10px radius, status dot, type badges, 3px shimmer progress bar
 - Status bar: live counts + Clear Completed action
+- Tabs beside the downloads: History (`src/gui_history.rs`, `history.db` with the `kget --history` filters) and Rules & Tags (`src/gui_rules.rs`, the smart rules in `config.json`, read with the `kget --rules add` parser)
+- Torrents (`src/gui_torrent.rs`): file choice from `torrent::list_files` (the `--select` numbers) and the swarm panel from the `torrent_stats` event
+
+**FFI bindings** (`crates/kget-ffi`): UniFFI bindings (Swift, Kotlin) over `JobManager`, generated with `scripts/gen-bindings.sh`.
+
+**Browser extension** (`browser-extension/`): Manifest V3 extension for Chromium browsers and Firefox; talks to the daemon through `kget native-host`.
+
+## Daemon and MCP
+
+`kget daemon` is one long-lived process that owns a `JobManager` and serves it
+to local clients: `kget queue`, `kget --via-daemon`, `kget tui`, `kget mcp` and
+the browser extension's native host.
+
+- **Transport:** newline-delimited JSON-RPC 2.0 over a Unix socket
+  (`daemon.sock`, mode `0600`, in a `0700` directory). On Windows it is TCP on
+  `127.0.0.1` with a random token kept in an owner-only file (`daemon.tcp`).
+- **Queue:** queued, running and paused jobs are saved in `jobs.db` (SQLite),
+  so a restarted daemon resumes them. A lock file keeps a single instance.
+- **Scheduled jobs:** `submit` with `scheduled_at` (Unix seconds) keeps a job
+  `queued` until that time without taking a slot; `JobManager` holds them in
+  a time-ordered set and a timer thread starts them. The time is part of the
+  saved snapshot (and a `scheduled_at` column, schema v2), so a restart keeps
+  it; a time that passed while the daemon was stopped starts the job at once.
+- **Bandwidth:** every job of a `JobManager` shares one `RateLimiter`
+  (`src/bandwidth.rs`), a token bucket whose limit can change mid-transfer.
+  The same timer thread applies the time-of-day profile in force
+  (`config.bandwidth.profiles`); metered mode (`throttle.set`, saved in the
+  `settings` table of `jobs.db`) overrides it or pauses the queue.
+- **Config:** `config.reload` rereads `config.json` and hands it to
+  `JobManager::set_config` (rules, tags, bandwidth and profiles for jobs
+  started from then on); `kget daemon reload`, `kget --rules ...` and the
+  desktop app call it after saving. The `daemon` section (download folder,
+  path policy, concurrency) stays as the daemon started, and a file that does
+  not parse changes nothing (`Config::load_strict`).
+- **Limits:** outputs stay inside `daemon.download_dir` unless
+  `daemon.allow_outside_download_dir` is set. Secrets are redacted from
+  responses and from `daemon.log`.
+- **Reference:** the methods and their JSON shapes are documented in
+  `src/daemon/protocol.rs`.
+
+`kget mcp` speaks the Model Context Protocol on stdin/stdout. It uses a running
+daemon when there is one, so downloads outlive the agent session; otherwise it
+runs them on an in-process `JobManager`. Every write, and every file read by
+`verify_checksum`, is confined to `--root` (default: the daemon's download
+directory).
 
 ## Target Architecture
 
@@ -78,7 +133,7 @@ it by extracting stable modules when a feature needs them.
 ## Boundaries
 
 - Core download code must not depend on GUI crates.
-- Frontends should speak in `DownloadCommand` and progress/status events.
+- Frontends should run downloads through `JobManager` or `run_job` and react to their events (the egui GUI does it through `DownloadCommand`).
 - Protocol modules should return structured errors where possible.
 - CLI output intended for app parsing should be machine-stable JSONL, not localized human text.
 - Platform shells should own platform UX only: menus, notifications, sharing, file pickers, permissions, and window/navigation behavior.
@@ -92,14 +147,38 @@ event also has the `url` it belongs to.
 | Event | Fields | Meaning |
 |-------|--------|---------|
 | `started` | `url`, `protocol`, `advanced`, `output` | Job started |
+| `meta` | `total`, `filename`, `resumable` | Remote metadata became known |
 | `progress` | `bytes`, `total`, `percent`, `speed_bps`, `eta_secs`, `progress` | Throttled to ~5/s |
 | `status` | `message` | Human text for logs only; never match on it |
 | `files` / `file_progress` | `files` | Torrent contents and per-file progress |
+| `torrent_stats` | peers, speeds, `ratio`, `seeding`, trackers | Swarm statistics, about once per second |
+| `rule` | `name`, `output`, `tags` | A smart rule matched (before `started`) |
+| `duplicate` | `kind` (`url` \| `content`), `action`, `path`, `existing_id`, `sha256` | The download duplicates an earlier one |
 | `phase` | `phase` (`verifying` \| `extracting`), `algorithm` (verifying only) | Post-transfer phase started |
 | `verified` | `algorithm`, `hash`, `ok` | Checksum result |
 | `saved` | `path`, `bytes` | File in its final location |
 | `completed` | — | Job succeeded |
 | `error` | `code`, `message`, `retryable` | Job failed |
+
+The `code` of `error` comes from `KgetError::code`: `network`, `io`,
+`checksum_mismatch`, `protocol`, `cancelled`, `http_<status>` (`http_404`,
+`http_401`…), `sidecar`, `auth_failed` (the FTP or SFTP server refused the
+login; HTTP and WebDAV use `http_401`) or `error`. New codes may be added, so
+treat an unknown one like `error`.
+
+`kget --via-daemon --jsonl` relays the daemon job's download events in the
+same shape (each daemon `download` event goes through `JsonEvent::to_line`),
+and adds two `DaemonJobEvent`s about the job itself:
+
+| Event | Fields | Meaning |
+|-------|--------|---------|
+| `queued` | `job_id`, `scheduled_at` (Unix seconds or `null`) | First line: the daemon accepted the job |
+| `detached` | `job_id`, `state`, `scheduled_at` (while still waiting) | Last line on Ctrl+C (exit 130); the job stays in the daemon |
+
+Without a detach, the stream always ends with `completed` or `error`. A job
+that ends without a download event of its own (cancelled or paused before it
+started, removed from the queue) gets a final `error`: a cancel has code
+`cancelled`, as in a local download; a pause has `paused`, a removal `removed`.
 
 Versioning: new event types and new fields are additive and keep `"v": 1`;
 consumers must ignore events and fields they do not know. `"v"` is bumped only
@@ -113,28 +192,32 @@ this way (the app keeps that match only as a fallback for older binaries).
 
 | Flag | Adds |
 |------|------|
+| `keychain` (default) | Saved passwords in the OS credential store |
+| `tui` (default) | `kget tui` terminal UI (ratatui) |
 | `gui` | egui desktop UI, `torrent-native`, desktop notifications |
 | `torrent-native` | librqbit BitTorrent client |
 | `torrent-transmission` | Transmission RPC client |
 | `async` | `download_async()` / `download_all_async()` via tokio spawn_blocking |
+| `http3` | Experimental HTTP/3 for the turbo engine; needs `RUSTFLAGS="--cfg reqwest_unstable"` |
 
-Default build has none — CLI + FTP/SFTP + torrent stubs only.
+The default build has `keychain` and `tui`. Without a torrent feature, magnet
+links open in the system's torrent app.
 
 ## Cross-Platform Plan
 
 For iPhone and iPad, prefer a shared SwiftUI app that calls the Rust engine via
-UniFFI or a small C ABI. Keep background downloads in mind early: iOS requires
+the UniFFI bindings in `crates/kget-ffi`. Keep background downloads in mind early: iOS requires
 careful use of background sessions, app groups, file providers, and share sheet
 handoff.
 
-For Windows and Linux, the fastest path is a shared Rust/Tauri or egui desktop
-client backed by the same `kget-app` API.
+For Windows and Linux, the desktop app is the egui GUI (`src/gui.rs`), released as
+the `kget-gui` executable; installers are planned for 1.9 (see the [roadmap](ROADMAP.md)).
 
 ## Near-Term Refactor Order
 
 1. Keep shrinking `src/main.rs` until it only parses CLI args and launches modes.
-2. Move queue state from individual UIs into an app service.
+2. ~~Move queue state from individual UIs into an app service.~~ Done in 1.8 (`JobManager`), except the macOS app, which still keeps its own download list.
 3. ~~Replace ad hoc text parsing between SwiftUI and Rust with JSONL events.~~ Done (1.7.1; verification/extraction `phase` events in 1.8).
 4. Split protocol traits from concrete implementations.
-5. Store queue/history in SQLite with schema migrations.
-6. Introduce FFI only after the app command/event API is stable.
+5. ~~Store queue/history in SQLite with schema migrations.~~ Done in 1.8 (`history.db`, `jobs.db`).
+6. ~~Introduce FFI only after the app command/event API is stable.~~ Done in 1.8 (`crates/kget-ffi`, over `JobManager`).

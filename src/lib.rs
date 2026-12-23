@@ -93,6 +93,7 @@
 // Core modules
 pub mod advanced_download;
 pub mod app;
+pub mod bandwidth;
 pub mod builder;
 pub mod checksum;
 pub mod cli;
@@ -114,12 +115,19 @@ pub mod metalink;
 pub mod native_host;
 pub mod optimization;
 pub mod organize;
+pub mod process;
 pub mod progress;
 pub mod protocol;
 pub mod queue;
 pub mod rules;
 pub mod runner;
+pub mod self_update;
+pub mod single_instance;
+pub mod source;
+pub mod system_open;
+pub mod update;
 pub mod utils;
+pub mod when_done;
 
 // Protocol modules
 pub mod ftp;

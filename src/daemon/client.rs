@@ -3,6 +3,12 @@
 //! Each call opens its own short connection (cheap on a local socket), so a
 //! long `wait` never blocks other calls from the same client and the client
 //! is freely shareable between threads.
+//!
+//! A request that gets no answer within the client's timeout
+//! ([`REQUEST_TIMEOUT`] by default; `wait` adds its own `timeout_secs`)
+//! fails with [`codes::TIMEOUT`], so a frozen daemon cannot hang the caller.
+//! The event stream of [`DaemonClient::events`] has no timeout: it is
+//! quiet while nothing happens.
 
 use super::protocol::{
     self, EVENT_METHOD, IdParams, PROTOCOL_VERSION, RpcError, SubmitParams, SubscribeParams, codes,
@@ -21,12 +27,16 @@ use std::time::{Duration, Instant};
 /// How long [`DaemonClient::ensure_running`] waits for a new daemon.
 const START_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Default time a request may wait for the daemon's answer.
+pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Client of a running daemon.
 #[derive(Debug)]
 pub struct DaemonClient {
     endpoint: Endpoint,
     paths: DaemonPaths,
     next_id: AtomicU64,
+    timeout: Duration,
 }
 
 impl DaemonClient {
@@ -36,7 +46,14 @@ impl DaemonClient {
             endpoint,
             paths,
             next_id: AtomicU64::new(1),
+            timeout: REQUEST_TIMEOUT,
         }
+    }
+
+    /// Wait at most `timeout` for each answer (default [`REQUEST_TIMEOUT`]).
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
     }
 
     /// Connect to the daemon using `paths` and check its protocol version.
@@ -79,8 +96,11 @@ impl DaemonClient {
         exe: &Path,
         extra_args: &[String],
     ) -> Result<Self, RpcError> {
-        if let Ok(c) = Self::connect(paths) {
-            return Ok(c);
+        match Self::connect(paths) {
+            Ok(c) => return Ok(c),
+            // One is running but frozen; a second one could not start.
+            Err(e) if e.code == codes::TIMEOUT => return Err(e),
+            Err(_) => {}
         }
         spawn_daemon(exe, extra_args)
             .map_err(|e| RpcError::internal(format!("Cannot start the KGet daemon: {e}")))?;
@@ -106,8 +126,9 @@ impl DaemonClient {
         &self.paths
     }
 
-    /// Open an (authenticated) connection.
-    fn open(&self) -> Result<(BufReader<Stream>, Stream), RpcError> {
+    /// Open an (authenticated) connection whose reads and writes give up
+    /// after `timeout`.
+    fn open(&self, timeout: Duration) -> Result<(BufReader<Stream>, Stream), RpcError> {
         let stream = self.endpoint.connect().map_err(|e| {
             RpcError::new(
                 codes::INTERNAL_ERROR,
@@ -116,6 +137,7 @@ impl DaemonClient {
         })?;
         let writer = stream.try_clone().map_err(RpcError::internal)?;
         let mut conn = (BufReader::new(stream), writer);
+        set_timeouts(&conn, Some(timeout))?;
         if let Some(token) = self.endpoint.token() {
             let token = token.to_string();
             self.exchange(&mut conn, "auth", json!({ "token": token }))?;
@@ -137,7 +159,7 @@ impl DaemonClient {
         conn.1
             .write_all(line.as_bytes())
             .and_then(|_| conn.1.flush())
-            .map_err(|e| RpcError::internal(format!("Lost the daemon connection: {e}")))?;
+            .map_err(|e| io_error(e, method))?;
         loop {
             let line = match transport::read_line_limited(&mut conn.0, MAX_REQUEST_BYTES * 16) {
                 Ok(Line::Data(l)) => l,
@@ -145,11 +167,7 @@ impl DaemonClient {
                 Ok(Line::Eof) => {
                     return Err(RpcError::internal("The daemon closed the connection"));
                 }
-                Err(e) => {
-                    return Err(RpcError::internal(format!(
-                        "Lost the daemon connection: {e}"
-                    )));
-                }
+                Err(e) => return Err(io_error(e, method)),
             };
             let Ok(msg) = serde_json::from_str::<Value>(&line) else {
                 continue;
@@ -167,7 +185,19 @@ impl DaemonClient {
 
     /// Call `method` with `params` on a new connection.
     pub fn call(&self, method: &str, params: Value) -> Result<Value, RpcError> {
-        let mut conn = self.open()?;
+        // `wait` holds the answer back until the job ends or its own timeout.
+        let timeout = match method {
+            "wait" => {
+                let secs = params
+                    .get("timeout_secs")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(60)
+                    .min(3600);
+                self.timeout + Duration::from_secs(secs)
+            }
+            _ => self.timeout,
+        };
+        let mut conn = self.open(timeout)?;
         let result = self.exchange(&mut conn, method, params);
         conn.0.get_ref().shutdown();
         result
@@ -204,12 +234,14 @@ impl DaemonClient {
     /// on a dedicated connection that stays open until the receiver is
     /// dropped and the next event arrives.
     pub fn events(&self, params: &SubscribeParams) -> Result<Receiver<Value>, RpcError> {
-        let mut conn = self.open()?;
+        let mut conn = self.open(self.timeout)?;
         self.exchange(
             &mut conn,
             "subscribe",
             serde_json::to_value(params).map_err(RpcError::internal)?,
         )?;
+        // Events come whenever something happens: no timeout from here on.
+        set_timeouts(&conn, None)?;
         let (tx, rx) = mpsc::channel();
         let (mut reader, writer) = conn;
         std::thread::Builder::new()
@@ -247,6 +279,37 @@ impl Backend for DaemonClient {
 
     fn mode(&self) -> &'static str {
         "daemon"
+    }
+}
+
+/// Set the timeouts on both handles of a connection. On Windows a cloned
+/// socket is a separate handle (WSADuplicateSocket) with its own options,
+/// so setting them on one does not change the other; on Unix both share
+/// the socket, and setting them twice does no harm.
+fn set_timeouts(
+    conn: &(BufReader<Stream>, Stream),
+    timeout: Option<Duration>,
+) -> Result<(), RpcError> {
+    for stream in [conn.0.get_ref(), &conn.1] {
+        stream
+            .set_read_timeout(timeout)
+            .and_then(|_| stream.set_write_timeout(timeout))
+            .map_err(RpcError::internal)?;
+    }
+    Ok(())
+}
+
+/// The error for a failed read or write of `method`'s exchange.
+fn io_error(e: std::io::Error, method: &str) -> RpcError {
+    use std::io::ErrorKind;
+    match e.kind() {
+        ErrorKind::WouldBlock | ErrorKind::TimedOut => RpcError::new(
+            codes::TIMEOUT,
+            format!(
+                "The KGet daemon did not answer '{method}' in time; it may be stopped or frozen"
+            ),
+        ),
+        _ => RpcError::internal(format!("Lost the daemon connection: {e}")),
     }
 }
 
