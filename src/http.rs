@@ -300,43 +300,46 @@ pub fn normalize_proxy_url(url: &str, kind: ProxyType) -> String {
     }
 }
 
-/// Synthesize an origin `Referer` URL (`scheme://host/`) from a target URL if valid.
+/// The origin of an `http`/`https` URL as a `Referer` value
+/// (`scheme://host[:port]/`); never its user info, path or query.
 ///
-/// Anti-leech mirrors and protected CDN portals (e.g. download portals and file mirrors)
-/// reject downloads without a valid origin Referer header.
+/// Some mirrors reject downloads that arrive without one.
 pub fn synthesize_origin_referer(target_url: &str) -> Option<String> {
     let parsed = url::Url::parse(target_url).ok()?;
-    let host = parsed.host_str()?;
-    let scheme = parsed.scheme();
-    if scheme != "http" && scheme != "https" {
+    if !matches!(parsed.scheme(), "http" | "https") {
         return None;
     }
-    match parsed.port() {
-        Some(port) => Some(format!("{scheme}://{host}:{port}/")),
-        None => Some(format!("{scheme}://{host}/")),
+    Some(format!("{}/", parsed.origin().ascii_serialization()))
+}
+
+/// `headers` for a file download from `url`: with `auto_referer`, adds the
+/// origin `Referer` unless the user already supplied one.
+pub(crate) fn download_headers(
+    url: &str,
+    headers: &[(String, String)],
+    auto_referer: bool,
+) -> Vec<(String, String)> {
+    let mut headers = headers.to_vec();
+    if auto_referer
+        && !headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("referer"))
+        && let Some(origin) = synthesize_origin_referer(url)
+    {
+        headers.push(("Referer".to_string(), origin));
     }
+    headers
 }
 
 /// Apply user-supplied headers, skipping names/values that are not valid HTTP.
 pub fn apply_headers(mut req: RequestBuilder, headers: &[(String, String)]) -> RequestBuilder {
-    let mut has_referer = false;
     for (name, value) in headers {
-        if name.eq_ignore_ascii_case("referer") {
-            has_referer = true;
-        }
         if let (Ok(n), Ok(v)) = (
             reqwest::header::HeaderName::from_bytes(name.as_bytes()),
             reqwest::header::HeaderValue::from_str(value),
         ) {
             req = req.header(n, v);
         }
-    }
-    if !has_referer
-        && let Some(built) = req.try_clone().and_then(|r| r.build().ok())
-        && let Some(origin) = synthesize_origin_referer(built.url().as_str())
-        && let Ok(val) = reqwest::header::HeaderValue::from_str(&origin)
-    {
-        req = req.header(reqwest::header::REFERER, val);
     }
     req
 }
@@ -346,24 +349,13 @@ pub fn apply_headers_async(
     mut req: reqwest::RequestBuilder,
     headers: &[(String, String)],
 ) -> reqwest::RequestBuilder {
-    let mut has_referer = false;
     for (name, value) in headers {
-        if name.eq_ignore_ascii_case("referer") {
-            has_referer = true;
-        }
         if let (Ok(n), Ok(v)) = (
             reqwest::header::HeaderName::from_bytes(name.as_bytes()),
             reqwest::header::HeaderValue::from_str(value),
         ) {
             req = req.header(n, v);
         }
-    }
-    if !has_referer
-        && let Some(built) = req.try_clone().and_then(|r| r.build().ok())
-        && let Some(origin) = synthesize_origin_referer(built.url().as_str())
-        && let Ok(val) = reqwest::header::HeaderValue::from_str(&origin)
-    {
-        req = req.header(reqwest::header::REFERER, val);
     }
     req
 }
@@ -503,45 +495,40 @@ mod tests {
 
     #[test]
     fn origin_referer_synthesis() {
-        assert_eq!(
-            synthesize_origin_referer("https://cdn.example.com/downloads/package-installer.exe"),
-            Some("https://cdn.example.com/".to_string())
-        );
-        assert_eq!(
-            synthesize_origin_referer("http://example.com:8080/files/archive.zip?token=123"),
-            Some("http://example.com:8080/".to_string())
-        );
-        assert_eq!(
-            synthesize_origin_referer("ftp://files.example.com/file.bin"),
-            None
-        );
+        for (url, want) in [
+            (
+                "https://cdn.example.com/downloads/setup.exe",
+                Some("https://cdn.example.com/"),
+            ),
+            (
+                "http://user:secret@example.com:8080/private/a.zip?token=123#x",
+                Some("http://example.com:8080/"),
+            ),
+            ("https://example.com:443/a", Some("https://example.com/")),
+            ("http://[::1]:81/a", Some("http://[::1]:81/")),
+            ("ftp://files.example.com/file.bin", None),
+            ("not a url", None),
+        ] {
+            assert_eq!(synthesize_origin_referer(url).as_deref(), want, "{url}");
+        }
     }
 
     #[test]
-    fn applies_anti_leech_origin_referer_when_omitted() {
-        let client = reqwest::blocking::Client::new();
-        let req = client.get("https://download.example.com/package.tar.gz");
-        let with_headers = apply_headers(req, &[]);
-        let built = with_headers.build().unwrap();
+    fn download_headers_add_a_referer_only_when_wanted() {
+        let url = "https://example.com/a";
         assert_eq!(
-            built.headers().get(reqwest::header::REFERER).unwrap(),
-            "https://download.example.com/"
+            download_headers(url, &[], true),
+            [("Referer".to_string(), "https://example.com/".to_string())]
         );
+        assert!(download_headers(url, &[], false).is_empty());
+        let user = vec![("rEfErEr".to_string(), "https://mine/".to_string())];
+        assert_eq!(download_headers(url, &user, true), user);
     }
 
     #[test]
-    fn preserves_explicit_user_referer() {
+    fn apply_headers_adds_nothing_by_itself() {
         let client = reqwest::blocking::Client::new();
-        let req = client.get("https://download.example.com/package.tar.gz");
-        let headers = vec![(
-            "Referer".to_string(),
-            "https://custom-origin.org/landing".to_string(),
-        )];
-        let with_headers = apply_headers(req, &headers);
-        let built = with_headers.build().unwrap();
-        assert_eq!(
-            built.headers().get(reqwest::header::REFERER).unwrap(),
-            "https://custom-origin.org/landing"
-        );
+        let req = apply_headers(client.get("https://example.com/a"), &[]);
+        assert!(req.build().unwrap().headers().is_empty());
     }
 }

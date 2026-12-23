@@ -131,6 +131,10 @@ pub struct DownloadJob {
     /// configuration's `optimization.http_version`, else auto
     #[serde(skip_serializing_if = "Option::is_none")]
     pub http_version: Option<crate::http::HttpVersion>,
+    /// Send an origin `Referer` (`Some(false)` = `--no-auto-referer`);
+    /// `None` = the configuration's `optimization.auto_referer`
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_referer: Option<bool>,
 }
 
 impl Default for DownloadJob {
@@ -171,6 +175,7 @@ impl DownloadJob {
             dedupe: false,
             torrent: TorrentJobOptions::default(),
             http_version: None,
+            auto_referer: None,
         }
     }
 
@@ -890,8 +895,9 @@ fn dispatch(
     kept: &mut bool,
 ) -> Result<Outcome, BoxError> {
     let config = &ctx.config;
-    let optimizer =
-        Optimizer::from_config(config.optimization.clone()).with_limiter(ctx.limiter.clone());
+    let optimizer = Optimizer::from_config(config.optimization.clone())
+        .with_auto_referer(job.auto_referer.unwrap_or(config.optimization.auto_referer))
+        .with_limiter(ctx.limiter.clone());
     let jsonl = reporter.jsonl();
     let quiet = reporter.quiet || jsonl;
     let status = event_status(reporter);
@@ -1272,7 +1278,9 @@ fn transfer_options(
 ) -> crate::fetch::TransferOptions {
     crate::fetch::TransferOptions {
         proxy: ctx.config.proxy.clone(),
+        // Model hubs are APIs: no synthesized `Referer`.
         optimizer: Optimizer::from_config(ctx.config.optimization.clone())
+            .with_auto_referer(false)
             .with_limiter(ctx.limiter.clone()),
         cancel: ctx.cancel.clone(),
         retries: job.retries,

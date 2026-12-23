@@ -125,6 +125,10 @@ struct Args {
     #[arg(long = "http-version", value_name = "VERSION", value_parser = parse_http_version)]
     http_version: Option<kget::http::HttpVersion>,
 
+    /// Do not send the URL's origin as Referer with HTTP downloads (default: sent unless -H gives one)
+    #[arg(long = "no-auto-referer")]
+    no_auto_referer: bool,
+
     /// Torrent: download only these files, by number as shown by --list-files (e.g. 1,3-5; repeatable)
     #[arg(long = "select", value_name = "LIST")]
     select: Vec<String>,
@@ -625,6 +629,9 @@ struct QueueAddArgs {
     /// the daemon keeps the schedule even after the terminal is closed
     #[arg(long = "at", value_name = "TIME")]
     at: Option<String>,
+    /// Do not send the URL's origin as Referer
+    #[arg(long = "no-auto-referer")]
+    no_auto_referer: bool,
 }
 
 impl QueueAddArgs {
@@ -682,6 +689,7 @@ impl QueueAddArgs {
             self.seed_ratio.as_deref(),
             self.seed_time.as_deref(),
         )?;
+        job.auto_referer = self.no_auto_referer.then_some(false);
         let mut params = SubmitParams::from_job(&job, &std::env::current_dir()?);
         params.scheduled_at = match self.at.as_deref() {
             Some(at) => Some(runner::parse_start_time(at)?),
@@ -890,6 +898,7 @@ impl Args {
             max_seeds: self.max_seeds,
             torrent_port: self.torrent_port,
             no_dht: self.no_dht,
+            no_auto_referer: self.no_auto_referer,
         }
     }
 
@@ -952,6 +961,7 @@ impl Args {
         job.dedupe = self.dedupe;
         job.torrent = self.torrent_options()?;
         job.http_version = self.http_version;
+        job.auto_referer = self.no_auto_referer.then_some(false);
         Ok(job)
     }
 

@@ -51,6 +51,18 @@ impl Optimizer {
         }
     }
 
+    /// Whether file downloads send an origin `Referer`
+    /// (`optimization.auto_referer`).
+    pub fn auto_referer(&self) -> bool {
+        self.config.auto_referer
+    }
+
+    /// Override `optimization.auto_referer`.
+    pub fn with_auto_referer(mut self, on: bool) -> Self {
+        self.config.auto_referer = on;
+        self
+    }
+
     /// Also respect `limiter`, shared with other downloads.
     pub fn with_limiter(mut self, limiter: Option<crate::bandwidth::RateLimiter>) -> Self {
         self.limiter = limiter;

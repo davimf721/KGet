@@ -391,6 +391,10 @@ pub struct SubmitParams {
     /// [module documentation](self) for the limits
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scheduled_at: Option<u64>,
+    /// `false` = do not send an origin `Referer` (`--no-auto-referer`);
+    /// absent = `optimization.auto_referer` in the daemon's configuration
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_referer: Option<bool>,
 }
 
 impl SubmitParams {
@@ -470,6 +474,7 @@ impl SubmitParams {
             seed_ratio: job.torrent.seed_ratio,
             seed_time_secs: job.torrent.seed_time_secs,
             scheduled_at: None,
+            auto_referer: job.auto_referer,
         }
     }
 }

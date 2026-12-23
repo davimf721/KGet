@@ -474,6 +474,7 @@ Rode `kget --help` para a lista completa.
 | `--save-credentials` | Salva no chaveiro as senhas usadas por este download |
 | `--credentials <ação> [alvo]` | `list`, `status`, `add <alvo>`, `delete <alvo>` |
 | `-H, --header "Nome: Valor"` | Header HTTP extra (repetível) |
+| `--no-auto-referer` | Não envia a origem da URL como `Referer` nos downloads HTTP; config: `optimization.auto_referer` |
 | `--sha256 <hash>` | Verificar SHA-256 após download |
 | `--checksum <alg:hex>` | Verificar com sha256, sha512, sha1, md5 ou blake3 |
 | `--checksum-url <url>` | Verificar contra um arquivo de checksums (GNU, BSD ou só hash) |
