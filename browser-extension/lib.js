@@ -17,7 +17,22 @@
     excludeDomains: "",
     sendCookies: false,
     turbo: false,
+    // List the media of web pages in the popup (needs access to sites)
+    detectMedia: false,
   });
+
+  // The content script registered while detectMedia is on.
+  const MEDIA_SCRIPT = Object.freeze({
+    id: "kget-media",
+    matches: ["<all_urls>"],
+    js: ["lib.js", "content.js"],
+    runAt: "document_start",
+    allFrames: true,
+    persistAcrossSessions: true,
+  });
+
+  const MAX_MEDIA_PER_TAB = 50;
+  const MAX_MEDIA_URL = 8192;
 
   const INSTALL_HINT =
     "KGet's native host is not installed. Install KGet, then run:\n  kget native-host install";
@@ -192,7 +207,86 @@
     return Math.floor(secs / 3600) + "h " + Math.floor((secs % 3600) / 60) + "m";
   }
 
+  // "video" or "audio" for a media element (or a <source> directly inside
+  // one), null for anything else: images and iframes have `src` too.
+  function mediaKind(tag, parentTag) {
+    let name = String(tag || "").toUpperCase();
+    if (name === "SOURCE") name = String(parentTag || "").toUpperCase();
+    return name === "VIDEO" || name === "AUDIO" ? name.toLowerCase() : null;
+  }
+
+  // blob: and data: URLs only exist inside the page.
+  function isMediaUrl(url) {
+    return typeof url === "string" && url.length <= MAX_MEDIA_URL && /^https?:\/\//i.test(url);
+  }
+
+  // `url` without fragment and credentials ("" when it is not a URL).
+  function pageKey(url) {
+    try {
+      const u = new URL(url);
+      u.hash = u.username = u.password = "";
+      return u.href;
+    } catch (_) {
+      return "";
+    }
+  }
+
+  // The entry to store for a `media_detected` message, or null. The page
+  // address and tab come from the browser (`sender`), not from the message.
+  function mediaFromMessage(message, sender, extensionId) {
+    const media = message && message.media;
+    if (!sender || sender.id !== extensionId || !sender.tab || !(sender.tab.id >= 0)) return null;
+    if (!media || !isMediaUrl(media.url)) return null;
+    return {
+      url: media.url,
+      title: String(sender.tab.title || media.title || "").slice(0, 300),
+      mediaType: media.mediaType === "audio" ? "audio" : "video",
+      pageUrl: pageKey(sender.url),
+    };
+  }
+
+  // A tab's list is {page, items}: `page` is the top-level address.
+  function emptyMedia(url) {
+    return { page: pageKey(url), items: [] };
+  }
+
+  // Add an entry, ignoring duplicates and anything over the limit.
+  function addMedia(state, item) {
+    const s = state || emptyMedia("");
+    if (s.items.length >= MAX_MEDIA_PER_TAB || s.items.some((m) => m.url === item.url)) return s;
+    return { page: s.page, items: s.items.concat([item]) };
+  }
+
+  // Whether a `tabs.onUpdated` change left the page the list belongs to.
+  // `changeInfo.url` is the top-level address. Without access to it (a
+  // browser page) a new load is all there is to see.
+  function leftPage(state, changeInfo, tab) {
+    if (changeInfo.url) return pageKey(changeInfo.url) !== state.page;
+    return changeInfo.status === "loading" && !(tab && tab.url);
+  }
+
+  // Entries of one page share its title: add the file name.
+  function mediaLabel(item) {
+    let name = basename(String(item.url).split(/[?#]/)[0]);
+    try {
+      name = decodeURIComponent(name);
+    } catch (_) {
+      /* keep it encoded */
+    }
+    return [name, item.title].filter(Boolean).join(" · ") || item.url;
+  }
+
   const api = {
+    MEDIA_SCRIPT,
+    MAX_MEDIA_PER_TAB,
+    mediaKind,
+    isMediaUrl,
+    pageKey,
+    mediaFromMessage,
+    emptyMedia,
+    addMedia,
+    leftPage,
+    mediaLabel,
     HOST_NAME,
     DEFAULT_SETTINGS,
     INSTALL_HINT,

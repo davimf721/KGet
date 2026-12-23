@@ -11,21 +11,13 @@
     "48": "icons/icon-48.png",
     "128": "icons/icon-128.png"
   },
-  "permissions": ["nativeMessaging", "contextMenus", "storage"],
+  "permissions": ["nativeMessaging", "contextMenus", "storage", "scripting"],
   "optional_permissions": ["downloads", "cookies"],
   "optional_host_permissions": ["<all_urls>"],
   "background": {
     "service_worker": "background.js",
     "scripts": ["lib.js", "background.js"]
   },
-  "content_scripts": [
-    {
-      "matches": ["<all_urls>"],
-      "js": ["content.js"],
-      "run_at": "document_idle",
-      "all_frames": true
-    }
-  ],
   "action": {
     "default_title": "KGet",
     "default_popup": "popup.html",

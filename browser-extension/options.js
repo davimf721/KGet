@@ -4,13 +4,14 @@ const api = globalThis.browser || globalThis.chrome;
 const L = globalThis.KGetLib;
 const $ = (id) => document.getElementById(id);
 
-const CHECKBOXES = ["turbo", "intercept", "sendCookies"];
+const CHECKBOXES = ["turbo", "intercept", "sendCookies", "detectMedia"];
 const FIELDS = ["interceptExtensions", "interceptMinSizeMb", "interceptDomains", "excludeDomains"];
 
 // Optional permissions each toggle needs.
 const PERMISSIONS = {
   intercept: { permissions: ["downloads"] },
   sendCookies: { permissions: ["cookies"], origins: ["<all_urls>"] },
+  detectMedia: { origins: ["<all_urls>"] },
 };
 
 let savedTimer = null;

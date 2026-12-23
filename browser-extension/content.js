@@ -1,89 +1,80 @@
-// KGet content script: inspects the DOM for media elements (<video>, <audio>, <source>)
-// and notifies background.js to populate the Video Grabber panel.
+// KGet content script, registered by background.js only while "detect media"
+// is on: reports the http(s) sources of <video> and <audio> elements to the
+// popup's list. lib.js is loaded before it.
 "use strict";
 
 (function () {
   const api = globalThis.browser || globalThis.chrome;
-  if (!api || !api.runtime) return;
+  const L = globalThis.KGetLib;
+  if (!api || !api.runtime || !L) return;
 
-  const reportedUrls = new Set();
+  const MEDIA = "video, audio, source";
+  let seen = new Set();
+  let href = location.href;
 
-  function reportMedia(url, type) {
-    if (!url || typeof url !== "string") return;
-    const cleanUrl = url.trim();
-    if (!cleanUrl || cleanUrl.startsWith("blob:") || cleanUrl.startsWith("data:")) return;
-    if (reportedUrls.has(cleanUrl)) return;
-    reportedUrls.add(cleanUrl);
-
-    api.runtime.sendMessage({
-      type: "media_detected",
-      media: {
-        url: cleanUrl,
-        title: document.title || "Video Stream",
-        mediaType: type || "video",
-        pageUrl: window.location.href,
-      },
-    }).catch(() => {});
-  }
-
-  function scanElement(el) {
-    if (!el) return;
-    if (el.src) reportMedia(el.src, el.tagName.toLowerCase());
-    if (el.currentSrc) reportMedia(el.currentSrc, el.tagName.toLowerCase());
-
-    const sources = el.querySelectorAll("source");
-    for (const s of sources) {
-      if (s.src) reportMedia(s.src, s.type || "video");
+  function send(message) {
+    try {
+      api.runtime.sendMessage(message).catch(() => {});
+    } catch (_) {
+      /* the extension was reloaded: this copy is orphaned */
     }
   }
 
-  function scanPage() {
-    const mediaElements = document.querySelectorAll("video, audio");
-    for (const el of mediaElements) {
-      scanElement(el);
-    }
+  // The top page starting over empties the tab's list; frames do not.
+  function pageStarted() {
+    seen = new Set();
+    if (window === window.top) send({ type: "page_started" });
   }
 
-  // Scan immediately and after DOM content loads
-  scanPage();
-  window.addEventListener("DOMContentLoaded", scanPage);
-  window.addEventListener("load", scanPage);
-
-  // Monitor dynamic video player insertions and src changes
-  const observer = new MutationObserver((mutations) => {
-    for (const m of mutations) {
-      if (m.type === "childList") {
-        for (const node of m.addedNodes) {
-          if (node.nodeType === Node.ELEMENT_NODE) {
-            if (node.tagName === "VIDEO" || node.tagName === "AUDIO") {
-              scanElement(node);
-            } else if (node.querySelectorAll) {
-              const inside = node.querySelectorAll("video, audio");
-              for (const el of inside) scanElement(el);
-            }
-          }
-        }
-      } else if (m.type === "attributes" && (m.attributeName === "src" || m.attributeName === "currentSrc")) {
-        scanElement(m.target);
-      }
+  function report(url, mediaType) {
+    // Single-page apps change the address without a new document.
+    if (location.href !== href) {
+      href = location.href;
+      seen = new Set();
     }
+    if (!L.isMediaUrl(url) || seen.has(url) || seen.size >= L.MAX_MEDIA_PER_TAB) return;
+    seen.add(url);
+    send({ type: "media_detected", media: { url: url, title: document.title, mediaType: mediaType } });
+  }
+
+  function scan(el) {
+    const kind = L.mediaKind(el.tagName, el.parentElement && el.parentElement.tagName);
+    if (!kind) return;
+    report(el.currentSrc, kind);
+    report(el.src, kind);
+  }
+
+  function scanTree(node) {
+    if (node.matches && node.matches(MEDIA)) scan(node);
+    if (node.querySelectorAll) node.querySelectorAll(MEDIA).forEach(scan);
+  }
+
+  pageStarted();
+  scanTree(document);
+  for (const event of ["DOMContentLoaded", "load"]) {
+    window.addEventListener(event, () => scanTree(document));
+  }
+  // Restored from the back/forward cache: no script runs again.
+  window.addEventListener("pageshow", (e) => {
+    if (!e.persisted) return;
+    pageStarted();
+    scanTree(document);
   });
 
-  observer.observe(document.documentElement || document.body, {
+  new MutationObserver((mutations) => {
+    for (const m of mutations) {
+      if (m.type === "attributes") scan(m.target);
+      else m.addedNodes.forEach(scanTree);
+    }
+  }).observe(document.documentElement, {
     childList: true,
     subtree: true,
     attributes: true,
-    attributeFilter: ["src", "currentSrc"],
+    attributeFilter: ["src"],
   });
 
-  // Listen for media play events (often sets src just in time)
-  document.addEventListener(
-    "play",
-    (e) => {
-      if (e.target && (e.target.tagName === "VIDEO" || e.target.tagName === "AUDIO")) {
-        scanElement(e.target);
-      }
-    },
-    true
-  );
+  // `currentSrc` is only known once the player picked a source.
+  for (const event of ["loadedmetadata", "play"]) {
+    document.addEventListener(event, (e) => e.target && scan(e.target), true);
+  }
 })();

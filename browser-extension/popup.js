@@ -22,10 +22,18 @@ port.onMessage.addListener((msg) => {
   }
 });
 
+// The list as last drawn. State messages arrive with every progress event, and
+// rebuilding the rows each time would swallow clicks on their buttons.
+let renderedMedia = "";
+
 function renderDetectedMedia(mediaList) {
   const panel = $("media-panel");
   const list = $("media-list");
   if (!panel || !list) return;
+
+  const serialized = JSON.stringify(mediaList || []);
+  if (serialized === renderedMedia) return;
+  renderedMedia = serialized;
 
   if (!mediaList || mediaList.length === 0) {
     panel.hidden = true;
@@ -41,7 +49,7 @@ function renderDetectedMedia(mediaList) {
 
     const title = document.createElement("div");
     title.className = "name";
-    title.textContent = item.title || "Video Stream";
+    title.textContent = L.mediaLabel(item);
     title.title = item.url;
     li.appendChild(title);
 
@@ -49,7 +57,8 @@ function renderDetectedMedia(mediaList) {
     btn.textContent = "Download";
     btn.className = "small";
     btn.addEventListener("click", () => {
-      port.postMessage({ type: "add", url: item.url });
+      showError("");
+      port.postMessage({ type: "add", url: item.url, referrer: item.pageUrl });
     });
     li.appendChild(btn);
 

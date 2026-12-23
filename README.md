@@ -531,7 +531,7 @@ kget native-host uninstall
 
 Then load `browser-extension/` as an unpacked extension (Chrome, Edge, Brave, Chromium) or a temporary add-on
 (Firefox 128+). It adds "Download with KGet" to the context menu, a popup with live progress, and optional
-interception of browser downloads. Downloads go through the daemon (started automatically). See
+interception of browser downloads and media detection. Downloads go through the daemon (started automatically). See
 [browser-extension/README.md](browser-extension/README.md).
 
 ### Interactive REPL

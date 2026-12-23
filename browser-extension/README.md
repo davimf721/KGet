@@ -19,6 +19,10 @@ after the browser closes.
   unavailable, the browser downloads the file itself.
 - **Send cookies** (off by default): sends the site's cookies for that one
   URL as a `Cookie` header, so downloads that need a login work.
+- **Media detection** (off by default): the popup lists the `<video>` and
+  `<audio>` files of the current page, with a Download button that sends the
+  page as referrer. Only `http` and `https` sources are listed: players that
+  stream through `blob:` URLs (most streaming sites) are not detected.
 - **Turbo mode** default: parallel connections for HTTP downloads.
 - A clear “KGet is not connected” screen with the command to run.
 
@@ -70,8 +74,8 @@ by default.
 The add-on ID is `kget@davimf721.github.io` (allowed by default). Temporary
 add-ons are removed when Firefox quits. Firefox 128 or later is required.
 
-Then open the extension's options page to turn on interception, cookies or
-turbo mode. The browser asks for the extra permission when you turn one on.
+Then open the extension's options page to turn on interception, cookies,
+media detection or turbo mode. The browser asks for the extra permission when you turn one on.
 
 ## Permissions
 
@@ -79,7 +83,9 @@ turbo mode. The browser asks for the extra permission when you turn one on.
 |------------|-----|------|
 | `nativeMessaging` | Talk to `kget native-host` | always |
 | `contextMenus` | “Download with KGet” | always |
-| `storage` | Options | always |
+| `storage` | Options, and the media found in each tab | always |
+| `scripting` | Add the media detection script (no access to sites by itself) | always |
+| access to sites | Find media in pages | optional, asked when you turn detection on |
 | `downloads` | Intercept browser downloads | optional, asked when you turn interception on |
 | `cookies` + access to sites | Send cookies with a download | optional, asked when you turn “send cookies” on |
 
@@ -95,6 +101,9 @@ turbo mode. The browser asks for the extra permission when you turn one on.
 - `Cookie` and `Authorization` headers are stripped unless you turn on
   “send cookies”. When it's on, the extension reads cookies only for the URL
   being downloaded.
+- The media script is registered only while detection is on and access to
+  sites is granted. The list is kept in memory (`storage.session`, at most 50
+  entries per tab) and emptied when the tab changes page.
 - “Open” refuses programs and scripts. Use “Show in folder” for those.
 
 ## Packaging (not published)
