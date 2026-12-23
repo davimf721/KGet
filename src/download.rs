@@ -255,16 +255,18 @@ pub fn download_to_path(
         if cancelled() {
             return Err(Box::new(KgetError::Cancelled));
         }
-        let part_path = part_path_for(&pre_path);
-        let overlap = if downloaded >= 512 && options.resume && part_path.exists() {
-            (downloaded.min(RESUME_OVERLAP_BYTES as u64)) as usize
+        // When resuming, ask again for the last bytes already on disk and
+        // compare them, so two versions of a file are never spliced.
+        let current_part = part_path_for(final_path.as_deref().unwrap_or(&pre_path));
+        let overlap = if downloaded >= 512 && options.resume && current_part.exists() {
+            downloaded.min(RESUME_OVERLAP_BYTES as u64) as usize
         } else {
             0
         };
+        let req_start = downloaded - overlap as u64;
 
         let mut req = http::apply_headers(client.get(target), &options.extra_headers);
         if downloaded > 0 {
-            let req_start = downloaded.saturating_sub(overlap as u64);
             req = req.header(reqwest::header::RANGE, format!("bytes={req_start}-"));
             // If the file changed on the server it answers 200 instead of 206.
             if let Some(v) = validators.as_ref().and_then(SingleStreamState::if_range) {
@@ -272,7 +274,7 @@ pub fn download_to_path(
             }
         }
 
-        let response = match req.send() {
+        let mut response = match req.send() {
             Ok(r) => r,
             Err(e) => {
                 attempt += 1;
@@ -298,7 +300,7 @@ pub fn download_to_path(
         let changed = downloaded > 0
             && matches!(status.as_u16(), 206 | 416)
             && validators.as_ref().is_some_and(|old| {
-                let mut now = SingleStreamState::from_response(target, &response, downloaded);
+                let mut now = SingleStreamState::from_response(target, &response, req_start);
                 if status.as_u16() == 416 {
                     // A 416 has no body: its Content-Length is not the size.
                     now.total_size = response
@@ -320,8 +322,41 @@ pub fn download_to_path(
             validators = None;
             continue;
         }
+        let content_range = response
+            .headers()
+            .get(reqwest::header::CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(parse_content_range);
+        // Size of the whole file as told by an accepted 206.
+        let mut range_total = None;
         let append = match status.as_u16() {
-            206 if downloaded > 0 => true,
+            206 if downloaded > 0 => match content_range {
+                Some((start, end, total))
+                    if start == req_start && total.is_none_or(|t| t >= downloaded) =>
+                {
+                    range_total = Some(total.unwrap_or(end + 1));
+                    true
+                }
+                _ => {
+                    // Appending would duplicate or skip bytes. The next
+                    // request carries no Range, so this cannot loop.
+                    print(
+                        "Server sent an unusable Content-Range; restarting from the beginning",
+                        quiet_mode,
+                    );
+                    downloaded = 0;
+                    session_start_bytes = 0;
+                    validators = None;
+                    continue;
+                }
+            },
+            206 if !has_range_header(&options.extra_headers)
+                && !matches!(content_range, Some((0, end, Some(total))) if total == end + 1) =>
+            {
+                return Err(
+                    "Server answered 206 Partial Content to a request for the whole file".into(),
+                );
+            }
             416 if downloaded > 0 => {
                 // The .part file already holds the whole resource.
                 let total = response
@@ -329,8 +364,13 @@ pub fn download_to_path(
                     .get(reqwest::header::CONTENT_RANGE)
                     .and_then(|v| v.to_str().ok())
                     .and_then(parse_content_range_total)
-                    .or(validators.as_ref().and_then(|v| v.total_size));
-                if total.is_none_or(|t| t == downloaded) {
+                    // With an overlap the request started before the end of
+                    // the `.part`, so only the server's own size can be used.
+                    .or(validators
+                        .as_ref()
+                        .filter(|_| overlap == 0)
+                        .and_then(|v| v.total_size));
+                if total.map_or(overlap == 0, |t| t == downloaded) {
                     if final_path.is_none() {
                         final_path = Some(pre_path.clone());
                     }
@@ -369,6 +409,48 @@ pub fn download_to_path(
             }
         };
 
+        if append && overlap > 0 {
+            let end = content_range.map_or(0, |(_, end, _)| end);
+            // A server may cap the range before the end of the `.part`.
+            let len = (end - req_start + 1).min(overlap as u64) as usize;
+            let mut remote = vec![0u8; len];
+            match read_overlap(&mut response, &mut remote, &cancelled) {
+                Ok(()) => {}
+                Err(CopyError::Cancelled) => return Err(Box::new(KgetError::Cancelled)),
+                Err(CopyError::Read(e) | CopyError::Write(e)) => {
+                    // Says nothing about the content: keep the `.part`.
+                    attempt += 1;
+                    if attempt >= max_attempts {
+                        return Err(format!(
+                            "Download interrupted at {downloaded} bytes: {e}; run again with -c to resume"
+                        )
+                        .into());
+                    }
+                    print(
+                        &format!("Read error ({e}), resuming from byte {downloaded}..."),
+                        quiet_mode,
+                    );
+                    std::thread::sleep(http::backoff_delay(attempt));
+                    continue;
+                }
+            }
+            let local = read_file_tail(&current_part, overlap)?;
+            if local.get(..len) != Some(remote.as_slice()) {
+                print(
+                    "Resume verification mismatch: the remote content changed; restarting",
+                    quiet_mode,
+                );
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .truncate(true)
+                    .open(&current_part)?;
+                downloaded = 0;
+                session_start_bytes = 0;
+                validators = None;
+                continue;
+            }
+        }
+
         // Resolve the destination once, from the first successful response.
         let dest_path = match &final_path {
             Some(p) => p.clone(),
@@ -384,7 +466,7 @@ pub fn download_to_path(
                     .get(CONTENT_DISPOSITION)
                     .and_then(|v| v.to_str().ok())
                     .and_then(parse_content_disposition_filename);
-                match response.content_length() {
+                match range_total.or_else(|| response.content_length()) {
                     Some(len) if !append => print(
                         &format!("Length: {} ({})", len, format_size(len, DECIMAL)),
                         quiet_mode,
@@ -392,8 +474,8 @@ pub fn download_to_path(
                     Some(len) => print(
                         &format!(
                             "Length: {} ({}), resuming at {}",
-                            len + downloaded,
-                            format_size(len + downloaded, DECIMAL),
+                            len,
+                            format_size(len, DECIMAL),
                             downloaded
                         ),
                         quiet_mode,
@@ -438,7 +520,11 @@ pub fn download_to_path(
                 }
                 ensure_parent_dir(&path, quiet_mode)?;
                 print(&format!("Saving to: {}", path.display()), quiet_mode);
-                if let Some(len) = response.content_length() {
+                let needed = match range_total {
+                    Some(total) => Some(total - downloaded),
+                    None => response.content_length(),
+                };
+                if let Some(len) = needed {
                     check_disk_space(&path, len)?;
                 }
                 final_path = Some(path.clone());
@@ -446,8 +532,14 @@ pub fn download_to_path(
             }
         };
         let part_path = part_path_for(&dest_path);
-        let expected_total = response.content_length().map(|l| l + downloaded);
-        let now = SingleStreamState::from_response(target, &response, downloaded)
+        // `Content-Length` of a 206 includes the overlap: use the range.
+        let expected_total = if append {
+            range_total
+        } else {
+            response.content_length()
+        };
+        let offset = if append { req_start } else { 0 };
+        let now = SingleStreamState::from_response(target, &response, offset)
             .merged_with(validators.as_ref().filter(|_| append));
         now.save(&state_path_for(&dest_path));
         validators = Some(now);
@@ -470,43 +562,6 @@ pub fn download_to_path(
         bar.set_position(downloaded);
 
         let mut source = response;
-        if status.as_u16() == 206 && overlap > 0 {
-            let range_hdr = source
-                .headers()
-                .get(reqwest::header::CONTENT_RANGE)
-                .and_then(|v| v.to_str().ok());
-            let server_start = range_hdr.and_then(parse_content_range_start);
-            let expected_start = downloaded.saturating_sub(overlap as u64);
-
-            if server_start == Some(expected_start) {
-                let mut remote_overlap = vec![0u8; overlap];
-                if let Err(e) = source.read_exact(&mut remote_overlap) {
-                    print(
-                        &format!("Failed to read resume verification bytes: {e}"),
-                        quiet_mode,
-                    );
-                    downloaded = 0;
-                    session_start_bytes = 0;
-                    validators = None;
-                    continue;
-                }
-                let local_tail = read_file_tail(&part_path, overlap).unwrap_or_default();
-                if local_tail != remote_overlap {
-                    print(
-                        "Resume verification mismatch: remote content changed at resume boundary; restarting",
-                        quiet_mode,
-                    );
-                    let _ = std::fs::OpenOptions::new()
-                        .write(true)
-                        .truncate(true)
-                        .open(&part_path);
-                    downloaded = 0;
-                    session_start_bytes = 0;
-                    validators = None;
-                    continue;
-                }
-            }
-        }
 
         let file = std::fs::OpenOptions::new()
             .create(true)
@@ -868,18 +923,48 @@ fn parse_content_range_total(value: &str) -> Option<u64> {
     total.trim().parse::<u64>().ok()
 }
 
-/// Parse the starting byte offset from a `Content-Range` header value (e.g. `bytes 1024-2047/4096`).
-pub fn parse_content_range_start(value: &str) -> Option<u64> {
-    let range = value.strip_prefix("bytes ")?.split('/').next()?;
-    let (start_str, _) = range.split_once('-')?;
-    start_str.trim().parse::<u64>().ok()
+/// `(start, end, total)` of a `Content-Range: bytes 1024-2047/4096` value;
+/// `total` is `None` for `*`. Inconsistent values are rejected.
+fn parse_content_range(value: &str) -> Option<(u64, u64, Option<u64>)> {
+    let (range, total) = value.trim().strip_prefix("bytes ")?.split_once('/')?;
+    let (start, end) = range.split_once('-')?;
+    let start = start.trim().parse::<u64>().ok()?;
+    let end = end.trim().parse::<u64>().ok()?;
+    let total = match total.trim() {
+        "*" => None,
+        t => Some(t.parse::<u64>().ok()?),
+    };
+    (start <= end && end < u64::MAX && total.is_none_or(|t| end < t)).then_some((start, end, total))
 }
 
 /// Maximum number of bytes to verify at the resume seam.
-pub const RESUME_OVERLAP_BYTES: usize = 4096;
+const RESUME_OVERLAP_BYTES: usize = 4096;
+
+/// Fill `buf` with the overlap bytes, staying cancellable between reads.
+fn read_overlap(
+    source: &mut impl Read,
+    buf: &mut [u8],
+    cancelled: &dyn Fn() -> bool,
+) -> Result<(), CopyError> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        if cancelled() {
+            return Err(CopyError::Cancelled);
+        }
+        match source.read(&mut buf[filled..]) {
+            Ok(0) => {
+                return Err(CopyError::Read(std::io::ErrorKind::UnexpectedEof.into()));
+            }
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(CopyError::Read(e)),
+        }
+    }
+    Ok(())
+}
 
 /// Read up to `len` bytes from the tail of a file.
-pub fn read_file_tail(path: &Path, len: usize) -> std::io::Result<Vec<u8>> {
+fn read_file_tail(path: &Path, len: usize) -> std::io::Result<Vec<u8>> {
     use std::io::Seek;
     let mut file = File::open(path)?;
     let file_len = file.metadata()?.len();
@@ -888,6 +973,12 @@ pub fn read_file_tail(path: &Path, len: usize) -> std::io::Result<Vec<u8>> {
     let mut buf = vec![0u8; to_read as usize];
     file.read_exact(&mut buf)?;
     Ok(buf)
+}
+
+fn has_range_header(headers: &[(String, String)]) -> bool {
+    headers
+        .iter()
+        .any(|(name, _)| name.trim().eq_ignore_ascii_case("range"))
 }
 
 /// Parse the `filename` or `filename*` from a `Content-Disposition` header value.
@@ -1028,6 +1119,33 @@ pub fn verify_file_sha256(
 mod tests {
     use super::*;
     use std::sync::Mutex;
+
+    #[test]
+    fn content_range_is_parsed_strictly() {
+        assert_eq!(
+            parse_content_range("bytes 1024-2047/4096"),
+            Some((1024, 2047, Some(4096)))
+        );
+        assert_eq!(parse_content_range("bytes 0-5/*"), Some((0, 5, None)));
+        for bad in [
+            "invalid",
+            "bytes */10",
+            "bytes 5-4/10",
+            "bytes 0-10/10",
+            "bytes 0-18446744073709551615/*",
+        ] {
+            assert_eq!(parse_content_range(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn file_tail_is_bounded_by_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tail.bin");
+        std::fs::write(&path, b"HELLO_WORLD").unwrap();
+        assert_eq!(read_file_tail(&path, 5).unwrap(), b"WORLD");
+        assert_eq!(read_file_tail(&path, 100).unwrap(), b"HELLO_WORLD");
+    }
 
     fn messages(expected: Option<&str>) -> (bool, Vec<String>) {
         let dir = tempfile::tempdir().unwrap();
