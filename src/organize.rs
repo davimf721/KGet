@@ -5,6 +5,7 @@ use crate::checksum::{ChecksumAlgorithm, compute_checksum};
 use crate::dedupe::{self, DuplicatePolicy};
 use crate::events::JsonEvent;
 use crate::protocol::Protocol;
+use crate::rules::command::RuleCommand;
 use crate::runner::{DownloadJob, Reporter, RunContext};
 use crate::{OverwritePolicy, utils};
 use std::io::IsTerminal;
@@ -41,17 +42,19 @@ pub fn organizing(job: &DownloadJob, config: &crate::Config) -> bool {
 
 /// Apply the smart rules to `job` — destination (unless `output` is set),
 /// extraction, checksum requirement, connections, speed limit — and return
-/// the tags to record (`--tag` plus the rule's).
-pub(crate) fn apply_rules(
+/// the tags to record (`--tag` plus the rule's) and the matching rule's
+/// `run` command, if any. The command comes from the configuration's rules
+/// only, never from the job.
+pub(crate) fn rules_for(
     job: &mut DownloadJob,
     ctx: &mut RunContext,
     reporter: &Reporter,
     proto: Protocol,
-) -> Result<Vec<String>, BoxError> {
+) -> Result<(Vec<String>, Option<RuleCommand>), BoxError> {
     let mut tags = crate::rules::normalise_tags(job.tags.iter().map(String::as_str))?;
     // Ollama models and the hub cache must land where those tools look for them.
     if proto == Protocol::Ollama || (proto == Protocol::HuggingFace && job.hf_cache) {
-        return Ok(tags);
+        return Ok((tags, None));
     }
     let base_dir = job.base_dir.as_deref().map(utils::expand_tilde);
     let fallback = |job: &mut DownloadJob| {
@@ -63,7 +66,7 @@ pub(crate) fn apply_rules(
     };
     if !organizing(job, &ctx.config) {
         fallback(job);
-        return Ok(tags);
+        return Ok((tags, None));
     }
     let rules = crate::rules::active_rules(&ctx.config);
     let (url, headers, proxy) = (
@@ -78,7 +81,7 @@ pub(crate) fn apply_rules(
     })?;
     let Some(name) = plan.rule else {
         fallback(job);
-        return Ok(tags);
+        return Ok((tags, None));
     };
     let action = plan.action;
     if action.require_checksum
@@ -124,12 +127,20 @@ pub(crate) fn apply_rules(
     if !reporter.quiet && reporter.events.is_none() && !output.is_empty() {
         println!("Rule '{name}' → {output}");
     }
+    let run = (!action.run.is_empty()).then(|| RuleCommand {
+        rule: name.clone(),
+        argv: action.run.clone(),
+        timeout: action
+            .run_timeout
+            .map(std::time::Duration::from_secs)
+            .unwrap_or(crate::rules::command::DEFAULT_TIMEOUT),
+    });
     reporter.emit(&JsonEvent::Rule {
         name,
         output,
         tags: tags.clone(),
     });
-    Ok(tags)
+    Ok((tags, run))
 }
 
 /// Per-URL folder for batch downloads without `-O` when organizing (URL

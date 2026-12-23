@@ -81,6 +81,33 @@ fn format_eta(seconds: f64) -> String {
     }
 }
 
+/// Have the chosen files (every file when `selected` is `None`) been
+/// downloaded?
+///
+/// Only once the torrent is past `Initializing` (KGE-119). While librqbit
+/// checks what is already on disk, `file_progress` is empty,
+/// `progress_bytes` is the bytes checked so far and `total_bytes` is every
+/// file: when the check ends the two are equal although nothing was
+/// downloaded, and an earlier version stopped there with the chosen files
+/// still empty.
+fn download_finished(
+    stats: &librqbit::TorrentStats,
+    file_infos: &FileInfoList,
+    selected: Option<&BTreeSet<usize>>,
+) -> bool {
+    use librqbit::TorrentStatsState as State;
+    if !matches!(stats.state, State::Live | State::Paused) {
+        return false;
+    }
+    if file_infos.is_empty() || stats.file_progress.is_empty() {
+        // No per-file progress: trust only librqbit's own verdict.
+        return stats.finished;
+    }
+    let (downloaded, total) =
+        calculate_progress(file_infos, &stats.file_progress, selected, (0, 0));
+    (total > 0 && downloaded >= total) || (stats.finished && selected.is_some())
+}
+
 /// Bytes downloaded and total size of the selected files (every file when
 /// `selected` is `None`).
 fn calculate_progress(
@@ -187,11 +214,7 @@ fn listed_files(resp: &librqbit::ListOnlyResponse) -> Result<FileInfoList, BoxEr
     let files = resp
         .info
         .iter_file_details()
-        .enumerate()
-        .map(|(_, fd)| {
-            let name = fd.filename.to_string();
-            (name, fd.len)
-        })
+        .map(|fd| (fd.filename.to_string(), fd.len))
         .collect();
     Ok(files)
 }
@@ -474,7 +497,11 @@ impl NativeTorrentDownloader {
         if !self.selection.is_empty() {
             // Fetch the file list first (the peers seen while resolving a
             // magnet are reused), then add the torrent with only the chosen
-            // files so the others are never created on disk.
+            // files, so only they are downloaded. librqbit (9.0.1 and 9.1.0
+            // alike) still creates the other files: a piece that crosses into
+            // one of them is written there, so it can reach its full length.
+            // It is sparse where the file system allows it (KGE-111; see the
+            // README and docs/DESKTOP.md).
             self.emit_status("Fetching torrent metadata from peers...");
             let listed = cancellable(&self.cancel, async {
                 session
@@ -635,9 +662,7 @@ impl NativeTorrentDownloader {
                 last_progress = download_stats.progress_pct;
             }
 
-            let done =
-                download_stats.downloaded >= download_stats.total && download_stats.total > 0;
-            if done || (stats.finished && selected.is_some()) {
+            if download_finished(&stats, file_infos, selected) {
                 break;
             }
 
@@ -862,6 +887,77 @@ pub fn list_files_native(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use librqbit::TorrentStatsState as State;
+
+    fn stats(state: State, file_progress: Vec<u64>, finished: bool) -> librqbit::TorrentStats {
+        librqbit::TorrentStats {
+            state,
+            file_progress,
+            error: None,
+            progress_bytes: 0,
+            uploaded_bytes: 0,
+            total_bytes: 0,
+            finished,
+            live: None,
+        }
+    }
+
+    /// KGE-119: the moment librqbit has checked every byte on disk but is
+    /// still Initializing. progress_bytes == total_bytes then, and the old
+    /// fallback took that for a finished download.
+    #[test]
+    fn the_initial_check_is_not_a_finished_download() {
+        let files: FileInfoList = vec![
+            ("c_small.txt".into(), 100_000),
+            ("b_big.bin".into(), 40_000_000),
+            ("a_small.txt".into(), 100_000),
+        ];
+        let sel: BTreeSet<usize> = [2].into();
+        let mut checking = stats(State::Initializing { paused: false }, Vec::new(), false);
+        checking.progress_bytes = 40_200_000;
+        checking.total_bytes = 40_200_000;
+        // What the old loop computed: 40200000 of 40200000, "complete".
+        let (downloaded, total) = calculate_progress(
+            &files,
+            &checking.file_progress,
+            Some(&sel),
+            (checking.progress_bytes, checking.total_bytes),
+        );
+        assert!(downloaded >= total && total > 0);
+        assert!(!download_finished(&checking, &files, Some(&sel)));
+        assert!(!download_finished(&checking, &files, None));
+        // Even if librqbit said finished while initializing.
+        checking.finished = true;
+        assert!(!download_finished(&checking, &files, Some(&sel)));
+
+        // Live with nothing downloaded yet (0 peers).
+        let started = stats(State::Live, vec![0, 0, 0], false);
+        assert!(!download_finished(&started, &files, Some(&sel)));
+        // The neighbor's shared piece is not the chosen file.
+        let neighbor = stats(State::Live, vec![0, 262_144, 0], false);
+        assert!(!download_finished(&neighbor, &files, Some(&sel)));
+        // The chosen file is complete.
+        let done = stats(State::Live, vec![0, 262_144, 100_000], false);
+        assert!(download_finished(&done, &files, Some(&sel)));
+        assert!(!download_finished(&done, &files, None));
+        // librqbit's verdict for a selection.
+        let finished = stats(State::Live, vec![0, 0, 99_000], true);
+        assert!(download_finished(&finished, &files, Some(&sel)));
+        // A failed torrent is not a finished one.
+        let failed = stats(State::Error, vec![100_000, 40_000_000, 100_000], true);
+        assert!(!download_finished(&failed, &files, None));
+        // Without per-file progress, only librqbit's verdict counts.
+        assert!(!download_finished(
+            &stats(State::Live, Vec::new(), false),
+            &files,
+            None
+        ));
+        assert!(download_finished(
+            &stats(State::Paused, Vec::new(), true),
+            &files,
+            None
+        ));
+    }
 
     #[test]
     fn progress_counts_only_selected_files() {

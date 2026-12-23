@@ -12,6 +12,22 @@
 //! The manager is cheap to clone (`Arc` inside) and `Send + Sync`, so a
 //! daemon can share it across threads.
 //!
+//! # Scheduled jobs
+//!
+//! [`submit_scheduled`](JobManager::submit_scheduled) queues a job that must
+//! not start before a given time. Until then it is `Queued` with
+//! [`JobInfo::scheduled_at`] in the future and does not take a slot; a timer
+//! thread moves it into the run queue when its time comes. The clock is
+//! replaceable ([`JobManager::set_clock`]) so tests never wait in real time.
+//!
+//! # Bandwidth
+//!
+//! Every job shares one [`RateLimiter`](crate::bandwidth::RateLimiter). The
+//! manager sets its limit from the time-of-day profiles in
+//! `config.bandwidth` (the same timer thread switches ranges on time) or from
+//! metered mode ([`JobManager::set_metered`]); running downloads follow the
+//! new limit without restarting. See [`crate::bandwidth`].
+//!
 //! # Example
 //!
 //! ```rust,no_run
@@ -33,16 +49,17 @@
 //! }
 //! ```
 
+use crate::bandwidth::{self, BandwidthProfile, MeteredState, RateLimiter};
 use crate::config::Config;
 use crate::events::{JsonEvent, Phase};
 use crate::protocol::Protocol;
 use crate::runner::{self, DownloadJob, Outcome, Reporter, RunContext};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Identifier of one download job, unique within a [`JobManager`].
@@ -50,6 +67,13 @@ pub type JobId = u64;
 
 /// Concurrency used by [`JobManager::new`].
 pub const DEFAULT_MAX_CONCURRENT: usize = 3;
+
+/// Longest the scheduler sleeps before looking at the clock again, so a
+/// changed system clock or a machine waking from sleep is noticed.
+const SCHEDULER_TICK: Duration = Duration::from_secs(30);
+
+/// Source of the current time in Unix seconds (see [`JobManager::set_clock`]).
+pub type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
 
 // ============================================================================
 // Public types
@@ -163,6 +187,23 @@ pub struct JobInfo {
     pub error: Option<String>,
     /// The data was handed to an external application (system torrent client)
     pub handed_off: bool,
+    /// Unix timestamp (seconds) before which the job does not start. A
+    /// `Queued` job whose time is still in the future is waiting for it.
+    /// Snapshots written before KGet 1.9 have no such field.
+    #[serde(default)]
+    pub scheduled_at: Option<u64>,
+    /// Paused by metered mode in `pause` mode (not by a client); turning
+    /// metered mode off resumes it
+    #[serde(default)]
+    pub metered_pause: bool,
+}
+
+impl JobInfo {
+    /// The job is queued and waits for its scheduled time (`now` in Unix
+    /// seconds).
+    pub fn is_waiting_for_schedule(&self, now: u64) -> bool {
+        self.state == DownloadState::Queued && self.scheduled_at.is_some_and(|at| at > now)
+    }
 }
 
 /// Event broadcast to every subscriber of a [`JobManager`].
@@ -192,6 +233,24 @@ impl JobEvent {
             | JobEvent::Removed { id } => *id,
         }
     }
+}
+
+/// Global bandwidth state, returned by [`JobManager::bandwidth_status`] (and
+/// the daemon's `throttle.get`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BandwidthStatus {
+    /// Metered mode as switched at run time
+    pub metered: MeteredState,
+    /// Global limit in force now (bytes per second, `None` = unlimited)
+    pub limit: Option<u64>,
+    /// The queue is held by metered mode in `pause` mode
+    pub paused: bool,
+    /// Time-of-day profile in force (`None` outside every range, or while
+    /// metered mode decides)
+    pub profile: Option<BandwidthProfile>,
+    /// When the profile in force may change next (Unix seconds, local
+    /// clock reading; `None` without profiles)
+    pub next_change_at: Option<u64>,
 }
 
 /// Error returned by [`JobManager`] operations.
@@ -230,6 +289,23 @@ impl std::error::Error for JobError {}
 #[derive(Clone)]
 pub struct JobManager {
     inner: Arc<Inner>,
+    /// Shared by every clone; when the last one is dropped the manager is
+    /// closed (see [`Handles`])
+    _handles: Arc<Handles>,
+}
+
+/// Dropped with the last [`JobManager`] clone. The scheduler thread may still
+/// hold `Inner` for a while, so this marks the manager closed and wakes the
+/// thread, which then exits without starting scheduled jobs.
+struct Handles(Weak<Inner>);
+
+impl Drop for Handles {
+    fn drop(&mut self) {
+        if let Some(inner) = self.0.upgrade() {
+            inner.lock().closed = true;
+            inner.timer.notify_all();
+        }
+    }
 }
 
 impl fmt::Debug for JobManager {
@@ -238,6 +314,7 @@ impl fmt::Debug for JobManager {
         f.debug_struct("JobManager")
             .field("jobs", &st.jobs.len())
             .field("queued", &st.queue.len())
+            .field("scheduled", &st.scheduled.len())
             .field("running", &st.running)
             .field("max_concurrent", &st.max_concurrent)
             .finish()
@@ -247,6 +324,10 @@ impl fmt::Debug for JobManager {
 struct Inner {
     state: Mutex<State>,
     changed: Condvar,
+    /// Wakes the scheduler thread when the earliest scheduled time changes
+    timer: Condvar,
+    /// Global limit shared by every job
+    limiter: RateLimiter,
     subscribers: Mutex<Vec<Sender<JobEvent>>>,
     next_id: AtomicU64,
 }
@@ -257,7 +338,39 @@ struct State {
     max_concurrent: usize,
     running: usize,
     queue: VecDeque<JobId>,
+    /// Queued jobs waiting for their time, earliest first
+    scheduled: BTreeSet<(u64, JobId)>,
+    /// The scheduler thread is alive
+    timer_running: bool,
+    /// Every `JobManager` handle is gone: scheduled jobs never start
+    closed: bool,
+    /// Metered mode as switched at run time
+    metered: MeteredState,
+    clock: Clock,
     jobs: BTreeMap<JobId, Entry>,
+}
+
+impl State {
+    /// Put a queued job in the run queue, or in the schedule when its time
+    /// (`at`) is still in the future. Returns `true` when it was scheduled.
+    fn enqueue(&mut self, id: JobId, at: Option<u64>) -> bool {
+        match at {
+            Some(at) if at > (self.clock)() => {
+                self.scheduled.insert((at, id));
+                true
+            }
+            _ => {
+                self.queue.push_back(id);
+                false
+            }
+        }
+    }
+
+    /// Take `id` out of the run queue and the schedule.
+    fn dequeue(&mut self, id: JobId) {
+        self.queue.retain(|q| *q != id);
+        self.scheduled.retain(|(_, j)| *j != id);
+    }
 }
 
 struct Entry {
@@ -275,20 +388,36 @@ impl JobManager {
 
     /// A manager running up to `max_concurrent` jobs at a time (at least 1).
     pub fn with_concurrency(config: Config, max_concurrent: usize) -> Self {
-        Self {
-            inner: Arc::new(Inner {
-                state: Mutex::new(State {
-                    config,
-                    record_history: true,
-                    max_concurrent: max_concurrent.max(1),
-                    running: 0,
-                    queue: VecDeque::new(),
-                    jobs: BTreeMap::new(),
-                }),
-                changed: Condvar::new(),
-                subscribers: Mutex::new(Vec::new()),
-                next_id: AtomicU64::new(1),
+        let inner = Arc::new(Inner {
+            state: Mutex::new(State {
+                config,
+                record_history: true,
+                max_concurrent: max_concurrent.max(1),
+                running: 0,
+                queue: VecDeque::new(),
+                scheduled: BTreeSet::new(),
+                timer_running: false,
+                closed: false,
+                metered: MeteredState::default(),
+                clock: Arc::new(unix_now),
+                jobs: BTreeMap::new(),
             }),
+            changed: Condvar::new(),
+            timer: Condvar::new(),
+            limiter: RateLimiter::default(),
+            subscribers: Mutex::new(Vec::new()),
+            next_id: AtomicU64::new(1),
+        });
+        {
+            let mut st = inner.lock();
+            inner.apply_bandwidth(&mut st);
+            if has_profiles(&st) {
+                inner.wake_timer(&mut st);
+            }
+        }
+        Self {
+            _handles: Arc::new(Handles(Arc::downgrade(&inner))),
+            inner,
         }
     }
 
@@ -317,7 +446,92 @@ impl JobManager {
 
     /// Replace the configuration for jobs started from now on.
     pub fn set_config(&self, config: Config) {
-        self.inner.lock().config = config;
+        let mut st = self.inner.lock();
+        st.config = config;
+        self.inner.apply_bandwidth(&mut st);
+        if has_profiles(&st) {
+            self.inner.wake_timer(&mut st);
+        }
+    }
+
+    /// The limiter every job of this manager shares.
+    pub fn limiter(&self) -> RateLimiter {
+        self.inner.limiter.clone()
+    }
+
+    /// Metered mode as switched at run time.
+    pub fn metered(&self) -> MeteredState {
+        self.inner.lock().metered
+    }
+
+    /// Switch metered mode. In `pause` mode running jobs are paused (marked
+    /// [`JobInfo::metered_pause`]) and queued ones wait; leaving it resumes
+    /// the jobs it paused. In `limit` mode the whole queue shares
+    /// `state.limit`. Off, the time-of-day profiles apply again.
+    pub fn set_metered(&self, state: MeteredState) {
+        let (to_pause, to_resume) = {
+            let mut st = self.inner.lock();
+            st.metered = state;
+            self.inner.apply_bandwidth(&mut st);
+            let pauses = state.pauses();
+            let mut to_pause = Vec::new();
+            let mut to_resume = Vec::new();
+            for e in st.jobs.values() {
+                if pauses && e.info.state.is_active() && e.stop.is_none() {
+                    to_pause.push(e.info.id);
+                } else if !pauses && e.info.metered_pause && e.info.state == DownloadState::Paused {
+                    to_resume.push(e.info.id);
+                }
+            }
+            (to_pause, to_resume)
+        };
+        // `stop` re-checks under the lock: a client that paused the job in
+        // between keeps it.
+        for id in to_pause {
+            let _ = self.stop(id, DownloadState::Paused, "pause", true);
+        }
+        for id in to_resume {
+            let _ = self.resume(id);
+        }
+        self.inner.schedule();
+    }
+
+    /// Global bandwidth state now.
+    pub fn bandwidth_status(&self) -> BandwidthStatus {
+        let st = self.inner.lock();
+        let now = (st.clock)();
+        let tod = bandwidth::local_time_of_day(now);
+        let profiles = &st.config.bandwidth.profiles;
+        let profile = (!st.metered.on)
+            .then(|| bandwidth::active_profile(profiles, tod).map(|(_, p)| p.clone()))
+            .flatten();
+        BandwidthStatus {
+            metered: st.metered,
+            limit: self.inner.limiter.limit(),
+            paused: st.metered.pauses(),
+            profile,
+            next_change_at: bandwidth::secs_to_next_change(profiles, tod).map(|s| now + s as u64),
+        }
+    }
+
+    /// Replace the clock that decides when scheduled jobs are due (default:
+    /// the system clock). Meant for tests and simulations; call
+    /// [`poll_schedule`](Self::poll_schedule) after moving a fake clock.
+    pub fn set_clock(&self, clock: impl Fn() -> u64 + Send + Sync + 'static) {
+        self.inner.lock().clock = Arc::new(clock);
+        self.inner.timer.notify_all();
+    }
+
+    /// The current time in Unix seconds, as the scheduler sees it.
+    pub fn now(&self) -> u64 {
+        (self.inner.lock().clock)()
+    }
+
+    /// Start every scheduled job whose time has come (as far as slots
+    /// allow). The manager does this by itself; call it after moving a clock
+    /// given to [`set_clock`](Self::set_clock).
+    pub fn poll_schedule(&self) {
+        self.inner.schedule();
     }
 
     /// Subscribe to events of every job. Each call returns a new channel;
@@ -330,6 +544,16 @@ impl JobManager {
 
     /// Queue a job and return its id. It starts as soon as a slot is free.
     pub fn submit(&self, job: DownloadJob) -> JobId {
+        self.submit_scheduled(job, None)
+    }
+
+    /// Queue a job that starts no earlier than `at` (Unix seconds). Until
+    /// then it is `Queued` and takes no slot; a time that is not in the
+    /// future starts it like [`submit`](Self::submit). `None` is `submit`.
+    ///
+    /// Callers decide whether a time in the past is an error; the daemon
+    /// rejects one (see [`crate::daemon::protocol::SubmitParams`]).
+    pub fn submit_scheduled(&self, job: DownloadJob, at: Option<u64>) -> JobId {
         let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
         let info = JobInfo {
             id,
@@ -343,6 +567,8 @@ impl JobManager {
             path: None,
             error: None,
             handed_off: false,
+            scheduled_at: at,
+            metered_pause: false,
         };
         {
             let mut st = self.inner.lock();
@@ -354,7 +580,9 @@ impl JobManager {
                     stop: None,
                 },
             );
-            st.queue.push_back(id);
+            if st.enqueue(id, at) {
+                self.inner.wake_timer(&mut st);
+            }
             self.inner
                 .broadcast(state_event(id, DownloadState::Queued, None));
         }
@@ -366,6 +594,8 @@ impl JobManager {
     /// queue), keeping its id. A `Queued`, `Running` or `Verifying` snapshot
     /// is queued again and continues from its partial data; any other state
     /// is restored as is. Ids handed out later are greater than `info.id`.
+    /// A queued job keeps waiting for its `scheduled_at`, and starts at once
+    /// when that time passed while no process was running.
     ///
     /// Returns `false` (and changes nothing) when the id is already in use.
     pub fn restore(&self, mut info: JobInfo) -> bool {
@@ -395,7 +625,10 @@ impl JobManager {
                 },
             );
             if queued {
-                st.queue.push_back(id);
+                let at = st.jobs[&id].info.scheduled_at;
+                if st.enqueue(id, at) {
+                    self.inner.wake_timer(&mut st);
+                }
                 self.inner
                     .broadcast(state_event(id, DownloadState::Queued, None));
             }
@@ -407,17 +640,18 @@ impl JobManager {
     /// Cancel a queued or running job. Partial data is kept, so the job can
     /// be [resumed](Self::resume) later.
     pub fn cancel(&self, id: JobId) -> Result<(), JobError> {
-        self.stop(id, DownloadState::Cancelled, "cancel")
+        self.stop(id, DownloadState::Cancelled, "cancel", false)
     }
 
     /// Pause a queued or running job (the transfer stops and its partial
     /// data is kept). [`resume`](Self::resume) continues it.
     pub fn pause(&self, id: JobId) -> Result<(), JobError> {
-        self.stop(id, DownloadState::Paused, "pause")
+        self.stop(id, DownloadState::Paused, "pause", false)
     }
 
     /// Queue a paused, cancelled or failed job again; it continues from its
-    /// partial data where the protocol supports it.
+    /// partial data where the protocol supports it. A job whose
+    /// `scheduled_at` is still in the future waits for it again.
     pub fn resume(&self, id: JobId) -> Result<(), JobError> {
         {
             let mut st = self.inner.lock();
@@ -436,9 +670,13 @@ impl JobManager {
             entry.info.job.resume = true;
             entry.info.error = None;
             entry.info.finished_at = None;
+            entry.info.metered_pause = false;
             entry.cancel = Arc::new(AtomicBool::new(false));
             entry.stop = None;
-            st.queue.push_back(id);
+            let at = entry.info.scheduled_at;
+            if st.enqueue(id, at) {
+                self.inner.wake_timer(&mut st);
+            }
             self.inner
                 .broadcast(state_event(id, DownloadState::Queued, None));
         }
@@ -531,7 +769,8 @@ impl JobManager {
     }
 
     /// Block until no job is queued or running (or `timeout` elapses).
-    /// Returns `false` on timeout.
+    /// Jobs waiting for their scheduled time do not count; jobs held by
+    /// metered mode do. Returns `false` on timeout.
     pub fn wait_idle(&self, timeout: Option<Duration>) -> bool {
         let deadline = timeout.map(|t| Instant::now() + t);
         let mut st = self.inner.lock();
@@ -559,20 +798,37 @@ impl JobManager {
         }
     }
 
-    fn stop(&self, id: JobId, target: DownloadState, action: &'static str) -> Result<(), JobError> {
+    /// Stop a queued or running job. `by_metered`: metered mode pauses it,
+    /// and resumes it when turned off; it claims a job only when nobody else
+    /// is stopping it already. Any other stop (a client's pause or cancel)
+    /// takes the job over: metered mode will not resume it.
+    fn stop(
+        &self,
+        id: JobId,
+        target: DownloadState,
+        action: &'static str,
+        by_metered: bool,
+    ) -> Result<(), JobError> {
         let mut st = self.inner.lock();
         let entry = st.jobs.get_mut(&id).ok_or(JobError::NotFound(id))?;
+        if by_metered && (!entry.info.state.is_active() || entry.stop.is_some()) {
+            return Ok(());
+        }
+        // The mark changes only when the stop happens: a refused pause or
+        // cancel leaves the job as it was.
         match entry.info.state {
             DownloadState::Queued => {
+                entry.info.metered_pause = false;
                 entry.info.state = target;
                 entry.info.finished_at = Some(unix_now());
-                st.queue.retain(|q| *q != id);
+                st.dequeue(id);
                 self.inner.broadcast(state_event(id, target, None));
                 drop(st);
                 self.inner.changed.notify_all();
             }
             DownloadState::Running | DownloadState::Verifying => {
                 // The worker reports the final state when it returns.
+                entry.info.metered_pause = by_metered;
                 entry.stop = Some(target);
                 entry.cancel.store(true, Ordering::SeqCst);
             }
@@ -600,12 +856,111 @@ impl Inner {
             .retain(|tx| tx.send(event.clone()).is_ok());
     }
 
+    /// Set the global limit from metered mode, else from the profile in
+    /// force at the clock's local time.
+    fn apply_bandwidth(&self, st: &mut State) {
+        let limit = if st.metered.on {
+            // Also in `pause` mode: a transfer that is still stopping (it
+            // checks the cancel flag between blocks) must not run faster on
+            // a metered network than with the mode off.
+            Some(st.metered.limit)
+                .filter(|l| *l > 0)
+                .or(Some(bandwidth::DEFAULT_METERED_LIMIT))
+        } else {
+            let tod = bandwidth::local_time_of_day((st.clock)());
+            bandwidth::active_profile(&st.config.bandwidth.profiles, tod)
+                .and_then(|(_, p)| p.limit_bps())
+        };
+        self.limiter.set_limit(limit);
+    }
+
+    /// Move scheduled jobs whose time has come to the run queue, earliest
+    /// first (ties by id).
+    fn promote_due(st: &mut State) {
+        if st.closed {
+            return;
+        }
+        let now = (st.clock)();
+        while let Some(&(at, id)) = st.scheduled.first() {
+            if at > now {
+                break;
+            }
+            st.scheduled.pop_first();
+            st.queue.push_back(id);
+        }
+    }
+
+    /// Make sure the scheduler thread runs and sees the current schedule.
+    fn wake_timer(self: &Arc<Self>, st: &mut State) {
+        if st.timer_running {
+            self.timer.notify_all();
+            return;
+        }
+        st.timer_running = true;
+        let weak = Arc::downgrade(self);
+        let spawned = std::thread::Builder::new()
+            .name("kget-scheduler".into())
+            .spawn(move || Self::timer_loop(weak));
+        if spawned.is_err() {
+            // Due jobs still start whenever anything else calls `schedule`.
+            st.timer_running = false;
+        }
+    }
+
+    /// Sleep until the earliest scheduled time or bandwidth profile change
+    /// (at most [`SCHEDULER_TICK`]), then start what is due and apply the
+    /// profile in force. Exits when there is neither a scheduled job nor a
+    /// profile, or the manager is gone.
+    fn timer_loop(weak: Weak<Self>) {
+        loop {
+            let Some(inner) = weak.upgrade() else {
+                return;
+            };
+            {
+                let mut st = inner.lock();
+                if st.closed || (st.scheduled.is_empty() && !has_profiles(&st)) {
+                    st.timer_running = false;
+                    return;
+                }
+                // Apply before sleeping: a clock or config change notified
+                // while this thread was outside the lock is not missed.
+                inner.apply_bandwidth(&mut st);
+                let now = (st.clock)();
+                let mut wait = SCHEDULER_TICK;
+                if let Some(&(at, _)) = st.scheduled.first() {
+                    wait = wait.min(Duration::from_secs(at.saturating_sub(now)));
+                }
+                let tod = bandwidth::local_time_of_day(now);
+                if let Some(s) = bandwidth::secs_to_next_change(&st.config.bandwidth.profiles, tod)
+                {
+                    wait = wait.min(Duration::from_secs(s.into()));
+                }
+                if !wait.is_zero() {
+                    drop(
+                        inner
+                            .timer
+                            .wait_timeout(st, wait)
+                            .unwrap_or_else(|e| e.into_inner()),
+                    );
+                }
+            }
+            inner.schedule();
+        }
+    }
+
     /// Start queued jobs while slots are free.
     fn schedule(self: &Arc<Self>) {
+        {
+            let mut st = self.lock();
+            Self::promote_due(&mut st);
+            if !st.closed {
+                self.apply_bandwidth(&mut st);
+            }
+        }
         loop {
             let (id, job, ctx) = {
                 let mut st = self.lock();
-                if st.running >= st.max_concurrent {
+                if st.running >= st.max_concurrent || st.metered.pauses() {
                     return;
                 }
                 let Some(id) = st.queue.pop_front() else {
@@ -624,6 +979,7 @@ impl Inner {
                 entry.info.progress = JobProgress::default();
                 let mut ctx = RunContext::new(config).with_cancel(entry.cancel.clone());
                 ctx.record_history = record_history;
+                ctx.limiter = Some(self.limiter.clone());
                 let job = entry.info.job.clone();
                 st.running += 1;
                 self.broadcast(state_event(id, DownloadState::Running, None));
@@ -753,11 +1109,33 @@ impl Inner {
                 entry.info.finished_at = Some(unix_now());
                 entry.stop = None;
                 self.broadcast(state_event(id, state, error));
+                // Metered pause was lifted while this job was still stopping.
+                let lifted = state == DownloadState::Paused
+                    && entry.info.metered_pause
+                    && !st.metered.pauses();
+                if lifted && let Some(entry) = st.jobs.get_mut(&id) {
+                    entry.info.state = DownloadState::Queued;
+                    entry.info.job.resume = true;
+                    entry.info.finished_at = None;
+                    entry.info.metered_pause = false;
+                    entry.cancel = Arc::new(AtomicBool::new(false));
+                    st.queue.push_back(id);
+                    self.broadcast(state_event(id, DownloadState::Queued, None));
+                }
             }
         }
         self.changed.notify_all();
         self.schedule();
     }
+}
+
+/// The configuration has at least one valid time-of-day range.
+fn has_profiles(st: &State) -> bool {
+    st.config
+        .bandwidth
+        .profiles
+        .iter()
+        .any(|p| p.times().is_ok())
 }
 
 fn state_event(id: JobId, state: DownloadState, error: Option<String>) -> JobEvent {
@@ -774,6 +1152,7 @@ fn unix_now() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::{Value, json};
 
     fn assert_send_sync<T: Send + Sync>() {}
 
@@ -876,6 +1255,514 @@ mod tests {
         let again = m.submit(DownloadJob::new(PANIC_URL));
         assert!(m.wait_idle(Some(Duration::from_secs(20))));
         assert_eq!(m.get(again).unwrap().state, DownloadState::Failed);
+    }
+
+    /// A manager on a fake clock starting at `t0`, and the clock's handle.
+    fn fake_clock_manager(t0: u64) -> (JobManager, Arc<AtomicU64>) {
+        let m = JobManager::with_concurrency(Config::default(), 2);
+        m.set_record_history(false);
+        let clock = Arc::new(AtomicU64::new(t0));
+        let c = clock.clone();
+        m.set_clock(move || c.load(Ordering::SeqCst));
+        (m, clock)
+    }
+
+    /// Wait (briefly, in real time) until the job has run to its end.
+    fn wait_finished(m: &JobManager, id: JobId) -> JobInfo {
+        m.wait(id, Some(Duration::from_secs(20)))
+            .expect("job did not finish")
+    }
+
+    #[test]
+    fn scheduled_job_waits_for_its_time() {
+        let (m, clock) = fake_clock_manager(1_000);
+        let id = m.submit_scheduled(DownloadJob::new(PANIC_URL), Some(1_600));
+        let info = m.get(id).unwrap();
+        assert_eq!(info.state, DownloadState::Queued);
+        assert_eq!(info.scheduled_at, Some(1_600));
+        assert!(info.is_waiting_for_schedule(m.now()));
+        // Waiting jobs take no slot and do not keep the manager busy.
+        assert!(m.wait_idle(Some(Duration::from_secs(5))));
+        assert_eq!(m.running(), 0);
+
+        clock.store(1_599, Ordering::SeqCst);
+        m.poll_schedule();
+        assert!(m.get(id).unwrap().started_at.is_none(), "started early");
+
+        clock.store(1_600, Ordering::SeqCst);
+        m.poll_schedule();
+        let done = wait_finished(&m, id);
+        assert!(done.started_at.is_some());
+        assert_eq!(done.state, DownloadState::Failed);
+        assert_eq!(done.scheduled_at, Some(1_600));
+    }
+
+    #[test]
+    fn scheduled_jobs_start_in_time_order() {
+        let (m, clock) = fake_clock_manager(0);
+        m.set_max_concurrent(1);
+        let events = m.subscribe();
+        let late = m.submit_scheduled(DownloadJob::new(PANIC_URL), Some(200));
+        let early = m.submit_scheduled(DownloadJob::new(PANIC_URL), Some(100));
+        clock.store(300, Ordering::SeqCst);
+        m.poll_schedule();
+        wait_finished(&m, early);
+        wait_finished(&m, late);
+        let started: Vec<JobId> = events
+            .try_iter()
+            .filter_map(|ev| match ev {
+                JobEvent::State {
+                    id,
+                    state: DownloadState::Running,
+                    ..
+                } => Some(id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(started, vec![early, late]);
+    }
+
+    #[test]
+    fn a_time_that_is_not_in_the_future_starts_now() {
+        let (m, _clock) = fake_clock_manager(5_000);
+        let id = m.submit_scheduled(DownloadJob::new(PANIC_URL), Some(4_000));
+        let done = wait_finished(&m, id);
+        assert!(done.started_at.is_some());
+        assert_eq!(done.scheduled_at, Some(4_000));
+    }
+
+    #[test]
+    fn cancel_before_the_time_never_starts_the_job() {
+        let (m, clock) = fake_clock_manager(1_000);
+        let id = m.submit_scheduled(DownloadJob::new(PANIC_URL), Some(2_000));
+        m.cancel(id).unwrap();
+        assert_eq!(m.get(id).unwrap().state, DownloadState::Cancelled);
+        clock.store(3_000, Ordering::SeqCst);
+        m.poll_schedule();
+        let info = m.get(id).unwrap();
+        assert_eq!(info.state, DownloadState::Cancelled);
+        assert!(info.started_at.is_none());
+        m.remove(id).unwrap();
+    }
+
+    #[test]
+    fn resume_keeps_a_future_schedule() {
+        let (m, clock) = fake_clock_manager(1_000);
+        let id = m.submit_scheduled(DownloadJob::new(PANIC_URL), Some(2_000));
+        m.pause(id).unwrap();
+        m.resume(id).unwrap();
+        assert!(m.get(id).unwrap().is_waiting_for_schedule(m.now()));
+        clock.store(2_000, Ordering::SeqCst);
+        m.poll_schedule();
+        assert!(wait_finished(&m, id).started_at.is_some());
+    }
+
+    #[test]
+    fn restore_keeps_the_schedule_and_runs_missed_ones() {
+        let (old, _) = fake_clock_manager(1_000);
+        let future = old.submit_scheduled(DownloadJob::new(PANIC_URL), Some(5_000));
+        let missed = old.submit_scheduled(DownloadJob::new(PANIC_URL), Some(1_500));
+        let saved: Vec<JobInfo> = old.list();
+        drop(old);
+
+        // A new process after the second job's time, before the first's.
+        let (m, clock) = fake_clock_manager(2_000);
+        for info in saved {
+            // Round-trip through JSON like the daemon's store does.
+            let json = serde_json::to_string(&info).unwrap();
+            assert!(m.restore(serde_json::from_str(&json).unwrap()));
+        }
+        assert!(wait_finished(&m, missed).started_at.is_some());
+        let waiting = m.get(future).unwrap();
+        assert!(waiting.is_waiting_for_schedule(m.now()));
+        assert!(waiting.started_at.is_none());
+
+        clock.store(5_000, Ordering::SeqCst);
+        m.poll_schedule();
+        assert!(wait_finished(&m, future).started_at.is_some());
+    }
+
+    #[test]
+    fn the_timer_thread_starts_due_jobs_by_itself() {
+        // The real clock, one second ahead: no poll_schedule call.
+        let m = JobManager::new(Config::default());
+        m.set_record_history(false);
+        let at = unix_now() + 1;
+        let id = m.submit_scheduled(DownloadJob::new(PANIC_URL), Some(at));
+        let done = wait_finished(&m, id);
+        assert!(done.started_at.unwrap() >= at);
+    }
+
+    #[test]
+    fn an_earlier_job_wakes_the_sleeping_timer() {
+        // Real clock: the timer sleeps toward A (25 s); B (2 s) must cut that
+        // sleep short. Fails if submit does not notify a running timer.
+        let m = JobManager::new(Config::default());
+        m.set_record_history(false);
+        let now = unix_now();
+        let a = m.submit_scheduled(DownloadJob::new(PANIC_URL), Some(now + 25));
+        std::thread::sleep(Duration::from_millis(200)); // let the timer sleep
+        let b = m.submit_scheduled(DownloadJob::new(PANIC_URL), Some(now + 2));
+        let done = m
+            .wait(b, Some(Duration::from_secs(10)))
+            .expect("the timer did not wake up for the earlier job");
+        assert!(done.started_at.is_some());
+        assert!(m.get(a).unwrap().is_waiting_for_schedule(unix_now()));
+        m.cancel(a).unwrap();
+    }
+
+    #[test]
+    fn a_dropped_manager_never_starts_scheduled_jobs() {
+        let (m, clock) = fake_clock_manager(1_000);
+        let events = m.subscribe();
+        let id = m.submit_scheduled(DownloadJob::new(PANIC_URL), Some(1_010));
+        std::thread::sleep(Duration::from_millis(200)); // the timer is asleep
+        // Due now, but the last handle goes away before anything polls.
+        clock.store(2_000, Ordering::SeqCst);
+        drop(m);
+        // The channel closes once the scheduler thread lets go of the
+        // manager; until then (at most 3 s) no job may start.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+            match events.recv_timeout(left) {
+                Ok(JobEvent::State {
+                    id: j,
+                    state: DownloadState::Running,
+                    ..
+                }) if j == id => panic!("a dropped manager started job {id}"),
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+    }
+
+    #[test]
+    fn snapshots_without_scheduled_at_still_parse() {
+        // Written by KGet 1.8, before the field existed.
+        let job = serde_json::to_value(DownloadJob::new("https://example.com/a")).unwrap();
+        let old = json!({
+            "id": 7, "job": job, "protocol": "http", "state": "queued",
+            "created_at": 1, "started_at": null, "finished_at": null,
+            "progress": {"bytes": 0, "total": null, "percent": null, "speed_bps": 0, "eta_secs": null},
+            "path": null, "error": null, "handed_off": false
+        });
+        let info: JobInfo = serde_json::from_value(old).unwrap();
+        assert_eq!(info.scheduled_at, None);
+        assert!(!info.is_waiting_for_schedule(0));
+        // New snapshots always carry the field (null when unset).
+        let v = serde_json::to_value(&info).unwrap();
+        assert!(v.get("scheduled_at").is_some_and(Value::is_null));
+    }
+
+    // ------------------------------------------------------------------
+    // Bandwidth profiles and metered mode
+    // ------------------------------------------------------------------
+
+    /// Unix seconds of a local clock reading on 2026-12-15 (no DST change
+    /// happens near these times in any zone).
+    fn local(h: u32, m: u32, sec: u32) -> u64 {
+        use chrono::TimeZone;
+        chrono::Local
+            .with_ymd_and_hms(2026, 12, 15, h, m, sec)
+            .earliest()
+            .unwrap()
+            .timestamp() as u64
+    }
+
+    fn profile(name: &str, start: &str, end: &str, limit: Option<u64>) -> BandwidthProfile {
+        BandwidthProfile {
+            name: Some(name.into()),
+            start: start.into(),
+            end: end.into(),
+            limit,
+        }
+    }
+
+    /// A manager with `profiles`, on a fake clock at `t0`.
+    fn profiled_manager(profiles: Vec<BandwidthProfile>, t0: u64) -> (JobManager, Arc<AtomicU64>) {
+        let mut config = Config::default();
+        config.bandwidth.profiles = profiles;
+        let m = JobManager::with_concurrency(config, 2);
+        m.set_record_history(false);
+        let clock = Arc::new(AtomicU64::new(t0));
+        let c = clock.clone();
+        m.set_clock(move || c.load(Ordering::SeqCst));
+        m.poll_schedule();
+        (m, clock)
+    }
+
+    #[test]
+    fn the_profile_in_force_follows_the_clock() {
+        let work = profile("work", "08:00", "18:00", Some(2 << 20));
+        let night = profile("night", "23:00", "06:00", Some(8 << 20));
+        let (m, clock) = profiled_manager(vec![work, night], local(7, 59, 0));
+        let limit = |m: &JobManager| m.limiter().limit();
+        assert_eq!(limit(&m), None);
+        let st = m.bandwidth_status();
+        assert_eq!(st.profile, None);
+        assert_eq!(st.next_change_at, Some(local(8, 0, 0)));
+
+        for (h, mi, want) in [
+            (8, 0, Some(2 << 20)),
+            (17, 59, Some(2 << 20)),
+            (18, 0, None),
+            (23, 30, Some(8 << 20)),
+        ] {
+            clock.store(local(h, mi, 0), Ordering::SeqCst);
+            m.poll_schedule();
+            assert_eq!(limit(&m), want, "{h}:{mi}");
+        }
+        // Past midnight (next day) the night range still holds.
+        clock.store(local(23, 59, 59) + 3600, Ordering::SeqCst);
+        m.poll_schedule();
+        assert_eq!(
+            m.bandwidth_status().profile.unwrap().name.as_deref(),
+            Some("night")
+        );
+    }
+
+    #[test]
+    fn the_timer_thread_applies_profiles_by_itself() {
+        let (m, _) = profiled_manager(
+            vec![profile("work", "08:00", "18:00", Some(1 << 20))],
+            local(17, 59, 59),
+        );
+        assert_eq!(m.limiter().limit(), Some(1 << 20));
+        // A new clock wakes the timer; no poll_schedule call here.
+        let later = local(18, 0, 1);
+        m.set_clock(move || later);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while m.limiter().limit().is_some() {
+            assert!(
+                Instant::now() < deadline,
+                "the timer did not switch the profile"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn metered_mode_overrides_profiles_and_turns_off_cleanly() {
+        let (m, _) = profiled_manager(
+            vec![profile("work", "00:00", "00:00", Some(2 << 20))],
+            local(12, 0, 0),
+        );
+        assert_eq!(m.limiter().limit(), Some(2 << 20));
+        m.set_metered(MeteredState {
+            on: true,
+            mode: bandwidth::MeteredMode::Limit,
+            limit: 1000,
+        });
+        assert_eq!(m.limiter().limit(), Some(1000));
+        let st = m.bandwidth_status();
+        assert!(st.metered.on && !st.paused);
+        assert_eq!(st.profile, None);
+        m.set_metered(MeteredState::default());
+        assert_eq!(m.limiter().limit(), Some(2 << 20));
+        assert_eq!(
+            m.bandwidth_status().profile.unwrap().name.as_deref(),
+            Some("work")
+        );
+    }
+
+    #[test]
+    fn metered_pause_holds_new_jobs_until_it_is_lifted() {
+        let (m, _) = fake_clock_manager(1_000);
+        let pause = MeteredState {
+            on: true,
+            mode: bandwidth::MeteredMode::Pause,
+            limit: 1,
+        };
+        m.set_metered(pause);
+        // Whatever is still stopping stays at the metered limit.
+        assert_eq!(m.limiter().limit(), Some(1));
+        m.set_metered(MeteredState { limit: 0, ..pause });
+        assert_eq!(m.limiter().limit(), Some(bandwidth::DEFAULT_METERED_LIMIT));
+        let id = m.submit(DownloadJob::new(PANIC_URL));
+        m.poll_schedule();
+        let held = m.get(id).unwrap();
+        assert_eq!(held.state, DownloadState::Queued);
+        assert!(held.started_at.is_none());
+        assert!(m.bandwidth_status().paused);
+        // Held jobs keep the manager busy (they are not waiting for a time).
+        assert!(!m.wait_idle(Some(Duration::from_millis(50))));
+        m.set_metered(MeteredState::default());
+        assert!(wait_finished(&m, id).started_at.is_some());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn metered_pause_pauses_running_jobs_and_resumes_only_those() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        const SIZE: usize = 400 * 1024;
+        let body: Vec<u8> = (0..SIZE).map(|i| (i % 251) as u8).collect();
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/big.bin"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(body.clone()))
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("a.bin");
+        let mut job = DownloadJob::new(format!("{}/big.bin", server.uri()));
+        job.output = Some(out.to_string_lossy().into_owned());
+        job.retries = 1;
+
+        // Slow (32 KiB/s) until 18:00, so the job is mid-transfer.
+        let (m, clock) = profiled_manager(
+            vec![profile("work", "08:00", "18:00", Some(32 * 1024))],
+            local(12, 0, 0),
+        );
+        let running = m.submit(job);
+        let mine = m.submit_scheduled(DownloadJob::new(PANIC_URL), Some(local(23, 0, 0)));
+        m.pause(mine).unwrap(); // paused by the user, not by metered mode
+
+        let m2 = m.clone();
+        tokio::task::spawn_blocking(move || {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while m2.get(running).unwrap().progress.bytes == 0 {
+                assert!(Instant::now() < deadline, "the download did not start");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            m2.set_metered(MeteredState {
+                on: true,
+                mode: bandwidth::MeteredMode::Pause,
+                limit: 1,
+            });
+            let paused = m2
+                .wait(running, Some(Duration::from_secs(5)))
+                .expect("metered pause did not stop the transfer");
+            assert_eq!(paused.state, DownloadState::Paused);
+            assert!(paused.metered_pause);
+            assert!(m2.bandwidth_status().paused);
+            // A refused client pause changes nothing: the job stays metered mode's.
+            assert!(m2.pause(running).is_err());
+            assert!(m2.get(running).unwrap().metered_pause);
+
+            // Off after the slow range ended: only the job it paused resumes.
+            clock.store(local(18, 0, 0), Ordering::SeqCst);
+            m2.set_metered(MeteredState::default());
+            let done = m2
+                .wait(running, Some(Duration::from_secs(10)))
+                .expect("the paused job was not resumed");
+            assert_eq!(done.state, DownloadState::Completed, "{:?}", done.error);
+            assert!(!done.metered_pause);
+            let untouched = m2.get(mine).unwrap();
+            assert_eq!(untouched.state, DownloadState::Paused);
+            assert!(!untouched.metered_pause);
+        })
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read(&out).unwrap(), body);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_client_pause_wins_over_metered_mode_either_way() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        // Headers arrive after 60 s and the request is not cancel-aware, so
+        // both jobs stay Running with their stop request pending: the order
+        // of the two stops is under the test's control.
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/hang.bin"))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(60)))
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let (m, _) = fake_clock_manager(1_000);
+        let job = |name: &str| {
+            let mut j = DownloadJob::new(format!("{}/hang.bin", server.uri()));
+            j.output = Some(dir.path().join(name).to_string_lossy().into_owned());
+            j.retries = 1;
+            j
+        };
+        let (a, b) = (m.submit(job("a")), m.submit(job("b")));
+        let m2 = m.clone();
+        tokio::task::spawn_blocking(move || {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            for id in [a, b] {
+                while m2.get(id).unwrap().state != DownloadState::Running {
+                    assert!(Instant::now() < deadline);
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+            // Client first: metered mode must not claim the job.
+            m2.pause(a).unwrap();
+            m2.stop(a, DownloadState::Paused, "pause", true).unwrap();
+            assert!(!m2.get(a).unwrap().metered_pause);
+            // Metered first: the client's pause takes the job over.
+            m2.stop(b, DownloadState::Paused, "pause", true).unwrap();
+            assert!(m2.get(b).unwrap().metered_pause);
+            m2.pause(b).unwrap();
+            assert!(!m2.get(b).unwrap().metered_pause);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_profile_switch_speeds_up_a_running_download_without_restarting_it() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        const SIZE: usize = 400 * 1024;
+        let body: Vec<u8> = (0..SIZE).map(|i| (i % 251) as u8).collect();
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/big.bin"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(body.clone()))
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("big.bin");
+        let mut job = DownloadJob::new(format!("{}/big.bin", server.uri()));
+        job.output = Some(out.to_string_lossy().into_owned());
+        job.retries = 1;
+
+        // 32 KiB/s until 18:00: the whole file would take about 12 s.
+        let (m, clock) = profiled_manager(
+            vec![profile("work", "08:00", "18:00", Some(32 * 1024))],
+            local(17, 59, 0),
+        );
+        let events = m.subscribe();
+        let id = m.submit(job);
+
+        let m2 = m.clone();
+        tokio::task::spawn_blocking(move || {
+            std::thread::sleep(Duration::from_millis(1000));
+            let slow = m2.get(id).unwrap();
+            assert_eq!(slow.state, DownloadState::Running, "finished while limited");
+            assert!(
+                slow.progress.bytes < SIZE as u64 / 2,
+                "not limited: {}",
+                slow.progress.bytes
+            );
+
+            clock.store(local(18, 0, 0), Ordering::SeqCst);
+            m2.poll_schedule();
+            assert_eq!(m2.limiter().limit(), None);
+            let done = m2
+                .wait(id, Some(Duration::from_secs(5)))
+                .expect("still slow after the profile ended");
+            assert_eq!(done.state, DownloadState::Completed, "{:?}", done.error);
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(std::fs::read(&out).unwrap(), body);
+        let runs = events
+            .try_iter()
+            .filter(|e| matches!(e, JobEvent::State { id: j, state: DownloadState::Running, .. } if *j == id))
+            .count();
+        assert_eq!(runs, 1, "the job was restarted");
+        assert_eq!(
+            server.received_requests().await.unwrap().len(),
+            1,
+            "the transfer was restarted"
+        );
     }
 
     #[test]

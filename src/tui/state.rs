@@ -7,6 +7,7 @@
 use kget::events::{JsonEvent, TorrentStats};
 use kget::jobs::{DownloadState, JobEvent, JobId, JobInfo};
 use kget::queue::{EntryStatus, HistoryEntry, HistoryQuery};
+use kget::when_done::WhenDoneStatus;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::collections::VecDeque;
 
@@ -49,6 +50,8 @@ pub struct JobRow {
     pub status: Option<String>,
     pub files: Vec<FileRow>,
     pub torrent: Option<TorrentStats>,
+    /// Start time set by the daemon (`kget queue add --at`), Unix seconds
+    pub scheduled_at: Option<u64>,
 }
 
 impl JobRow {
@@ -71,6 +74,22 @@ impl JobRow {
             status: None,
             files: Vec::new(),
             torrent: info.progress.torrent.clone(),
+            scheduled_at: info.scheduled_at,
+        }
+    }
+
+    /// Start time of a job still waiting for it (`now` in Unix seconds).
+    pub fn starts_at(&self, now: u64) -> Option<u64> {
+        self.scheduled_at
+            .filter(|&at| self.state == DownloadState::Queued && at > now)
+    }
+
+    /// State shown to the user: `scheduled` while the job waits for its
+    /// start time, like `kget queue list`.
+    pub fn state_label(&self, now: u64) -> &'static str {
+        match self.starts_at(now) {
+            Some(_) => "scheduled",
+            None => self.state.as_str(),
         }
     }
 
@@ -169,6 +188,10 @@ pub struct App {
     pub message: Option<String>,
     /// An event mentioned a job missing from `jobs`
     pub needs_sync: bool,
+    /// The daemon's when-done action, when one is set
+    pub when_done: Option<WhenDoneStatus>,
+    /// The jobs belong to a daemon: they keep going when the window quits
+    pub daemon: bool,
 }
 
 impl App {
@@ -188,6 +211,8 @@ impl App {
             speed: VecDeque::with_capacity(SPEED_SAMPLES),
             message: None,
             needs_sync: false,
+            when_done: None,
+            daemon: false,
         }
     }
 
@@ -270,7 +295,22 @@ impl App {
             .sum()
     }
 
+    /// Jobs running or waiting for a slot; a job waiting for its start time
+    /// is not counted.
     pub fn active_count(&self) -> usize {
+        let now = unix_now();
+        self.jobs
+            .iter()
+            .filter(|j| !j.state.is_finished() && j.starts_at(now).is_none())
+            .count()
+    }
+
+    /// Jobs a quit would pause: every unfinished one, scheduled included,
+    /// unless the jobs belong to a daemon, which keeps them going.
+    pub fn paused_on_quit(&self) -> usize {
+        if self.daemon {
+            return 0;
+        }
         self.jobs.iter().filter(|j| !j.state.is_finished()).count()
     }
 
@@ -394,11 +434,11 @@ impl App {
         self.message = None;
         match key.code {
             KeyCode::Char('q') => {
-                if self.active_count() > 0 {
+                let paused = self.paused_on_quit();
+                if paused > 0 {
                     self.mode = Mode::ConfirmQuit;
                     self.message = Some(format!(
-                        "{} download(s) active: they will be paused. Quit? (y/n)",
-                        self.active_count()
+                        "{paused} unfinished download(s) will be paused. Quit? (y/n)"
                     ));
                     Vec::new()
                 } else {
@@ -700,8 +740,23 @@ fn apply_download(row: &mut JobRow, event: JsonEvent) {
         JsonEvent::Duplicate { kind, action, .. } => {
             row.status = Some(format!("Duplicate ({kind}): {action}"));
         }
+        JsonEvent::RuleCommand {
+            rule, ok, message, ..
+        } => {
+            row.status = Some(if ok {
+                format!("Rule '{rule}' ran its command")
+            } else {
+                format!("Rule '{rule}' command failed: {message}")
+            });
+        }
         JsonEvent::Error { message, .. } => row.error = Some(message),
     }
+}
+
+pub(super) fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 #[cfg(test)]
@@ -724,6 +779,8 @@ pub(crate) mod tests {
             path: None,
             error: None,
             handed_off: false,
+            scheduled_at: None,
+            metered_pause: false,
         }
     }
 
@@ -733,6 +790,42 @@ pub(crate) mod tests {
 
     fn key(c: char) -> KeyEvent {
         KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)
+    }
+
+    #[test]
+    fn a_scheduled_job_is_not_active_and_a_daemon_quits_without_asking() {
+        let mut later = info(2, "https://example.com/b.iso", DownloadState::Queued);
+        later.scheduled_at = Some(unix_now() + 3600);
+        let rows = [
+            info(1, "https://example.com/a.iso", DownloadState::Completed),
+            later,
+        ];
+
+        // Daemon: the scheduled job is not active, and quitting leaves it to
+        // the daemon, so there is nothing to confirm (KGE-110).
+        let mut app = App::new("daemon");
+        app.daemon = true;
+        app.sync(&rows);
+        assert_eq!(app.active_count(), 0);
+        assert_eq!(app.on_key(key('q')), vec![Action::Quit]);
+
+        // In this process: quitting pauses the scheduled job too, so it asks,
+        // without calling it active.
+        let mut app = App::new("local");
+        app.sync(&rows);
+        assert_eq!(app.active_count(), 0);
+        assert!(app.on_key(key('q')).is_empty());
+        assert_eq!(app.mode, Mode::ConfirmQuit);
+        let msg = app.message.clone().unwrap();
+        assert!(
+            msg.starts_with("1 unfinished download(s) will be paused"),
+            "{msg}"
+        );
+        assert!(!msg.contains("active"), "{msg}");
+
+        // A queued job waiting for a slot still counts as active.
+        app.sync(&[info(3, "https://example.com/c.iso", DownloadState::Queued)]);
+        assert_eq!(app.active_count(), 1);
     }
 
     #[test]
