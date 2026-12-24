@@ -12,9 +12,9 @@ port.onMessage.addListener((msg) => {
     renderStatus(msg.status);
     jobs = msg.jobs || [];
     renderJobs();
-    port.postMessage({ type: "get_detected_media" });
   } else if (msg.type === "result" && msg.request === "get_detected_media" && msg.ok) {
-    renderDetectedMedia((msg.result && msg.result.media) || []);
+    mediaTab = msg.result.tab;
+    renderDetectedMedia(msg.result.media);
   } else if (msg.type === "result" && !msg.ok) {
     showError(msg.error);
   } else if (msg.type === "result" && msg.request === "add") {
@@ -22,8 +22,17 @@ port.onMessage.addListener((msg) => {
   }
 });
 
-// The list as last drawn. State messages arrive with every progress event, and
-// rebuilding the rows each time would swallow clicks on their buttons.
+// The media list is read when the popup opens and when it changes, not with
+// the state messages: those arrive with every progress event.
+let mediaTab = null;
+const requestMedia = () => port.postMessage({ type: "get_detected_media" });
+api.storage.onChanged.addListener((changes, area) => {
+  if (L.mediaListChanged(changes, area, mediaTab)) requestMedia();
+});
+requestMedia();
+
+// The list as last drawn: rebuilding equal rows would swallow clicks on their
+// buttons.
 let renderedMedia = "";
 
 function renderDetectedMedia(mediaList) {

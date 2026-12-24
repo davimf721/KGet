@@ -269,15 +269,13 @@ function queued(task) {
   return result;
 }
 
-const mediaKey = (tabId) => "media:" + tabId;
-
 async function mediaState(tabId) {
-  const key = mediaKey(tabId);
+  const key = L.mediaKey(tabId);
   return (await api.storage.session.get(key))[key];
 }
 
 function setMediaState(tabId, state) {
-  return api.storage.session.set({ [mediaKey(tabId)]: state });
+  return api.storage.session.set({ [L.mediaKey(tabId)]: state });
 }
 
 async function mediaEnabled() {
@@ -292,16 +290,18 @@ function syncMediaScript() {
     const registered = await api.scripting.getRegisteredContentScripts({ ids: [id] });
     if (enabled && !registered.length) {
       await api.scripting.registerContentScripts([L.MEDIA_SCRIPT]);
+    } else if (enabled && L.mediaScriptChanged(registered[0])) {
+      await api.scripting.updateContentScripts([L.MEDIA_SCRIPT]);
     } else if (!enabled) {
       if (registered.length) await api.scripting.unregisterContentScripts({ ids: [id] });
       const stored = Object.keys(await api.storage.session.get(null));
-      await api.storage.session.remove(stored.filter((k) => k.startsWith("media:")));
+      await api.storage.session.remove(stored.filter((k) => k.startsWith(L.mediaKey(""))));
     }
   }).catch((e) => console.error("KGet media detection:", e));
 }
 
-// Every start of the background script, installs and updates included (an
-// update drops registered scripts).
+// Every start of the background script, installs and updates included: an
+// update may drop the registered script or leave the old version's.
 syncMediaScript();
 api.runtime.onInstalled.addListener(syncMediaScript);
 if (api.runtime.onStartup) api.runtime.onStartup.addListener(syncMediaScript);
@@ -346,7 +346,7 @@ api.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
 });
 
 api.tabs.onRemoved.addListener((tabId) => {
-  queued(() => api.storage.session.remove(mediaKey(tabId)));
+  queued(() => api.storage.session.remove(L.mediaKey(tabId)));
 });
 
 // ---------------------------------------------------------------------------
@@ -371,7 +371,7 @@ api.runtime.onConnect.addListener((p) => {
       } else if (msg.type === "get_detected_media") {
         const [tab] = await api.tabs.query({ active: true, currentWindow: true });
         const state = tab ? await queued(() => mediaState(tab.id)) : null;
-        result = { media: state ? state.items : [] };
+        result = { tab: tab ? tab.id : null, media: state ? state.items : [] };
       } else if (msg.type === "retry") {
         disconnect();
         connect();

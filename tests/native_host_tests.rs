@@ -639,8 +639,9 @@ fn extension_manifest_is_valid() {
 /// The extension's JS unit tests (`node --test`), when node is installed.
 #[test]
 fn extension_js_unit_tests() {
-    let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("browser-extension/tests/lib.test.js");
-    let Ok(out) = Command::new("node").arg("--test").arg(&tests).output() else {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("browser-extension/tests");
+    let tests = ["lib.test.js", "media.test.js"].map(|f| dir.join(f));
+    let Ok(out) = Command::new("node").arg("--test").args(&tests).output() else {
         eprintln!("node not found; skipping the extension's JS tests");
         return;
     };
