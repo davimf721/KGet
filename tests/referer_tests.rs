@@ -152,11 +152,18 @@ fn redirect_to_another_host() {
 fn redirect_with_a_user_referer() {
     for turbo in [false, true] {
         let (url, mirror, target) = redirecting();
-        let page = "https://mine.example/page?token=2";
+        let page = "http://mine.example/page?token=2";
         download(&url, turbo, true, &[("referer", page)]);
         all(&mirror, Some(page));
         // Another host gets only its origin (KGE-121).
-        all(&target, Some("https://mine.example/"));
+        all(&target, Some("http://mine.example/"));
+
+        // An https page is not named to another plain http host.
+        let (url, mirror, target) = redirecting();
+        let page = "https://mine.example/page";
+        download(&url, turbo, true, &[("referer", page)]);
+        all(&mirror, Some(page));
+        all(&target, None);
     }
 }
 

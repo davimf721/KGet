@@ -29,7 +29,8 @@
 //! goes along when a redirect is followed, so requests that may carry one use a
 //! client that stops at redirects to another origin ([`build_download_client`])
 //! and [`send`], which follows them with the `Referer` cut to its origin, or
-//! without it from `https` to `http` (what browsers do by default).
+//! without it when an `https` page would be named to an `http` host (what
+//! browsers do by default).
 
 use crate::config::{ProxyConfig, ProxyType};
 use crate::error::KgetError;
@@ -291,10 +292,15 @@ fn leave_origin(headers: &mut HeaderMap, from: &Url, to: &Url) {
     let Some(referer) = headers.remove(header::REFERER) else {
         return;
     };
-    if from.scheme() == "https" && to.scheme() == "http" {
+    let origin = referer.to_str().ok().and_then(synthesize_origin_referer);
+    // Nothing about an https page goes out in clear text, be it the one that
+    // redirects or the one a user's Referer names.
+    let from_https =
+        from.scheme() == "https" || origin.as_ref().is_some_and(|o| o.starts_with("https:"));
+    if from_https && to.scheme() == "http" {
         return;
     }
-    if let Some(origin) = referer.to_str().ok().and_then(synthesize_origin_referer)
+    if let Some(origin) = origin
         && let Ok(origin) = HeaderValue::from_str(&origin)
     {
         headers.insert(header::REFERER, origin);
@@ -710,12 +716,14 @@ mod tests {
                 page,
                 Some("https://mine.example/"),
             ),
+            ("http://a/x", "http://b/y", page, None),
             (
                 "http://a/x",
                 "http://b/y",
-                page,
-                Some("https://mine.example/"),
+                "http://m/p?t=1",
+                Some("http://m/"),
             ),
+            ("https://a/x", "http://b/y", "http://m/p", None),
             (
                 "http://a/x",
                 "https://a/x",
