@@ -21,10 +21,21 @@
 //! `RUSTFLAGS="--cfg reqwest_unstable"`, because reqwest's HTTP/3 support is
 //! unstable. QUIC runs over UDP and cannot go through HTTP or SOCKS proxies, so
 //! [`HttpVersion::Http3`] is ignored when a proxy is enabled.
+//!
+//! # Referer and redirects
+//!
+//! reqwest's automatic `Referer` is off: it sends the whole previous URL, with
+//! its path and query, to the next host. A `Referer` given with the request
+//! goes along when a redirect is followed, so requests that may carry one use a
+//! client that stops at redirects to another origin ([`build_download_client`])
+//! and [`send`], which follows them with the `Referer` cut to its origin, or
+//! without it from `https` to `http` (what browsers do by default).
 
 use crate::config::{ProxyConfig, ProxyType};
 use crate::error::KgetError;
 use reqwest::blocking::{Client, RequestBuilder, Response};
+use reqwest::header::{self, HeaderMap, HeaderValue};
+use reqwest::{StatusCode, Url, redirect};
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -228,6 +239,123 @@ macro_rules! apply_version {
     }};
 }
 
+/// Redirects to another origin followed by [`send`] for one request.
+const MAX_CROSS_ORIGIN_REDIRECTS: usize = 10;
+
+fn is_web(url: &Url) -> bool {
+    matches!(url.scheme(), "http" | "https")
+}
+
+/// reqwest's default policy, but stop at a redirect to another origin.
+fn same_origin_redirects() -> redirect::Policy {
+    redirect::Policy::custom(|attempt| {
+        let next = attempt.url();
+        let leaves = attempt
+            .previous()
+            .last()
+            .is_some_and(|previous| previous.origin() != next.origin());
+        // Other schemes go on to reqwest, which reports the error.
+        if leaves && is_web(next) {
+            attempt.stop()
+        } else {
+            redirect::Policy::default().redirect(attempt)
+        }
+    })
+}
+
+/// Where a response that stopped at a redirect points to, if it did.
+fn redirect_target(status: StatusCode, from: &Url, headers: &HeaderMap) -> Option<Url> {
+    if !matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308) {
+        return None;
+    }
+    let location = headers.get(header::LOCATION)?.as_bytes();
+    let mut to = from.join(std::str::from_utf8(location).ok()?).ok()?;
+    // Credentials come from the user, never from a server's answer.
+    let _ = to.set_username("");
+    let _ = to.set_password(None);
+    (is_web(&to) && to.origin() != from.origin()).then_some(to)
+}
+
+/// Adapt request headers to a redirect from `from` to another origin: no
+/// credentials (as reqwest does), and never the path or query of a `Referer`.
+fn leave_origin(headers: &mut HeaderMap, from: &Url, to: &Url) {
+    for name in [
+        header::AUTHORIZATION,
+        header::COOKIE,
+        header::PROXY_AUTHORIZATION,
+        header::WWW_AUTHENTICATE,
+    ] {
+        headers.remove(name);
+    }
+    headers.remove("cookie2");
+    let Some(referer) = headers.remove(header::REFERER) else {
+        return;
+    };
+    if from.scheme() == "https" && to.scheme() == "http" {
+        return;
+    }
+    if let Some(origin) = referer.to_str().ok().and_then(synthesize_origin_referer)
+        && let Ok(origin) = HeaderValue::from_str(&origin)
+    {
+        headers.insert(header::REFERER, origin);
+    }
+}
+
+/// Send a request without a body, following redirects to other origins with
+/// a safe `Referer` (see the [module documentation](self)).
+///
+/// `client` comes from [`build_download_client`]; any other client follows
+/// the redirects itself. After too many redirects the last response is
+/// returned, with its 3xx status.
+///
+/// # Errors
+///
+/// Same as [`reqwest::blocking::Client::execute`].
+#[doc(hidden)]
+pub fn send(client: &Client, req: RequestBuilder) -> reqwest::Result<Response> {
+    let mut request = req.build()?;
+    let mut hops = 0;
+    loop {
+        let next = request.try_clone();
+        let resp = client.execute(request)?;
+        let target = redirect_target(resp.status(), resp.url(), resp.headers());
+        let (Some(mut next), Some(to)) = (next, target) else {
+            return Ok(resp);
+        };
+        if hops == MAX_CROSS_ORIGIN_REDIRECTS {
+            return Ok(resp);
+        }
+        hops += 1;
+        leave_origin(next.headers_mut(), resp.url(), &to);
+        *next.url_mut() = to;
+        request = next;
+    }
+}
+
+/// [`send`] for the async client.
+pub(crate) async fn send_async(
+    client: &reqwest::Client,
+    req: reqwest::RequestBuilder,
+) -> reqwest::Result<reqwest::Response> {
+    let mut request = req.build()?;
+    let mut hops = 0;
+    loop {
+        let next = request.try_clone();
+        let resp = client.execute(request).await?;
+        let target = redirect_target(resp.status(), resp.url(), resp.headers());
+        let (Some(mut next), Some(to)) = (next, target) else {
+            return Ok(resp);
+        };
+        if hops == MAX_CROSS_ORIGIN_REDIRECTS {
+            return Ok(resp);
+        }
+        hops += 1;
+        leave_origin(next.headers_mut(), resp.url(), &to);
+        *next.url_mut() = to;
+        request = next;
+    }
+}
+
 /// Build a blocking client honouring the proxy configuration.
 ///
 /// # Errors
@@ -235,14 +363,40 @@ macro_rules! apply_version {
 /// Returns [`KgetError::Protocol`] when the proxy is enabled without a URL or
 /// the URL is invalid.
 pub fn build_client(proxy: &ProxyConfig, opts: &ClientOptions) -> Result<Client, KgetError> {
+    blocking_client(proxy, opts, redirect::Policy::default())
+}
+
+/// [`build_client`] for requests that may carry a `Referer`: stops at a
+/// redirect to another origin, which [`send`] then follows.
+///
+/// # Errors
+///
+/// Same as [`build_client`].
+#[doc(hidden)]
+pub fn build_download_client(
+    proxy: &ProxyConfig,
+    opts: &ClientOptions,
+) -> Result<Client, KgetError> {
+    blocking_client(proxy, opts, same_origin_redirects())
+}
+
+fn blocking_client(
+    proxy: &ProxyConfig,
+    opts: &ClientOptions,
+    redirects: redirect::Policy,
+) -> Result<Client, KgetError> {
     let mut b = Client::builder()
         .user_agent(USER_AGENT)
+        .referer(false)
+        .redirect(redirects)
         .connect_timeout(opts.connect_timeout)
         .timeout(opts.io_timeout);
     if let Some(p) = make_proxy(proxy)? {
         b = b.proxy(p);
     }
     b = apply_version!(b, opts.http_version, proxy.enabled);
+    #[cfg(test)]
+    let b = b.tls_danger_accept_invalid_certs(true); // local TLS servers
     b.build()
         .map_err(|e| KgetError::Protocol(format!("Failed to create HTTP client: {e}")))
 }
@@ -261,8 +415,27 @@ pub fn build_async_client(
     proxy: &ProxyConfig,
     opts: &ClientOptions,
 ) -> Result<reqwest::Client, KgetError> {
+    async_client(proxy, opts, redirect::Policy::default())
+}
+
+/// [`build_async_client`] for requests that may carry a `Referer`: stops at
+/// a redirect to another origin, which [`send_async`] then follows.
+pub(crate) fn build_async_download_client(
+    proxy: &ProxyConfig,
+    opts: &ClientOptions,
+) -> Result<reqwest::Client, KgetError> {
+    async_client(proxy, opts, same_origin_redirects())
+}
+
+fn async_client(
+    proxy: &ProxyConfig,
+    opts: &ClientOptions,
+    redirects: redirect::Policy,
+) -> Result<reqwest::Client, KgetError> {
     let mut b = reqwest::Client::builder()
         .user_agent(USER_AGENT)
+        .referer(false)
+        .redirect(redirects)
         .connect_timeout(opts.connect_timeout)
         .http2_adaptive_window(true);
     if let Some(t) = opts.io_timeout {
@@ -272,6 +445,8 @@ pub fn build_async_client(
         b = b.proxy(p);
     }
     b = apply_version!(b, opts.http_version, proxy.enabled);
+    #[cfg(test)]
+    let b = b.tls_danger_accept_invalid_certs(true); // local TLS servers
     // The HTTP/3 (QUIC) endpoint binds its UDP socket to the current runtime:
     // outside one, bind it to the shared download runtime.
     let rt = if opts.http_version == HttpVersion::Http3
@@ -523,6 +698,222 @@ mod tests {
         assert!(download_headers(url, &[], false).is_empty());
         let user = vec![("rEfErEr".to_string(), "https://mine/".to_string())];
         assert_eq!(download_headers(url, &user, true), user);
+    }
+
+    #[test]
+    fn leaving_an_origin_never_reveals_a_path() {
+        let page = "https://mine.example/page?token=1";
+        for (from, to, referer, want) in [
+            (
+                "https://a/x",
+                "https://b/y",
+                page,
+                Some("https://mine.example/"),
+            ),
+            (
+                "http://a/x",
+                "http://b/y",
+                page,
+                Some("https://mine.example/"),
+            ),
+            (
+                "http://a/x",
+                "https://a/x",
+                page,
+                Some("https://mine.example/"),
+            ),
+            ("https://a/x", "http://b/y", page, None),
+            ("https://a/x", "http://a/x", "https://a/", None),
+            ("https://a/x", "https://b/y", "not a url", None),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::REFERER, HeaderValue::from_static(referer));
+            headers.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer t"));
+            headers.insert(header::COOKIE, HeaderValue::from_static("s=1"));
+            headers.insert(header::RANGE, HeaderValue::from_static("bytes=0-0"));
+            leave_origin(&mut headers, &from.parse().unwrap(), &to.parse().unwrap());
+            let got = headers.remove(header::REFERER);
+            assert_eq!(
+                got.as_ref().map(|v| v.to_str().unwrap()),
+                want,
+                "{from} {to}"
+            );
+            assert_eq!(headers.len(), 1, "only Range stays: {headers:?}");
+        }
+    }
+
+    #[test]
+    fn only_redirects_to_another_web_origin_are_followed_here() {
+        let from: Url = "https://a/dir/x".parse().unwrap();
+        let target = |status: u16, location: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::LOCATION, location.parse().unwrap());
+            redirect_target(StatusCode::from_u16(status).unwrap(), &from, &headers)
+                .map(|u| u.to_string())
+        };
+        for status in [301, 302, 303, 307, 308] {
+            assert_eq!(target(status, "//b/y").as_deref(), Some("https://b/y"));
+        }
+        assert_eq!(target(302, "http://a/x").as_deref(), Some("http://a/x"));
+        assert_eq!(target(302, "https://u:p@b/").as_deref(), Some("https://b/"));
+        assert_eq!(target(302, "/other"), None);
+        assert_eq!(target(302, "ftp://b/y"), None);
+        assert_eq!(target(200, "https://b/y"), None);
+        assert_eq!(target(304, "https://b/y"), None);
+    }
+
+    /// `Referer` of every request a server got.
+    type Seen = std::sync::Arc<std::sync::Mutex<Vec<Option<String>>>>;
+    const SIZE: usize = 5 * 1024 * 1024;
+
+    /// Read one request and answer it: a redirect to `location`, or `SIZE`
+    /// bytes with range support.
+    fn answer(
+        stream: &mut (impl std::io::Read + std::io::Write),
+        location: Option<&str>,
+        log: &Seen,
+    ) {
+        use std::io::BufRead;
+        let mut head = Vec::new();
+        let mut reader = std::io::BufReader::new(&mut *stream);
+        while !head.ends_with(b"\r\n\r\n") {
+            if reader.read_until(b'\n', &mut head).unwrap_or(0) == 0 {
+                return;
+            }
+        }
+        let head = String::from_utf8(head).unwrap();
+        let field = |name: &str| {
+            head.lines()
+                .filter_map(|l| l.split_once(": "))
+                .find(|(n, _)| n.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.to_string())
+        };
+        log.lock().unwrap().push(field("referer"));
+        if let Some(location) = location {
+            let _ = write!(
+                stream,
+                "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            return;
+        }
+        let (status, start, end) = match field("range") {
+            Some(range) => {
+                let (a, b) = range["bytes=".len()..].split_once('-').unwrap();
+                let end = b.parse().map_or(SIZE, |b: usize| b + 1);
+                ("206 Partial Content", a.parse().unwrap(), end)
+            }
+            None => ("200 OK", 0, SIZE),
+        };
+        let _ = write!(
+            stream,
+            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {start}-{}/{SIZE}\r\nConnection: close\r\n\r\n",
+            end - start,
+            end - 1
+        );
+        if !head.starts_with("HEAD") {
+            let _ = stream.write_all(&vec![7u8; end - start]);
+        }
+    }
+
+    /// A plain `http` server with the file: (origin, log).
+    fn http_target() -> (String, Seen) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let seen = Seen::default();
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            for mut tcp in listener.incoming().flatten() {
+                let log = log.clone();
+                std::thread::spawn(move || answer(&mut tcp, None, &log));
+            }
+        });
+        (origin, seen)
+    }
+
+    /// An `https` server that redirects everything: (origin, log).
+    fn https_redirect(location: String) -> (String, Seen) {
+        use std::sync::Arc;
+        let made = rcgen::generate_simple_self_signed(["localhost".to_string()]).unwrap();
+        let key = rustls::pki_types::PrivatePkcs8KeyDer::from(made.signing_key.serialize_der());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![made.cert.der().clone()], key.into())
+            .unwrap();
+        let config = Arc::new(config);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!(
+            "https://localhost:{}",
+            listener.local_addr().unwrap().port()
+        );
+        let seen = Seen::default();
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            for tcp in listener.incoming().flatten() {
+                let (config, location, log) = (config.clone(), location.clone(), log.clone());
+                std::thread::spawn(move || {
+                    let conn = rustls::ServerConnection::new(config).unwrap();
+                    let mut tls = rustls::StreamOwned::new(conn, tcp);
+                    answer(&mut tls, Some(&location), &log);
+                    tls.conn.send_close_notify();
+                    let _ = std::io::Write::flush(&mut tls);
+                });
+            }
+        });
+        (origin, seen)
+    }
+
+    /// KGE-121: nothing about the `https` page reaches a plain `http` host,
+    /// in the simple and in the turbo downloader.
+    #[test]
+    fn https_to_http_sends_no_referer_at_all() {
+        let user = [(
+            "Referer".to_string(),
+            "https://mine.example/page?a=1".to_string(),
+        )];
+        for turbo in [false, true] {
+            for (auto_referer, headers) in [(true, &[][..]), (false, &[][..]), (true, &user[..])] {
+                let (target, target_seen) = http_target();
+                let (mirror, mirror_seen) = https_redirect(format!("{target}/file.bin"));
+                let url = format!("{mirror}/dir/file.bin?token=secret");
+                let dir = tempfile::tempdir().unwrap();
+                let out = dir.path().join("file.bin").to_string_lossy().into_owned();
+                let optimizer = crate::Optimizer::from_config(crate::config::OptimizationConfig {
+                    auto_referer,
+                    max_connections: 2,
+                    ..Default::default()
+                });
+                let proxy = ProxyConfig::default();
+                if turbo {
+                    let mut dl =
+                        crate::AdvancedDownloader::new(url, out.clone(), true, proxy, optimizer)
+                            .unwrap();
+                    dl.set_extra_headers(headers.to_vec());
+                    dl.download().unwrap();
+                } else {
+                    let options = crate::DownloadOptions {
+                        quiet_mode: true,
+                        output_path: Some(out.clone()),
+                        extra_headers: headers.to_vec(),
+                        ..Default::default()
+                    };
+                    crate::download_to_path(&url, proxy, optimizer, options, None).unwrap();
+                }
+                assert_eq!(std::fs::metadata(out).unwrap().len(), SIZE as u64);
+                let want = match headers.first() {
+                    Some((_, v)) => Some(v.clone()),
+                    None => auto_referer.then(|| format!("{mirror}/")),
+                };
+                let mirror_seen = mirror_seen.lock().unwrap();
+                assert!(!mirror_seen.is_empty());
+                assert!(mirror_seen.iter().all(|r| *r == want), "{mirror_seen:?}");
+                let target_seen = target_seen.lock().unwrap();
+                assert!(!target_seen.is_empty());
+                assert!(target_seen.iter().all(Option::is_none), "{target_seen:?}");
+            }
+        }
     }
 
     #[test]

@@ -450,7 +450,7 @@ impl Archive for Remote<'_> {
         if let Some(validator) = strong.or(self.last_modified.as_ref()) {
             req = req.header(header::IF_RANGE, validator);
         }
-        let response = req.send()?;
+        let response = crate::http::send(self.client, req)?;
         let status = response.status();
         let headers = response.headers();
         let differs = |old: &Option<header::HeaderValue>, name| matches!((old, headers.get(name)), (Some(a), Some(b)) if a != b);
@@ -484,7 +484,7 @@ fn inspect_remote(
         etag: None,
         last_modified: None,
     };
-    let response = remote.request(format!("bytes=-{TAIL_SIZE}")).send()?;
+    let response = crate::http::send(client, remote.request(format!("bytes=-{TAIL_SIZE}")))?;
     match response.status() {
         reqwest::StatusCode::PARTIAL_CONTENT => {
             let (start, end, total) = content_range(response.headers())

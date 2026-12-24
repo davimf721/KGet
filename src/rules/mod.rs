@@ -526,12 +526,13 @@ pub fn probe_http(
     headers: &[(String, String)],
     proxy: &crate::ProxyConfig,
 ) -> Option<RemoteInfo> {
-    let client =
-        crate::http::build_client(proxy, &crate::http::ClientOptions::with_timeout_secs(10))
-            .ok()?;
-    let resp = crate::http::apply_headers(client.head(url), headers)
-        .send()
-        .ok()?;
+    let client = crate::http::build_download_client(
+        proxy,
+        &crate::http::ClientOptions::with_timeout_secs(10),
+    )
+    .ok()?;
+    let req = crate::http::apply_headers(client.head(url), headers);
+    let resp = crate::http::send(&client, req).ok()?;
     if !resp.status().is_success() {
         return None;
     }

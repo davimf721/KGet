@@ -168,6 +168,9 @@ predicates = "3.1"
 hex = "0.4"
 urlencoding = "2.1"
 serde_json = "1.0"
+# A local TLS server with a certificate made on the spot (http.rs tests).
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = ["Win32_System_Console", "Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_System_Power", "Win32_System_JobObjects", "Win32_Security", "Win32_System_Threading"] }

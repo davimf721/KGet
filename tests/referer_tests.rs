@@ -50,6 +50,8 @@ fn answer(mut stream: std::net::TcpStream, target: Option<String>, log: Seen) {
         }
     }
     log.lock().unwrap().push(referer);
+    // A path-only target redirects within this server, once.
+    let target = target.filter(|t| request.split(' ').nth(1) != Some(t));
     if let Some(target) = target {
         let _ = write!(
             stream,
@@ -141,8 +143,8 @@ fn redirect_to_another_host() {
         let (url, mirror, target) = redirecting();
         download(&url, turbo, true, &[]);
         all(&mirror, Some(&origin(&url)));
-        // reqwest's own redirect handling sends the full previous URL.
-        all(&target, Some(&url));
+        // The mirror's origin, never its path or `?token=1` (KGE-121).
+        all(&target, Some(&origin(&url)));
     }
 }
 
@@ -150,19 +152,68 @@ fn redirect_to_another_host() {
 fn redirect_with_a_user_referer() {
     for turbo in [false, true] {
         let (url, mirror, target) = redirecting();
-        download(&url, turbo, true, &[("referer", "https://mine.example/")]);
-        all(&mirror, Some("https://mine.example/"));
-        // reqwest replaces it when it follows the redirect (unchanged here).
-        all(&target, Some(&url));
+        let page = "https://mine.example/page?token=2";
+        download(&url, turbo, true, &[("referer", page)]);
+        all(&mirror, Some(page));
+        // Another host gets only its origin (KGE-121).
+        all(&target, Some("https://mine.example/"));
     }
 }
 
 #[test]
-fn turned_off_sends_no_referer_on_the_first_request() {
+fn redirect_within_a_host_keeps_the_referer() {
     for turbo in [false, true] {
-        let (url, mirror, _) = redirecting();
+        for (headers, want) in [
+            (&[][..], None),
+            (
+                &[("Referer", "https://mine.example/page")][..],
+                Some("https://mine.example/page"),
+            ),
+        ] {
+            let (base, seen) = serve("127.0.0.1", Some("/file.bin".into()));
+            let url = format!("{base}/dir/file.bin?token=1");
+            download(&url, turbo, true, headers);
+            all(&seen, Some(want.unwrap_or(&origin(&url))));
+        }
+    }
+}
+
+#[test]
+fn a_redirect_loop_between_hosts_ends_with_an_error() {
+    let a = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = a.local_addr().unwrap().port();
+    let (b, _) = serve("127.0.0.1", Some(format!("http://127.0.0.1:{port}/x")));
+    std::thread::spawn(move || {
+        for stream in a.incoming().flatten() {
+            answer(stream, Some(format!("{b}/x")), Seen::default());
+        }
+    });
+    let err = kget::builder(format!("http://127.0.0.1:{port}/x")).download_to_bytes();
+    assert!(err.unwrap_err().to_string().contains("302"));
+}
+
+/// The builder uses the same client for the checksum file.
+#[test]
+fn a_checksum_file_on_another_host_is_still_followed() {
+    let (sums, sums_seen) = serve("localhost", None);
+    let (mirror, _) = serve("127.0.0.1", Some(format!("{sums}/x.sha256")));
+    let (file, _) = serve("127.0.0.1", None);
+    let dir = TempDir::new().unwrap();
+    // The answer is not a checksum list, so the download itself may fail.
+    let _ = kget::builder(format!("{file}/x"))
+        .output(dir.path().join("x").to_string_lossy())
+        .verify_from(format!("{mirror}/x.sha256"))
+        .download();
+    all(&sums_seen, None);
+}
+
+#[test]
+fn turned_off_sends_no_referer() {
+    for turbo in [false, true] {
+        let (url, mirror, target) = redirecting();
         download(&url, turbo, false, &[]);
         all(&mirror, None);
+        all(&target, None);
     }
 }
 

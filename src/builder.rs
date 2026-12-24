@@ -403,7 +403,7 @@ impl DownloadBuilder {
         }
         req = crate::http::apply_headers(req, &self.headers);
 
-        let resp = req.send()?;
+        let resp = crate::http::send(&client, req)?;
         if !resp.status().is_success() {
             return Err(KgetError::from_status(resp.status().as_u16(), &self.url));
         }
@@ -596,7 +596,7 @@ impl DownloadBuilder {
     /// `self.checksums` so the post-download verification uses it.
     fn apply_sidecar(&mut self, sidecar_url: &str) -> Result<(), KgetError> {
         let client = self.make_blocking_client()?;
-        let resp = client.get(sidecar_url).send().map_err(KgetError::from)?;
+        let resp = crate::http::send(&client, client.get(sidecar_url))?;
         if !resp.status().is_success() {
             return Err(KgetError::SidecarError(format!(
                 "HTTP {} fetching {sidecar_url}",
@@ -761,7 +761,7 @@ impl DownloadBuilder {
             .header("Range", format!("bytes={start}-{end}"));
         req = crate::http::apply_headers(req, &self.headers);
 
-        let resp = req.send()?;
+        let resp = crate::http::send(&client, req)?;
         if !resp.status().is_success() {
             return Err(KgetError::from_status(resp.status().as_u16(), &self.url));
         }
@@ -840,7 +840,7 @@ impl DownloadBuilder {
     }
 
     fn make_blocking_client(&self) -> Result<reqwest::blocking::Client, KgetError> {
-        crate::http::build_client(&self.make_proxy(), &ClientOptions::default())
+        crate::http::build_download_client(&self.make_proxy(), &ClientOptions::default())
     }
 }
 

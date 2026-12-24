@@ -319,9 +319,8 @@ async fn probe(
             .map(str::to_string)
     };
 
-    if let Ok(response) = http::apply_headers_async(client.head(url), headers)
-        .send()
-        .await
+    let head = http::apply_headers_async(client.head(url), headers);
+    if let Ok(response) = http::send_async(&client.client, head).await
         && response.status().is_success()
     {
         let size = header(&response, reqwest::header::CONTENT_LENGTH)
@@ -341,10 +340,9 @@ async fn probe(
     }
 
     // HEAD failed or was inconclusive: probe with a 1-byte range request.
-    let response = http::apply_headers_async(client.get(url), headers)
-        .header(reqwest::header::RANGE, "bytes=0-0")
-        .send()
-        .await?;
+    let get = http::apply_headers_async(client.get(url), headers)
+        .header(reqwest::header::RANGE, "bytes=0-0");
+    let response = http::send_async(&client.client, get).await?;
     let status = response.status();
     if status == reqwest::StatusCode::PARTIAL_CONTENT {
         let total = header(&response, reqwest::header::CONTENT_RANGE)
@@ -499,7 +497,7 @@ impl AdvancedDownloader {
         proxy_config: ProxyConfig,
         optimizer: Optimizer,
     ) -> Result<Self, BoxError> {
-        let client = http::build_async_client(&proxy_config, &ClientOptions::default())?;
+        let client = http::build_async_download_client(&proxy_config, &ClientOptions::default())?;
         Ok(Self {
             client,
             url,
@@ -636,7 +634,7 @@ impl AdvancedDownloader {
     /// Fails when the proxy is enabled but invalid.
     pub fn set_http_version(&mut self, version: HttpVersion) -> Result<(), BoxError> {
         self.http_version = version;
-        self.client = http::build_async_client(&self.proxy, &self.client_options())?;
+        self.client = http::build_async_download_client(&self.proxy, &self.client_options())?;
         Ok(())
     }
 
@@ -648,7 +646,7 @@ impl AdvancedDownloader {
     /// Connect / per-read timeout in seconds (default 60, 0 = no read timeout).
     pub fn set_timeout_secs(&mut self, secs: u64) -> Result<(), BoxError> {
         self.timeout_secs = secs;
-        self.client = http::build_async_client(&self.proxy, &self.client_options())?;
+        self.client = http::build_async_download_client(&self.proxy, &self.client_options())?;
         Ok(())
     }
 
@@ -850,7 +848,7 @@ impl AdvancedDownloader {
                 self.send_status(&format!(
                     "HTTP/3 connection failed ({e}); falling back to HTTP/2 / HTTP/1.1"
                 ));
-                let client = http::build_async_client(
+                let client = http::build_async_download_client(
                     &self.proxy,
                     &self.client_options().with_http_version(HttpVersion::Auto),
                 )?;
@@ -924,7 +922,7 @@ impl AdvancedDownloader {
                     };
                     let opts = self.client_options().with_http_version(pref);
                     for _ in 1..conns {
-                        match http::build_async_client(&self.proxy, &opts) {
+                        match http::build_async_download_client(&self.proxy, &opts) {
                             Ok(client) => clients.push(Conn {
                                 client,
                                 h3: pref == HttpVersion::Http3,
@@ -1546,7 +1544,7 @@ impl Engine {
         let sent = tokio::select! {
             biased;
             _ = rx.wait_for(|s| *s) => return Err(ChunkError::Fatal(Box::new(KgetError::Cancelled))),
-            r = req.send() => r,
+            r = http::send_async(&client.client, req) => r,
         };
         let mut resp = sent.map_err(|e| ChunkError::Transient(e.to_string()))?;
         let status = resp.status();
