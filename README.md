@@ -318,6 +318,9 @@ ffmpeg once, so restart them after installing it.
 kget --batch urls.txt -O ~/Downloads/ -j 8
 cat urls.txt | kget --batch - -O ~/Downloads/
 
+# Patterns, only with --glob: [01-10], [a-z], [1-9:2], {us,eu}; -O is a directory
+kget --glob "https://example.com/{us,eu}/part[01-20].zip" -O parts/
+
 # Schedule for tonight at 11pm (this terminal waits until then)
 kget --at "23:00" -a https://example.com/large-file.iso
 
@@ -633,6 +636,7 @@ Run `kget --help` for the full list.
 | `--extract` | Auto-extract archives after download |
 | `--at "HH:MM"` | Schedule download for a specific local time |
 | `--batch <file\|->` | Download all URLs from a file (or stdin) |
+| `--glob` | Expand `[01-10]`, `[a-z]`, `[1-9:2]`, `{us,eu}` in http/https/ftp/sftp URLs (at most 10000; `\[` is literal; `-O` becomes a directory) |
 | `-j, --jobs <n>` | Parallel downloads in batch mode, files at a time for `hf://`/`ollama://` (default 4) |
 | `--include`, `--exclude <glob>` | `hf://`: only / skip matching files (repeatable) |
 | `--revision <rev>` | `hf://`: branch, tag or commit |

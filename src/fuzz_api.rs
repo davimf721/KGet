@@ -183,6 +183,14 @@ pub fn checksum_spec(data: &[u8]) {
     }
 }
 
+/// `--glob` patterns: no panic, and never more URLs than the limit.
+pub fn url_glob(data: &[u8]) {
+    let s = String::from_utf8_lossy(data);
+    if let Ok(urls) = crate::runner::expand_url_patterns(&s) {
+        assert!(!urls.is_empty() && urls.len() <= crate::runner::MAX_URL_EXPANSION_LIMIT);
+    }
+}
+
 /// `-i <file>` URL lists.
 pub fn url_list(data: &[u8]) {
     let s = String::from_utf8_lossy(data);

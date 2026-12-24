@@ -246,6 +246,9 @@ kget --ytdlp --quality audio https://www.youtube.com/watch?v=dQw4w9WgXcQ
 # Lote — uma URL por linha, # = comentário
 kget --batch urls.txt -O ~/Downloads/
 
+# Padrões, só com --glob: [01-10], [a-z], [1-9:2], {us,eu}; -O é um diretório
+kget --glob "https://example.com/{us,eu}/part[01-20].zip" -O partes/
+
 # Agendar para as 23h de hoje (este terminal espera até lá)
 kget --at "23:00" -a https://example.com/arquivo-grande.iso
 
@@ -481,6 +484,7 @@ Rode `kget --help` para a lista completa.
 | `--extract` | Auto-extrair arquivos após download |
 | `--at "HH:MM"` | Agendar download para horário local específico |
 | `--batch <arquivo\|->` | Baixar todas as URLs de um arquivo (ou stdin) |
+| `--glob` | Expande `[01-10]`, `[a-z]`, `[1-9:2]`, `{us,eu}` em URLs http/https/ftp/sftp (no máximo 10000; `\[` é literal; `-O` passa a ser um diretório) |
 | `-j, --jobs <n>` | Downloads simultâneos no modo lote; arquivos por vez em `hf://`/`ollama://` (padrão 4) |
 | `--include`, `--exclude <glob>` | `hf://`: só / pula arquivos que casam (repetível) |
 | `--revision <rev>` | `hf://`: branch, tag ou commit |

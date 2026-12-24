@@ -61,6 +61,11 @@ struct Args {
     #[arg(long = "via-daemon")]
     via_daemon: bool,
 
+    /// Expand patterns in URLs: [01-10], [a-z], [1-9:2], {us,eu} (at most 10000 URLs;
+    /// -O is then a directory; \[ and \{ are literal brackets)
+    #[arg(long = "glob", conflicts_with = "via_daemon")]
+    glob: bool,
+
     /// URL file for the download
     #[arg(default_value_t = String::new())]
     url: String,
@@ -1194,7 +1199,16 @@ fn run_cli(args: &Args, config: Config) -> Result<i32, BoxError> {
     // Ask for missing passwords on the terminal (never in --jsonl mode).
     ctx.credential_prompts = true;
 
-    let job = args.job()?;
+    let mut job = args.job()?;
+    // Expanded before `--at` waits, so a bad pattern is reported at once.
+    let expanded = if args.glob && args.batch.is_none() {
+        runner::expand_url_patterns(&job.url)?
+    } else {
+        Vec::new()
+    };
+    if let [only] = expanded.as_slice() {
+        job.url.clone_from(only);
+    }
 
     if args.via_daemon && args.batch.is_none() {
         let mut job = job;
@@ -1231,6 +1245,16 @@ fn run_cli(args: &Args, config: Config) -> Result<i32, BoxError> {
         return run_batch(batch_file, args, &job, &ctx);
     }
 
+    if expanded.len() > 1 {
+        let output_dir = PathBuf::from(utils::expand_tilde(args.output.as_deref().unwrap_or(".")));
+        let (_, failed) =
+            runner::run_urls(expanded, &output_dir, args.jobs, &job, &ctx, args.jsonl)?;
+        if ctx.cancel.load(Ordering::SeqCst) {
+            return Ok(130);
+        }
+        return Ok(if failed > 0 { 1 } else { 0 });
+    }
+
     match runner::run_job(&job, &ctx, &args.reporter()) {
         Ok(_) => Ok(0),
         Err(e) if matches!(e.downcast_ref::<KgetError>(), Some(KgetError::Cancelled)) => {
@@ -1259,7 +1283,10 @@ fn run_batch(
             .map_err(|e| format!("Cannot read batch file '{}': {}", batch_file, e))?
     };
 
-    let urls = runner::parse_url_list(&content);
+    let mut urls = runner::parse_url_list(&content);
+    if args.glob {
+        urls = runner::expand_url_list(&urls)?;
+    }
     if urls.is_empty() {
         if !args.jsonl {
             println!("Batch file contains no URLs.");

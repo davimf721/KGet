@@ -1330,6 +1330,279 @@ fn absolute(p: &str) -> PathBuf {
 // Batch
 // ============================================================================
 
+/// Most URLs `--glob` may produce, for one URL or for a whole batch.
+pub const MAX_URL_EXPANSION_LIMIT: usize = 10_000;
+
+/// One piece of a URL under `--glob`.
+enum GlobPart {
+    Literal(String),
+    List(Vec<String>),
+    /// `count` values from `start`, `step` apart
+    Range {
+        start: u64,
+        step: u64,
+        count: usize,
+        descending: bool,
+        /// Zero-padded width of numbers
+        width: usize,
+        letters: bool,
+    },
+}
+
+impl GlobPart {
+    fn count(&self) -> usize {
+        match self {
+            GlobPart::Literal(_) => 1,
+            GlobPart::List(items) => items.len(),
+            GlobPart::Range { count, .. } => *count,
+        }
+    }
+
+    fn item(&self, i: usize) -> String {
+        match self {
+            GlobPart::Literal(s) => s.clone(),
+            GlobPart::List(items) => items[i].clone(),
+            GlobPart::Range {
+                start,
+                step,
+                descending,
+                width,
+                letters,
+                ..
+            } => {
+                // `i * step` never exceeds the distance between the ends.
+                let offset = i as u64 * step;
+                let value = if *descending {
+                    start - offset
+                } else {
+                    start + offset
+                };
+                if *letters {
+                    char::from(value as u8).to_string()
+                } else {
+                    format!("{value:0width$}")
+                }
+            }
+        }
+    }
+}
+
+fn too_many_urls() -> String {
+    format!("--glob would produce more than {MAX_URL_EXPANSION_LIMIT} URLs")
+}
+
+/// The pattern written between a pair of brackets or braces: `Ok(None)` when
+/// it is not one (it stays literal), an error when it is a range that cannot
+/// be expanded.
+fn parse_glob_group(content: &str) -> Result<Option<GlobPart>, String> {
+    let content = content.trim();
+    if content.contains(',') {
+        let items: Vec<String> = content
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+        return Ok((!items.is_empty()).then_some(GlobPart::List(items)));
+    }
+    let (range, step) = match content.split_once(':') {
+        Some((range, step)) => (range, Some(step.trim())),
+        None => (content, None),
+    };
+    let Some((from, to)) = range.split_once('-') else {
+        return Ok(None);
+    };
+    let (from, to) = (from.trim(), to.trim());
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let letter = |s: &str| s.len() == 1 && s.as_bytes()[0].is_ascii_alphabetic();
+    let letters = letter(from) && letter(to);
+    if !letters && !(digits(from) && digits(to)) {
+        return Ok(None);
+    }
+    let step = match step {
+        None => 1,
+        Some(s) => s
+            .parse::<u64>()
+            .ok()
+            .filter(|s| *s > 0)
+            .ok_or_else(|| format!("invalid step in range '{content}'"))?,
+    };
+    let (start, end, width) = if letters {
+        let (a, b) = (from.as_bytes()[0], to.as_bytes()[0]);
+        if a.is_ascii_lowercase() != b.is_ascii_lowercase() {
+            return Err(format!("range '{content}' mixes upper and lower case"));
+        }
+        (u64::from(a), u64::from(b), 0)
+    } else {
+        let number = |s: &str| {
+            s.parse::<u64>()
+                .map_err(|_| format!("number too large in range '{content}'"))
+        };
+        let padded = |s: &str| if s.starts_with('0') { s.len() } else { 0 };
+        (number(from)?, number(to)?, padded(from).max(padded(to)))
+    };
+    let count = (start.abs_diff(end) / step)
+        .checked_add(1)
+        .filter(|n| *n <= MAX_URL_EXPANSION_LIMIT as u64)
+        .ok_or_else(too_many_urls)?;
+    Ok(Some(GlobPart::Range {
+        start,
+        step,
+        count: count as usize,
+        descending: start > end,
+        width,
+        letters,
+    }))
+}
+
+/// Byte range of an IPv6 literal host (`[::1]`), which is never a pattern.
+fn ipv6_host(url: &str) -> Option<std::ops::Range<usize>> {
+    let begin = url.find("://")? + 3;
+    let end = url[begin..]
+        .find(['/', '?', '#'])
+        .map_or(url.len(), |i| begin + i);
+    let host = url[begin..end].rfind('@').map_or(begin, |i| begin + i + 1);
+    let inner = url[host..end].strip_prefix('[')?;
+    let close = inner.find(']')?;
+    let address = inner[..close].split('%').next()?;
+    address.parse::<std::net::Ipv6Addr>().ok()?;
+    Some(host..host + close + 2)
+}
+
+/// Index of the bracket that closes the one at `open`.
+fn closing_bracket(bytes: &[u8], open: usize) -> Option<usize> {
+    let close = if bytes[open] == b'[' { b']' } else { b'}' };
+    let mut depth = 0usize;
+    let mut i = open;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i += 1;
+        } else if bytes[i] == bytes[open] {
+            depth += 1;
+        } else if bytes[i] == close {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn parse_glob(url: &str) -> Result<Vec<GlobPart>, String> {
+    let bytes = url.as_bytes();
+    let ipv6 = ipv6_host(url);
+    let mut parts = Vec::new();
+    let mut literal = String::new();
+    // Start of the not yet copied text.
+    let mut copied = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if let Some(host) = &ipv6
+            && i == host.start
+        {
+            i = host.end;
+            continue;
+        }
+        match bytes[i] {
+            b'\\' if matches!(bytes.get(i + 1), Some(b'[' | b']' | b'{' | b'}' | b'\\')) => {
+                literal.push_str(&url[copied..i]);
+                // Keep the escaped character, drop the backslash.
+                copied = i + 1;
+                i += 2;
+            }
+            b'[' | b'{' => {
+                let Some(close) = closing_bracket(bytes, i) else {
+                    i += 1;
+                    continue;
+                };
+                let content = &url[i + 1..close];
+                if content.contains('"') {
+                    // JSON, e.g. `?filter={"a":1,"b":2}`.
+                    i = close + 1;
+                } else if content.contains(['[', '{']) {
+                    i += 1;
+                } else if let Some(group) = parse_glob_group(content)? {
+                    literal.push_str(&url[copied..i]);
+                    parts.push(GlobPart::Literal(std::mem::take(&mut literal)));
+                    parts.push(group);
+                    i = close + 1;
+                    copied = i;
+                } else {
+                    i += 1;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    literal.push_str(&url[copied..]);
+    parts.push(GlobPart::Literal(literal));
+    Ok(parts)
+}
+
+/// Expand the patterns of one URL (`--glob`): ranges `[01-10]`, `[a-z]`,
+/// `[1-9:2]` and lists `[us,eu]` or `{us,eu}`; several patterns give every
+/// combination. `\[`, `\{` and `\\` stand for the character itself.
+///
+/// Only `http`, `https`, `ftp` and `sftp` URLs are touched; anything else
+/// (magnets, local paths) comes back unchanged.
+///
+/// # Errors
+///
+/// More than [`MAX_URL_EXPANSION_LIMIT`] URLs, or a range that cannot be
+/// expanded (step 0, mixed case, numbers over 64 bits).
+pub fn expand_url_patterns(url: &str) -> Result<Vec<String>, String> {
+    let supported = url.split_once("://").is_some_and(|(scheme, _)| {
+        ["http", "https", "ftp", "sftp"]
+            .iter()
+            .any(|s| scheme.eq_ignore_ascii_case(s))
+    });
+    if !supported {
+        return Ok(vec![url.to_string()]);
+    }
+    let parts = parse_glob(url)?;
+    // The size of the product, before anything is built.
+    parts
+        .iter()
+        .try_fold(1usize, |total, part| {
+            total
+                .checked_mul(part.count())
+                .filter(|n| *n <= MAX_URL_EXPANSION_LIMIT)
+        })
+        .ok_or_else(too_many_urls)?;
+    let mut urls = vec![String::new()];
+    for part in &parts {
+        if let GlobPart::Literal(text) = part {
+            urls.iter_mut().for_each(|u| u.push_str(text));
+        } else {
+            urls = urls
+                .iter()
+                .flat_map(|prefix| (0..part.count()).map(move |i| prefix.clone() + &part.item(i)))
+                .collect();
+        }
+    }
+    Ok(urls)
+}
+
+/// [`expand_url_patterns`] over a whole batch; the limit applies to the total.
+///
+/// # Errors
+///
+/// Same as [`expand_url_patterns`].
+pub fn expand_url_list(urls: &[String]) -> Result<Vec<String>, String> {
+    let mut all = Vec::new();
+    for url in urls {
+        let expanded = expand_url_patterns(url)
+            .map_err(|e| format!("{}: {e}", crate::queue::redact_url(url)))?;
+        all.extend(expanded);
+        if all.len() > MAX_URL_EXPANSION_LIMIT {
+            return Err(too_many_urls());
+        }
+    }
+    Ok(all)
+}
+
 /// URLs listed in a batch file: one per line, blank lines and `#` comments
 /// ignored.
 pub fn parse_url_list(text: &str) -> Vec<String> {
@@ -1794,6 +2067,141 @@ mod tests {
         let jobs = batch_jobs(&urls, dir, &DownloadJob::default());
         assert_ne!(jobs[0].output, jobs[1].output);
         assert_eq!(jobs[2].output.as_deref(), Some("out"));
+    }
+
+    fn glob(url: &str) -> Vec<String> {
+        expand_url_patterns(url).unwrap()
+    }
+
+    fn under(paths: &[&str]) -> Vec<String> {
+        paths.iter().map(|p| format!("https://h/{p}")).collect()
+    }
+
+    #[test]
+    fn glob_ranges_and_lists() {
+        for (pattern, want) in [
+            ("f[01-03]", &["f01", "f02", "f03"][..]),
+            ("f[1-5:2]", &["f1", "f3", "f5"]),
+            ("f[10-08]", &["f10", "f09", "f08"]),
+            ("f[3-1]", &["f3", "f2", "f1"]),
+            ("f[a-c]", &["fa", "fb", "fc"]),
+            ("f[C-A:2]", &["fC", "fA"]),
+            ("{us,eu}/f", &["us/f", "eu/f"]),
+            ("[a-b][1-2]", &["a1", "a2", "b1", "b2"]),
+            (
+                "f[18446744073709551614-18446744073709551615]",
+                &["f18446744073709551614", "f18446744073709551615"],
+            ),
+            (
+                "f[0-18446744073709551615:18446744073709551615]",
+                &["f0", "f18446744073709551615"],
+            ),
+        ] {
+            assert_eq!(
+                glob(&format!("https://h/{pattern}")),
+                under(want),
+                "{pattern}"
+            );
+        }
+    }
+
+    #[test]
+    fn glob_patterns_of_different_lengths() {
+        for (pattern, want) in [
+            ("[us,asia]/f[1-2]", ["us/f1", "us/f2", "asia/f1", "asia/f2"]),
+            ("[asia,us]/f[1-2]", ["asia/f1", "asia/f2", "us/f1", "us/f2"]),
+            ("[9-10]/f[1-2]", ["9/f1", "9/f2", "10/f1", "10/f2"]),
+            ("[10-9]/f[1-2]", ["10/f1", "10/f2", "9/f1", "9/f2"]),
+        ] {
+            assert_eq!(
+                glob(&format!("https://h/{pattern}")),
+                under(&want),
+                "{pattern}"
+            );
+            let zipped: Vec<String> = under(&want).iter().map(|u| format!("{u}.zip")).collect();
+            assert_eq!(
+                glob(&format!("https://h/{pattern}.zip")),
+                zipped,
+                "{pattern}"
+            );
+        }
+    }
+
+    #[test]
+    fn glob_leaves_other_text_alone() {
+        for input in [
+            "magnet:?xt=urn:btih:abc&dn=Show [01-03]",
+            "/tmp/Show [01-03].torrent",
+            "C:\\dir\\[1-2].meta4",
+            "file[1-2]",
+            "hf://org/repo[1-2]",
+            "http://[::1]/f",
+            "http://user@[2001:db8::1-2]:8080/f",
+            "https://h/f?filter={\"a\":1,\"b\":2}",
+            "https://h/f?filter=[{\"a\":[1,2]}]",
+            "https://h/f[abc]",
+            "https://h/f[]",
+            "https://h/f[1-]",
+            "https://h/f[-1-3]",
+            "https://h/f[1-2",
+            "https://h/a\\b",
+        ] {
+            // `[2001:db8::1-2]` is not an address, but not a range either.
+            assert_eq!(glob(input), [input], "{input}");
+        }
+        assert_eq!(
+            glob("http://[fe80::1%25eth0]:81/f[1-2]"),
+            [
+                "http://[fe80::1%25eth0]:81/f1",
+                "http://[fe80::1%25eth0]:81/f2"
+            ]
+        );
+    }
+
+    #[test]
+    fn glob_escapes() {
+        assert_eq!(
+            glob(r"https://h/a\[1-2]\{x,y}\\/f[1-2]"),
+            under(&[r"a[1-2]{x,y}\/f1", r"a[1-2]{x,y}\/f2"])
+        );
+    }
+
+    #[test]
+    fn glob_rejects_bad_ranges() {
+        for pattern in ["[1-5:0]", "[1-5:x]", "[a-Z]", "[1-99999999999999999999]"] {
+            assert!(
+                expand_url_patterns(&format!("https://h/{pattern}")).is_err(),
+                "{pattern}"
+            );
+        }
+    }
+
+    #[test]
+    fn glob_limit_is_an_error() {
+        assert_eq!(glob("https://h/[1-10000]").len(), 10_000);
+        assert_eq!(glob("https://h/[1-100]/[1-100]").len(), 10_000);
+        for pattern in [
+            "[1-10001]",
+            "[0-18446744073709551615]",
+            "[1-101]/[1-100]",
+            "[1-10000]/[1-10000]/[1-10000]/[1-10000]/[1-10000]/[1-10000]",
+        ] {
+            let err = expand_url_patterns(&format!("https://h/{pattern}")).unwrap_err();
+            assert!(err.contains("10000"), "{pattern}: {err}");
+        }
+        let batch = under(&["a[1-6000]", "b[1-6000]"]);
+        assert!(
+            expand_url_list(&batch).is_err(),
+            "the limit is for the batch"
+        );
+    }
+
+    #[test]
+    fn batch_lists_are_not_expanded_by_default() {
+        assert_eq!(
+            parse_url_list("https://h/f?ids=[1,2,3]\n# c\nhttps://h/p[1-2]"),
+            under(&["f?ids=[1,2,3]", "p[1-2]"])
+        );
     }
 
     #[test]
