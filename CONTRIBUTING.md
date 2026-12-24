@@ -171,6 +171,12 @@ Each PR writes its own file, so changelog entries never conflict. The format is 
 `python3 scripts/changelog.py check` and see the result with
 `python3 scripts/changelog.py preview`. CI runs the same check.
 
+## Merging outside contributions (maintainers)
+
+Add the person to `CONTRIBUTORS.md` (name, what they brought, PR number) and end their changelog
+entry with the credit shown in [changelog.d/README.md](changelog.d/README.md). `./release.sh --dry-run`
+warns about merged PRs that are missing from `CONTRIBUTORS.md`.
+
 ## Releasing (maintainers)
 
 GitHub Actions builds and publishes every release. Nothing is compiled on your
@@ -252,6 +258,8 @@ To test a macOS build without publishing, use `./release.sh --local-build`.
 
 ## Recognition
 
-Contributors who submit a valid pull request will be added to our [CONTRIBUTORS.md](CONTRIBUTORS.md) file.
+When your pull request is merged, the maintainer adds your name and what you brought to
+[CONTRIBUTORS.md](CONTRIBUTORS.md) and, if the change has a changelog entry, credits you there, so
+the release notes show it too. You do not need to ask or do anything.
 
-Thank you for contributing to KGet! 🚀
+Thank you for contributing to KGet!

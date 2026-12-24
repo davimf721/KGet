@@ -655,6 +655,11 @@ cargo fuzz run url                  # fuzzing (cargo-fuzz, nightly; ver fuzz/)
 - [r/rust](https://www.reddit.com/r/rust/comments/1kt69vh/after_5_months_of_development_i_finally_released/)
 - [PitchHut](https://www.pitchhut.com/project/kelpsget)
 
+## Colaboradores
+
+Gracias a todas las personas que han contribuido a KGet, entre ellas [yehia2amer](https://github.com/yehia2amer)
+y [gladson](https://github.com/gladson). [CONTRIBUTORS.md](../CONTRIBUTORS.md) muestra qué aportó cada una.
+
 ## Licencia
 
 MIT — ver [LICENSE](../LICENSE)

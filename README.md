@@ -837,6 +837,10 @@ Tests use a temporary `KGET_CONFIG_DIR`, so they never change your real configur
 - [Contributing](CONTRIBUTING.md)
 - [Security](SECURITY.md)
 
+## Contributors
+
+Thank you to everyone who has contributed to KGet, including [yehia2amer](https://github.com/yehia2amer)
+and [gladson](https://github.com/gladson). [CONTRIBUTORS.md](CONTRIBUTORS.md) lists what each person brought.
 
 ## License
 

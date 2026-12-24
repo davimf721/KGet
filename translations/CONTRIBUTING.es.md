@@ -136,6 +136,12 @@ conflicto. El formato está en [changelog.d/README.md](../changelog.d/README.md)
 compruébalo con `python3 scripts/changelog.py check` y mira el resultado con
 `python3 scripts/changelog.py preview`. El CI ejecuta la misma comprobación.
 
+## Fusionar contribuciones externas (mantenedores)
+
+Añade a la persona a `CONTRIBUTORS.md` (nombre, qué aportó, número del PR) y termina su entrada del
+changelog con el crédito que muestra [changelog.d/README.md](../changelog.d/README.md).
+`./release.sh --dry-run` avisa de los PR fusionados que faltan en `CONTRIBUTORS.md`.
+
 ## Publicar una versión (mantenedores)
 
 GitHub Actions compila y publica todas las versiones. No se compila nada en tu
@@ -218,6 +224,8 @@ Para probar un build de macOS sin publicar, usa `./release.sh --local-build`.
 
 ## Reconocimiento
 
-Los contribuyentes que envíen un pull request válido serán añadidos a nuestro archivo [CONTRIBUTORS.md](../CONTRIBUTORS.md).
+Cuando se fusiona tu pull request, el mantenedor añade tu nombre y lo que aportaste a
+[CONTRIBUTORS.md](../CONTRIBUTORS.md) y, si el cambio tiene una entrada en el changelog, te acredita en
+ella; así el crédito aparece también en las notas de la release. No tienes que pedirlo ni hacer nada.
 
-¡Gracias por contribuir a KGet! 🚀
+¡Gracias por contribuir a KGet!
