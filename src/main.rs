@@ -398,6 +398,9 @@ struct UpdateArgs {
     /// Only show what would be done; change nothing
     #[arg(long = "check")]
     check: bool,
+    /// Replace a standalone binary without asking (needed without a terminal and with --jsonl)
+    #[arg(short = 'y', long = "yes")]
+    yes: bool,
     /// Print JSON Lines events instead of text
     #[arg(long = "jsonl")]
     jsonl: bool,
@@ -838,7 +841,12 @@ fn run_command(cmd: &Command) -> Result<i32, BoxError> {
         }
         Command::NativeHost(n) => native_host_command(n),
         // Handled in `real_main` (needs the global flags).
-        Command::Update(u) => Ok(cli::self_update(&Config::load()?, u.jsonl, u.check)),
+        Command::Update(u) => Ok(cli::self_update_with(
+            &Config::load()?,
+            u.jsonl,
+            u.check,
+            u.yes,
+        )),
     }
 }
 
@@ -1100,7 +1108,8 @@ fn real_main() -> Result<i32, BoxError> {
         // Global flags (`--proxy`, `--jsonl`) apply to the update too.
         let mut config = Config::load()?;
         args.overrides().apply(&mut config);
-        return Ok(cli::self_update(&config, args.jsonl || u.jsonl, u.check));
+        let jsonl = args.jsonl || u.jsonl;
+        return Ok(cli::self_update_with(&config, jsonl, u.check, u.yes));
     }
     if let Some(cmd) = &args.command {
         return run_command(cmd);

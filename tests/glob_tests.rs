@@ -5,6 +5,7 @@ use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
 
 use assert_cmd::Command;
+use predicates::prelude::PredicateBooleanExt;
 use predicates::str::contains;
 use tempfile::TempDir;
 
@@ -140,4 +141,24 @@ fn glob_cannot_be_combined_with_via_daemon() {
         .assert()
         .failure()
         .stderr(contains("--via-daemon"));
+}
+
+/// KGE-122: it was only "File exists (os error 17)".
+#[test]
+fn an_output_that_is_a_file_is_named_in_the_error() {
+    let (base, seen) = serve();
+    let dir = TempDir::new().unwrap();
+    std::fs::write(dir.path().join("out.zip"), b"mine").unwrap();
+    std::fs::write(dir.path().join("list.txt"), format!("{base}/a\n")).unwrap();
+    let url = format!("{base}/f[1-2].bin");
+    for args in [&["--glob", &url][..], &["--batch", "list.txt"][..]] {
+        kget(&dir)
+            .args(["-q", "-O", "out.zip"])
+            .args(args)
+            .assert()
+            .failure()
+            .stderr(contains("out.zip' is an existing file").and(contains("-O is the folder")));
+    }
+    assert!(requests(&seen).is_empty());
+    assert_eq!(std::fs::read(dir.path().join("out.zip")).unwrap(), b"mine");
 }

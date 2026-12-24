@@ -416,8 +416,11 @@ struct Remote<'a> {
 
 impl Remote<'_> {
     fn request(&self, range: String) -> reqwest::blocking::RequestBuilder {
-        let req = self.client.get(self.url).header(header::RANGE, range);
-        crate::http::apply_headers(req, self.headers)
+        self.whole().header(header::RANGE, range)
+    }
+
+    fn whole(&self) -> reqwest::blocking::RequestBuilder {
+        crate::http::apply_headers(self.client.get(self.url), self.headers)
     }
 }
 
@@ -450,7 +453,12 @@ impl Archive for Remote<'_> {
         if let Some(validator) = strong.or(self.last_modified.as_ref()) {
             req = req.header(header::IF_RANGE, validator);
         }
-        let response = req.send()?;
+        let mut response = req.send()?;
+        if response.status() == reqwest::StatusCode::NOT_MODIFIED {
+            // WEBrick answers a matching If-Range with 304 instead of the
+            // range. The validators and Content-Range are checked below.
+            response = self.request(format!("bytes={offset}-{end}")).send()?;
+        }
         let status = response.status();
         let headers = response.headers();
         let differs = |old: &Option<header::HeaderValue>, name| matches!((old, headers.get(name)), (Some(a), Some(b)) if a != b);
@@ -484,7 +492,12 @@ fn inspect_remote(
         etag: None,
         last_modified: None,
     };
-    let response = remote.request(format!("bytes=-{TAIL_SIZE}")).send()?;
+    let mut response = remote.request(format!("bytes=-{TAIL_SIZE}")).send()?;
+    if response.status() == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
+        // Some servers (WEBrick) refuse a suffix longer than the file instead
+        // of sending all of it: ask for the file, read only if it is small.
+        response = remote.whole().send()?;
+    }
     match response.status() {
         reqwest::StatusCode::PARTIAL_CONTENT => {
             let (start, end, total) = content_range(response.headers())

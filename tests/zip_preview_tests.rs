@@ -127,6 +127,8 @@ enum Mode {
     /// The second request sees another version of the file
     Changes,
     WrongRange,
+    /// WEBrick: 416 to a suffix longer than the file, 304 to `If-Range`
+    Webrick,
 }
 
 /// `(Range, If-Range)` of every request.
@@ -155,7 +157,7 @@ fn serve(body: Vec<u8>, mode: Mode) -> (String, Seen) {
             }
             let n = {
                 let mut log = log.lock().unwrap();
-                log.push((range.clone(), if_range));
+                log.push((range.clone(), if_range.clone()));
                 log.len()
             };
             let len = body.len();
@@ -174,6 +176,16 @@ fn serve(body: Vec<u8>, mode: Mode) -> (String, Seen) {
             };
             let (status, extra, part) = match (mode, span) {
                 (Mode::NotFound, _) => ("404 Not Found", String::new(), &body[..0]),
+                (Mode::Webrick, _) if !if_range.is_empty() => {
+                    ("304 Not Modified", String::new(), &body[..0])
+                }
+                (Mode::Webrick, _)
+                    if range
+                        .strip_prefix("bytes=-")
+                        .is_some_and(|n| n.parse::<usize>().unwrap() > len) =>
+                {
+                    ("416 Range Not Satisfiable", String::new(), &body[..0])
+                }
                 (Mode::IgnoresRange, _) | (_, None) => ("200 OK", String::new(), &body[..]),
                 (_, Some((a, b))) => {
                     let shown = if mode == Mode::WrongRange { a + 1 } else { a };
@@ -381,4 +393,26 @@ fn cli_honours_the_timeout() {
         .assert()
         .failure();
     assert!(started.elapsed().as_secs() < 30);
+}
+
+/// KGE-122: servers that refuse the tail of a small file, or answer 304 to
+/// the second request.
+#[test]
+fn webrick_answers_are_worked_around() {
+    let small = Zip {
+        entries: &[("a.txt", 3)],
+        ..Default::default()
+    }
+    .build();
+    let (url, seen) = serve(small, Mode::Webrick);
+    assert_eq!(inspect(&url).unwrap()[0].name, "a.txt");
+    let ranges: Vec<String> = seen.lock().unwrap().iter().map(|r| r.0.clone()).collect();
+    assert_eq!(ranges, ["bytes=-65577", ""]);
+
+    let (url, seen) = serve(big_zip(), Mode::Webrick);
+    assert_eq!(inspect(&url).unwrap().len(), 2000);
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 3);
+    assert_eq!(seen[1].0, seen[2].0, "the same range, without If-Range");
+    assert_eq!((seen[1].1.as_str(), seen[2].1.as_str()), ("\"one\"", ""));
 }

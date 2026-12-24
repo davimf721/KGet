@@ -122,7 +122,7 @@ async fn a_standalone_binary_is_replaced_after_the_checksum() {
     fake_release(&server, &sha256(NEW)).await;
     let (dir, exe) = standalone();
 
-    let out = update(&server, &exe, &["--jsonl"]);
+    let out = update(&server, &exe, &["--jsonl", "--yes"]);
     assert!(out.status.success(), "{}", text(&out));
     assert_eq!(std::fs::read(&exe).unwrap(), NEW);
     #[cfg(unix)]
@@ -156,11 +156,42 @@ async fn a_wrong_checksum_changes_nothing() {
     fake_release(&server, &"0".repeat(64)).await;
     let (dir, exe) = standalone();
 
-    let out = update(&server, &exe, &[]);
+    let out = update(&server, &exe, &["-y"]);
     assert!(!out.status.success());
     assert!(text(&out).contains("does not match"), "{}", text(&out));
     assert_eq!(std::fs::read(&exe).unwrap(), b"old kget");
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+/// KGE-122: without a terminal nobody can confirm, so the binary stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_standalone_binary_needs_yes_without_a_terminal() {
+    let server = MockServer::start().await;
+    fake_release(&server, &sha256(NEW)).await;
+    let (dir, exe) = standalone();
+
+    let out = update(&server, &exe, &[]);
+    let t = text(&out);
+    assert!(!out.status.success(), "{t}");
+    assert!(
+        t.contains("--yes") && t.contains(exe.to_str().unwrap()),
+        "{t}"
+    );
+
+    let out = update(&server, &exe, &["--jsonl"]);
+    assert!(!out.status.success(), "{}", text(&out));
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let last: Value = serde_json::from_str(stdout.lines().last().unwrap()).unwrap();
+    assert_eq!(last["event"], "error", "{stdout}");
+    assert_eq!(last["code"], "confirmation_required", "{stdout}");
+
+    assert_eq!(std::fs::read(&exe).unwrap(), b"old kget");
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    let requests = server.received_requests().await.unwrap();
+    assert!(
+        requests.iter().all(|r| !r.url.path().starts_with("/dl/")),
+        "nothing is downloaded before the confirmation"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -218,7 +249,7 @@ async fn another_programs_appimage_is_left_alone() {
     let out = update_with(
         &server,
         &exe,
-        &[],
+        &["--yes"],
         &[("APPIMAGE", &editor), ("APPDIR", mount.path())],
     );
     let t = text(&out);

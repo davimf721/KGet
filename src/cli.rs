@@ -538,9 +538,20 @@ pub fn check_update(config: &Config, jsonl: bool) -> i32 {
 
 /// `kget update [--check]`: install the latest release the way this copy
 /// was installed (see [`crate::self_update`]). Returns the exit code.
+///
+/// A standalone binary is replaced only after a confirmation on the
+/// terminal; [`self_update_with`] can skip it.
 pub fn self_update(config: &Config, jsonl: bool, check_only: bool) -> i32 {
+    self_update_with(config, jsonl, check_only, false)
+}
+
+/// [`self_update`]; `yes` (`--yes`) replaces a standalone binary without
+/// asking. Without it, `jsonl` or a missing terminal leaves the binary as it
+/// is, with the error `confirmation_required`.
+pub fn self_update_with(config: &Config, jsonl: bool, check_only: bool, yes: bool) -> i32 {
     use crate::events::JsonEvent;
-    use crate::self_update::{self as su, Outcome};
+    use crate::self_update::{self as su, Outcome, Step};
+    use std::io::IsTerminal;
     let say = |message: String| {
         if jsonl {
             JsonEvent::Status { message }.emit();
@@ -607,6 +618,30 @@ pub fn self_update(config: &Config, jsonl: bool, check_only: bool) -> i32 {
             JsonEvent::Completed.emit();
         }
         return 0;
+    }
+    // Nobody but the user put that file there, so they decide (KGE-122).
+    let replaced: Vec<String> = steps
+        .iter()
+        .filter_map(|s| match s {
+            Step::Replace { target, .. } => Some(target.display().to_string()),
+            _ => None,
+        })
+        .collect();
+    if matches!(install, su::Install::Standalone { .. }) && !replaced.is_empty() && !yes {
+        let files = replaced.join(", ");
+        if jsonl || !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
+            return error(
+                "confirmation_required",
+                format!(
+                    "This update replaces {files}. Nothing was changed: run `kget update --yes` \
+                     to replace it without being asked."
+                ),
+                false,
+            );
+        }
+        if !crate::credentials::tty_confirm(&format!("Replace {files}? [y/N] ")) {
+            return error("cancelled", "Nothing was changed.".into(), false);
+        }
     }
     match su::execute(&steps, &release, &config.proxy, jsonl, &say) {
         Ok(Outcome::Updated) => {
