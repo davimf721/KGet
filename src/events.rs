@@ -252,7 +252,9 @@ pub enum JsonEvent {
     /// Per-file progress of a torrent (about once per second).
     FileProgress { files: Vec<FileProgressEntry> },
     /// Swarm statistics of a torrent: peers, speeds, ratio, seeding state
-    /// (about once per second).
+    /// (about once per second, but only once, with 0 bytes downloaded, while
+    /// the files already on disk are checked: on a large torrent that can
+    /// take minutes without any event).
     TorrentStats(Box<TorrentStats>),
     /// A post-transfer phase started: checksum verification (`algorithm` is
     /// the lowercase name, e.g. `"sha256"`) or archive extraction. The phase

@@ -609,10 +609,17 @@ pub fn torrent_file_entries(
         .collect()
 }
 
-/// `progress` event derived from a torrent's swarm statistics.
+/// `progress` event derived from a torrent's swarm statistics. 100% means
+/// every byte is there, never a rounded 99.99%.
 fn torrent_progress(stats: &crate::events::TorrentStats) -> JsonEvent {
     let total = (stats.size > 0).then_some(stats.size);
-    let percent = total.map(|t| (stats.downloaded as f64 / t as f64 * 100.0).min(100.0));
+    let percent = total.map(|t| {
+        if stats.downloaded >= t {
+            100.0
+        } else {
+            (stats.downloaded as f64 / t as f64 * 100.0).min(99.9)
+        }
+    });
     let eta_secs = match total {
         Some(t) if t <= stats.downloaded => Some(0),
         Some(t) if stats.download_bps > 0 => Some((t - stats.downloaded) / stats.download_bps),
@@ -1643,6 +1650,27 @@ pub fn wait_until(time: &str, quiet: bool) -> Result<(), BoxError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// KGE-120: the event behind the JSONL output and the frontends.
+    #[test]
+    fn only_a_complete_torrent_is_100_percent() {
+        let percent = |downloaded, size| {
+            let stats = crate::events::TorrentStats {
+                downloaded,
+                size,
+                ..Default::default()
+            };
+            match torrent_progress(&stats) {
+                JsonEvent::Progress { percent, .. } => percent,
+                other => panic!("{other:?}"),
+            }
+        };
+        let size = 100_000_000_000;
+        assert_eq!(percent(size - 1, size), Some(99.9));
+        assert_eq!(percent(size, size), Some(100.0));
+        assert_eq!(percent(size / 2, size), Some(50.0));
+        assert_eq!(percent(0, 0), None);
+    }
 
     #[test]
     fn a_local_torrent_goes_to_the_history_as_an_absolute_path() {
