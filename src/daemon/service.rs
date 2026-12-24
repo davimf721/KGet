@@ -743,6 +743,7 @@ impl Service {
         job.organize = p.organize;
         job.duplicates = p.duplicates;
         job.dedupe = p.dedupe;
+        job.auto_referer = p.auto_referer;
         if let Some(spec) = p.select.as_deref() {
             job.torrent
                 .select
@@ -1206,6 +1207,28 @@ mod tests {
         assert_eq!(back.seed_ratio, Some(1.5));
         p.seed_ratio = Some(0.0);
         assert_eq!(s.build_job(p).unwrap_err().code, codes::INVALID_PARAMS);
+    }
+
+    #[test]
+    fn no_auto_referer_reaches_the_job() {
+        let (s, dir) = service();
+        // Clients that predate the field leave it to the configuration.
+        let old: SubmitParams =
+            serde_json::from_value(serde_json::json!({"url": "https://x.example/a"})).unwrap();
+        assert_eq!(s.build_job(old).unwrap().auto_referer, None);
+
+        let mut p = SubmitParams::new("https://x.example/a");
+        assert!(
+            serde_json::to_value(&p)
+                .unwrap()
+                .get("auto_referer")
+                .is_none()
+        );
+        p.auto_referer = Some(false);
+        let job = s.build_job(p).unwrap();
+        assert_eq!(job.auto_referer, Some(false));
+        let back = SubmitParams::from_job(&job, dir.path());
+        assert_eq!(back.auto_referer, Some(false));
     }
 
     #[test]

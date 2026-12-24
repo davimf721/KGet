@@ -178,6 +178,7 @@ pub fn download_to_path(
 ) -> Result<PathBuf, Box<dyn Error + Send + Sync>> {
     let quiet_mode = options.quiet_mode;
     let max_attempts = options.retries.max(1);
+    let headers = http::download_headers(target, &options.extra_headers, optimizer.auto_referer());
     let client = http::build_client(
         &proxy,
         &ClientOptions::with_timeout_secs(options.timeout_secs),
@@ -255,7 +256,7 @@ pub fn download_to_path(
         if cancelled() {
             return Err(Box::new(KgetError::Cancelled));
         }
-        let mut req = http::apply_headers(client.get(target), &options.extra_headers);
+        let mut req = http::apply_headers(client.get(target), &headers);
         if downloaded > 0 {
             req = req.header(reqwest::header::RANGE, format!("bytes={downloaded}-"));
             // If the file changed on the server it answers 200 instead of 206.

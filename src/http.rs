@@ -300,6 +300,37 @@ pub fn normalize_proxy_url(url: &str, kind: ProxyType) -> String {
     }
 }
 
+/// The origin of an `http`/`https` URL as a `Referer` value
+/// (`scheme://host[:port]/`); never its user info, path or query.
+///
+/// Some mirrors reject downloads that arrive without one.
+pub fn synthesize_origin_referer(target_url: &str) -> Option<String> {
+    let parsed = url::Url::parse(target_url).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    Some(format!("{}/", parsed.origin().ascii_serialization()))
+}
+
+/// `headers` for a file download from `url`: with `auto_referer`, adds the
+/// origin `Referer` unless the user already supplied one.
+pub(crate) fn download_headers(
+    url: &str,
+    headers: &[(String, String)],
+    auto_referer: bool,
+) -> Vec<(String, String)> {
+    let mut headers = headers.to_vec();
+    if auto_referer
+        && !headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("referer"))
+        && let Some(origin) = synthesize_origin_referer(url)
+    {
+        headers.push(("Referer".to_string(), origin));
+    }
+    headers
+}
+
 /// Apply user-supplied headers, skipping names/values that are not valid HTTP.
 pub fn apply_headers(mut req: RequestBuilder, headers: &[(String, String)]) -> RequestBuilder {
     for (name, value) in headers {
@@ -460,5 +491,44 @@ mod tests {
         assert_eq!(backoff_delay(1), Duration::from_millis(500));
         assert_eq!(backoff_delay(2), Duration::from_secs(1));
         assert!(backoff_delay(20) <= Duration::from_secs(30));
+    }
+
+    #[test]
+    fn origin_referer_synthesis() {
+        for (url, want) in [
+            (
+                "https://cdn.example.com/downloads/setup.exe",
+                Some("https://cdn.example.com/"),
+            ),
+            (
+                "http://user:secret@example.com:8080/private/a.zip?token=123#x",
+                Some("http://example.com:8080/"),
+            ),
+            ("https://example.com:443/a", Some("https://example.com/")),
+            ("http://[::1]:81/a", Some("http://[::1]:81/")),
+            ("ftp://files.example.com/file.bin", None),
+            ("not a url", None),
+        ] {
+            assert_eq!(synthesize_origin_referer(url).as_deref(), want, "{url}");
+        }
+    }
+
+    #[test]
+    fn download_headers_add_a_referer_only_when_wanted() {
+        let url = "https://example.com/a";
+        assert_eq!(
+            download_headers(url, &[], true),
+            [("Referer".to_string(), "https://example.com/".to_string())]
+        );
+        assert!(download_headers(url, &[], false).is_empty());
+        let user = vec![("rEfErEr".to_string(), "https://mine/".to_string())];
+        assert_eq!(download_headers(url, &user, true), user);
+    }
+
+    #[test]
+    fn apply_headers_adds_nothing_by_itself() {
+        let client = reqwest::blocking::Client::new();
+        let req = apply_headers(client.get("https://example.com/a"), &[]);
+        assert!(req.build().unwrap().headers().is_empty());
     }
 }
