@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """Puts a release's Scoop manifest into a checkout of the bucket.
 
-    scripts/update-scoop-bucket.py <bucket/kget.json> <new kget.json> vX.Y.Z
+    scripts/update-scoop-bucket.py [--rehearsal] <bucket/kget.json> <new kget.json> vX.Y.Z
 
 release.yml runs it with the manifest scripts/package-manifests.py filled for
 the release and a checkout of davimf721/scoop-kget. It commits nothing.
 
 Fails without touching the bucket unless the new manifest is for that tag (the
 version, every URL and one SHA-256 per URL), and refuses to move the bucket to
-an older version. Running it again with the same manifest changes nothing.
+an older version. With --rehearsal an older version is only a warning, since a
+rehearsal may run on a branch behind the last release. Running it again with the same manifest changes nothing.
 Python 3 standard library only.
 """
 
@@ -24,6 +25,10 @@ SHA256 = re.compile(r"[0-9a-f]{64}")
 
 
 class Error(Exception):
+    pass
+
+
+class Older(Error):
     pass
 
 
@@ -64,7 +69,7 @@ def update(bucket: Path, new: Path, tag: str) -> str:
     current = load(bucket)["version"]
     # e.g. "Re-run failed jobs" on an old release after a newer one is out
     if [int(n) for n in current.split(".")] > [int(n) for n in tag[1:].split(".")]:
-        raise Error(f"{bucket} is at {current}, newer than {tag}; not downgrading")
+        raise Older(f"{bucket} is at {current}, newer than {tag}; not downgrading")
     data = new.read_bytes()
     if bucket.read_bytes() == data:
         return f"{bucket} is already at {tag}"
@@ -73,12 +78,18 @@ def update(bucket: Path, new: Path, tag: str) -> str:
 
 
 def main(argv: list[str]) -> int:
+    rehearsal = argv[:1] == ["--rehearsal"]
+    if rehearsal:
+        argv = argv[1:]
     if len(argv) != 3:
-        print("usage: update-scoop-bucket.py <bucket/kget.json> <new kget.json> <vX.Y.Z>", file=sys.stderr)
+        print("usage: update-scoop-bucket.py [--rehearsal] <bucket/kget.json> <new kget.json> <vX.Y.Z>", file=sys.stderr)
         return 2
     try:
         print(update(Path(argv[0]), Path(argv[1]), argv[2]))
     except Error as e:
+        if rehearsal and isinstance(e, Older):
+            print(f"::warning::{e}")
+            return 0
         print(f"error: {e}", file=sys.stderr)
         return 1
     return 0

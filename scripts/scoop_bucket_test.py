@@ -36,9 +36,9 @@ class UpdateScoopBucket(unittest.TestCase):
         self.bucket = manifest(self.tmp / "bucket", "1.9.1", "a")
         self.before = self.bucket.read_bytes()
 
-    def run_script(self, new: Path, tag: str):
-        p = subprocess.run([sys.executable, "-B", str(ROOT / "scripts/update-scoop-bucket.py"), str(self.bucket),
-                            str(new), tag], capture_output=True, text=True)
+    def run_script(self, new: Path, tag: str, *options: str):
+        p = subprocess.run([sys.executable, "-B", str(ROOT / "scripts/update-scoop-bucket.py"), *options,
+                            str(self.bucket), str(new), tag], capture_output=True, text=True)
         return p.returncode, p.stdout + p.stderr
 
     def refuses(self, new: Path, tag: str, why: str):
@@ -67,6 +67,16 @@ class UpdateScoopBucket(unittest.TestCase):
 
     def test_never_downgrades(self):
         self.refuses(manifest(self.tmp / "old", "1.8.10", "b"), "v1.8.10", "not downgrading")
+
+    def test_rehearsal_of_an_older_version_only_warns(self):
+        old = manifest(self.tmp / "old", "1.8.10", "b")
+        code, out = self.run_script(old, "v1.8.10", "--rehearsal")
+        self.assertEqual(code, 0, out)
+        self.assertIn("::warning::", out)
+        self.assertEqual(self.bucket.read_bytes(), self.before, "the bucket was touched")
+        # Any other problem still fails a rehearsal.
+        code, out = self.run_script(old, "v1.9.2", "--rehearsal")
+        self.assertEqual(code, 1, out)
 
     def test_manifest_of_another_release(self):
         self.refuses(manifest(self.tmp / "new", "1.9.2", "b"), "v1.9.3", "not v1.9.3")

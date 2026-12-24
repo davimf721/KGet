@@ -663,8 +663,10 @@ jobs:
           name: scoop-manifest
           path: new
       - name: Update manifest
+        env:
+          REHEARSAL: ${{ inputs.dry_run && '--rehearsal' || '' }}
         run: |
-          python3 -B scripts/update-scoop-bucket.py bucket/bucket/kget.json new/kget.json "$TAG"
+          python3 -B scripts/update-scoop-bucket.py $REHEARSAL bucket/bucket/kget.json new/kget.json "$TAG"
           git -C bucket diff
       - name: Push to davimf721/scoop-kget
         if: ${{ !inputs.dry_run }}
