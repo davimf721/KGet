@@ -129,6 +129,8 @@ enum Mode {
     WrongRange,
     /// WEBrick: 416 to a suffix longer than the file, 304 to `If-Range`
     Webrick,
+    /// Like `Webrick`, but the answer after the 304 has no validator
+    WebrickNoValidator,
 }
 
 /// `(Range, If-Range)` of every request.
@@ -176,7 +178,7 @@ fn serve(body: Vec<u8>, mode: Mode) -> (String, Seen) {
             };
             let (status, extra, part) = match (mode, span) {
                 (Mode::NotFound, _) => ("404 Not Found", String::new(), &body[..0]),
-                (Mode::Webrick, _) if !if_range.is_empty() => {
+                (Mode::Webrick | Mode::WebrickNoValidator, _) if !if_range.is_empty() => {
                     ("304 Not Modified", String::new(), &body[..0])
                 }
                 (Mode::Webrick, _)
@@ -191,7 +193,11 @@ fn serve(body: Vec<u8>, mode: Mode) -> (String, Seen) {
                     let shown = if mode == Mode::WrongRange { a + 1 } else { a };
                     (
                         "206 Partial Content",
-                        format!("Content-Range: bytes {shown}-{b}/{len}\r\nETag: {etag}\r\n"),
+                        if mode == Mode::WebrickNoValidator && n > 1 {
+                            format!("Content-Range: bytes {shown}-{b}/{len}\r\n")
+                        } else {
+                            format!("Content-Range: bytes {shown}-{b}/{len}\r\nETag: {etag}\r\n")
+                        },
                         &body[a..=b],
                     )
                 }
@@ -415,4 +421,9 @@ fn webrick_answers_are_worked_around() {
     assert_eq!(seen.len(), 3);
     assert_eq!(seen[1].0, seen[2].0, "the same range, without If-Range");
     assert_eq!((seen[1].1.as_str(), seen[2].1.as_str()), ("\"one\"", ""));
+
+    // Nothing shows that the file is still the same one.
+    let (url, _) = serve(big_zip(), Mode::WebrickNoValidator);
+    let error = inspect(&url).unwrap_err();
+    assert!(error.contains("changed on the server"), "{error}");
 }

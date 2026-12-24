@@ -173,8 +173,10 @@ async fn a_standalone_binary_needs_yes_without_a_terminal() {
     let out = update(&server, &exe, &[]);
     let t = text(&out);
     assert!(!out.status.success(), "{t}");
+    // The resolved path: Windows' TEMP can be a short name (RUNNER~1).
+    let shown = std::fs::canonicalize(&exe).unwrap();
     assert!(
-        t.contains("--yes") && t.contains(exe.to_str().unwrap()),
+        t.contains("--yes") && t.contains(shown.to_str().unwrap()),
         "{t}"
     );
 

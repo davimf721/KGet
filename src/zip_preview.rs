@@ -456,8 +456,17 @@ impl Archive for Remote<'_> {
         let mut response = req.send()?;
         if response.status() == reqwest::StatusCode::NOT_MODIFIED {
             // WEBrick answers a matching If-Range with 304 instead of the
-            // range. The validators and Content-Range are checked below.
+            // range. Without If-Range, only the same validator in the answer
+            // shows that this is still the same file.
             response = self.request(format!("bytes={offset}-{end}")).send()?;
+            let same = if strong.is_some() {
+                response.headers().get(header::ETAG) == strong
+            } else {
+                response.headers().get(header::LAST_MODIFIED) == self.last_modified.as_ref()
+            };
+            if response.status() == reqwest::StatusCode::PARTIAL_CONTENT && !same {
+                return Err("The archive changed on the server during the preview".into());
+            }
         }
         let status = response.status();
         let headers = response.headers();
