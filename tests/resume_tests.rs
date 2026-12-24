@@ -285,7 +285,11 @@ fn simple_continue_flag_resumes_existing_part() {
     };
     simple(&format!("{}/f.bin", srv.base), &out, opts).unwrap();
     assert_eq!(std::fs::read(&out).unwrap(), body);
-    assert_eq!(srv.ranges.lock().unwrap()[0], "bytes=50000-");
+    // The last 4096 bytes on disk are requested again and compared.
+    assert_eq!(
+        srv.ranges.lock().unwrap().clone(),
+        vec!["bytes=45904-".to_string()]
+    );
 }
 
 #[test]
@@ -410,6 +414,267 @@ fn simple_sha256_mismatch_fails_without_final_file() {
     let err = simple(&format!("{}/f.bin", srv.base), &out, opts).unwrap_err();
     assert!(err.contains("mismatch"), "{err}");
     assert!(!out.exists());
+}
+
+// ── Overlap resume verification ─────────────────────────────────────────────
+
+/// What the scripted server answers to one request.
+struct Reply {
+    status: &'static str,
+    content_range: Option<String>,
+    body: Vec<u8>,
+    /// Bytes of `body` actually sent before the connection is dropped
+    send: usize,
+    /// Send the body in pieces of this size with a pause between them
+    slow: Option<usize>,
+}
+
+impl Reply {
+    fn ok(body: &[u8]) -> Self {
+        Reply {
+            status: "200 OK",
+            content_range: None,
+            body: body.to_vec(),
+            send: body.len(),
+            slow: None,
+        }
+    }
+
+    fn partial(file: &[u8], start: usize) -> Self {
+        let mut r = Reply::ok(&file[start..]);
+        r.status = "206 Partial Content";
+        r.content_range = Some(format!("bytes {start}-{}/{}", file.len() - 1, file.len()));
+        r
+    }
+}
+
+/// Server whose answer is chosen from the request number and `Range` header.
+fn scripted(reply: impl Fn(usize, &str) -> Reply + Send + 'static) -> Server {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let log: Arc<Mutex<Vec<String>>> = Arc::default();
+    let seen = log.clone();
+    std::thread::spawn(move || {
+        for (n, stream) in listener.incoming().flatten().enumerate() {
+            let mut stream = stream;
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut range = String::new();
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some(v) = line.to_ascii_lowercase().strip_prefix("range:") {
+                    range = v.trim().to_string();
+                }
+            }
+            seen.lock().unwrap().push(range.clone());
+            let r = reply(n, &range);
+            let extra = r
+                .content_range
+                .map(|v| format!("Content-Range: {v}\r\n"))
+                .unwrap_or_default();
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {}\r\nContent-Length: {}\r\n{extra}Connection: close\r\n\r\n",
+                r.status,
+                r.body.len()
+            );
+            let body = &r.body[..r.send];
+            match r.slow {
+                Some(size) => {
+                    for piece in body.chunks(size) {
+                        if stream.write_all(piece).is_err() {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                }
+                None => {
+                    let _ = stream.write_all(body);
+                }
+            }
+        }
+    });
+    Server { base, ranges: log }
+}
+
+fn start_of(range: &str) -> Option<usize> {
+    range
+        .strip_prefix("bytes=")?
+        .strip_suffix('-')?
+        .parse()
+        .ok()
+}
+
+/// Resume `part` against `srv` and return the result and the requested ranges.
+fn resume(srv: &Server, part: &[u8]) -> (Result<Vec<u8>, String>, Vec<String>, TempDir) {
+    let dir = TempDir::new().unwrap();
+    let out = dir.path().join("f.bin");
+    std::fs::write(dir.path().join("f.bin.part"), part).unwrap();
+    let opts = DownloadOptions {
+        resume: true,
+        retries: 3,
+        ..Default::default()
+    };
+    let result =
+        simple(&format!("{}/f.bin", srv.base), &out, opts).map(|_| std::fs::read(&out).unwrap());
+    let ranges = srv.ranges.lock().unwrap().clone();
+    (result, ranges, dir)
+}
+
+/// A well-behaved range server for `file`.
+fn honest(file: Vec<u8>) -> Server {
+    scripted(move |_, range| match start_of(range) {
+        Some(s) if s < file.len() => Reply::partial(&file, s),
+        Some(_) => {
+            let mut r = Reply::ok(b"");
+            r.status = "416 Range Not Satisfiable";
+            r.content_range = Some(format!("bytes */{}", file.len()));
+            r
+        }
+        None => Reply::ok(&file),
+    })
+}
+
+#[test]
+fn resume_complete_part_finishes_from_a_206() {
+    let body = pattern(200_000);
+    let srv = honest(body.clone());
+    let (result, ranges, _dir) = resume(&srv, &body);
+    assert_eq!(result.unwrap(), body);
+    assert_eq!(ranges, ["bytes=195904-"]);
+}
+
+#[test]
+fn resume_complete_small_part_finishes_from_a_416() {
+    let body = pattern(300);
+    let srv = honest(body.clone());
+    let (result, ranges, _dir) = resume(&srv, &body);
+    assert_eq!(result.unwrap(), body);
+    assert_eq!(ranges, ["bytes=300-"]);
+}
+
+#[test]
+fn resume_part_under_512_bytes_skips_the_overlap() {
+    let body = pattern(2000);
+    let srv = honest(body.clone());
+    let (result, ranges, _dir) = resume(&srv, &body[..300]);
+    assert_eq!(result.unwrap(), body);
+    assert_eq!(ranges, ["bytes=300-"]);
+}
+
+#[test]
+fn resume_with_changed_content_restarts() {
+    let body = pattern(100_000);
+    let srv = honest(body.clone());
+    let mut stale = body[..50_000].to_vec();
+    stale[49_999] ^= 0xff;
+    let (result, ranges, _dir) = resume(&srv, &stale);
+    assert_eq!(result.unwrap(), body);
+    assert_eq!(ranges, ["bytes=45904-", ""]);
+}
+
+#[test]
+fn resume_of_a_part_longer_than_the_new_file_restarts() {
+    let body = pattern(100_000);
+    let new = body[..48_000].to_vec();
+    let srv = honest(new.clone());
+    let (result, ranges, _dir) = resume(&srv, &body[..50_000]);
+    assert_eq!(result.unwrap(), new);
+    assert_eq!(ranges, ["bytes=45904-", ""]);
+}
+
+#[test]
+fn resume_never_appends_a_206_with_the_wrong_start() {
+    let body = pattern(100_000);
+    let file = body.clone();
+    // Ignores the requested start and always answers from 50000.
+    let srv = scripted(move |_, range| match start_of(range) {
+        Some(_) => Reply::partial(&file, 50_000),
+        None => Reply::ok(&file),
+    });
+    let (result, ranges, _dir) = resume(&srv, &body[..50_000]);
+    assert_eq!(result.unwrap(), body);
+    assert_eq!(ranges, ["bytes=45904-", ""]);
+}
+
+#[test]
+fn resume_never_appends_a_206_without_content_range() {
+    let body = pattern(100_000);
+    let file = body.clone();
+    let srv = scripted(move |_, range| match start_of(range) {
+        Some(s) => {
+            let mut r = Reply::partial(&file, s);
+            r.content_range = None;
+            r
+        }
+        None => Reply::ok(&file),
+    });
+    let (result, ranges, _dir) = resume(&srv, &body[..50_000]);
+    assert_eq!(result.unwrap(), body);
+    assert_eq!(ranges, ["bytes=45904-", ""]);
+}
+
+#[test]
+fn a_server_that_always_sends_bad_206s_fails_instead_of_looping() {
+    let body = pattern(100_000);
+    let file = body.clone();
+    let srv = scripted(move |_, _| {
+        let mut r = Reply::partial(&file, 70_000);
+        r.content_range = None;
+        r
+    });
+    let (result, ranges, dir) = resume(&srv, &body[..50_000]);
+    let err = result.unwrap_err();
+    assert!(err.contains("206"), "{err}");
+    assert_eq!(ranges, ["bytes=45904-", ""]);
+    assert!(!dir.path().join("f.bin").exists());
+}
+
+#[test]
+fn a_dropped_connection_in_the_overlap_keeps_the_part() {
+    let body = pattern(100_000);
+    let file = body.clone();
+    let srv = scripted(move |n, range| {
+        let mut r = Reply::partial(&file, start_of(range).unwrap());
+        if n == 0 {
+            r.send = 100;
+        }
+        r
+    });
+    let (result, ranges, _dir) = resume(&srv, &body[..50_000]);
+    assert_eq!(result.unwrap(), body);
+    assert_eq!(ranges, ["bytes=45904-", "bytes=45904-"]);
+}
+
+#[test]
+fn cancel_works_while_the_overlap_is_read() {
+    let body = pattern(100_000);
+    let file = body.clone();
+    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = cancel.clone();
+    let srv = scripted(move |_, range| {
+        let mut r = Reply::partial(&file, start_of(range).unwrap());
+        // Never reaches the 4096 bytes of the overlap.
+        r.send = 2000;
+        r.slow = Some(20);
+        flag.store(true, Ordering::SeqCst);
+        r
+    });
+    let dir = TempDir::new().unwrap();
+    let out = dir.path().join("f.bin");
+    let part = dir.path().join("f.bin.part");
+    std::fs::write(&part, &body[..50_000]).unwrap();
+    let opts = DownloadOptions {
+        resume: true,
+        retries: 1,
+        cancel: Some(cancel),
+        ..Default::default()
+    };
+    let err = simple(&format!("{}/f.bin", srv.base), &out, opts).unwrap_err();
+    assert!(err.to_lowercase().contains("cancel"), "{err}");
+    assert_eq!(std::fs::read(&part).unwrap(), &body[..50_000]);
 }
 
 // ── Turbo downloader (P0-1, P0-2, P0-7) ─────────────────────────────────────

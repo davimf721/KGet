@@ -414,8 +414,8 @@ fn simple_cancel_mid_body_keeps_part_and_state_and_resumes_byte_identical() {
     );
     assert_eq!(
         srv.log()[0],
-        (format!("bytes={part_len}-"), "\"v1\"".to_string()),
-        "resumed at the exact offset with If-Range"
+        (format!("bytes={}-", part_len - 4096), "\"v1\"".to_string()),
+        "resumed with If-Range, re-reading the last 4 KiB to verify them"
     );
     assert!(!sidecar(&out, ".part").exists());
     assert!(!sidecar(&out, ".kget").exists());
