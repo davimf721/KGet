@@ -151,6 +151,7 @@ event also has the `url` it belongs to.
 | `progress` | `bytes`, `total`, `percent`, `speed_bps`, `eta_secs`, `progress` | Throttled to ~5/s |
 | `status` | `message` | Human text for logs only; never match on it |
 | `files` / `file_progress` | `files` | Torrent contents and per-file progress |
+| `zip_preview` | `files`, `size`, `compressed_size`, `entries` | The one line of `--preview-zip` |
 | `torrent_stats` | peers, speeds, `ratio`, `seeding`, trackers | Swarm statistics, about once per second |
 | `rule` | `name`, `output`, `tags` | A smart rule matched (before `started`) |
 | `duplicate` | `kind` (`url` \| `content`), `action`, `path`, `existing_id`, `sha256` | The download duplicates an earlier one |

@@ -259,6 +259,10 @@ struct Args {
     #[arg(long = "extract")]
     extract: bool,
 
+    /// List the files inside a remote or local ZIP archive without downloading it
+    #[arg(long = "preview-zip", conflicts_with_all = ["batch", "via_daemon"])]
+    preview_zip: bool,
+
     /// Schedule the download to start at a specific local time (HH:MM, 24-hour).
     /// This terminal waits until then; with --via-daemon the daemon keeps the
     /// schedule, and the first Ctrl+C stops following and leaves the job
@@ -1013,6 +1017,41 @@ fn main() {
     std::process::exit(code);
 }
 
+/// `kget --preview-zip`; returns the exit code.
+fn preview_zip(args: &Args, mut config: Config) -> i32 {
+    // A proxy password saved with `--save-config` lives in the keychain.
+    kget::credentials::fill_proxy_password(&mut config.proxy);
+    let run = || -> Result<_, BoxError> {
+        let options = kget::http::ClientOptions::with_timeout_secs(args.timeout);
+        let client = kget::http::build_client(&config.proxy, &options)?;
+        let headers = runner::parse_extra_headers(&args.header);
+        kget::zip_preview::inspect_zip_target(&args.url, &client, &headers)
+    };
+    match run() {
+        Ok(entries) if args.jsonl => {
+            println!("{}", kget::zip_preview::zip_preview_json_line(&entries));
+            0
+        }
+        Ok(entries) => {
+            kget::zip_preview::print_zip_preview(&entries);
+            0
+        }
+        Err(e) if args.jsonl => {
+            kget::events::JsonEvent::Error {
+                code: "zip_preview_failed".into(),
+                message: e.to_string(),
+                retryable: false,
+            }
+            .emit();
+            1
+        }
+        Err(e) => {
+            eprintln!("Error: {e}");
+            1
+        }
+    }
+}
+
 /// Stack for building the clap command (see [`on_parse_stack`]).
 const PARSE_STACK: usize = 8 * 1024 * 1024;
 
@@ -1124,6 +1163,15 @@ fn real_main() -> Result<i32, BoxError> {
         let opts = args.torrent_options()?;
         cli::print_torrent_files(&args.url, &config, &opts.select, args.jsonl)?;
         return Ok(0);
+    }
+
+    if args.preview_zip {
+        if args.url.is_empty() {
+            return Err("--preview-zip requires a URL or file path".into());
+        }
+        quit_quietly_on_a_closed_stdout();
+        args.overrides().apply(&mut config);
+        return Ok(preview_zip(&args, config));
     }
 
     // History commands (don't require a URL)
