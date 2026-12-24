@@ -136,13 +136,13 @@ jobs:
         include:
           # Ubuntu 22.04 container, like linux-x64-gui: glibc 2.35 and newer,
           # and the .deb ships this kget next to kget-gui.
-          # The ubuntu:22.04 containers in this file come from AWS's public
-          # mirror of the Docker official images (same image, same digest):
-          # anonymous pulls from Docker Hub hit its per-IP limit on shared
-          # runners (429 Too Many Requests).
+          # The ubuntu:22.04 containers in this file come from Google's cache
+          # of Docker Hub (same image, same digest), like in ci.yml: anonymous
+          # pulls on shared runners hit the limits of Docker Hub (429 Too Many
+          # Requests) and of AWS's public.ecr.aws ("Data limit exceeded").
           - name: linux-x64
             os: ubuntu-latest
-            container: public.ecr.aws/docker/library/ubuntu:22.04
+            container: mirror.gcr.io/library/ubuntu:22.04
             target: x86_64-unknown-linux-gnu
             cross: false
             features: torrent-native
@@ -179,7 +179,7 @@ jobs:
           # X11, Wayland, xkbcommon and GL are loaded at run time.
           - name: linux-x64-gui
             os: ubuntu-latest
-            container: public.ecr.aws/docker/library/ubuntu:22.04
+            container: mirror.gcr.io/library/ubuntu:22.04
             target: x86_64-unknown-linux-gnu
             cross: false
             features: gui
@@ -291,7 +291,7 @@ jobs:
     name: Linux packages (.deb, AppImage)
     needs: [prepare, build]
     runs-on: ubuntu-latest
-    container: public.ecr.aws/docker/library/ubuntu:22.04
+    container: mirror.gcr.io/library/ubuntu:22.04
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
     steps:
@@ -326,7 +326,7 @@ jobs:
     name: Linux packages (install test)
     needs: [prepare, linux-packages]
     runs-on: ubuntu-latest
-    container: public.ecr.aws/docker/library/ubuntu:22.04
+    container: mirror.gcr.io/library/ubuntu:22.04
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
