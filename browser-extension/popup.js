@@ -12,12 +12,59 @@ port.onMessage.addListener((msg) => {
     renderStatus(msg.status);
     jobs = msg.jobs || [];
     renderJobs();
+    port.postMessage({ type: "get_detected_media" });
+  } else if (msg.type === "result" && msg.request === "get_detected_media" && msg.ok) {
+    renderDetectedMedia((msg.result && msg.result.media) || []);
   } else if (msg.type === "result" && !msg.ok) {
     showError(msg.error);
   } else if (msg.type === "result" && msg.request === "add") {
     $("add-url").value = "";
   }
 });
+
+// The list as last drawn. State messages arrive with every progress event, and
+// rebuilding the rows each time would swallow clicks on their buttons.
+let renderedMedia = "";
+
+function renderDetectedMedia(mediaList) {
+  const panel = $("media-panel");
+  const list = $("media-list");
+  if (!panel || !list) return;
+
+  const serialized = JSON.stringify(mediaList || []);
+  if (serialized === renderedMedia) return;
+  renderedMedia = serialized;
+
+  if (!mediaList || mediaList.length === 0) {
+    panel.hidden = true;
+    list.textContent = "";
+    return;
+  }
+
+  panel.hidden = false;
+  list.textContent = "";
+  for (const item of mediaList) {
+    const li = document.createElement("li");
+    li.className = "media-item";
+
+    const title = document.createElement("div");
+    title.className = "name";
+    title.textContent = L.mediaLabel(item);
+    title.title = item.url;
+    li.appendChild(title);
+
+    const btn = document.createElement("button");
+    btn.textContent = "Download";
+    btn.className = "small";
+    btn.addEventListener("click", () => {
+      showError("");
+      port.postMessage({ type: "add", url: item.url, referrer: item.pageUrl });
+    });
+    li.appendChild(btn);
+
+    list.appendChild(li);
+  }
+}
 
 function showError(text) {
   const el = $("error");

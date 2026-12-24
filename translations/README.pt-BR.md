@@ -410,7 +410,7 @@ kget native-host uninstall
 
 Depois carregue `browser-extension/` como extensão sem empacotamento (Chrome, Edge, Brave, Chromium) ou como
 complemento temporário (Firefox 128+). Ela adiciona "Download with KGet" ao menu de contexto, um popup com progresso
-ao vivo e interceptação opcional dos downloads do navegador. Os downloads passam pelo daemon (iniciado
+ao vivo e, opcionalmente, interceptação dos downloads do navegador e detecção de mídia. Os downloads passam pelo daemon (iniciado
 automaticamente). Veja [browser-extension/README.md](../browser-extension/README.md).
 
 ### REPL Interativo

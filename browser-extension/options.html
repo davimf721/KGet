@@ -40,6 +40,12 @@
     </fieldset>
 
     <fieldset>
+      <legend>Media detection</legend>
+      <label class="row"><input type="checkbox" id="detectMedia" /> List the video and audio of web pages in the popup</label>
+      <p class="muted">Off by default. Needs access to sites (asked when you turn this on). Pages that are already open need a reload. Players that stream through <code>blob:</code> URLs, as most streaming sites do, are not listed.</p>
+    </fieldset>
+
+    <fieldset>
       <legend>Cookies</legend>
       <label class="row"><input type="checkbox" id="sendCookies" /> Send the site's cookies with downloads</label>
       <p class="muted">Off by default. Lets KGet download files that need you to be logged in. Only the cookies for the download's URL are sent, as a <code>Cookie</code> header, to your local KGet. Needs the “cookies” permission and access to sites (asked when you turn this on).</p>
