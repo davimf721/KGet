@@ -109,7 +109,10 @@ test("the background answers with the active tab's list", async () => {
 // connection made; `connectError` makes the next ones fail.
 function fakePopup() {
   const popup = { ports: [], timers: [], now: 0, connectError: null, changed: event(), elements: {} };
-  const element = () => ({ addEventListener() {}, appendChild() {} });
+  const element = () => {
+    const clicks = event();
+    return { addEventListener: (_, f) => clicks.addListener(f), appendChild() {}, click: () => clicks.fire({}) };
+  };
   const document = {
     getElementById: (id) => (popup.elements[id] = popup.elements[id] || element()),
     createElement: element,
@@ -207,8 +210,22 @@ test("the popup gives up when connections keep ending at once", () => {
   }
   assert.equal(popup.ports.length, 1 + 3);
   assert.match(popup.elements.error.textContent, /Lost the connection/);
-  // Nothing is sent to a closed port.
+  // Nothing is sent to a closed port, and a click repeats the advice.
   popup.changed.fire({ "media:7": {} }, "session");
+  popup.elements.error.textContent = "";
+  popup.elements.retry.click();
+  assert.match(popup.elements.error.textContent, /open it again/);
+});
+
+test("a click between two connections shows a message that reconnecting clears", () => {
+  const popup = fakePopup();
+  popup.port().disconnect();
+  popup.port().disconnect();
+  popup.elements.retry.click();
+  assert.match(popup.elements.error.textContent, /Lost the connection/);
+  popup.runTimers();
+  assert.equal(popup.port().open, true);
+  assert.equal(popup.elements.error.textContent, "");
 });
 
 test("the popup gives up when connecting fails", () => {

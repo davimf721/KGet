@@ -15,6 +15,7 @@ const RETRY_DELAY_MS = 500;
 // A connection that ends sooner than this counts as a failed one. The browser
 // stops an idle background script much later (30 seconds in Chrome).
 const SHORT_CONNECTION_MS = 5000;
+const LOST_CONNECTION = "Lost the connection to the extension. Close this window and open it again.";
 
 let port = null; // null while disconnected
 let connectedAt = 0;
@@ -30,6 +31,7 @@ function connect() {
   }
   port.onMessage.addListener(onMessage);
   port.onDisconnect.addListener(onDisconnect);
+  if ($("error").textContent === LOST_CONNECTION) showError("");
   requestMedia();
 }
 
@@ -38,7 +40,7 @@ function onDisconnect() {
   port = null;
   if (Date.now() - connectedAt >= SHORT_CONNECTION_MS) reconnects = 0;
   if (reconnects >= MAX_RETRIES) {
-    showError("Lost the connection to the extension. Close this window and open it again.");
+    showError(LOST_CONNECTION);
     return;
   }
   reconnects += 1;
@@ -48,7 +50,7 @@ function onDisconnect() {
 
 function send(msg) {
   if (port) port.postMessage(msg);
-  else showError("Not connected to the extension. Try again in a moment.");
+  else showError(LOST_CONNECTION);
 }
 
 function onMessage(msg) {
