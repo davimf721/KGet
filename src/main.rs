@@ -61,6 +61,11 @@ struct Args {
     #[arg(long = "via-daemon")]
     via_daemon: bool,
 
+    /// Expand patterns in URLs: [01-10], [a-z], [1-9:2], {us,eu} (at most 10000 URLs;
+    /// -O is then a directory; \[ and \{ are literal brackets)
+    #[arg(long = "glob", conflicts_with = "via_daemon")]
+    glob: bool,
+
     /// URL file for the download
     #[arg(default_value_t = String::new())]
     url: String,
@@ -124,6 +129,10 @@ struct Args {
     /// HTTP version for turbo downloads: auto, 1.1, 2 or 3 (3 needs a build with --features http3)
     #[arg(long = "http-version", value_name = "VERSION", value_parser = parse_http_version)]
     http_version: Option<kget::http::HttpVersion>,
+
+    /// Do not send the URL's origin as Referer with HTTP downloads (default: sent unless -H gives one)
+    #[arg(long = "no-auto-referer")]
+    no_auto_referer: bool,
 
     /// Torrent: download only these files, by number as shown by --list-files (e.g. 1,3-5; repeatable)
     #[arg(long = "select", value_name = "LIST")]
@@ -249,6 +258,10 @@ struct Args {
     /// Auto-extract archive after a successful download (.zip, .tar.gz, .7z …)
     #[arg(long = "extract")]
     extract: bool,
+
+    /// List the files inside a remote or local ZIP archive without downloading it
+    #[arg(long = "preview-zip", conflicts_with_all = ["batch", "via_daemon"])]
+    preview_zip: bool,
 
     /// Schedule the download to start at a specific local time (HH:MM, 24-hour).
     /// This terminal waits until then; with --via-daemon the daemon keeps the
@@ -625,6 +638,9 @@ struct QueueAddArgs {
     /// the daemon keeps the schedule even after the terminal is closed
     #[arg(long = "at", value_name = "TIME")]
     at: Option<String>,
+    /// Do not send the URL's origin as Referer
+    #[arg(long = "no-auto-referer")]
+    no_auto_referer: bool,
 }
 
 impl QueueAddArgs {
@@ -682,6 +698,7 @@ impl QueueAddArgs {
             self.seed_ratio.as_deref(),
             self.seed_time.as_deref(),
         )?;
+        job.auto_referer = self.no_auto_referer.then_some(false);
         let mut params = SubmitParams::from_job(&job, &std::env::current_dir()?);
         params.scheduled_at = match self.at.as_deref() {
             Some(at) => Some(runner::parse_start_time(at)?),
@@ -890,6 +907,7 @@ impl Args {
             max_seeds: self.max_seeds,
             torrent_port: self.torrent_port,
             no_dht: self.no_dht,
+            no_auto_referer: self.no_auto_referer,
         }
     }
 
@@ -952,6 +970,7 @@ impl Args {
         job.dedupe = self.dedupe;
         job.torrent = self.torrent_options()?;
         job.http_version = self.http_version;
+        job.auto_referer = self.no_auto_referer.then_some(false);
         Ok(job)
     }
 
@@ -996,6 +1015,41 @@ fn main() {
         }
     };
     std::process::exit(code);
+}
+
+/// `kget --preview-zip`; returns the exit code.
+fn preview_zip(args: &Args, mut config: Config) -> i32 {
+    // A proxy password saved with `--save-config` lives in the keychain.
+    kget::credentials::fill_proxy_password(&mut config.proxy);
+    let run = || -> Result<_, BoxError> {
+        let options = kget::http::ClientOptions::with_timeout_secs(args.timeout);
+        let client = kget::http::build_client(&config.proxy, &options)?;
+        let headers = runner::parse_extra_headers(&args.header);
+        kget::zip_preview::inspect_zip_target(&args.url, &client, &headers)
+    };
+    match run() {
+        Ok(entries) if args.jsonl => {
+            println!("{}", kget::zip_preview::zip_preview_json_line(&entries));
+            0
+        }
+        Ok(entries) => {
+            kget::zip_preview::print_zip_preview(&entries);
+            0
+        }
+        Err(e) if args.jsonl => {
+            kget::events::JsonEvent::Error {
+                code: "zip_preview_failed".into(),
+                message: e.to_string(),
+                retryable: false,
+            }
+            .emit();
+            1
+        }
+        Err(e) => {
+            eprintln!("Error: {e}");
+            1
+        }
+    }
 }
 
 /// Stack for building the clap command (see [`on_parse_stack`]).
@@ -1111,6 +1165,15 @@ fn real_main() -> Result<i32, BoxError> {
         return Ok(0);
     }
 
+    if args.preview_zip {
+        if args.url.is_empty() {
+            return Err("--preview-zip requires a URL or file path".into());
+        }
+        quit_quietly_on_a_closed_stdout();
+        args.overrides().apply(&mut config);
+        return Ok(preview_zip(&args, config));
+    }
+
     // History commands (don't require a URL)
     if args.history {
         quit_quietly_on_a_closed_stdout();
@@ -1184,7 +1247,16 @@ fn run_cli(args: &Args, config: Config) -> Result<i32, BoxError> {
     // Ask for missing passwords on the terminal (never in --jsonl mode).
     ctx.credential_prompts = true;
 
-    let job = args.job()?;
+    let mut job = args.job()?;
+    // Expanded before `--at` waits, so a bad pattern is reported at once.
+    let expanded = if args.glob && args.batch.is_none() {
+        runner::expand_url_patterns(&job.url)?
+    } else {
+        Vec::new()
+    };
+    if let [only] = expanded.as_slice() {
+        job.url.clone_from(only);
+    }
 
     if args.via_daemon && args.batch.is_none() {
         let mut job = job;
@@ -1221,6 +1293,16 @@ fn run_cli(args: &Args, config: Config) -> Result<i32, BoxError> {
         return run_batch(batch_file, args, &job, &ctx);
     }
 
+    if expanded.len() > 1 {
+        let output_dir = PathBuf::from(utils::expand_tilde(args.output.as_deref().unwrap_or(".")));
+        let (_, failed) =
+            runner::run_urls(expanded, &output_dir, args.jobs, &job, &ctx, args.jsonl)?;
+        if ctx.cancel.load(Ordering::SeqCst) {
+            return Ok(130);
+        }
+        return Ok(if failed > 0 { 1 } else { 0 });
+    }
+
     match runner::run_job(&job, &ctx, &args.reporter()) {
         Ok(_) => Ok(0),
         Err(e) if matches!(e.downcast_ref::<KgetError>(), Some(KgetError::Cancelled)) => {
@@ -1249,7 +1331,10 @@ fn run_batch(
             .map_err(|e| format!("Cannot read batch file '{}': {}", batch_file, e))?
     };
 
-    let urls = runner::parse_url_list(&content);
+    let mut urls = runner::parse_url_list(&content);
+    if args.glob {
+        urls = runner::expand_url_list(&urls)?;
+    }
     if urls.is_empty() {
         if !args.jsonl {
             println!("Batch file contains no URLs.");

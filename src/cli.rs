@@ -35,6 +35,8 @@ pub struct ConfigOverrides {
     pub torrent_port: Option<u16>,
     /// Disable DHT
     pub no_dht: bool,
+    /// Do not send an origin `Referer` with HTTP downloads
+    pub no_auto_referer: bool,
 }
 
 impl ConfigOverrides {
@@ -73,6 +75,9 @@ impl ConfigOverrides {
         }
         if self.no_dht {
             config.torrent.dht_enabled = false;
+        }
+        if self.no_auto_referer {
+            config.optimization.auto_referer = false;
         }
     }
 

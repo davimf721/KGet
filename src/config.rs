@@ -157,6 +157,10 @@ pub struct OptimizationConfig {
     /// build); `--http-version` overrides it for one run
     #[serde(skip_serializing_if = "Option::is_none")]
     pub http_version: Option<crate::http::HttpVersion>,
+    /// Send the URL's origin as `Referer` with HTTP file downloads when no
+    /// `Referer` header was given (default `true`); `--no-auto-referer`
+    /// turns it off for one run
+    pub auto_referer: bool,
 }
 
 impl Default for OptimizationConfig {
@@ -169,6 +173,7 @@ impl Default for OptimizationConfig {
             speed_limit: None,
             max_connections: 4,
             http_version: None,
+            auto_referer: true,
         }
     }
 }

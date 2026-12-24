@@ -588,7 +588,7 @@ fn extension_manifest_is_valid() {
     // Minimal permissions; the rest are requested at runtime.
     assert_eq!(
         strings(&m["permissions"]),
-        ["contextMenus", "nativeMessaging", "storage"]
+        ["contextMenus", "nativeMessaging", "scripting", "storage"]
     );
     assert_eq!(
         strings(&m["optional_permissions"]),
@@ -596,6 +596,8 @@ fn extension_manifest_is_valid() {
     );
     assert_eq!(strings(&m["optional_host_permissions"]), ["<all_urls>"]);
     assert!(m.get("host_permissions").is_none());
+    // Media detection registers its script at runtime, after asking.
+    assert!(m.get("content_scripts").is_none());
     assert_eq!(
         m["browser_specific_settings"]["gecko"]["id"],
         DEFAULT_FIREFOX_EXTENSION_ID
@@ -621,6 +623,7 @@ fn extension_manifest_is_valid() {
         m["options_ui"]["page"].as_str().unwrap().to_string(),
         "background.js".to_string(),
         "lib.js".to_string(),
+        "content.js".to_string(),
     ];
     for v in m["icons"].as_object().unwrap().values() {
         files.push(v.as_str().unwrap().to_string());

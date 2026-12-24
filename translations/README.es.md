@@ -246,6 +246,9 @@ kget --ytdlp --quality audio https://www.youtube.com/watch?v=dQw4w9WgXcQ
 # Lote — una URL por línea, # = comentario
 kget --batch urls.txt -O ~/Downloads/
 
+# Patrones, solo con --glob: [01-10], [a-z], [1-9:2], {us,eu}; -O es un directorio
+kget --glob "https://example.com/{us,eu}/part[01-20].zip" -O partes/
+
 # Programar para las 23h de hoy (esta terminal espera hasta entonces)
 kget --at "23:00" -a https://example.com/archivo-grande.iso
 
@@ -408,8 +411,8 @@ kget native-host uninstall
 ```
 
 Después carga `browser-extension/` como extensión sin empaquetar (Chrome, Edge, Brave, Chromium) o como
-complemento temporal (Firefox 128+). Añade "Download with KGet" al menú contextual, un popup con progreso en vivo e
-interceptación opcional de las descargas del navegador. Las descargas pasan por el daemon (que se inicia solo).
+complemento temporal (Firefox 128+). Añade "Download with KGet" al menú contextual, un popup con progreso en vivo y,
+opcionalmente, interceptación de las descargas del navegador y detección de medios. Las descargas pasan por el daemon (que se inicia solo).
 Consulta [browser-extension/README.md](../browser-extension/README.md).
 
 ### REPL Interactivo
@@ -476,18 +479,21 @@ Ejecuta `kget --help` para la lista completa.
 | `--save-credentials` | Guarda en el llavero las contraseñas que usa esta descarga |
 | `--credentials <acción> [destino]` | `list`, `status`, `add <destino>`, `delete <destino>` |
 | `-H, --header "Nombre: Valor"` | Header HTTP extra (repetible) |
+| `--no-auto-referer` | No envía el origen de la URL como `Referer` en las descargas HTTP; config: `optimization.auto_referer` |
 | `--sha256 <hash>` | Verificar SHA-256 después de la descarga |
 | `--checksum <alg:hex>` | Verificar con sha256, sha512, sha1, md5 o blake3 |
 | `--checksum-url <url>` | Verificar contra un archivo de checksums (GNU, BSD o solo hash) |
 | `--extract` | Auto-extraer archivos después de la descarga |
 | `--at "HH:MM"` | Programar descarga para hora local específica |
 | `--batch <archivo\|->` | Descargar todas las URLs de un archivo (o stdin) |
+| `--glob` | Expande `[01-10]`, `[a-z]`, `[1-9:2]`, `{us,eu}` en URLs http/https/ftp/sftp (como máximo 10000; `\[` es literal; `-O` pasa a ser un directorio) |
 | `-j, --jobs <n>` | Descargas simultáneas en modo lote; archivos a la vez en `hf://`/`ollama://` (4 por defecto) |
 | `--include`, `--exclude <glob>` | `hf://`: solo / omite los archivos que coinciden (repetible) |
 | `--revision <rev>` | `hf://`: rama, tag o commit |
 | `--hf-cache` | `hf://`: escribe en la caché del hub de Hugging Face |
 | `-t, --torrent` | Fuerza torrent |
 | `--list-files` | Torrent: lista numerada de archivos y sale (`torrent-native`) |
+| `--preview-zip` | Lista los archivos de un ZIP remoto o local sin descargarlo (requiere `Range` HTTP para archivos de más de 8 MiB; respeta `-H`, proxy y `--timeout`; con `--jsonl`, un evento `zip_preview`) |
 | `--select <lista>`, `--select-glob <patrón>` | Torrent: descarga solo algunos archivos (repetible) |
 | `--seed-ratio <r>`, `--seed-time <d>` | Torrent: sigue compartiendo hasta un ratio / durante un tiempo (`30m`, `2h`) |
 | `--max-peers`, `--max-seeds`, `--torrent-port`, `--no-dht` | Ajustes del cliente torrent |

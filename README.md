@@ -318,6 +318,9 @@ ffmpeg once, so restart them after installing it.
 kget --batch urls.txt -O ~/Downloads/ -j 8
 cat urls.txt | kget --batch - -O ~/Downloads/
 
+# Patterns, only with --glob: [01-10], [a-z], [1-9:2], {us,eu}; -O is a directory
+kget --glob "https://example.com/{us,eu}/part[01-20].zip" -O parts/
+
 # Schedule for tonight at 11pm (this terminal waits until then)
 kget --at "23:00" -a https://example.com/large-file.iso
 
@@ -531,7 +534,7 @@ kget native-host uninstall
 
 Then load `browser-extension/` as an unpacked extension (Chrome, Edge, Brave, Chromium) or a temporary add-on
 (Firefox 128+). It adds "Download with KGet" to the context menu, a popup with live progress, and optional
-interception of browser downloads. Downloads go through the daemon (started automatically). See
+interception of browser downloads and media detection. Downloads go through the daemon (started automatically). See
 [browser-extension/README.md](browser-extension/README.md).
 
 ### Interactive REPL
@@ -574,6 +577,7 @@ Every line is one JSON object with `"v": 1` and an `event` field:
 {"v":1,"event":"progress","bytes":524288,"total":1048576,"percent":50.0,"speed_bps":3145728,"eta_secs":12}
 {"v":1,"event":"status","message":"Calculating SHA256 hash..."}           // human text, may change
 {"v":1,"event":"files","files":[{"name":"a.mkv","size":123}]}            // torrents
+{"v":1,"event":"zip_preview","files":1,"size":9,"compressed_size":7,"entries":[{"name":"a.txt",…}]} // --preview-zip
 {"v":1,"event":"file_progress","files":[{"idx":0,"downloaded":64,"size":123,"pct":52.0}]}
 {"v":1,"event":"torrent_stats","peers":12,"upload_bps":40960,"ratio":0.4,"seeding":false,…} // torrents
 {"v":1,"event":"phase","phase":"verifying","algorithm":"sha256"}         // hashing started
@@ -626,18 +630,21 @@ Run `kget --help` for the full list.
 | `--save-credentials` | Save the passwords this download uses in the system keychain |
 | `--credentials <action> [target]` | `list`, `status`, `add <target>`, `delete <target>` |
 | `-H, --header "Name: Value"` | Extra HTTP header (repeatable) |
+| `--no-auto-referer` | Do not send the URL's origin as `Referer` with HTTP downloads; config: `optimization.auto_referer` |
 | `--sha256 <hash>` | Verify SHA-256 after download |
 | `--checksum <alg:hex>` | Verify with sha256, sha512, sha1, md5 or blake3 |
 | `--checksum-url <url>` | Verify against a checksum file (GNU, BSD or hash-only) |
 | `--extract` | Auto-extract archives after download |
 | `--at "HH:MM"` | Schedule download for a specific local time |
 | `--batch <file\|->` | Download all URLs from a file (or stdin) |
+| `--glob` | Expand `[01-10]`, `[a-z]`, `[1-9:2]`, `{us,eu}` in http/https/ftp/sftp URLs (at most 10000; `\[` is literal; `-O` becomes a directory) |
 | `-j, --jobs <n>` | Parallel downloads in batch mode, files at a time for `hf://`/`ollama://` (default 4) |
 | `--include`, `--exclude <glob>` | `hf://`: only / skip matching files (repeatable) |
 | `--revision <rev>` | `hf://`: branch, tag or commit |
 | `--hf-cache` | `hf://`: write into the Hugging Face hub cache |
 | `-t, --torrent` | Force torrent |
 | `--list-files` | Torrent: print the numbered file list and exit (`torrent-native`) |
+| `--preview-zip` | List the files of a remote or local ZIP without downloading it (needs HTTP `Range` for files over 8 MiB; honours `-H`, proxy and `--timeout`; with `--jsonl`, one `zip_preview` event) |
 | `--select <list>`, `--select-glob <pattern>` | Torrent: download only some files (repeatable) |
 | `--seed-ratio <r>`, `--seed-time <d>` | Torrent: keep seeding until a ratio / for a duration (`30m`, `2h`) |
 | `--max-peers`, `--max-seeds`, `--torrent-port`, `--no-dht` | Torrent client settings |

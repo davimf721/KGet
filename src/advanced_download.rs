@@ -828,6 +828,11 @@ impl AdvancedDownloader {
         Ok(())
     }
 
+    /// Request headers for one source URL.
+    fn headers_for(&self, url: &str) -> Vec<(String, String)> {
+        http::download_headers(url, &self.extra_headers, self.optimizer.auto_referer())
+    }
+
     /// Probe the main URL; an HTTP/3 failure falls back to HTTP/2 / HTTP/1.1.
     fn probe_main(&self) -> Result<(Conn, RemoteInfo), BoxError> {
         let rt = runtime()?;
@@ -838,7 +843,8 @@ impl AdvancedDownloader {
             client: self.client.clone(),
             h3,
         };
-        match rt.block_on(probe(&conn, &self.url, &self.extra_headers)) {
+        let headers = self.headers_for(&self.url);
+        match rt.block_on(probe(&conn, &self.url, &headers)) {
             Ok(info) => Ok((conn, info)),
             Err(e) if h3 => {
                 self.send_status(&format!(
@@ -849,7 +855,7 @@ impl AdvancedDownloader {
                     &self.client_options().with_http_version(HttpVersion::Auto),
                 )?;
                 let conn = Conn { client, h3: false };
-                let info = rt.block_on(probe(&conn, &self.url, &self.extra_headers))?;
+                let info = rt.block_on(probe(&conn, &self.url, &headers))?;
                 Ok((conn, info))
             }
             Err(e) => Err(e),
@@ -868,7 +874,7 @@ impl AdvancedDownloader {
             let probes = runtime()?.block_on(async {
                 let mut set = JoinSet::new();
                 for (i, url) in self.mirrors.iter().cloned().enumerate() {
-                    let (client, headers) = (client.clone(), self.extra_headers.clone());
+                    let (client, headers) = (client.clone(), self.headers_for(&url));
                     set.spawn(async move {
                         let r = probe(&client, &url, &headers).await;
                         (i, url, r)
@@ -1528,11 +1534,11 @@ impl Engine {
         if start >= end {
             return Ok(());
         }
-        let mut req = http::apply_headers_async(client.get(&src.url), &self.dl.extra_headers)
-            .header(
-                reqwest::header::RANGE,
-                format!("bytes={}-{}", start, end - 1),
-            );
+        let headers = self.dl.headers_for(&src.url);
+        let mut req = http::apply_headers_async(client.get(&src.url), &headers).header(
+            reqwest::header::RANGE,
+            format!("bytes={}-{}", start, end - 1),
+        );
         // If-Range: if the file changed on the server it answers 200 instead of 206
         if let Some(v) = src.remote.if_range() {
             req = req.header(reqwest::header::IF_RANGE, v);

@@ -256,6 +256,100 @@ if (api.permissions && api.permissions.onAdded) {
 }
 
 // ---------------------------------------------------------------------------
+// Media detection (optional access to sites, off by default)
+// ---------------------------------------------------------------------------
+
+const SITE_ACCESS = { origins: ["<all_urls>"] };
+
+// Registration and list updates read, then write: run them one at a time.
+let mediaQueue = Promise.resolve();
+function queued(task) {
+  const result = mediaQueue.then(task);
+  mediaQueue = result.catch(() => {});
+  return result;
+}
+
+const mediaKey = (tabId) => "media:" + tabId;
+
+async function mediaState(tabId) {
+  const key = mediaKey(tabId);
+  return (await api.storage.session.get(key))[key];
+}
+
+function setMediaState(tabId, state) {
+  return api.storage.session.set({ [mediaKey(tabId)]: state });
+}
+
+async function mediaEnabled() {
+  return (await getSettings()).detectMedia && (await api.permissions.contains(SITE_ACCESS));
+}
+
+// Register the content script exactly while detection is on and allowed.
+function syncMediaScript() {
+  return queued(async () => {
+    const enabled = await mediaEnabled();
+    const id = L.MEDIA_SCRIPT.id;
+    const registered = await api.scripting.getRegisteredContentScripts({ ids: [id] });
+    if (enabled && !registered.length) {
+      await api.scripting.registerContentScripts([L.MEDIA_SCRIPT]);
+    } else if (!enabled) {
+      if (registered.length) await api.scripting.unregisterContentScripts({ ids: [id] });
+      const stored = Object.keys(await api.storage.session.get(null));
+      await api.storage.session.remove(stored.filter((k) => k.startsWith("media:")));
+    }
+  }).catch((e) => console.error("KGet media detection:", e));
+}
+
+// Every start of the background script, installs and updates included (an
+// update drops registered scripts).
+syncMediaScript();
+api.runtime.onInstalled.addListener(syncMediaScript);
+if (api.runtime.onStartup) api.runtime.onStartup.addListener(syncMediaScript);
+api.storage.onChanged.addListener((changes, area) => {
+  if (area === "local" && changes.detectMedia) syncMediaScript();
+});
+if (api.permissions.onAdded) api.permissions.onAdded.addListener(syncMediaScript);
+if (api.permissions.onRemoved) {
+  api.permissions.onRemoved.addListener(async () => {
+    if (!(await api.permissions.contains(SITE_ACCESS))) {
+      await api.storage.local.set({ detectMedia: false });
+    }
+    await syncMediaScript();
+  });
+}
+
+api.runtime.onMessage.addListener((msg, sender) => {
+  if (!msg || sender.id !== api.runtime.id || !sender.tab) return;
+  const tabId = sender.tab.id;
+  if (msg.type === "page_started" && sender.frameId === 0) {
+    queued(() => setMediaState(tabId, L.emptyMedia(sender.url)));
+  } else if (msg.type === "media_detected") {
+    const item = L.mediaFromMessage(msg, sender, api.runtime.id);
+    if (!item) return;
+    queued(async () => {
+      // Pages opened before detection was turned off keep their script.
+      if (!(await mediaEnabled())) return;
+      const state = (await mediaState(tabId)) || L.emptyMedia(sender.tab.url);
+      await setMediaState(tabId, L.addMedia(state, item));
+    });
+  }
+});
+
+api.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+  if (!changeInfo.url && changeInfo.status !== "loading") return;
+  queued(async () => {
+    const state = await mediaState(tabId);
+    if (state && L.leftPage(state, changeInfo, tab)) {
+      await setMediaState(tabId, L.emptyMedia(changeInfo.url || ""));
+    }
+  });
+});
+
+api.tabs.onRemoved.addListener((tabId) => {
+  queued(() => api.storage.session.remove(mediaKey(tabId)));
+});
+
+// ---------------------------------------------------------------------------
 // Popup / options bridge
 // ---------------------------------------------------------------------------
 
@@ -273,7 +367,11 @@ api.runtime.onConnect.addListener((p) => {
     try {
       let result;
       if (msg.type === "add") {
-        result = await sendToKGet(String(msg.url || "").trim(), {});
+        result = await sendToKGet(String(msg.url || "").trim(), { referrer: String(msg.referrer || "") });
+      } else if (msg.type === "get_detected_media") {
+        const [tab] = await api.tabs.query({ active: true, currentWindow: true });
+        const state = tab ? await queued(() => mediaState(tab.id)) : null;
+        result = { media: state ? state.items : [] };
       } else if (msg.type === "retry") {
         disconnect();
         connect();
