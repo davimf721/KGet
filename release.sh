@@ -288,7 +288,7 @@ if $DRY_RUN; then
 fi
 
 echo
-echo "This publishes KGet ${VERSION} from ${HEAD_SHA}: GitHub release, crates.io and Homebrew tap."
+echo "This publishes KGet ${VERSION} from ${HEAD_SHA}: GitHub release, crates.io, Homebrew tap and Scoop bucket."
 echo "A version published to crates.io cannot be replaced."
 printf "Type '%s' to start the Release workflow: " "$VERSION"
 read -r answer || answer=""

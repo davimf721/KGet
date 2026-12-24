@@ -271,6 +271,8 @@ jobs:
       SCOOP_SCHEMA: https://raw.githubusercontent.com/ScoopInstaller/Scoop/79669717fe3e53ba642ec073a45bbe53acb77b8e/schema.json
     steps:
       - uses: actions/checkout@v4
+      - name: Test the Scoop bucket update
+        run: python3 -B scripts/scoop_bucket_test.py
       - name: Fill the manifests from fake release files
         run: bash scripts/fake-release-manifests.sh fake out
       - name: Check them against the winget and Scoop schemas

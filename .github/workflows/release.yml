@@ -4,29 +4,31 @@ name: Release
 # Linux and Windows, Linux .deb and AppImage packages and a Windows .msi
 # installer), creates the GitHub release with all binaries + SHA256SUMS,
 # publishes the crate to crates.io and updates the Homebrew tap
-# (davimf721/homebrew-kget).
+# (davimf721/homebrew-kget) and the Scoop bucket (davimf721/scoop-kget).
 #
 # Start it with ./release.sh, which validates main first, or from the Actions tab
 # ("Run workflow" on main). There is deliberately no tag trigger: this workflow
 # creates the tag itself, only after every build has passed, so a failed build
 # leaves no tag behind and the same version can never be released twice.
-# crates.io and Homebrew come last, after the GitHub release exists.
+# crates.io, Homebrew and Scoop come last, after the GitHub release exists.
 # Only release.sh checks that CI passed; when using the Actions tab, check it yourself.
 #
-# If a job fails after the GitHub release exists (crates.io, Homebrew), use
+# If a job fails after the GitHub release exists (crates.io, Homebrew, Scoop), use
 # "Re-run failed jobs" on that run instead of starting a new one.
 #
 # Secrets (Settings → Secrets and variables → Actions):
 #   CARGO_REGISTRY_TOKEN  crates.io API token (publish-update scope for "Kget")
 #   HOMEBREW_TAP_TOKEN    fine-grained PAT with "Contents: read & write" on
 #                         davimf721/homebrew-kget
+#   SCOOP_BUCKET_TOKEN    fine-grained PAT with "Contents: read & write" on
+#                         davimf721/scoop-kget
 # Jobs whose secret is missing are skipped with a warning.
 #
 # Rehearsal (dry_run: true, or ./release.sh --rehearse): every build, package
 # and test job runs with the Cargo.toml version, on any branch, and the files
 # the release would publish (plus the notes) stay as the workflow artifact
 # "release-rehearsal". Nothing leaves the run: no tag, no GitHub release, no
-# crates.io, no Homebrew push. Each step that would publish has
+# crates.io, no Homebrew or Scoop push. Each step that would publish has
 # `if: ${{ !inputs.dry_run }}` (search for "dry_run" to see them all), and only
 # the github-release job has write permission. The rehearsal-check job then
 # compares the files with scripts/release-files.sh.
@@ -38,7 +40,7 @@ on:
         description: "Tag to release (e.g. v1.8.0); created on the selected commit if missing. Not used in a rehearsal"
         required: false
       dry_run:
-        description: "Rehearsal: build and check everything, publish nothing (no tag, release, crates.io or Homebrew)"
+        description: "Rehearsal: build and check everything, publish nothing (no tag, release, crates.io, Homebrew or Scoop)"
         type: boolean
         default: false
       commit:
@@ -498,8 +500,9 @@ jobs:
           name: msi-product-code
           path: msi-info
       # winget, Scoop and AUR manifests for this release, filled from the
-      # files and SHA256SUMS above and attached as one archive. Nothing is
-      # submitted: packaging/README.md describes each manual step.
+      # files and SHA256SUMS above and attached as one archive. The scoop job
+      # below pushes the Scoop one; packaging/README.md describes the manual
+      # steps for the others.
       - name: Package-manager manifests
         shell: bash
         run: |
@@ -509,6 +512,13 @@ jobs:
           ARCHIVE="KGet-${VERSION}-package-manifests.tar.gz"
           tar -C manifests -czf "dist/${ARCHIVE}" .
           (cd dist && sha256sum "$ARCHIVE" >> "SHA256SUMS-${VERSION}.txt")
+      - name: Scoop manifest for the scoop job
+        uses: actions/upload-artifact@v4
+        with:
+          name: scoop-manifest
+          path: manifests/scoop/kget.json
+          if-no-files-found: error
+          overwrite: true
       # Rehearsal: the files and notes stay in the run, for rehearsal-check.
       - name: Keep the release files (rehearsal)
         if: ${{ inputs.dry_run }}
@@ -625,6 +635,52 @@ jobs:
             exit 0
           fi
           cd tap
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -am "kget ${TAG#v}"
+          git push origin HEAD
+
+  # PUBLISHES: the last step pushes to davimf721/scoop-kget. A rehearsal runs
+  # everything but that step and never sees the token.
+  scoop:
+    name: Update Scoop bucket
+    needs: [prepare, github-release]
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ needs.prepare.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      # Without the secret the bucket is still checked out (it is public), so
+      # the run shows the change that is missing.
+      - name: Check out davimf721/scoop-kget
+        uses: actions/checkout@v4
+        with:
+          repository: davimf721/scoop-kget
+          token: ${{ !inputs.dry_run && secrets.SCOOP_BUCKET_TOKEN || github.token }}
+          path: bucket
+      - uses: actions/download-artifact@v4
+        with:
+          name: scoop-manifest
+          path: new
+      - name: Update manifest
+        run: |
+          python3 -B scripts/update-scoop-bucket.py bucket/bucket/kget.json new/kget.json "$TAG"
+          git -C bucket diff
+      - name: Push to davimf721/scoop-kget
+        if: ${{ !inputs.dry_run }}
+        shell: bash
+        env:
+          HAS_TOKEN: ${{ secrets.SCOOP_BUCKET_TOKEN != '' }}
+        run: |
+          if git -C bucket diff --quiet; then
+            echo "Bucket already up to date"
+            exit 0
+          fi
+          if [ "$HAS_TOKEN" != "true" ]; then
+            echo "::warning::SCOOP_BUCKET_TOKEN is not set; skipping the Scoop bucket update"
+            exit 0
+          fi
+          cd bucket
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git commit -am "kget ${TAG#v}"
