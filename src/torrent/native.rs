@@ -34,6 +34,8 @@ type FileInfoList = Vec<(String, u64)>;
 const METADATA_TIMEOUT_SECS: u64 = 120;
 const PROGRESS_UPDATE_INTERVAL_MS: u64 = 1000;
 const PROGRESS_EMIT_THRESHOLD: f32 = 5.0;
+/// Status while librqbit checks what is already on disk.
+const CHECKING_STATUS: &str = "Checking files...";
 
 /// librqbit 9 combines DHT enablement and persistence under one option. KGet
 /// keeps its sessions ephemeral, while still honouring the user's DHT and port
@@ -106,6 +108,14 @@ fn download_finished(
     let (downloaded, total) =
         calculate_progress(file_infos, &stats.file_progress, selected, (0, 0));
     (total > 0 && downloaded >= total) || (stats.finished && selected.is_some())
+}
+
+/// Is librqbit still checking what is already on disk?
+fn is_checking(stats: &librqbit::TorrentStats) -> bool {
+    matches!(
+        stats.state,
+        librqbit::TorrentStatsState::Initializing { .. }
+    )
 }
 
 /// Bytes downloaded and total size of the selected files (every file when
@@ -286,6 +296,19 @@ struct LoopCtx<'a> {
     /// Indices being downloaded (`None` = every file)
     selected: Option<&'a BTreeSet<usize>>,
     progress_bar: &'a indicatif::ProgressBar,
+}
+
+/// What the download loop has reported so far.
+#[derive(Default)]
+struct Reported {
+    /// Bytes downloaded at the previous reading, and when it was taken.
+    /// `None` until librqbit has checked the files: what was already on disk
+    /// is not download speed.
+    last: Option<(u64, Instant)>,
+    /// Percentage of the last status message
+    status_pct: f32,
+    /// [`CHECKING_STATUS`] is the current status
+    checking: bool,
 }
 
 impl NativeTorrentDownloader {
@@ -596,78 +619,23 @@ impl NativeTorrentDownloader {
         handle: &Arc<librqbit::ManagedTorrent>,
         ctx: &LoopCtx<'_>,
     ) -> Result<(), BoxError> {
-        let LoopCtx {
-            name,
-            file_infos,
-            selected,
-            progress_bar,
-        } = *ctx;
-        let mut last_progress: f32 = 0.0;
-        let mut last_bytes: u64 = 0;
-        let mut last_time = Instant::now();
+        let mut reported = Reported::default();
 
         loop {
             if self.is_cancelled() {
-                progress_bar.abandon_with_message("Cancelled");
+                ctx.progress_bar.abandon_with_message("Cancelled");
                 return Err(Box::new(crate::KgetError::Cancelled));
             }
             let stats = handle.stats();
-            let download_stats =
-                self.compute_stats(&stats, file_infos, selected, last_bytes, last_time);
+            self.report(&stats, ctx, &mut reported);
 
-            last_bytes = download_stats.downloaded;
-            last_time = Instant::now();
-
-            self.emit_progress(download_stats.progress_pct / 100.0);
-            progress_bar.set_position(download_stats.downloaded);
-
-            let (downloaded_str, total_str) = download_stats.format_sizes();
-            let msg = format!(
-                "{} - {:.1}% ({}/{})",
-                name, download_stats.progress_pct, downloaded_str, total_str
-            );
-            progress_bar.set_message(msg.clone());
-
-            if let Some(cb) = &self.file_progress_cb
-                && !stats.file_progress.is_empty()
-            {
-                cb(stats.file_progress.clone());
-            }
-            if let Some(cb) = &self.stats_cb {
-                cb(self.with_limits(swarm_stats(
-                    &stats,
-                    download_stats.downloaded,
-                    download_stats.total,
-                    (selected.map(|s| s.len()), file_infos.len()),
-                )));
-            }
-
-            // Line-oriented output for external parsers (never in quiet/JSONL mode)
-            if !self.quiet {
-                progress_bar.suspend(|| {
-                    println!(
-                        "PROGRESS: {:.1}% ({}/{}) SPEED: {}/s ETA: {}",
-                        download_stats.progress_pct,
-                        downloaded_str,
-                        total_str,
-                        download_stats.format_speed(),
-                        download_stats.eta
-                    );
-                    emit_file_progress_json(file_infos, &stats.file_progress);
-                });
-            }
-
-            if (download_stats.progress_pct - last_progress).abs() >= PROGRESS_EMIT_THRESHOLD {
-                self.emit_status(msg);
-                last_progress = download_stats.progress_pct;
-            }
-
-            if download_finished(&stats, file_infos, selected) {
+            if download_finished(&stats, ctx.file_infos, ctx.selected) {
                 break;
             }
 
             if let Some(error) = &stats.error {
-                progress_bar.abandon_with_message(format!("Error: {}", error));
+                ctx.progress_bar
+                    .abandon_with_message(format!("Error: {}", error));
                 return Err(format!("Download failed: {}", error).into());
             }
 
@@ -675,6 +643,78 @@ impl NativeTorrentDownloader {
         }
 
         Ok(())
+    }
+
+    /// Report one reading of librqbit's statistics: callbacks, progress bar
+    /// and `PROGRESS:` line.
+    fn report(&self, stats: &librqbit::TorrentStats, ctx: &LoopCtx<'_>, reported: &mut Reported) {
+        let LoopCtx {
+            name,
+            file_infos,
+            selected,
+            progress_bar,
+        } = *ctx;
+        let checking = is_checking(stats);
+        let download_stats = self.compute_stats(stats, file_infos, selected, reported.last);
+        reported.last = (!checking).then(|| (download_stats.downloaded, Instant::now()));
+
+        let (downloaded_str, total_str) = download_stats.format_sizes();
+        let msg = format!(
+            "{} - {:.1}% ({}/{})",
+            name, download_stats.progress_pct, downloaded_str, total_str
+        );
+        progress_bar.set_position(download_stats.downloaded);
+        progress_bar.set_message(if checking {
+            format!("{name} - {CHECKING_STATUS}")
+        } else {
+            msg.clone()
+        });
+
+        // Nothing changes during the check, and frontends replace the status
+        // text on every progress update: report the 0% once, before the status.
+        if !(checking && reported.checking) {
+            self.emit_progress(download_stats.progress_pct / 100.0);
+            if let Some(cb) = &self.stats_cb {
+                cb(self.with_limits(swarm_stats(
+                    stats,
+                    download_stats.downloaded,
+                    download_stats.total,
+                    (selected.map(|s| s.len()), file_infos.len()),
+                )));
+            }
+        }
+        if let Some(cb) = &self.file_progress_cb
+            && !stats.file_progress.is_empty()
+        {
+            cb(stats.file_progress.clone());
+        }
+
+        // Line-oriented output for external parsers (never in quiet/JSONL mode)
+        if !self.quiet {
+            progress_bar.suspend(|| {
+                println!(
+                    "PROGRESS: {:.1}% ({}/{}) SPEED: {}/s ETA: {}",
+                    download_stats.progress_pct,
+                    downloaded_str,
+                    total_str,
+                    download_stats.format_speed(),
+                    download_stats.eta
+                );
+                emit_file_progress_json(file_infos, &stats.file_progress);
+            });
+        }
+
+        if checking {
+            if !reported.checking {
+                self.emit_status(CHECKING_STATUS);
+            }
+        } else if reported.checking
+            || (download_stats.progress_pct - reported.status_pct).abs() >= PROGRESS_EMIT_THRESHOLD
+        {
+            self.emit_status(msg);
+            reported.status_pct = download_stats.progress_pct;
+        }
+        reported.checking = checking;
     }
 
     /// Add the configured seeding limits to a stats payload.
@@ -753,33 +793,41 @@ impl NativeTorrentDownloader {
         }
     }
 
+    /// While librqbit checks the files, `progress_bytes` counts the bytes
+    /// checked, not downloaded, so nothing counts as downloaded (KGE-120).
+    /// 100% means every chosen byte is there, never a rounded 99.99%.
     fn compute_stats(
         &self,
         stats: &librqbit::TorrentStats,
         file_infos: &FileInfoList,
         selected: Option<&BTreeSet<usize>>,
-        last_bytes: u64,
-        last_time: Instant,
+        last: Option<(u64, Instant)>,
     ) -> DownloadStats {
-        let (downloaded, total) = calculate_progress(
-            file_infos,
-            &stats.file_progress,
-            selected,
-            (stats.progress_bytes, stats.total_bytes),
-        );
-
-        let progress_pct = if total > 0 {
-            (downloaded as f32 / total as f32) * 100.0
+        let (downloaded, total) = if is_checking(stats) {
+            let none = vec![0; file_infos.len()];
+            calculate_progress(file_infos, &none, selected, (0, stats.total_bytes))
         } else {
-            0.0
+            calculate_progress(
+                file_infos,
+                &stats.file_progress,
+                selected,
+                (stats.progress_bytes, stats.total_bytes),
+            )
         };
 
-        let elapsed = last_time.elapsed().as_secs_f64();
-        let bytes_diff = downloaded.saturating_sub(last_bytes);
-        let speed = if elapsed > 0.0 {
-            bytes_diff as f64 / elapsed
-        } else {
+        let progress_pct = if total == 0 {
             0.0
+        } else if downloaded >= total {
+            100.0
+        } else {
+            ((downloaded as f64 / total as f64 * 100.0) as f32).min(99.9)
+        };
+
+        let speed = match last {
+            Some((bytes, at)) if at.elapsed() > Duration::ZERO => {
+                downloaded.saturating_sub(bytes) as f64 / at.elapsed().as_secs_f64()
+            }
+            _ => 0.0,
         };
 
         let eta = if speed > 0.0 && total > downloaded {
@@ -957,6 +1005,89 @@ mod tests {
             &files,
             None
         ));
+    }
+
+    /// KGE-120: librqbit checking 40200000 of 40200000 bytes was shown as
+    /// 100%, then the progress fell back to what was really downloaded.
+    #[test]
+    fn the_initial_check_is_reported_as_zero_percent() {
+        use std::sync::Mutex;
+        let files: FileInfoList = vec![
+            ("c_small.txt".into(), 100_000),
+            ("b_big.bin".into(), 40_000_000),
+            ("a_small.txt".into(), 100_000),
+        ];
+        let sel: BTreeSet<usize> = [0, 2].into();
+        let events: Arc<Mutex<Vec<String>>> = Arc::default();
+        let mut dl = NativeTorrentDownloader::new(
+            "magnet:?".into(),
+            ".".into(),
+            true,
+            ProxyConfig::default(),
+            Optimizer::default(),
+        );
+        let log = events.clone();
+        dl.set_progress_callback(move |p| log.lock().unwrap().push(format!("progress {p}")));
+        let log = events.clone();
+        dl.set_status_callback(move |s| log.lock().unwrap().push(format!("status {s}")));
+        let log = events.clone();
+        dl.stats_cb = Some(Arc::new(move |s: TorrentStats| {
+            let line = format!("stats {}/{}", s.downloaded, s.size);
+            log.lock().unwrap().push(line);
+        }));
+        let bar = indicatif::ProgressBar::hidden();
+        let ctx = LoopCtx {
+            name: "t",
+            file_infos: &files,
+            selected: Some(&sel),
+            progress_bar: &bar,
+        };
+        let mut reported = Reported::default();
+        let mut tick = |s: &librqbit::TorrentStats| {
+            dl.report(s, &ctx, &mut reported);
+            std::mem::take(&mut *events.lock().unwrap())
+        };
+
+        let mut checking = stats(State::Initializing { paused: false }, Vec::new(), false);
+        checking.total_bytes = 40_200_000;
+        checking.progress_bytes = 20_000_000;
+        // The status comes last: frontends show the latest text.
+        assert_eq!(
+            tick(&checking),
+            ["progress 0", "stats 0/200000", "status Checking files..."]
+        );
+        checking.progress_bytes = 40_200_000;
+        assert!(tick(&checking).is_empty());
+        assert_eq!(bar.position(), 0);
+
+        // Half was already on disk. The status replaces "Checking files...".
+        let resumed = tick(&stats(State::Live, vec![100_000, 262_144, 0], false));
+        assert_eq!(resumed[..2], ["progress 0.5", "stats 100000/200000"]);
+        assert!(resumed[2].starts_with("status t - 50.0%"), "{resumed:?}");
+        let done = tick(&stats(State::Live, vec![100_000, 0, 100_000], true));
+        assert_eq!(done[..2], ["progress 1", "stats 200000/200000"]);
+    }
+
+    /// The line and callbacks share these numbers.
+    #[test]
+    fn only_a_complete_download_is_100_percent_and_disk_content_is_not_speed() {
+        let dl = NativeTorrentDownloader::new(
+            "magnet:?".into(),
+            ".".into(),
+            true,
+            ProxyConfig::default(),
+            Optimizer::default(),
+        );
+        let size = 100_000_000_000;
+        let files: FileInfoList = vec![("big.bin".into(), size)];
+        let almost = stats(State::Live, vec![size - 1], false);
+        let s = dl.compute_stats(&almost, &files, None, None);
+        assert_eq!((s.progress_pct, s.speed), (99.9, 0.0));
+        let done = stats(State::Live, vec![size], true);
+        assert_eq!(
+            dl.compute_stats(&done, &files, None, None).progress_pct,
+            100.0
+        );
     }
 
     #[test]
