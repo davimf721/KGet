@@ -105,34 +105,117 @@ test("the background answers with the active tab's list", async () => {
   assert.deepEqual(reply.result.media, items);
 });
 
-test("the popup reads the media list on opening and on changes, not on progress", () => {
-  const sent = [];
-  const port = { postMessage: (m) => sent.push(m.type), onMessage: event() };
-  const changed = event();
+// popup.js with a clock and timers the test moves by hand. `ports` holds every
+// connection made; `connectError` makes the next ones fail.
+function fakePopup() {
+  const popup = { ports: [], timers: [], now: 0, connectError: null, changed: event(), elements: {} };
   const element = () => ({ addEventListener() {}, appendChild() {} });
-  const elements = {};
   const document = {
-    getElementById: (id) => (elements[id] = elements[id] || element()),
+    getElementById: (id) => (popup.elements[id] = popup.elements[id] || element()),
     createElement: element,
   };
-  load("popup.js", { runtime: { connect: () => port }, storage: { onChanged: changed } }, { document });
-  assert.deepEqual(sent, ["get_detected_media"], "on opening");
+  const connect = () => {
+    if (popup.connectError) throw popup.connectError;
+    const port = { sent: [], open: true, onMessage: event(), onDisconnect: event() };
+    port.postMessage = (m) => {
+      if (!port.open) throw new Error("Attempting to use a disconnected port object");
+      port.sent.push(m.type);
+    };
+    port.disconnect = () => {
+      port.open = false;
+      port.onDisconnect.fire(port);
+    };
+    port.reply = (answer) => port.onMessage.fire({ type: "result", request: "get_detected_media", ...answer });
+    popup.ports.push(port);
+    return port;
+  };
+  popup.port = () => popup.ports[popup.ports.length - 1];
+  popup.runTimers = () => popup.timers.splice(0).forEach((f) => f());
+  load("popup.js", { runtime: { connect }, storage: { onChanged: popup.changed } }, {
+    document,
+    Date: { now: () => popup.now },
+    setTimeout: (f) => popup.timers.push(f),
+  });
+  return popup;
+}
+
+const MEDIA = [{ url: "https://x/a.mp4", title: "Page" }];
+
+test("the popup reads the media list on opening and on changes, not on progress", () => {
+  const popup = fakePopup();
+  const port = popup.port();
+  assert.deepEqual(port.sent, ["get_detected_media"], "on opening");
 
   // Before the answer the tab is unknown: a change to any list counts.
-  changed.fire({ "media:7": {} }, "session");
-  assert.equal(sent.length, 2);
-  const media = [{ url: "https://x/a.mp4", title: "Page" }];
-  port.onMessage.fire({ type: "result", request: "get_detected_media", ok: true, result: { tab: 7, media } });
-  assert.equal(elements["media-panel"].hidden, false);
+  popup.changed.fire({ "media:7": {} }, "session");
+  assert.equal(port.sent.length, 2);
+  port.reply({ ok: true, result: { tab: 7, media: MEDIA } });
+  assert.equal(popup.elements["media-panel"].hidden, false);
 
   for (let percent = 0; percent < 100; percent++) {
     const job = { id: 1, state: "running", progress: { percent } };
     port.onMessage.fire({ type: "state", status: { state: "connected" }, jobs: [job] });
   }
-  changed.fire({ "media:8": {} }, "session");
-  changed.fire({ detectMedia: {} }, "local");
-  assert.equal(sent.length, 2, "progress, other tabs and settings do not read the list");
+  popup.changed.fire({ "media:8": {} }, "session");
+  popup.changed.fire({ detectMedia: {} }, "local");
+  assert.equal(port.sent.length, 2, "progress, other tabs and settings do not read the list");
 
-  changed.fire({ "media:7": {} }, "session");
-  assert.equal(sent.length, 3, "a change to this tab's list does");
+  popup.changed.fire({ "media:7": {} }, "session");
+  assert.equal(port.sent.length, 3, "a change to this tab's list does");
+});
+
+test("a failed read of the media list is tried again, up to a limit", () => {
+  const popup = fakePopup();
+  const port = popup.port();
+  const fail = { ok: false, error: "no tab" };
+  port.reply(fail);
+  assert.equal(port.sent.length, 1, "not at once");
+  popup.runTimers();
+  assert.equal(port.sent.length, 2);
+  assert.notEqual(popup.elements.error && popup.elements.error.textContent, "no tab", "not shown yet");
+  port.reply({ ok: true, result: { tab: 7, media: MEDIA } });
+  assert.equal(popup.elements["media-panel"].hidden, false);
+
+  // A success starts the count again; failing for good ends with the error.
+  for (let i = 0; i < 20; i++) {
+    port.reply(fail);
+    popup.runTimers();
+  }
+  assert.equal(port.sent.length, 2 + 3);
+  assert.equal(popup.elements.error.textContent, "no tab");
+});
+
+test("the popup reconnects and reads the list again when the background stops", () => {
+  const popup = fakePopup();
+  popup.port().reply({ ok: true, result: { tab: 7, media: MEDIA } });
+  // Every idle stop comes long after connecting, so none uses up the limit.
+  for (let stop = 1; stop <= 10; stop++) {
+    popup.now += 30000;
+    popup.port().disconnect();
+    assert.equal(popup.ports.length, stop + 1);
+    assert.deepEqual(popup.port().sent, ["get_detected_media"]);
+  }
+  popup.changed.fire({ "media:7": {} }, "session");
+  assert.equal(popup.port().sent.length, 2, "changes use the new connection");
+});
+
+test("the popup gives up when connections keep ending at once", () => {
+  const popup = fakePopup();
+  for (let i = 0; i < 20; i++) {
+    if (popup.port().open) popup.port().disconnect();
+    popup.runTimers();
+  }
+  assert.equal(popup.ports.length, 1 + 3);
+  assert.match(popup.elements.error.textContent, /Lost the connection/);
+  // Nothing is sent to a closed port.
+  popup.changed.fire({ "media:7": {} }, "session");
+});
+
+test("the popup gives up when connecting fails", () => {
+  const popup = fakePopup();
+  popup.connectError = new Error("Extension context invalidated.");
+  popup.port().disconnect();
+  for (let i = 0; i < 20; i++) popup.runTimers();
+  assert.equal(popup.timers.length, 0);
+  assert.match(popup.elements.error.textContent, /Lost the connection/);
 });
