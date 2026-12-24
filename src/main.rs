@@ -250,6 +250,10 @@ struct Args {
     #[arg(long = "extract")]
     extract: bool,
 
+    /// Remux a local media file to another container (e.g. mp4, mkv) with ffmpeg, without re-encoding
+    #[arg(long = "remux", value_name = "FORMAT", conflicts_with_all = ["batch", "via_daemon"])]
+    remux: Option<String>,
+
     /// Schedule the download to start at a specific local time (HH:MM, 24-hour).
     /// This terminal waits until then; with --via-daemon the daemon keeps the
     /// schedule, and the first Ctrl+C stops following and leaves the job
@@ -998,6 +1002,44 @@ fn main() {
     std::process::exit(code);
 }
 
+/// `kget --remux <FORMAT> <file>`
+fn remux(args: &Args, format: &str) -> Result<i32, BoxError> {
+    use kget::remuxer::{RemuxOptions, RemuxOutcome, remux_lossless};
+
+    if args.url.is_empty() {
+        return Err("--remux requires an input file path".into());
+    }
+    if format.is_empty() || !format.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return Err(format!(
+            "Invalid --remux format '{format}': use a file extension like mp4 or mkv"
+        )
+        .into());
+    }
+    let input = std::path::Path::new(&args.url);
+    let output = match &args.output {
+        Some(out) => PathBuf::from(utils::expand_tilde(out)),
+        None => input.with_extension(format),
+    };
+    let options = RemuxOptions {
+        target_format: format.to_string(),
+        faststart: true,
+        overwrite: !args.no_clobber,
+    };
+    if !args.quiet {
+        println!("Remuxing {} -> {}...", input.display(), output.display());
+    }
+    let outcome = remux_lossless(&[input], &output, &options)?;
+    if !args.quiet {
+        match outcome {
+            RemuxOutcome::Written => println!("Remux completed: {}", output.display()),
+            RemuxOutcome::Kept => {
+                println!("File already exists, skipping: {}", output.display());
+            }
+        }
+    }
+    Ok(0)
+}
+
 /// Stack for building the clap command (see [`on_parse_stack`]).
 const PARSE_STACK: usize = 8 * 1024 * 1024;
 
@@ -1109,6 +1151,10 @@ fn real_main() -> Result<i32, BoxError> {
         let opts = args.torrent_options()?;
         cli::print_torrent_files(&args.url, &config, &opts.select, args.jsonl)?;
         return Ok(0);
+    }
+
+    if let Some(ref format) = args.remux {
+        return remux(&args, format.trim_start_matches('.'));
     }
 
     // History commands (don't require a URL)

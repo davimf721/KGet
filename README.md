@@ -638,6 +638,7 @@ Run `kget --help` for the full list.
 | `--hf-cache` | `hf://`: write into the Hugging Face hub cache |
 | `-t, --torrent` | Force torrent |
 | `--list-files` | Torrent: print the numbered file list and exit (`torrent-native`) |
+| `--remux <format>` | Copy a local media file into another container with ffmpeg, without re-encoding, keeping every track (`-O` sets the output; `--no-clobber` keeps an existing one) |
 | `--select <list>`, `--select-glob <pattern>` | Torrent: download only some files (repeatable) |
 | `--seed-ratio <r>`, `--seed-time <d>` | Torrent: keep seeding until a ratio / for a duration (`30m`, `2h`) |
 | `--max-peers`, `--max-seeds`, `--torrent-port`, `--no-dht` | Torrent client settings |

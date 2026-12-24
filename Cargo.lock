@@ -39,6 +39,7 @@ dependencies = [
  "rpassword",
  "rusqlite",
  "rustyline",
+ "same-file",
  "serde",
  "serde_json",
  "sha1",
