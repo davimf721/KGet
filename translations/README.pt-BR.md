@@ -605,8 +605,8 @@ Os binários de Linux e Windows são compilados no GitHub Actions; veja o [CONTR
 
 | Flag | Padrão | Adiciona |
 |------|--------|----------|
-| `keychain` | ✅ | Senhas salvas no chaveiro do sistema (Rust puro) |
-| `tui` | ✅ | Interface de terminal `kget tui` (ratatui, Rust puro) |
+| `keychain` | Sim | Senhas salvas no chaveiro do sistema (Rust puro) |
+| `tui` | Sim | Interface de terminal `kget tui` (ratatui, Rust puro) |
 | `gui` | | GUI egui, `torrent-native`, notificações |
 | `torrent-native` | | Cliente BitTorrent embutido (librqbit): seleção de arquivos, seed, estatísticas do swarm |
 | `torrent-transmission` | | Cliente RPC do Transmission |
@@ -633,9 +633,9 @@ cargo fuzz run url                  # fuzzing (cargo-fuzz, nightly; veja fuzz/)
 
 | Plataforma | CLI / TUI / daemon | GUI egui | App Nativo | Extensão de navegador |
 |------------|--------------------|----------|------------|-----------------------|
-| macOS | ✅ | ✅ | ✅ SwiftUI DMG | ✅ Navegadores Chromium, Firefox |
-| Linux | ✅ | ✅ | — | ✅ Navegadores Chromium, Firefox |
-| Windows | ✅ | ✅ | — | ✅ Navegadores Chromium, Firefox |
+| macOS | Sim | Sim | SwiftUI DMG | Navegadores Chromium, Firefox |
+| Linux | Sim | Sim | — | Navegadores Chromium, Firefox |
+| Windows | Sim | Sim | — | Navegadores Chromium, Firefox |
 
 ---
 

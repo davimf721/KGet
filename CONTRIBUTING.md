@@ -210,18 +210,16 @@ To test a macOS build without publishing, use `./release.sh --local-build`.
 * Use the imperative mood ("Move cursor to..." not "Moves cursor to...")
 * Limit the first line to 72 characters or less
 * Reference issues and pull requests liberally after the first line
-* Consider starting the commit message with an applicable emoji:
-    * 🎨 `:art:` when improving the format/structure of the code
-    * 🐎 `:racehorse:` when improving performance
-    * 🚱 `:non-potable_water:` when plugging memory leaks
-    * 📝 `:memo:` when writing docs
-    * 🐛 `:bug:` when fixing a bug
-    * 🔥 `:fire:` when removing code or files
-    * 💚 `:green_heart:` when fixing the CI build
-    * ✅ `:white_check_mark:` when adding tests
-    * 🔒 `:lock:` when dealing with security
-    * ⬆️ `:arrow_up:` when upgrading dependencies
-    * ⬇️ `:arrow_down:` when downgrading dependencies
+* Start the commit message with a plain-text type, for example `fix: resume after a dropped connection`. Do not use emoji:
+    * `feat`: a new feature
+    * `fix`: a bug fix
+    * `docs`: documentation only
+    * `perf`: better performance
+    * `refactor`: code changes that do not change behavior
+    * `test`: adding or fixing tests
+    * `ci`: CI workflows
+    * `build`: the build, packaging or dependencies
+    * `chore`: other maintenance
 
 ### Rust Styleguide
 
