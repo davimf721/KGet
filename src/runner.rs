@@ -1691,7 +1691,15 @@ pub fn run_urls(
     ctx: &RunContext,
     jsonl: bool,
 ) -> Result<(usize, usize), BoxError> {
-    std::fs::create_dir_all(output_dir)?;
+    if output_dir.exists() && !output_dir.is_dir() {
+        return Err(format!(
+            "'{}' is an existing file: with several URLs, -O is the folder they are saved in",
+            output_dir.display()
+        )
+        .into());
+    }
+    std::fs::create_dir_all(output_dir)
+        .map_err(|e| format!("Cannot create the folder '{}': {e}", output_dir.display()))?;
     let jobs = jobs.clamp(1, 64);
     if !jsonl {
         println!("Batch: {} URL(s) queued, {} at a time", urls.len(), jobs);

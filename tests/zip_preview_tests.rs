@@ -127,6 +127,13 @@ enum Mode {
     /// The second request sees another version of the file
     Changes,
     WrongRange,
+    /// WEBrick: 416 to a suffix longer than the file, 304 to `If-Range`
+    Webrick,
+    /// Like `Webrick`, but the answer after the 304 has no validator
+    WebrickNoValidator,
+    /// Like `Webrick`, with `Last-Modified` instead of `ETag`; whether the
+    /// answer after the 304 still has the same date
+    WebrickDated(bool),
 }
 
 /// `(Range, If-Range)` of every request.
@@ -155,7 +162,7 @@ fn serve(body: Vec<u8>, mode: Mode) -> (String, Seen) {
             }
             let n = {
                 let mut log = log.lock().unwrap();
-                log.push((range.clone(), if_range));
+                log.push((range.clone(), if_range.clone()));
                 log.len()
             };
             let len = body.len();
@@ -174,12 +181,34 @@ fn serve(body: Vec<u8>, mode: Mode) -> (String, Seen) {
             };
             let (status, extra, part) = match (mode, span) {
                 (Mode::NotFound, _) => ("404 Not Found", String::new(), &body[..0]),
+                (Mode::Webrick | Mode::WebrickNoValidator | Mode::WebrickDated(_), _)
+                    if !if_range.is_empty() =>
+                {
+                    ("304 Not Modified", String::new(), &body[..0])
+                }
+                (Mode::Webrick, _)
+                    if range
+                        .strip_prefix("bytes=-")
+                        .is_some_and(|n| n.parse::<usize>().unwrap() > len) =>
+                {
+                    ("416 Range Not Satisfiable", String::new(), &body[..0])
+                }
                 (Mode::IgnoresRange, _) | (_, None) => ("200 OK", String::new(), &body[..]),
                 (_, Some((a, b))) => {
                     let shown = if mode == Mode::WrongRange { a + 1 } else { a };
                     (
                         "206 Partial Content",
-                        format!("Content-Range: bytes {shown}-{b}/{len}\r\nETag: {etag}\r\n"),
+                        {
+                            let validator = match mode {
+                                Mode::WebrickNoValidator if n > 1 => String::new(),
+                                Mode::WebrickDated(same) => {
+                                    let day = if same || n == 1 { 1 } else { 2 };
+                                    format!("Last-Modified: day {day}\r\n")
+                                }
+                                _ => format!("ETag: {etag}\r\n"),
+                            };
+                            format!("Content-Range: bytes {shown}-{b}/{len}\r\n{validator}")
+                        },
                         &body[a..=b],
                     )
                 }
@@ -195,8 +224,32 @@ fn serve(body: Vec<u8>, mode: Mode) -> (String, Seen) {
     (url, seen)
 }
 
+/// Redirects every request to `target`, which is another origin (its port).
+fn redirect_to(target: String) -> (String, Arc<Mutex<usize>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/a.zip", listener.local_addr().unwrap());
+    let hits: Arc<Mutex<usize>> = Arc::default();
+    let count = hits.clone();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap_or(0) > 0 && line != "\r\n" {
+                line.clear();
+            }
+            *count.lock().unwrap() += 1;
+            let _ = write!(
+                stream,
+                "HTTP/1.1 302 Found\r\nLocation: {target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+        }
+    });
+    (url, hits)
+}
+
 fn inspect(url: &str) -> Result<Vec<ZipEntryInfo>, String> {
-    let client = kget::http::build_client(&ProxyConfig::default(), &Default::default()).unwrap();
+    let client =
+        kget::http::build_download_client(&ProxyConfig::default(), &Default::default()).unwrap();
     inspect_zip_target(url, &client, &[]).map_err(|e| e.to_string())
 }
 
@@ -381,4 +434,61 @@ fn cli_honours_the_timeout() {
         .assert()
         .failure();
     assert!(started.elapsed().as_secs() < 30);
+}
+
+/// KGE-122: servers that refuse the tail of a small file, or answer 304 to
+/// the second request.
+#[test]
+fn webrick_answers_are_worked_around() {
+    let small = Zip {
+        entries: &[("a.txt", 3)],
+        ..Default::default()
+    }
+    .build();
+    let (url, seen) = serve(small, Mode::Webrick);
+    assert_eq!(inspect(&url).unwrap()[0].name, "a.txt");
+    let ranges: Vec<String> = seen.lock().unwrap().iter().map(|r| r.0.clone()).collect();
+    assert_eq!(ranges, ["bytes=-65577", ""]);
+
+    let (url, seen) = serve(big_zip(), Mode::Webrick);
+    assert_eq!(inspect(&url).unwrap().len(), 2000);
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 3);
+    assert_eq!(seen[1].0, seen[2].0, "the same range, without If-Range");
+    assert_eq!((seen[1].1.as_str(), seen[2].1.as_str()), ("\"one\"", ""));
+
+    // Nothing shows that the file is still the same one.
+    let (url, _) = serve(big_zip(), Mode::WebrickNoValidator);
+    let error = inspect(&url).unwrap_err();
+    assert!(error.contains("changed on the server"), "{error}");
+}
+
+/// Every request, the repeated ones too, has to follow a redirect to another
+/// host: the client itself stops there (KGE-121).
+#[test]
+fn webrick_behind_a_redirect_to_another_host() {
+    let small = Zip {
+        entries: &[("a.txt", 3)],
+        ..Default::default()
+    }
+    .build();
+    let (target, seen) = serve(small, Mode::Webrick);
+    let (url, hits) = redirect_to(target);
+    assert_eq!(inspect(&url).unwrap()[0].name, "a.txt");
+    assert_eq!((seen.lock().unwrap().len(), *hits.lock().unwrap()), (2, 2));
+
+    let (target, seen) = serve(big_zip(), Mode::Webrick);
+    let (url, hits) = redirect_to(target);
+    assert_eq!(inspect(&url).unwrap().len(), 2000);
+    assert_eq!((seen.lock().unwrap().len(), *hits.lock().unwrap()), (3, 3));
+}
+
+#[test]
+fn after_a_304_the_date_must_be_the_same() {
+    let (url, seen) = serve(big_zip(), Mode::WebrickDated(true));
+    assert_eq!(inspect(&url).unwrap().len(), 2000);
+    assert_eq!(seen.lock().unwrap()[1].1, "day 1");
+    let (url, _) = serve(big_zip(), Mode::WebrickDated(false));
+    let error = inspect(&url).unwrap_err();
+    assert!(error.contains("changed on the server"), "{error}");
 }
