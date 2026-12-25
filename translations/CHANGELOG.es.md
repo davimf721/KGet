@@ -7,6 +7,61 @@ Todos los cambios notables en este proyecto serán documentados en este archivo.
 El formato está basado en [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 y este proyecto se adhiere al [Versionado Semántico](https://semver.org/spec/v2.0.0.html).
 
+## [1.9.2] - 2026-12-25
+
+### Añadido
+- **`Referer` automático:** las descargas de archivos por HTTP y HTTPS envían el origen de
+  la URL (`scheme://host[:port]/`) como `Referer`, para los espejos que rechazan peticiones
+  sin él. Un `Referer` indicado con `-H` tiene prioridad; `--no-auto-referer` o
+  `optimization.auto_referer: false` lo desactiva.
+  Contribución de [yehia2amer](https://github.com/yehia2amer) ([#13](https://github.com/davimf721/KGet/pull/13)).
+- **Extensión del navegador, detección de medios:** desactivada por defecto. Al activarla (con
+  acceso a los sitios concedido), la ventana lista los archivos de vídeo y audio de la página
+  con un botón de descarga que envía la página como referrer. Los streams `blob:` no aparecen.
+  Contribución de [yehia2amer](https://github.com/yehia2amer) ([#19](https://github.com/davimf721/KGet/pull/19)).
+- **Patrones en URLs:** con `--glob`, `[01-10]`, `[a-z]`, `[1-9:2]` y `{us,eu}` en URLs http,
+  https, ftp y sftp se convierten en varias descargas, también en archivos de `--batch`. Más
+  de 10000 URLs es un error antes de descargar nada; `\[` y `\{` representan corchetes y llaves
+  literales.
+  Contribución de [yehia2amer](https://github.com/yehia2amer) ([#14](https://github.com/davimf721/KGet/pull/14)).
+- **Vista previa de ZIP:** `kget --preview-zip <URL|archivo>` lista los archivos de un ZIP,
+  también ZIP64, leyendo solo su directorio central (peticiones HTTP `Range` para archivos
+  remotos). Con `--jsonl`, imprime un evento `zip_preview`.
+  Contribución de [yehia2amer](https://github.com/yehia2amer) ([#16](https://github.com/davimf721/KGet/pull/16)).
+
+### Cambiado
+- **`kget update` pregunta antes de reemplazar un binario suelto:** un `kget` copiado a mano
+  solo se reemplaza tras una confirmación en la terminal. `--yes` (`-y`) omite la pregunta; sin
+  terminal, o con `--jsonl`, no se reemplaza nada sin `--yes`.
+
+### Corregido
+- **El progreso del torrent ya no muestra 100% mientras se comprueban los archivos:** la barra,
+  los eventos de `--jsonl` y la línea `PROGRESS:` se quedan en 0%, con el estado
+  "Checking files...", hasta que empieza la descarga. En la app de escritorio, la barra podía
+  quedarse en 100% hasta el final.
+- **Error claro cuando `-O` es un archivo existente y hay varias URL** (`--glob`, `--batch`):
+  indica cuál es el archivo y que ahí `-O` es una carpeta.
+- **`--preview-zip` con servidores que responden 416 o 304:** los archivos pequeños en
+  servidores como WEBrick, que rechazan un rango mayor que el archivo, también se listan.
+- **Extensión del navegador, detección de medios:** la ventana lee la lista de medios detectados al abrirse y cuando
+  la lista cambia, y ya no en cada evento de progreso de una descarga. Un script de detección registrado por otra
+  versión de la extensión ahora se reemplaza.
+- **Extensión del navegador:** la ventana se reconecta cuando el navegador detiene el script de fondo de la extensión.
+
+### Seguridad
+- **Una redirección ya no revela la URL anterior:** cuando un servidor enviaba la descarga a
+  otro host, ese host recibía la URL anterior completa como `Referer`, incluso con un token en
+  la query. Ahora recibe como máximo el origen (`scheme://host[:port]/`), también de un
+  `Referer` indicado con `-H`, y nada cuando la redirección va de `https` a `http`.
+
+### Desarrollo
+- El workflow de release actualiza por sí solo el bucket de Scoop (`davimf721/scoop-kget`) después de la release en
+  GitHub, como el tap de Homebrew. Necesita el secreto `SCOOP_BUCKET_TOKEN` (ver `packaging/README.md`); sin él, el
+  paso se omite con un aviso.
+- El CI y el workflow de release descargan los contenedores de Ubuntu 22.04 y Arch Linux de `mirror.gcr.io`, la caché de
+  Docker Hub mantenida por Google (mismos digests), en lugar de `public.ecr.aws`, cuya cuota para descargas anónimas
+  hacía fallar jobs con "Data limit exceeded".
+
 ## [1.9.1] - 2026-12-18
 
 ### Añadido

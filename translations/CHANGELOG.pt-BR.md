@@ -7,6 +7,59 @@ Todas as mudanças notáveis neste projeto serão documentadas neste arquivo.
 O formato é baseado em [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 e este projeto adere ao [Versionamento Semântico](https://semver.org/spec/v2.0.0.html).
 
+## [1.9.2] - 2026-12-25
+
+### Adicionado
+- **`Referer` automático:** downloads de arquivos por HTTP e HTTPS enviam a origem da URL
+  (`scheme://host[:port]/`) como `Referer`, para espelhos que recusam pedidos sem ele. Um
+  `Referer` informado com `-H` tem prioridade; `--no-auto-referer` ou
+  `optimization.auto_referer: false` desativa o envio.
+  Contribuição de [yehia2amer](https://github.com/yehia2amer) ([#13](https://github.com/davimf721/KGet/pull/13)).
+- **Extensão do navegador, detecção de mídia:** desativada por padrão. Quando ativada (com
+  acesso aos sites concedido), o popup lista os arquivos de vídeo e áudio da página com um
+  botão de download que envia a página como referrer. Streams `blob:` não são listados.
+  Contribuição de [yehia2amer](https://github.com/yehia2amer) ([#19](https://github.com/davimf721/KGet/pull/19)).
+- **Padrões em URLs:** com `--glob`, `[01-10]`, `[a-z]`, `[1-9:2]` e `{us,eu}` em URLs http,
+  https, ftp e sftp viram vários downloads, também em arquivos de `--batch`. Mais de 10000
+  URLs é um erro antes de qualquer download; `\[` e `\{` representam colchetes e chaves literais.
+  Contribuição de [yehia2amer](https://github.com/yehia2amer) ([#14](https://github.com/davimf721/KGet/pull/14)).
+- **Prévia de ZIP:** `kget --preview-zip <URL|arquivo>` lista os arquivos de um ZIP, inclusive
+  ZIP64, lendo apenas o diretório central (requisições HTTP `Range` para arquivos remotos).
+  Com `--jsonl`, imprime um evento `zip_preview`.
+  Contribuição de [yehia2amer](https://github.com/yehia2amer) ([#16](https://github.com/davimf721/KGet/pull/16)).
+
+### Alterado
+- **`kget update` pergunta antes de trocar um binário solto:** um `kget` copiado à mão só é
+  trocado depois de uma confirmação no terminal. `--yes` (`-y`) pula a pergunta; sem terminal,
+  ou com `--jsonl`, nada é trocado sem o `--yes`.
+
+### Corrigido
+- **O progresso do torrent não mostra mais 100% enquanto os arquivos são conferidos:** a barra,
+  os eventos do `--jsonl` e a linha `PROGRESS:` ficam em 0%, com o status "Checking files...",
+  até o download começar. No app de desktop, a barra podia ficar em 100% até o fim.
+- **Erro claro quando o `-O` é um arquivo que já existe e há várias URLs** (`--glob`,
+  `--batch`): diz qual é o arquivo e que ali o `-O` é uma pasta.
+- **`--preview-zip` com servidores que respondem 416 ou 304:** arquivos pequenos em servidores
+  como o WEBrick, que recusam um intervalo maior que o arquivo, também são listados.
+- **Extensão do navegador, detecção de mídia:** o popup lê a lista de mídia detectada ao abrir e quando ela muda, e
+  não mais a cada evento de progresso de um download. Um script de detecção registrado por outra versão da extensão
+  agora é trocado.
+- **Extensão do navegador:** o popup se reconecta quando o navegador encerra o script de segundo plano da extensão.
+
+### Segurança
+- **Um redirecionamento não revela mais a URL anterior:** quando um servidor mandava o download
+  para outro host, esse host recebia a URL anterior inteira como `Referer`, mesmo com um token
+  na query. Agora recebe no máximo a origem (`scheme://host[:port]/`), inclusive de um `Referer`
+  informado com `-H`, e nada quando o redirecionamento vai de `https` para `http`.
+
+### Desenvolvimento
+- O workflow de release atualiza sozinho o bucket do Scoop (`davimf721/scoop-kget`) depois da release no GitHub, como o
+  tap do Homebrew. Ele precisa do segredo `SCOOP_BUCKET_TOKEN` (veja `packaging/README.md`); sem ele, o passo é pulado
+  com um aviso.
+- O CI e o workflow de release baixam os contêineres do Ubuntu 22.04 e do Arch Linux de `mirror.gcr.io`, o cache do
+  Docker Hub mantido pelo Google (mesmos digests), em vez de `public.ecr.aws`, cuja cota para downloads anônimos fazia
+  jobs falharem com "Data limit exceeded".
+
 ## [1.9.1] - 2026-12-18
 
 ### Adicionado
