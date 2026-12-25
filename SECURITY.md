@@ -2,16 +2,13 @@
 
 ## Supported Versions
 
-This is the versions of the program that are
-currently being supported with security updates.
+Only the latest minor version receives security fixes; to get them, update to
+its newest release.
 
-| Version | Supported          |
-| ------- | ------------------ |
-| 1.8.x   | :white_check_mark: |
-| 1.7.x   | :white_check_mark: |
-| 0.1.2   | :x:                |
-| 0.1.1   | :x:                |
-| 0.1.0   | :x:                |
+| Version         | Supported |
+| --------------- | --------- |
+| 1.9.x           | Yes       |
+| 1.8.x and older | No        |
 
 ## Dependency review
 

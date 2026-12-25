@@ -790,7 +790,7 @@ downloads são os mesmos da 1.8.0.
   - Badge ISO para arquivos ISO com verificação automática de integridade
   - Barra de progresso multi-segmento mostrando conexões paralelas (C1, C2, C3, C4)
   - Barra de progresso de verificação com tema roxo e animação de escudo
-  - Indicador de conexões (⚡ 4x) para modo turbo
+  - Indicador de conexões (4x) para modo turbo
   - Exibição de velocidade e ETA em tempo real
   - Estado vazio com ícones de protocolo
   - Entrada de URL em linha única com controles integrados
