@@ -7,6 +7,59 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0.html),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.9.2] - 2026-12-25
+
+### Added
+- **Automatic `Referer`:** HTTP and HTTPS file downloads send the URL's origin
+  (`scheme://host[:port]/`) as `Referer`, for mirrors that reject requests without one. A
+  `Referer` given with `-H` wins; `--no-auto-referer` or `optimization.auto_referer: false`
+  turns it off.
+  Contributed by [yehia2amer](https://github.com/yehia2amer) ([#13](https://github.com/davimf721/KGet/pull/13)).
+- **Browser extension, media detection:** off by default. When turned on (and access to sites
+  granted), the popup lists the page's video and audio files with a Download button that sends
+  the page as referrer. `blob:` streams are not listed.
+  Contributed by [yehia2amer](https://github.com/yehia2amer) ([#19](https://github.com/davimf721/KGet/pull/19)).
+- **URL patterns:** with `--glob`, `[01-10]`, `[a-z]`, `[1-9:2]` and `{us,eu}` in http, https,
+  ftp and sftp URLs expand into several downloads, also in `--batch` files. More than 10000
+  URLs is an error before anything is downloaded; `\[` and `\{` stand for literal brackets.
+  Contributed by [yehia2amer](https://github.com/yehia2amer) ([#14](https://github.com/davimf721/KGet/pull/14)).
+- **ZIP preview:** `kget --preview-zip <URL|file>` lists the files of a ZIP archive, ZIP64
+  included, by reading only its central directory (HTTP `Range` requests for remote files).
+  With `--jsonl` it prints one `zip_preview` event.
+  Contributed by [yehia2amer](https://github.com/yehia2amer) ([#16](https://github.com/davimf721/KGet/pull/16)).
+
+### Changed
+- **`kget update` asks before replacing a standalone binary:** a `kget` copied by hand is only
+  replaced after a confirmation in the terminal. `--yes` (`-y`) skips the question; without a
+  terminal, or with `--jsonl`, nothing is replaced unless `--yes` is given.
+
+### Fixed
+- **Torrent progress no longer shows 100% while the files are being checked:** the bar, the
+  `--jsonl` events and the `PROGRESS:` line stay at 0% with the status "Checking files..."
+  until the download starts. In the desktop app the bar could stay at 100% to the end.
+- **Clear error when `-O` is an existing file and there are several URLs** (`--glob`,
+  `--batch`): it names the file and says that `-O` is a folder there.
+- **`--preview-zip` with servers that answer 416 or 304:** small files on servers such as
+  WEBrick, which refuse a range longer than the file, are listed too.
+- **Browser extension, media detection:** the popup reads the list of detected media when it opens and when the list
+  changes, no longer at every progress event of a download. A detection script registered by another version of the
+  extension is now replaced.
+- **Browser extension:** the popup reconnects when the browser stops the extension's background script.
+
+### Security
+- **A redirect no longer reveals the previous URL:** when a server sent a download to another
+  host, that host received the whole previous URL as `Referer`, even with a token in its query.
+  It now gets at most the origin (`scheme://host[:port]/`), also for a `Referer` given with
+  `-H`, and nothing when the redirect goes from `https` to `http`.
+
+### Developer
+- The release workflow updates the Scoop bucket (`davimf721/scoop-kget`) by itself after the GitHub release, like the
+  Homebrew tap. It needs the `SCOOP_BUCKET_TOKEN` secret (see `packaging/README.md`); without it, the step is skipped
+  with a warning.
+- CI and the release workflow pull their Ubuntu 22.04 and Arch Linux containers from `mirror.gcr.io`, Google's cache of
+  Docker Hub (same digests), instead of `public.ecr.aws`, whose quota for anonymous downloads made jobs fail with
+  "Data limit exceeded".
+
 ## [1.9.1] - 2026-12-18
 
 ### Added
