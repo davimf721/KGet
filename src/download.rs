@@ -179,7 +179,7 @@ pub fn download_to_path(
     let quiet_mode = options.quiet_mode;
     let max_attempts = options.retries.max(1);
     let headers = http::download_headers(target, &options.extra_headers, optimizer.auto_referer());
-    let client = http::build_client(
+    let client = http::build_download_client(
         &proxy,
         &ClientOptions::with_timeout_secs(options.timeout_secs),
     )?;
@@ -265,7 +265,7 @@ pub fn download_to_path(
             }
         }
 
-        let response = match req.send() {
+        let response = match http::send(&client, req) {
             Ok(r) => r,
             Err(e) => {
                 attempt += 1;

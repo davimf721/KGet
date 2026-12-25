@@ -1031,7 +1031,7 @@ fn preview_zip(args: &Args, mut config: Config) -> i32 {
     kget::credentials::fill_proxy_password(&mut config.proxy);
     let run = || -> Result<_, BoxError> {
         let options = kget::http::ClientOptions::with_timeout_secs(args.timeout);
-        let client = kget::http::build_client(&config.proxy, &options)?;
+        let client = kget::http::build_download_client(&config.proxy, &options)?;
         let headers = runner::parse_extra_headers(&args.header);
         kget::zip_preview::inspect_zip_target(&args.url, &client, &headers)
     };

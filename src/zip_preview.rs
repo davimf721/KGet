@@ -453,12 +453,13 @@ impl Archive for Remote<'_> {
         if let Some(validator) = strong.or(self.last_modified.as_ref()) {
             req = req.header(header::IF_RANGE, validator);
         }
-        let mut response = req.send()?;
+        let mut response = crate::http::send(self.client, req)?;
         if response.status() == reqwest::StatusCode::NOT_MODIFIED {
             // WEBrick answers a matching If-Range with 304 instead of the
             // range. Without If-Range, only the same validator in the answer
             // shows that this is still the same file.
-            response = self.request(format!("bytes={offset}-{end}")).send()?;
+            let again = self.request(format!("bytes={offset}-{end}"));
+            response = crate::http::send(self.client, again)?;
             let same = if strong.is_some() {
                 response.headers().get(header::ETAG) == strong
             } else {
@@ -501,11 +502,11 @@ fn inspect_remote(
         etag: None,
         last_modified: None,
     };
-    let mut response = remote.request(format!("bytes=-{TAIL_SIZE}")).send()?;
+    let mut response = crate::http::send(client, remote.request(format!("bytes=-{TAIL_SIZE}")))?;
     if response.status() == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
         // Some servers (WEBrick) refuse a suffix longer than the file instead
         // of sending all of it: ask for the file, read only if it is small.
-        response = remote.whole().send()?;
+        response = crate::http::send(client, remote.whole())?;
     }
     match response.status() {
         reqwest::StatusCode::PARTIAL_CONTENT => {
