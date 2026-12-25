@@ -136,6 +136,12 @@ conflicto. El formato está en [changelog.d/README.md](../changelog.d/README.md)
 compruébalo con `python3 scripts/changelog.py check` y mira el resultado con
 `python3 scripts/changelog.py preview`. El CI ejecuta la misma comprobación.
 
+## Fusionar contribuciones externas (mantenedores)
+
+Añade a la persona a `CONTRIBUTORS.md` (nombre, qué aportó, número del PR) y termina su entrada del
+changelog con el crédito que muestra [changelog.d/README.md](../changelog.d/README.md).
+`./release.sh --dry-run` avisa de los PR fusionados que faltan en `CONTRIBUTORS.md`.
+
 ## Publicar una versión (mantenedores)
 
 GitHub Actions compila y publica todas las versiones. No se compila nada en tu
@@ -170,18 +176,16 @@ Para probar un build de macOS sin publicar, usa `./release.sh --local-build`.
 * Usa el modo imperativo ("Mover cursor a..." no "Mueve cursor a...")
 * Limita la primera línea a 72 caracteres o menos
 * Referencia issues y pull requests libremente después de la primera línea
-* Considera comenzar el mensaje del commit con un emoji aplicable:
-    * 🎨 `:art:` al mejorar el formato/estructura del código
-    * 🐎 `:racehorse:` al mejorar el rendimiento
-    * 🚱 `:non-potable_water:` al corregir memory leaks
-    * 📝 `:memo:` al escribir documentación
-    * 🐛 `:bug:` al corregir un bug
-    * 🔥 `:fire:` al eliminar código o archivos
-    * 💚 `:green_heart:` al corregir el build del CI
-    * ✅ `:white_check_mark:` al añadir pruebas
-    * 🔒 `:lock:` al tratar con seguridad
-    * ⬆️ `:arrow_up:` al actualizar dependencias
-    * ⬇️ `:arrow_down:` al hacer downgrade de dependencias
+* Empieza el mensaje del commit con un tipo en texto simple, por ejemplo `fix: resume after a dropped connection`. No uses emoji:
+    * `feat`: una función nueva
+    * `fix`: corrección de un bug
+    * `docs`: solo documentación
+    * `perf`: mejora de rendimiento
+    * `refactor`: cambio de código que no altera el comportamiento
+    * `test`: añadir o corregir pruebas
+    * `ci`: workflows de CI
+    * `build`: build, empaquetado o dependencias
+    * `chore`: otras tareas de mantenimiento
 
 ### Guía de Estilo de Rust
 
@@ -218,6 +222,8 @@ Para probar un build de macOS sin publicar, usa `./release.sh --local-build`.
 
 ## Reconocimiento
 
-Los contribuyentes que envíen un pull request válido serán añadidos a nuestro archivo [CONTRIBUTORS.md](../CONTRIBUTORS.md).
+Cuando se fusiona tu pull request, el mantenedor añade tu nombre y lo que aportaste a
+[CONTRIBUTORS.md](../CONTRIBUTORS.md) y, si el cambio tiene una entrada en el changelog, te acredita en
+ella; así el crédito aparece también en las notas de la release. No tienes que pedirlo ni hacer nada.
 
-¡Gracias por contribuir a KGet! 🚀
+¡Gracias por contribuir a KGet!

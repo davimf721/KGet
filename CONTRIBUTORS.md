@@ -1,33 +1,27 @@
 # Contributors
 
-This file lists all contributors to the KGet project. Thank you to everyone who has contributed!
+KGet is better because of the people below. Thank you!
 
-## Core Team
+## Maintainer
 
-* [davimf721](https://github.com/davimf721) - Project creator and maintainer
+- [davimf721](https://github.com/davimf721): creator and maintainer
 
 ## Contributors
 
-### 2025
+Everyone else with a merged pull request, most recent first.
 
-* [Your Name](https://github.com/your-username) - Brief description of your contribution
-  * Example: Added parallel download support
-  * Example: Fixed bug in proxy configuration
-  * Example: Improved documentation
+### Yehia Amer ([yehia2amer](https://github.com/yehia2amer))
 
-## How to Add Your Name
+- Automatic `Referer` for servers that reject downloads without one ([#13](https://github.com/davimf721/KGet/pull/13))
+- URL patterns such as `[01-10]` and `{us,eu}`, with `--glob` ([#14](https://github.com/davimf721/KGet/pull/14))
+- `--preview-zip`, which lists the files of a remote ZIP without downloading it ([#16](https://github.com/davimf721/KGet/pull/16))
+- Video and audio detection in the browser extension ([#19](https://github.com/davimf721/KGet/pull/19))
 
-If you've contributed to KGet and would like to be added to this list, please:
+### Gladson ([gladson](https://github.com/gladson))
 
-1. Fork the repository
-2. Add your name to the Contributors section
-3. Include a brief description of your contribution
-4. Submit a pull request
+- Homebrew instructions in the README for trusting the formula or the tap ([#20](https://github.com/davimf721/KGet/pull/20))
 
-## Note
+## How this list is kept
 
-This list is maintained manually. If you've contributed but don't see your name here, please feel free to add it by following the steps above.
-
----
-
-Thank you to all contributors who have helped make KGet better! 🚀
+You do not need to ask or open a pull request to be here: the maintainer adds you when merging your work. If
+something is missing or you want a different name or link, [open an issue](https://github.com/davimf721/KGet/issues).

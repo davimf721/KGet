@@ -230,6 +230,24 @@ check_github() {
     fi
 }
 
+# Reminder only: every merged pull request from someone else should be linked
+# in CONTRIBUTORS.md.
+check_credits() {
+    local prs number login missing=0
+    if ! prs=$(gh pr list -R "$REPO" --state merged --limit 1000 --json number,author \
+        --jq '.[] | select((.author.is_bot | not) and .author.login != "'"${REPO%%/*}"'") | "\(.number) \(.author.login)"'); then
+        warn "Could not read the merged pull requests to check CONTRIBUTORS.md"
+        return
+    fi
+    while read -r number login; do
+        [ -n "$number" ] || continue
+        grep -qF "/pull/${number})" CONTRIBUTORS.md && continue
+        warn "PR #${number} by ${login} is not credited in CONTRIBUTORS.md"
+        missing=1
+    done <<< "$prs"
+    [ "$missing" = 1 ] || ok "CONTRIBUTORS.md credits every merged outside pull request"
+}
+
 check_crates_io() {
     local status
     # Anything but a clear "not found" counts as a failure.
@@ -276,6 +294,7 @@ info "Checking KGet ${VERSION}"
 check_version_files
 check_git
 check_github
+check_credits
 check_crates_io
 [ "$PROBLEMS" -eq 0 ] || die "${PROBLEMS} check(s) failed; nothing was started"
 

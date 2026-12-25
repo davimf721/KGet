@@ -171,6 +171,12 @@ Each PR writes its own file, so changelog entries never conflict. The format is 
 `python3 scripts/changelog.py check` and see the result with
 `python3 scripts/changelog.py preview`. CI runs the same check.
 
+## Merging outside contributions (maintainers)
+
+Add the person to `CONTRIBUTORS.md` (name, what they brought, PR number) and end their changelog
+entry with the credit shown in [changelog.d/README.md](changelog.d/README.md). `./release.sh --dry-run`
+warns about merged PRs that are missing from `CONTRIBUTORS.md`.
+
 ## Releasing (maintainers)
 
 GitHub Actions builds and publishes every release. Nothing is compiled on your
@@ -204,18 +210,16 @@ To test a macOS build without publishing, use `./release.sh --local-build`.
 * Use the imperative mood ("Move cursor to..." not "Moves cursor to...")
 * Limit the first line to 72 characters or less
 * Reference issues and pull requests liberally after the first line
-* Consider starting the commit message with an applicable emoji:
-    * 🎨 `:art:` when improving the format/structure of the code
-    * 🐎 `:racehorse:` when improving performance
-    * 🚱 `:non-potable_water:` when plugging memory leaks
-    * 📝 `:memo:` when writing docs
-    * 🐛 `:bug:` when fixing a bug
-    * 🔥 `:fire:` when removing code or files
-    * 💚 `:green_heart:` when fixing the CI build
-    * ✅ `:white_check_mark:` when adding tests
-    * 🔒 `:lock:` when dealing with security
-    * ⬆️ `:arrow_up:` when upgrading dependencies
-    * ⬇️ `:arrow_down:` when downgrading dependencies
+* Start the commit message with a plain-text type, for example `fix: resume after a dropped connection`. Do not use emoji:
+    * `feat`: a new feature
+    * `fix`: a bug fix
+    * `docs`: documentation only
+    * `perf`: better performance
+    * `refactor`: code changes that do not change behavior
+    * `test`: adding or fixing tests
+    * `ci`: CI workflows
+    * `build`: the build, packaging or dependencies
+    * `chore`: other maintenance
 
 ### Rust Styleguide
 
@@ -252,6 +256,8 @@ To test a macOS build without publishing, use `./release.sh --local-build`.
 
 ## Recognition
 
-Contributors who submit a valid pull request will be added to our [CONTRIBUTORS.md](CONTRIBUTORS.md) file.
+When your pull request is merged, the maintainer adds your name and what you brought to
+[CONTRIBUTORS.md](CONTRIBUTORS.md) and, if the change has a changelog entry, credits you there, so
+the release notes show it too. You do not need to ask or do anything.
 
-Thank you for contributing to KGet! 🚀
+Thank you for contributing to KGet!

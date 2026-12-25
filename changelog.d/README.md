@@ -37,6 +37,9 @@ One or more sections. Each section has the same entries in English, Portuguese a
   per release may have one; it usually comes with the version bump.
 - Every section has `### en`, `### pt-BR` and `### es`, each with the same number of
   entries. An entry starts with `- `; its next lines start with two spaces.
+- An entry for work from an outside contributor ends with the credit, in the three languages:
+  `Contributed by [login](https://github.com/login) ([#13](https://github.com/davimf721/KGet/pull/13)).`
+  (`Contribuição de`, `Contribución de`). The maintainer adds it when merging.
 - Lines are at most 120 characters, with LF line endings and without tabs, trailing
   spaces or emoji. Hidden files (`.DS_Store`) and editor backups (`*~`, `*.swp`) are ignored.
 - Inside a section, entries follow the fragment file names in natural order

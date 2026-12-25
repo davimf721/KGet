@@ -781,8 +781,8 @@ delete it; see [CONTRIBUTING.md](CONTRIBUTING.md#disk-space-and-target).
 
 | Flag | Default | Adds |
 |------|---------|------|
-| `keychain` | ✅ | Saved passwords in the OS credential store (pure Rust) |
-| `tui` | ✅ | `kget tui` terminal UI (ratatui, pure Rust) |
+| `keychain` | Yes | Saved passwords in the OS credential store (pure Rust) |
+| `tui` | Yes | `kget tui` terminal UI (ratatui, pure Rust) |
 | `gui` | | egui desktop UI, `torrent-native`, desktop notifications |
 | `torrent-native` | | Built-in BitTorrent client (librqbit): file selection, seeding, swarm stats |
 | `torrent-transmission` | | Transmission RPC client |
@@ -822,9 +822,9 @@ Tests use a temporary `KGET_CONFIG_DIR`, so they never change your real configur
 
 | Platform | CLI / TUI / daemon | egui GUI | Native App | Browser extension |
 |----------|--------------------|----------|------------|-------------------|
-| macOS | ✅ | ✅ | ✅ SwiftUI DMG | ✅ Chromium browsers, Firefox |
-| Linux | ✅ | ✅ | — | ✅ Chromium browsers, Firefox |
-| Windows | ✅ | ✅ | — | ✅ Chromium browsers, Firefox |
+| macOS | Yes | Yes | SwiftUI DMG | Chromium browsers, Firefox |
+| Linux | Yes | Yes | — | Chromium browsers, Firefox |
+| Windows | Yes | Yes | — | Chromium browsers, Firefox |
 
 ---
 
@@ -837,6 +837,10 @@ Tests use a temporary `KGET_CONFIG_DIR`, so they never change your real configur
 - [Contributing](CONTRIBUTING.md)
 - [Security](SECURITY.md)
 
+## Contributors
+
+Thank you to everyone who has contributed to KGet, including [yehia2amer](https://github.com/yehia2amer)
+and [gladson](https://github.com/gladson). [CONTRIBUTORS.md](CONTRIBUTORS.md) lists what each person brought.
 
 ## License
 

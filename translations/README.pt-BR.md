@@ -605,8 +605,8 @@ Os binários de Linux e Windows são compilados no GitHub Actions; veja o [CONTR
 
 | Flag | Padrão | Adiciona |
 |------|--------|----------|
-| `keychain` | ✅ | Senhas salvas no chaveiro do sistema (Rust puro) |
-| `tui` | ✅ | Interface de terminal `kget tui` (ratatui, Rust puro) |
+| `keychain` | Sim | Senhas salvas no chaveiro do sistema (Rust puro) |
+| `tui` | Sim | Interface de terminal `kget tui` (ratatui, Rust puro) |
 | `gui` | | GUI egui, `torrent-native`, notificações |
 | `torrent-native` | | Cliente BitTorrent embutido (librqbit): seleção de arquivos, seed, estatísticas do swarm |
 | `torrent-transmission` | | Cliente RPC do Transmission |
@@ -633,9 +633,9 @@ cargo fuzz run url                  # fuzzing (cargo-fuzz, nightly; veja fuzz/)
 
 | Plataforma | CLI / TUI / daemon | GUI egui | App Nativo | Extensão de navegador |
 |------------|--------------------|----------|------------|-----------------------|
-| macOS | ✅ | ✅ | ✅ SwiftUI DMG | ✅ Navegadores Chromium, Firefox |
-| Linux | ✅ | ✅ | — | ✅ Navegadores Chromium, Firefox |
-| Windows | ✅ | ✅ | — | ✅ Navegadores Chromium, Firefox |
+| macOS | Sim | Sim | SwiftUI DMG | Navegadores Chromium, Firefox |
+| Linux | Sim | Sim | — | Navegadores Chromium, Firefox |
+| Windows | Sim | Sim | — | Navegadores Chromium, Firefox |
 
 ---
 
@@ -652,6 +652,11 @@ cargo fuzz run url                  # fuzzing (cargo-fuzz, nightly; veja fuzz/)
 - [Dev.to](https://dev.to/davimf7221/kelpsget-v014-modern-download-manager-in-rust-4b9f)
 - [r/rust](https://www.reddit.com/r/rust/comments/1kt69vh/after_5_months_of_development_i_finally_released/)
 - [PitchHut](https://www.pitchhut.com/project/kelpsget)
+
+## Contribuidores
+
+Obrigado a todos que já contribuíram com o KGet, entre eles [yehia2amer](https://github.com/yehia2amer)
+e [gladson](https://github.com/gladson). O [CONTRIBUTORS.md](../CONTRIBUTORS.md) mostra o que cada pessoa trouxe.
 
 ## Licença
 
