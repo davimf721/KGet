@@ -136,10 +136,11 @@ jobs:
     name: Desktop app (Linux, Ubuntu 22.04 container)
     runs-on: ubuntu-latest
     # Same container and packages as the linux-x64-gui release job.
-    # ubuntu:22.04 from AWS's public mirror of the Docker official images
-    # (same image, same digest): anonymous pulls from Docker Hub hit its
-    # per-IP limit on shared runners (429 Too Many Requests).
-    container: public.ecr.aws/docker/library/ubuntu:22.04
+    # ubuntu:22.04 from Google's cache of Docker Hub (same image, same digest).
+    # Anonymous pulls on shared runners hit the limits of the two other
+    # sources: Docker Hub (429 Too Many Requests) and AWS's public.ecr.aws
+    # ("Data limit exceeded", a monthly quota).
+    container: mirror.gcr.io/library/ubuntu:22.04
     steps:
       - name: Install system packages
         env:
@@ -205,7 +206,7 @@ jobs:
     name: Linux packages (install test, clean Ubuntu 22.04)
     needs: gui-linux
     runs-on: ubuntu-latest
-    container: public.ecr.aws/docker/library/ubuntu:22.04
+    container: mirror.gcr.io/library/ubuntu:22.04
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -357,9 +358,9 @@ jobs:
     needs: [packaging-changes, gui-linux]
     if: needs.packaging-changes.outputs.changed == 'true'
     runs-on: ubuntu-latest
-    # From AWS's mirror of the Docker official images, like ubuntu:22.04 above
-    # (same image, same digest), to avoid Docker Hub's anonymous pull limit.
-    container: public.ecr.aws/docker/library/archlinux:latest
+    # From Google's cache of Docker Hub, like ubuntu:22.04 above (same image,
+    # same digest).
+    container: mirror.gcr.io/library/archlinux:latest
     steps:
       - name: Install base-devel and namcap
         run: pacman -Syu --noconfirm --needed base-devel namcap python git
