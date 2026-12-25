@@ -814,7 +814,7 @@ in 1.8.0.
   - ISO badge for ISO files with automatic integrity verification
   - Multi-segment progress bar showing parallel connections (C1, C2, C3, C4)
   - Verification progress bar with purple theme and shield animation
-  - Connections indicator (⚡ 4x) for turbo mode
+  - Connections indicator (4x) for turbo mode
   - Real-time speed and ETA display
   - Empty state with protocol icons
   - One-line URL input with integrated controls
