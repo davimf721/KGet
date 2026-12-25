@@ -31,6 +31,14 @@
     persistAcrossSessions: true,
   });
 
+  // Whether a registered content script is out of date, for example left by a
+  // version with other files. The browser may add fields of its own.
+  function mediaScriptChanged(registered) {
+    return Object.keys(MEDIA_SCRIPT).some(
+      (key) => JSON.stringify(registered[key]) !== JSON.stringify(MEDIA_SCRIPT[key])
+    );
+  }
+
   const MAX_MEDIA_PER_TAB = 50;
   const MAX_MEDIA_URL = 8192;
 
@@ -245,6 +253,19 @@
     };
   }
 
+  // The key of a tab's list in `storage.session`.
+  function mediaKey(tabId) {
+    return "media:" + tabId;
+  }
+
+  // Whether a `storage.onChanged` event touched the list of `tabId`, or any
+  // list while the tab is not known yet.
+  function mediaListChanged(changes, area, tabId) {
+    if (area !== "session") return false;
+    if (tabId != null) return mediaKey(tabId) in changes;
+    return Object.keys(changes).some((key) => key.startsWith(mediaKey("")));
+  }
+
   // A tab's list is {page, items}: `page` is the top-level address.
   function emptyMedia(url) {
     return { page: pageKey(url), items: [] };
@@ -278,6 +299,9 @@
 
   const api = {
     MEDIA_SCRIPT,
+    mediaScriptChanged,
+    mediaKey,
+    mediaListChanged,
     MAX_MEDIA_PER_TAB,
     mediaKind,
     isMediaUrl,

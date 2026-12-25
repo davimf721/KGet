@@ -4,26 +4,98 @@ const api = globalThis.browser || globalThis.chrome;
 const L = globalThis.KGetLib;
 const $ = (id) => document.getElementById(id);
 
-const port = api.runtime.connect({ name: "popup" });
 let jobs = [];
 
-port.onMessage.addListener((msg) => {
+// ---------------------------------------------------------------------------
+// Connection to background.js
+// ---------------------------------------------------------------------------
+
+const MAX_RETRIES = 3;
+const RETRY_DELAY_MS = 500;
+// A connection that ends sooner than this counts as a failed one. The browser
+// stops an idle background script much later (30 seconds in Chrome).
+const SHORT_CONNECTION_MS = 5000;
+const LOST_CONNECTION = "Lost the connection to the extension. Close this window and open it again.";
+
+let port = null; // null while disconnected
+let connectedAt = 0;
+let reconnects = 0; // in a row, each after a short connection
+
+function connect() {
+  connectedAt = Date.now();
+  try {
+    port = api.runtime.connect({ name: "popup" });
+  } catch (_) {
+    onDisconnect();
+    return;
+  }
+  port.onMessage.addListener(onMessage);
+  port.onDisconnect.addListener(onDisconnect);
+  if ($("error").textContent === LOST_CONNECTION) showError("");
+  requestMedia();
+}
+
+// The browser stopped the background script: connecting starts it again.
+function onDisconnect() {
+  port = null;
+  if (Date.now() - connectedAt >= SHORT_CONNECTION_MS) reconnects = 0;
+  if (reconnects >= MAX_RETRIES) {
+    showError(LOST_CONNECTION);
+    return;
+  }
+  reconnects += 1;
+  if (reconnects === 1) connect();
+  else setTimeout(connect, RETRY_DELAY_MS);
+}
+
+function send(msg) {
+  if (port) port.postMessage(msg);
+  else showError(LOST_CONNECTION);
+}
+
+function onMessage(msg) {
   if (msg.type === "state") {
     renderStatus(msg.status);
     jobs = msg.jobs || [];
     renderJobs();
-    port.postMessage({ type: "get_detected_media" });
-  } else if (msg.type === "result" && msg.request === "get_detected_media" && msg.ok) {
-    renderDetectedMedia((msg.result && msg.result.media) || []);
+  } else if (msg.type === "result" && msg.request === "get_detected_media") {
+    onMediaResult(msg);
   } else if (msg.type === "result" && !msg.ok) {
     showError(msg.error);
   } else if (msg.type === "result" && msg.request === "add") {
     $("add-url").value = "";
   }
-});
+}
 
-// The list as last drawn. State messages arrive with every progress event, and
-// rebuilding the rows each time would swallow clicks on their buttons.
+// ---------------------------------------------------------------------------
+// Detected media
+// ---------------------------------------------------------------------------
+
+// The list is read on connecting and when it changes, not with the state
+// messages: those arrive with every progress event.
+let mediaTab = null;
+let mediaFailures = 0; // in a row
+
+function requestMedia() {
+  // While disconnected there is nothing to do: connecting reads the list.
+  if (port) port.postMessage({ type: "get_detected_media" });
+}
+
+function onMediaResult(msg) {
+  if (msg.ok) {
+    mediaFailures = 0;
+    mediaTab = msg.result.tab;
+    renderDetectedMedia(msg.result.media);
+  } else if (mediaFailures < MAX_RETRIES) {
+    mediaFailures += 1;
+    setTimeout(requestMedia, RETRY_DELAY_MS);
+  } else {
+    showError(msg.error);
+  }
+}
+
+// The list as last drawn: rebuilding equal rows would swallow clicks on their
+// buttons.
 let renderedMedia = "";
 
 function renderDetectedMedia(mediaList) {
@@ -58,7 +130,7 @@ function renderDetectedMedia(mediaList) {
     btn.className = "small";
     btn.addEventListener("click", () => {
       showError("");
-      port.postMessage({ type: "add", url: item.url, referrer: item.pageUrl });
+      send({ type: "add", url: item.url, referrer: item.pageUrl });
     });
     li.appendChild(btn);
 
@@ -87,7 +159,7 @@ function button(label, action, job) {
   b.className = "small";
   b.addEventListener("click", () => {
     showError("");
-    port.postMessage({ type: action, job: job.id });
+    send({ type: action, job: job.id });
   });
   return b;
 }
@@ -144,14 +216,14 @@ function renderJobs() {
 $("add-form").addEventListener("submit", (e) => {
   e.preventDefault();
   showError("");
-  port.postMessage({ type: "add", url: $("add-url").value });
+  send({ type: "add", url: $("add-url").value });
 });
 
-$("retry").addEventListener("click", () => port.postMessage({ type: "retry" }));
+$("retry").addEventListener("click", () => send({ type: "retry" }));
 
 $("clear").addEventListener("click", () => {
   for (const job of jobs) {
-    if (!L.isActive(job.state)) port.postMessage({ type: "remove", job: job.id });
+    if (!L.isActive(job.state)) send({ type: "remove", job: job.id });
   }
 });
 
@@ -159,3 +231,9 @@ $("open-options").addEventListener("click", (e) => {
   e.preventDefault();
   api.runtime.openOptionsPage();
 });
+
+api.storage.onChanged.addListener((changes, area) => {
+  if (L.mediaListChanged(changes, area, mediaTab)) requestMedia();
+});
+
+connect();

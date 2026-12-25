@@ -161,6 +161,6 @@ The full reference is in `src/native_host/mod.rs`.
 ## Tests
 
 ```bash
-node --test browser-extension/tests/   # or: bun test ./browser-extension/tests/lib.test.js
+node --test browser-extension/tests/   # or: bun test ./browser-extension/tests/
 cargo test --test native_host_tests
 ```
