@@ -11,13 +11,13 @@ scoop/kget.json                                Scoop manifest
 aur/PKGBUILD, aur/.SRCINFO                     AUR package kget-bin
 ```
 
-Nothing is published automatically. Each submission below is a manual step, done by the maintainer
-with their own accounts. CI checks the same manifests: on every pull request, winget and Scoop
+The Scoop bucket is updated by `release.yml` itself. The winget and AUR submissions below are manual
+steps, done by the maintainer with their own accounts. CI checks the same manifests: on every pull request, winget and Scoop
 against their official schemas; when the packaging changes (and always on `main`), also
 `winget validate` on Windows and, in Arch Linux, `makepkg --printsrcinfo`, a real `makepkg` build
 from the CI `.deb`, `namcap`, and an install with `pacman -U`.
 
-Start each time by downloading and unpacking the archive of the release:
+For a manual step, start by downloading and unpacking the archive of the release:
 
 ```bash
 VERSION=1.9.0
@@ -51,21 +51,34 @@ Later releases: the same steps with the new folder. Alternatively, `wingetcreate
 
 ## Scoop
 
-Status: KGet has its own bucket, [davimf721/scoop-kget](https://github.com/davimf721/scoop-kget), with 1.9.0. Users
-run `scoop bucket add kget https://github.com/davimf721/scoop-kget` and `scoop install kget`.
+Status: KGet has its own bucket, [davimf721/scoop-kget](https://github.com/davimf721/scoop-kget). Users run
+`scoop bucket add kget https://github.com/davimf721/scoop-kget` and `scoop install kget`.
 
-Scoop installs from buckets (git repositories of manifests). Two options:
+For every release, the `Update Scoop bucket` job of `release.yml` commits the new manifest to
+`bucket/kget.json` there, after the GitHub release exists. `scripts/update-scoop-bucket.py` first checks
+that the manifest is for that tag and never moves the bucket to an older version. A rehearsal
+(`./release.sh --rehearse`) runs the job without the token and without the push, and shows the change.
 
-- **Your own bucket** (no review, available at once): create a repository, for example
-  `davimf721/scoop-kget`, with `bucket/kget.json` from the archive. Users run
-  `scoop bucket add kget https://github.com/davimf721/scoop-kget` and `scoop install kget`. For
-  later releases, copy the new `kget.json` from the archive and push, or let Scoop update it: the
-  manifest has `checkver` and `autoupdate`, so
-  `& "$(scoop prefix scoop)\bin\checkver.ps1" -App kget -Dir bucket -Update` in that repository
-  rewrites the version and hashes.
-- **The Extras bucket** ([ScoopInstaller/Extras](https://github.com/ScoopInstaller/Extras), for apps
-  with a GUI): fork it, add `bucket/kget.json`, and open a pull request following its
-  contributing guide. Its bot updates the version afterwards through `autoupdate`.
+The job needs the repository secret `SCOOP_BUCKET_TOKEN`; without it, it only prints a warning. To create it:
+
+1. On GitHub, Settings (of your account), Developer settings, Personal access tokens, Fine-grained tokens,
+   Generate new token.
+2. Resource owner `davimf721`; Repository access, Only select repositories, `davimf721/scoop-kget`;
+   Permissions, Repository permissions, **Contents: Read and write** (Metadata: Read-only comes with it).
+   Nothing else.
+3. In `davimf721/KGet`, Settings, Secrets and variables, Actions, New repository secret, name
+   `SCOOP_BUCKET_TOKEN`, with the token as the value.
+
+When the token expires, the job fails: put a new token in the secret and use "Re-run failed jobs" on that run.
+
+To update the bucket by hand, copy `scoop/kget.json` from the archive to `bucket/kget.json` in the bucket and
+push. Scoop can also do it: the manifest has `checkver` and `autoupdate`, so
+`& "$(scoop prefix scoop)\bin\checkver.ps1" -App kget -Dir bucket -Update` in that repository rewrites the
+version and hashes.
+
+Another option is the Extras bucket ([ScoopInstaller/Extras](https://github.com/ScoopInstaller/Extras), for apps
+with a GUI): fork it, add `bucket/kget.json`, and open a pull request following its contributing guide. Its bot
+updates the version afterwards through `autoupdate`.
 
 Test locally first: `scoop install .\manifests\scoop\kget.json`.
 
@@ -197,6 +210,7 @@ fails. The test DMG of pull requests (`ci.yml`) never gets these secrets and is 
 | `scoop/kget.json` | Scoop |
 | `aur/PKGBUILD`, `aur/.SRCINFO` | AUR (`.SRCINFO` must match `makepkg --printsrcinfo`; CI checks it) |
 | `../scripts/package-manifests.py` | fills the templates |
+| `../scripts/update-scoop-bucket.py` | puts the filled Scoop manifest into the bucket (tests: `scoop_bucket_test.py`) |
 | `../scripts/msi-product-code.ps1` | reads the MSI ProductCode (Windows) |
 | `../scripts/check-package-manifests.py` | schema check (CI) |
 | `../scripts/fake-release-manifests.sh` | fills the templates from stand-in files (CI) |
