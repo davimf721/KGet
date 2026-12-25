@@ -1,6 +1,6 @@
 <img width="1000" height="500" alt="KGet Banner" src="https://github.com/user-attachments/assets/d0888e3f-90a2-42d6-a9aa-b216dc36f1f4" />
 
-# KGet v1.9.1
+# KGet v1.9.2
 
 **Um gerenciador de downloads rápido e moderno escrito em Rust.**  
 HTTP/HTTPS · FTP/SFTP · WebDAV · BitTorrent · Metalink · yt-dlp · Hugging Face · Ollama · CLI · TUI · GUI · MCP · Biblioteca
@@ -116,14 +116,14 @@ brew install davimf721/kget/kget --with-gui --with-torrent # todas as features o
 ### Binários prontos
 
 Baixe a versão mais recente em [Releases](https://github.com/davimf721/KGet/releases):
-- **App para macOS** — `KGet-1.9.1-macOS-Native.dmg` (app SwiftUI nativo para Apple Silicon, sem necessidade de Rust)
-- **Instalador para Windows** — `KGet-1.9.1-windows-x64.msi` (app desktop, atalho no menu Iniciar, `kget` no PATH opcional)
-- **Pacotes Linux** — `KGet-1.9.1-x86_64.AppImage` (qualquer distro) e `kget_1.9.1_amd64.deb` (Debian, Ubuntu); os dois precisam da glibc 2.35 ou mais nova
-- **App desktop sem instalar** — `kget-1.9.1-linux-x64-gui` / `.tar.gz` (Linux x86_64), `kget-1.9.1-windows-x64-gui.exe` / `.zip` (Windows x64)
-- **CLI para macOS** — `kget-1.9.1-macos-arm64` (Apple Silicon) / `kget-1.9.1-macos-x64` (Intel)
-- **CLI para Linux** — `kget-1.9.1-linux-x64`, `kget-1.9.1-linux-x64-static` (musl), `kget-1.9.1-linux-arm64`
-- **CLI para Windows** — `kget-1.9.1-windows-x64.exe` / `.zip`
-- Confira com `SHA256SUMS-1.9.1.txt`
+- **App para macOS** — `KGet-1.9.2-macOS-Native.dmg` (app SwiftUI nativo para Apple Silicon, sem necessidade de Rust)
+- **Instalador para Windows** — `KGet-1.9.2-windows-x64.msi` (app desktop, atalho no menu Iniciar, `kget` no PATH opcional)
+- **Pacotes Linux** — `KGet-1.9.2-x86_64.AppImage` (qualquer distro) e `kget_1.9.2_amd64.deb` (Debian, Ubuntu); os dois precisam da glibc 2.35 ou mais nova
+- **App desktop sem instalar** — `kget-1.9.2-linux-x64-gui` / `.tar.gz` (Linux x86_64), `kget-1.9.2-windows-x64-gui.exe` / `.zip` (Windows x64)
+- **CLI para macOS** — `kget-1.9.2-macos-arm64` (Apple Silicon) / `kget-1.9.2-macos-x64` (Intel)
+- **CLI para Linux** — `kget-1.9.2-linux-x64`, `kget-1.9.2-linux-x64-static` (musl), `kget-1.9.2-linux-arm64`
+- **CLI para Windows** — `kget-1.9.2-windows-x64.exe` / `.zip`
+- Confira com `SHA256SUMS-1.9.2.txt`
 
 ### Via crates.io
 
@@ -530,7 +530,7 @@ O KGet também é uma biblioteca Rust reutilizável. Adicione ao seu projeto:
 
 ```toml
 [dependencies]
-Kget = "1.9.1"
+Kget = "1.9.2"
 ```
 
 ### API Builder (recomendada)
