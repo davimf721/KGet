@@ -132,6 +132,13 @@
     "when_done.set": { "accepts": { "action": "command", "command": ["notify-send", "done"], "always": true } },
     "auth": { "accepts": { "token": "x" } }
   },
+  "messages": {
+    "response": { "jsonrpc": "=2.0", "id": "int", "result": "any|null" },
+    "error": {
+      "jsonrpc": "=2.0", "id": "int|null", "error": { "code": "int", "message": "string" }
+    },
+    "notification": { "jsonrpc": "=2.0", "method": "=job.event", "params": "object" }
+  },
   "notifications": {
     "state": { "id": "int", "state": "@state", "error": "string|null" },
     "download": { "id": "int", "event": "object" },

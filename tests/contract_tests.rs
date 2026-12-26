@@ -12,6 +12,7 @@
 use kget::daemon::DaemonPaths;
 use kget::daemon::client::DaemonClient;
 use kget::daemon::protocol::{self, SubscribeParams, codes};
+use kget::daemon::transport::Endpoint;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
@@ -131,14 +132,24 @@ impl Contract {
         }
     }
 
-    /// A value with every field of `shape`; `n` picks among fixed texts.
-    fn sample(&self, shape: &Value, n: usize) -> Value {
+    /// A value with every field of `shape`; `n` picks among fixed texts. With
+    /// `nulls`, whatever may be `null` is.
+    fn sample(&self, shape: &Value, n: usize, nulls: bool) -> Value {
         match self.resolve(shape) {
             Value::Object(fields) => fields
                 .iter()
-                .map(|(key, shape)| (key.trim_end_matches('?').to_string(), self.sample(shape, n)))
+                .map(|(key, shape)| {
+                    let name = key.trim_end_matches('?');
+                    let value = if nulls && self.nullable_object(name) {
+                        Value::Null
+                    } else {
+                        self.sample(shape, n, nulls)
+                    };
+                    (name.to_string(), value)
+                })
                 .collect(),
-            Value::Array(item) => json!([self.sample(&item[0], n)]),
+            Value::Array(item) => json!([self.sample(&item[0], n, nulls)]),
+            Value::String(text) if nulls && text.ends_with("|null") => Value::Null,
             Value::String(text) => match text.trim_end_matches("|null") {
                 "string" => json!("text"),
                 "int" => json!(7),
@@ -195,12 +206,14 @@ fn round_trip<T: Serialize + DeserializeOwned>(what: &str, sample: &Value) -> Va
     back
 }
 
-/// Round trips of `T` with every field of `shape` and every fixed text.
+/// Round trips of `T` with every field of `shape` and every fixed text, and
+/// with `null` in every field that may have it: it has to be written too.
 fn whole_type<T: Serialize + DeserializeOwned>(c: &Contract, what: &str, shape: &Value) {
     for n in 0..10 {
-        let back = round_trip::<T>(what, &c.sample(shape, n));
+        let back = round_trip::<T>(what, &c.sample(shape, n, false));
         let problems = c.problems(shape, &back, true);
         assert!(problems.is_empty(), "{what}: {problems:#?}\n{back}");
+        round_trip::<T>(what, &c.sample(shape, n, true));
     }
 }
 
@@ -330,16 +343,19 @@ fn every_daemon_type_keeps_its_fields() {
     assert_eq!(c.0["version"], protocol::PROTOCOL_VERSION);
     let shape = |name: &str| c.0["types"][name].clone();
 
-    // A tuple and a list of pairs, which the notation does not describe.
     for n in 0..10 {
-        let mut job = c.sample(&shape("job"), n);
-        job["job"]["checksum"] = json!(["sha256", "ab"]);
-        job["job"]["headers"] = json!([["Referer", "https://example.com/"]]);
-        let torrent = c.sample(&Contract::jsonl_torrent_stats(), n);
-        job["progress"]["torrent"] = torrent;
-        let back = round_trip::<kget::JobInfo>("job", &job);
-        let problems = c.problems(&shape("job"), &back, true);
-        assert!(problems.is_empty(), "{problems:#?}\n{back}");
+        for nulls in [false, true] {
+            let mut job = c.sample(&shape("job"), n, nulls);
+            // A tuple and a list of pairs, which the notation does not describe.
+            if !nulls {
+                job["job"]["checksum"] = json!(["sha256", "ab"]);
+            }
+            job["job"]["headers"] = json!([["Referer", "https://example.com/"]]);
+            job["progress"]["torrent"] = c.sample(&Contract::jsonl_torrent_stats(), n, nulls);
+            let back = round_trip::<kget::JobInfo>("job", &job);
+            let problems = c.problems(&shape("job"), &back, !nulls);
+            assert!(problems.is_empty(), "{problems:#?}\n{back}");
+        }
     }
     whole_type::<kget::queue::HistoryEntry>(&c, "history entry", &shape("history_entry"));
     whole_type::<kget::jobs::BandwidthStatus>(&c, "throttle", &shape("throttle"));
@@ -347,11 +363,13 @@ fn every_daemon_type_keeps_its_fields() {
 
     for (name, shape) in c.map("notifications") {
         for n in 0..10 {
-            let mut sample = c.sample(&tagged(&c, "type", name, shape), n);
-            if name == "download" {
-                sample["event"] = json!({"event": "saved", "path": "/a", "bytes": 7});
+            for nulls in [false, true] {
+                let mut sample = c.sample(&tagged(&c, "type", name, shape), n, nulls);
+                if name == "download" {
+                    sample["event"] = json!({"event": "saved", "path": "/a", "bytes": 7});
+                }
+                round_trip::<kget::JobEvent>(name, &sample);
             }
-            round_trip::<kget::JobEvent>(name, &sample);
         }
     }
 }
@@ -794,6 +812,71 @@ fn the_daemon_answers_as_in_the_contract() {
     let listed: BTreeSet<_> = c.map("methods").keys().cloned().collect();
     assert_eq!(called, listed, "every method of the contract is called");
     drop(daemon);
+}
+
+/// The messages themselves, without KGet's own client: it shares its names
+/// with the daemon and would not notice a change.
+#[test]
+fn the_daemon_speaks_json_rpc_as_in_the_contract() {
+    let c = Contract::daemon();
+    let dirs = Dirs::new();
+    let url = format!("{}/file.dat", serve());
+    let (_daemon, _client) = Daemon::start(&dirs);
+    let paths = DaemonPaths::in_dirs(&dirs.config, &dirs.runtime);
+    let endpoint = Endpoint::discover(&paths).unwrap();
+    let mut stream = endpoint.connect().unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .unwrap();
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    let mut next = || -> Value {
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap_or_else(|e| panic!("{e}: {line:?}"))
+    };
+    let mut send = |line: &str| stream.write_all(format!("{line}\n").as_bytes()).unwrap();
+    let message = |name: &str, v: &Value| assert_shape(&c, name, &c.0["messages"][name], v);
+
+    if let Some(token) = endpoint.token() {
+        let params = json!({ "token": token });
+        send(&json!({"jsonrpc": "2.0", "id": 1, "method": "auth", "params": params}).to_string());
+        message("response", &next());
+    }
+    send(r#"{"jsonrpc":"2.0","id":2,"method":"version"}"#);
+    let answer = next();
+    message("response", &answer);
+    assert_eq!(answer["id"], 2);
+    assert_eq!(answer["result"]["protocol"], 1);
+
+    send(r#"{"jsonrpc":"2.0","id":3,"method":"get","params":{"id":999}}"#);
+    let answer = next();
+    message("error", &answer);
+    assert_eq!(answer["id"], 3);
+    assert_eq!(answer["error"]["code"], -32001);
+    send("not json");
+    let answer = next();
+    message("error", &answer);
+    assert!(answer["id"].is_null(), "{answer}");
+    assert_eq!(answer["error"]["code"], -32700);
+
+    send(r#"{"jsonrpc":"2.0","id":4,"method":"subscribe"}"#);
+    message("response", &next());
+    let submit = json!({"jsonrpc": "2.0", "id": 5, "method": "submit", "params": {"url": url}});
+    send(&submit.to_string());
+    // The answer and the notifications come in any order.
+    let (mut answered, mut notified) = (false, false);
+    while !(answered && notified) {
+        let v = next();
+        if v.get("id").is_some() {
+            message("response", &v);
+            assert_eq!(v["id"], 5);
+            answered = true;
+        } else {
+            message("notification", &v);
+            assert!(v["params"]["type"].is_string(), "{v}");
+            notified = true;
+        }
+    }
 }
 
 #[test]

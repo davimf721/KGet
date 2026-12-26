@@ -12,6 +12,12 @@
 - A new field of a type that is read back (`JsonEvent`, `JobInfo`, ...) must be an
   `Option` or have `#[serde(default)]`: a new `kget` talks to an older daemon and
   reads jobs saved by an older version.
+- A **new value** of a field with a fixed list (`"=a|b"`) is an addition too: first check what
+  the apps do with a value they do not know, then add it to the list. The tests only
+  notice it when a run produces it. Removing or renaming a value breaks the apps.
+- `meta` is in the list because the apps read it, but KGet does not send it today.
+- The protocol between the browser extension and `kget native-host` is not here;
+  `tests/native_host_tests.rs` covers part of it.
 - Not in the contract: the text of messages, the order of the fields, how often
   `progress` comes, and the settings inside `config`, except the ones listed.
 
