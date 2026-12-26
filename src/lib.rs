@@ -93,6 +93,8 @@
 // Core modules
 pub mod advanced_download;
 pub mod app;
+#[cfg(target_os = "macos")]
+pub mod app_update;
 pub mod bandwidth;
 pub mod builder;
 pub mod checksum;
