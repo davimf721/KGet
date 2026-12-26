@@ -185,7 +185,7 @@ started, removed from the queue) gets a final `error`: a cancel has code
 
 | Event | Fields | Meaning |
 |-------|--------|---------|
-| `config` | `key`, `value` (`null` = the default), `daemon`, `daemon_message` (only with `failed`) | The setting was saved (exit 0) |
+| `config` | `key`, `value` (`null` = the default; always `true` or `false` for `optimization.auto_referer`), `daemon`, `daemon_message` (only with `failed`) | The setting was saved (exit 0) |
 
 `daemon` is `reloaded` (it uses the setting now), `not_running`,
 `restart_required` (saved, used after a restart: always so for a new

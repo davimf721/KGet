@@ -674,7 +674,7 @@ Run `kget --help` for the full list.
 | Subcommand | Description |
 |------------|-------------|
 | `kget daemon [--foreground] [status\|stop]` | Background download daemon |
-| `kget config set KEY VALUE [--json]` | Save `daemon.download_dir`, `ytdlp_path` or `bandwidth.limit` (whole queue) in `config.json` and tell the running daemon |
+| `kget config set KEY VALUE [--json]` | Save `daemon.download_dir`, `ytdlp_path`, `bandwidth.limit` (whole queue) or `optimization.auto_referer` (`true` or `false`) in `config.json` and tell the running daemon |
 | `kget queue add\|list\|status\|cancel\|pause\|resume\|rm\|watch` | Manage the daemon's queue |
 | `kget mcp [--root DIR]` | MCP server for AI agents (stdio) |
 | `kget tui [--daemon\|--local]` | Terminal UI |

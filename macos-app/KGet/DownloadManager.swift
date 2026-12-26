@@ -251,6 +251,8 @@ class DownloadManager: ObservableObject {
     @Published var autoExtract = false
     @Published var videoQuality = "best"
     @Published var ytdlpPath = ""
+    /// Send the address of the file's own site as `Referer`.
+    @Published var autoReferer = true
     @Published var historyEntries: [HistoryEntry] = []
     @Published var clipboardDetectedURL: String?
     @Published var diagnostics = ""
@@ -612,6 +614,7 @@ class DownloadManager: ObservableObject {
         UserDefaults.standard.set(autoExtract, forKey: "autoExtract")
         UserDefaults.standard.set(videoQuality, forKey: "videoQuality")
         UserDefaults.standard.set(ytdlpPath, forKey: "ytdlpPath")
+        UserDefaults.standard.set(autoReferer, forKey: "autoReferer")
     }
 
     /// Run `kget --doctor` with the same environment used for downloads.
@@ -727,6 +730,7 @@ class DownloadManager: ObservableObject {
         }
         videoQuality = UserDefaults.standard.string(forKey: "videoQuality") ?? "best"
         ytdlpPath = UserDefaults.standard.string(forKey: "ytdlpPath") ?? ""
+        autoReferer = UserDefaults.standard.object(forKey: "autoReferer") as? Bool ?? true
     }
     
     func verifyISOChecksum(_ download: Download) {

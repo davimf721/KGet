@@ -395,7 +395,8 @@ pub enum ConfigEvent {
     /// The setting was saved.
     Config {
         key: String,
-        /// As stored in `config.json`; `null` = the default
+        /// As stored in `config.json`; `null` = the default. Always `true` or
+        /// `false` for `optimization.auto_referer`
         value: serde_json::Value,
         daemon: DaemonApply,
         /// Why the daemon does not use it, for people (only with `failed`)
