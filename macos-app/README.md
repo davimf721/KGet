@@ -19,6 +19,9 @@ A native macOS frontend for KGet built with SwiftUI, providing deep system integ
 - **History tab** — the latest 1,000 entries of the shared history, from `kget-bin --history --json`; hover to re-download
 - **Torrents** — per-file progress and a swarm summary (peers, upload speed, ratio) with the built-in client
 - **yt-dlp auto-detection** — video URLs routed through yt-dlp; quality picker in Settings
+- **Links with a pattern** — `file[01-10].zip` or `{a,b}.zip` shows how many files it stands for and their list before
+  the download, which goes to the queue. Patterns contributed by [yehia2amer](https://github.com/yehia2amer)
+  ([#14](https://github.com/davimf721/KGet/pull/14))
 - **WebDAV support** — `webdav://` and `webdavs://` auto-detected from URL scheme
 - **Auto-extract archives** — toggle in Settings → Downloads
 
