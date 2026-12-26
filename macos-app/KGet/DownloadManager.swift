@@ -429,15 +429,21 @@ class DownloadManager: ObservableObject {
         executeDownload(current, advanced: current.isAdvanced, extraArgs: ["-c"])
     }
     
+    /// With `deleteFile`, deletes only what this download is known to have
+    /// saved: another file may already have the name it would get.
     func deleteDownload(_ download: Download, deleteFile: Bool = false) {
+        // The caller's copy may be from before the daemon confirmed it.
+        guard let download = downloads.first(where: { $0.id == download.id }) else { return }
         if let job = download.queueJobId {
             return removeJob(job, status: download.status, deleteFile: deleteFile)
         }
         cancelDownload(download)
         if unconfirmed[download.id] != nil {
-            // The daemon chooses the name: the file there may be another one.
             unconfirmed[download.id]?.deletesFile = deleteFile
-        } else if deleteFile { try? FileManager.default.removeItem(atPath: download.fullFilePath) }
+        } else if deleteFile, var saved = download.savedFile {
+            saved["state"] = "completed"
+            queueError = Self.deleteSavedFile(of: saved)
+        }
         DispatchQueue.main.async { self.downloads.removeAll { $0.id == download.id } }
     }
     
@@ -1025,6 +1031,7 @@ class DownloadManager: ObservableObject {
                 dl.sha256Checksum = hash
             }
         case "saved":
+            dl.savedFile = ev.raw
             if let path = ev.string("path") { dl.fullFilePath = path }
             if let bytes = ev.int64("bytes") { dl.downloadedSize = Formatters.formatBytes(bytes) }
         case "completed":
@@ -1199,6 +1206,7 @@ struct Download: Identifiable {
     var reportsPhases: Bool          // the binary sends structured `phase` events
     var torrentStats: String?        // from `torrent_stats` events
     var queueJobId: UInt64?          // set when the daemon runs it, not the app
+    var savedFile: [String: Any]?    // the app's own `saved` event: `path`, `kept_existing`
     var scheduledAt: Date?           // the daemon starts it no earlier than this
 
     init(id: UUID, url: String, outputPath: String, fullFilePath: String, status: DownloadStatus,
