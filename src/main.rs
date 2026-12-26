@@ -263,6 +263,11 @@ struct Args {
     #[arg(long = "preview-zip", conflicts_with_all = ["batch", "via_daemon"])]
     preview_zip: bool,
 
+    /// Print the URLs a pattern stands for (see --glob) and exit, without downloading.
+    /// With --jsonl, one `url_list` event that also has the path of each file
+    #[arg(long = "expand-url", conflicts_with_all = ["batch", "via_daemon", "preview_zip"])]
+    expand_url: bool,
+
     /// Schedule the download to start at a specific local time (HH:MM, 24-hour).
     /// This terminal waits until then; with --via-daemon the daemon keeps the
     /// schedule, and the first Ctrl+C stops following and leaves the job
@@ -1060,6 +1065,34 @@ fn preview_zip(args: &Args, mut config: Config) -> i32 {
     }
 }
 
+/// `kget --expand-url`; returns the exit code.
+fn expand_url(args: &Args, config: &Config) -> Result<i32, BoxError> {
+    let dir = utils::expand_tilde(args.output.as_deref().unwrap_or("."));
+    let dir = std::path::absolute(dir)?;
+    match kget::expand_url_jobs(&args.url, &dir, &args.job()?, config) {
+        Ok(jobs) if args.jsonl => {
+            kget::events::UrlListEvent::from_jobs(&jobs).emit();
+            Ok(0)
+        }
+        Ok(jobs) => {
+            for job in &jobs {
+                println!("{}", job.url);
+            }
+            Ok(0)
+        }
+        Err(e) if args.jsonl => {
+            kget::events::JsonEvent::Error {
+                code: e.code().into(),
+                message: e.to_string(),
+                retryable: false,
+            }
+            .emit();
+            Ok(1)
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
 /// Stack for building the clap command (see [`on_parse_stack`]).
 const PARSE_STACK: usize = 8 * 1024 * 1024;
 
@@ -1181,6 +1214,14 @@ fn real_main() -> Result<i32, BoxError> {
         quit_quietly_on_a_closed_stdout();
         args.overrides().apply(&mut config);
         return Ok(preview_zip(&args, config));
+    }
+
+    if args.expand_url {
+        if args.url.is_empty() {
+            return Err("--expand-url requires a URL".into());
+        }
+        quit_quietly_on_a_closed_stdout();
+        return expand_url(&args, &config);
     }
 
     // History commands (don't require a URL)

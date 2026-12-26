@@ -162,3 +162,67 @@ fn an_output_that_is_a_file_is_named_in_the_error() {
     assert!(requests(&seen).is_empty());
     assert_eq!(std::fs::read(dir.path().join("out.zip")).unwrap(), b"mine");
 }
+
+/// KGE-126: what the macOS app reads before it starts anything.
+#[test]
+fn expand_url_lists_urls_and_destinations_without_downloading() {
+    let (base, seen) = serve();
+    let dir = TempDir::new().unwrap();
+    let out = kget(&dir)
+        .args(["--expand-url", "--jsonl", "-O", "out"])
+        .arg(format!("{base}/{{us,eu}}/f.zip"))
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let event: serde_json::Value = serde_json::from_slice(&out).expect("one JSON line");
+    assert_eq!(event["v"], 1);
+    assert_eq!(event["event"], "url_list");
+    assert_eq!(event["count"], 2);
+    assert_eq!(
+        event["urls"],
+        serde_json::json!([format!("{base}/us/f.zip"), format!("{base}/eu/f.zip")])
+    );
+    let outputs: Vec<std::path::PathBuf> = event["outputs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| o.as_str().unwrap().into())
+        .collect();
+    let names: Vec<_> = outputs.iter().map(|p| p.file_name().unwrap()).collect();
+    assert_eq!(names, ["f.zip", "f (1).zip"]);
+    assert!(outputs.iter().all(|p| p.is_absolute()), "{outputs:?}");
+    assert!(outputs[0].parent().unwrap().ends_with("out"), "{outputs:?}");
+
+    kget(&dir)
+        .arg("--expand-url")
+        .arg(format!("{base}/f[1-2]"))
+        .assert()
+        .success()
+        .stdout(format!("{base}/f1\n{base}/f2\n"));
+    assert!(requests(&seen).is_empty());
+    assert!(!dir.path().join("out").exists());
+}
+
+#[test]
+fn expand_url_reports_a_bad_pattern_as_an_event() {
+    let dir = TempDir::new().unwrap();
+    for (pattern, code) in [
+        ("[1-5:0]", "invalid_url_pattern"),
+        ("[1-10001]", "too_many_urls"),
+    ] {
+        let out = kget(&dir)
+            .args(["--expand-url", "--jsonl"])
+            .arg(format!("https://h/{pattern}"))
+            .assert()
+            .failure()
+            .get_output()
+            .stdout
+            .clone();
+        let event: serde_json::Value = serde_json::from_slice(&out).expect("one JSON line");
+        assert_eq!(event["event"], "error");
+        assert_eq!(event["code"], code);
+        assert_eq!(event["retryable"], false);
+    }
+}
