@@ -17,7 +17,11 @@ struct DaemonError: Error, Equatable {
     static let internalError = -32603
     static let jobNotFound = -32001
     static let invalidState = -32002
+    static let pathNotAllowed = -32003
+    static let shuttingDown = -32006
     static let timeout = -32008
+    /// Made here: there is no connection, or it ended before the answer.
+    static let disconnected = -1
 
     let code: Int
     let message: String
@@ -41,12 +45,15 @@ final class DaemonConnection {
 
     /// The daemon's socket, where `DaemonPaths::resolve` puts it on macOS.
     static func socketPath(environment: [String: String] = ProcessInfo.processInfo.environment) -> String {
-        for name in ["KGET_RUNTIME_DIR", "KGET_CONFIG_DIR"] {
-            if let dir = environment[name], !dir.isEmpty {
-                return (dir as NSString).appendingPathComponent("daemon.sock")
-            }
-        }
-        return NSHomeDirectory() + "/Library/Application Support/kget/daemon.sock"
+        var dir = configFolder(environment: environment)
+        if let runtime = environment["KGET_RUNTIME_DIR"], !runtime.isEmpty { dir = runtime }
+        return (dir as NSString).appendingPathComponent("daemon.sock")
+    }
+
+    /// Where kget keeps config.json on macOS.
+    static func configFolder(environment: [String: String] = ProcessInfo.processInfo.environment) -> String {
+        if let dir = environment["KGET_CONFIG_DIR"], !dir.isEmpty { return dir }
+        return NSHomeDirectory() + "/Library/Application Support/kget"
     }
 
     /// Nil when nothing listens at `path`. May block: call it off the main queue.
@@ -166,7 +173,7 @@ final class DaemonConnection {
         pending.keys.sorted().forEach { finish($0, .failure(Self.gone)) }
     }
 
-    private static let gone = DaemonError(code: DaemonError.internalError,
+    private static let gone = DaemonError(code: DaemonError.disconnected,
                                           message: "The download queue is not running.")
 
     private func finish(_ id: Int, _ result: Result<[String: Any], DaemonError>) {
@@ -220,6 +227,15 @@ final class DaemonQueue {
     var retryInterval: TimeInterval = 3
     var replyTimeout: TimeInterval = 10
 
+    /// The only folder the connected daemon saves in; nil if it takes any.
+    private(set) var folder: String?
+    /// The connected daemon downloads torrents itself.
+    private(set) var hasTorrent = false
+    /// Which daemon process answered last.
+    private(set) var process: String?
+    /// The connection is to another daemon process than the one before.
+    var onNewProcess: (() -> Void)?
+
     private var connection: DaemonConnection?
     /// Events that came before the list, which may be older than them.
     private var early: [[String: Any]] = []
@@ -249,7 +265,7 @@ final class DaemonQueue {
 
     func call(_ method: String, _ params: [String: Any], reply: @escaping DaemonConnection.Reply) {
         guard let connection, state == .connected else {
-            reply(.failure(DaemonError(code: DaemonError.internalError,
+            reply(.failure(DaemonError(code: DaemonError.disconnected,
                                        message: "The download queue is not running.")))
             return
         }
@@ -267,6 +283,8 @@ final class DaemonQueue {
         }
         // The app speaks to the socket only.
         environment.removeValue(forKey: "KGET_DAEMON_TRANSPORT")
+        // It would win over `ytdlp_path`, and a change in Settings with it.
+        environment.removeValue(forKey: "KGET_YTDLP_PATH")
         let attempt = attempt
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let process = Process()
@@ -341,6 +359,12 @@ final class DaemonQueue {
                         + "Run \"kget daemon stop\" in Terminal, then start it here.")
                     return
                 }
+                self.folder = version["allow_outside_download_dir"] as? Bool == true
+                    ? nil : version["download_dir"] as? String
+                self.hasTorrent = version["torrent_native"] as? Bool ?? false
+                let process = "\(version["pid"] ?? "") \(version["started_at"] ?? "")"
+                if let last = self.process, last != process { self.onNewProcess?() }
+                self.process = process
                 connection.call("subscribe", ["progress": true], timeout: self.replyTimeout) { [weak self] result in
                     if case .failure(let error) = result { self?.refuse(error) }
                 }
@@ -398,9 +422,12 @@ final class DaemonQueue {
 // MARK: - Jobs in the app's list
 
 extension DownloadManager {
-    /// Shows the daemon's queue in the app and follows it.
+    /// Shows the daemon's queue in the app and follows it. The settings go
+    /// first: a daemon reads its folder only when it starts.
     func startQueue() {
-        queue.start()
+        // New downloads wait for the queue from now on.
+        if queueState != .connected { queueState = .connecting }
+        syncSharedSettings { [weak self] in self?.queue.start() }
     }
 
     func connectQueueCallbacks() {
@@ -408,6 +435,7 @@ extension DownloadManager {
         queue.onState = { [weak self] state in
             guard let self else { return }
             self.queueState = state
+            self.sendWaiting()
             guard case .unavailable = state else { return }
             // Nothing is running in a daemon that is gone.
             self.queueRemovals.removeAll()
@@ -418,6 +446,12 @@ extension DownloadManager {
                 self.downloads[index].speed = ""
                 self.downloads[index].eta = ""
             }
+        }
+        // It read config.json when it started.
+        queue.onNewProcess = { [weak self] in
+            guard let self else { return }
+            self.settingNotices = self.settingNotices.filter { !$0.value.canRestart }
+            self.queueLacksTorrent = false
         }
         queue.onJobs = { [weak self] jobs in self?.replaceQueue(with: jobs) }
         queue.onEvent = { [weak self] event in self?.handleQueueEvent(event) }
@@ -491,9 +525,10 @@ extension DownloadManager {
         let ids = Set(jobs.compactMap(Self.jobId))
         downloads.removeAll { $0.queueJobId.map { !ids.contains($0) } ?? false }
         jobs.forEach(showJob)
+        settleUnknown(with: jobs)
     }
 
-    private static func jobId(_ object: [String: Any]) -> UInt64? {
+    static func jobId(_ object: [String: Any]) -> UInt64? {
         (object["id"] as? NSNumber)?.uint64Value
     }
 
@@ -503,27 +538,39 @@ extension DownloadManager {
         downloads.removeAll { $0.queueJobId == job }
     }
 
-    private func refreshJob(_ job: UInt64) {
+    func refreshJob(_ job: UInt64, then done: @escaping () -> Void = {}) {
         let revision = queueRevisions[job]
         queue.call("get", ["id": job]) { [weak self] result in
             guard let self else { return }
             switch result {
             case .success(let snapshot):
                 // The job changed after this answer was made: ask again.
-                if self.queueRevisions[job] != revision { self.refreshJob(job) } else { self.showJob(snapshot) }
+                if self.queueRevisions[job] != revision { return self.refreshJob(job, then: done) }
+                self.showJob(snapshot)
+                done()
             case .failure(let error) where error.code == DaemonError.jobNotFound: self.dropJob(job)
             case .failure: break // the connection's own error is shown
             }
         }
     }
 
+    private func queueJobCompleted(_ job: UInt64) {
+        guard let row = downloads.first(where: { $0.queueJobId == job && $0.status == .completed }) else { return }
+        if row.isISO && verifyISOIntegrity && row.sha256Checksum == nil {
+            verifyISOChecksum(row)
+        } else {
+            sendNotification(title: "Download Complete", body: row.filename)
+        }
+    }
+
     /// Adds or updates the row of a job; new ones go on top.
-    private func showJob(_ snapshot: [String: Any]) {
+    func showJob(_ snapshot: [String: Any]) {
         guard let id = Self.jobId(snapshot),
               let job = snapshot["job"] as? [String: Any],
               let url = job["url"] as? String,
               let state = snapshot["state"] as? String else { return }
 
+        if confirmUnknown(snapshot) { return }
         var index = downloads.firstIndex { $0.queueJobId == id }
         if let found = index, downloads[found].url != url {
             // The daemon's database was replaced: the number is another job's.
@@ -544,7 +591,11 @@ extension DownloadManager {
             isTorrent: isTorrent,
             isAdvanced: job["advanced"] as? Bool ?? false)
         row.queueJobId = id
-        if let saved { row.fullFilePath = saved }
+        if let saved {
+            row.fullFilePath = saved
+        } else if ["http", "ftp", "sftp", "webdav"].contains(snapshot["protocol"] as? String), !output.isEmpty {
+            row.fullFilePath = output // may be "file (1).zip"
+        }
         row.scheduledAt = (snapshot["scheduled_at"] as? NSNumber)
             .map { Date(timeIntervalSince1970: $0.doubleValue) }
         if var progress = snapshot["progress"] as? [String: Any] {
@@ -603,9 +654,9 @@ extension DownloadManager {
                 removeJob(id, status: row.status, deleteFile: deleteFile)
                 return
             }
-            refreshJob(id) // where the file was saved
-            if row.status == .completed && before != .completed {
-                sendNotification(title: "Download Complete", body: row.filename)
+            refreshJob(id) { [weak self] in // where the file was saved
+                guard row.status == .completed && before != .completed else { return }
+                self?.queueJobCompleted(id)
             }
         case "download":
             guard let raw = event["event"] as? [String: Any], let name = raw["event"] as? String else { return }
