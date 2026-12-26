@@ -1059,11 +1059,13 @@ impl DownloadItem {
                 .map(|s| urlencoding::decode(s).unwrap_or_default().to_string())
                 .unwrap_or_else(|| "Torrent Download".to_string())
         } else {
-            url.split('/')
-                .next_back()
-                .unwrap_or("download")
-                .split('?')
+            // Without a path this is the host, never the login before it.
+            let shown = kget::queue::redact_url(&url);
+            let path = shown.split('?').next().unwrap_or_default();
+            path.trim_end_matches('/')
+                .rsplit('/')
                 .next()
+                .filter(|name| !name.is_empty())
                 .unwrap_or("download")
                 .to_string()
         };
@@ -1149,6 +1151,9 @@ impl DownloadItem {
 
     /// A download kept from an earlier run. Resume (or Retry) starts it
     /// again, and it continues its partial file.
+    ///
+    /// The name comes from the link again and the error is cleaned: lists
+    /// written by older versions may hold a password in them.
     fn restored(id: u64, kept: saved::SavedDownload) -> Self {
         let mut item = Self::new(
             id,
@@ -1158,7 +1163,6 @@ impl DownloadItem {
             kept.verify_integrity,
             kept.expected_sha256,
         );
-        item.filename = kept.filename;
         item.options.tags = kept.tags;
         item.options.torrent = kept.torrent;
         item.scheduled_at = kept.scheduled_at;
@@ -1167,7 +1171,7 @@ impl DownloadItem {
             saved::SavedState::Failed => DownloadStatus::Failed,
             saved::SavedState::Cancelled => DownloadStatus::Cancelled,
         };
-        item.error = kept.error;
+        item.error = kept.error.as_deref().map(kget::queue::redact_urls_in_text);
         item.total_bytes = kept.total;
         if let Some(total) = kept.total {
             item.total_size = format_bytes(total);
@@ -2643,7 +2647,7 @@ impl KGetGui {
             None => return,
         };
 
-        let truncated = ellipsize(&banner_url, 60);
+        let truncated = ellipsize(&kget::queue::redact_url(&banner_url), 60);
 
         egui::Frame::new()
             .fill(c.card)
@@ -4121,6 +4125,52 @@ mod tests {
         item.status = DownloadStatus::Paused;
         item.local = false;
         assert!(item.saved().is_none());
+    }
+
+    #[test]
+    fn the_name_of_a_download_never_holds_its_password() {
+        let item = |url: &str| {
+            let mut item = DownloadItem::new(1, url.into(), "/d".into(), false, false, None);
+            item.local = true;
+            item
+        };
+        for (path, name) in [
+            ("", "files.example.com"),
+            ("/", "files.example.com"),
+            ("?a=/b", "files.example.com"),
+            ("/a.iso?t=x/y", "a.iso"),
+            ("/dir/", "dir"),
+        ] {
+            let url = format!("http://alice:{GUI_FIXTURE}@files.example.com{path}");
+            let mut item = item(&url);
+            assert_eq!(item.filename, name, "{path}");
+            item.status = DownloadStatus::Failed;
+
+            // As an older version wrote it: cleaned when it is read, and so
+            // in the file the next time the list is written.
+            let mut old = item.saved().unwrap();
+            old.filename = format!("alice:{GUI_FIXTURE}@files.example.com");
+            old.error = Some(format!("HTTP error 401 for {url}"));
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join(saved::FILE_NAME);
+            saved::save(&file, &[old]).unwrap();
+            let mut list = SavedList::new(Some(file.clone()));
+            let kept = list.take_kept().unwrap().remove(0);
+            let back = DownloadItem::restored(2, kept);
+            assert_eq!(back.filename, name, "{path}");
+            assert_eq!(list.update(vec![back.saved().unwrap()], false), None);
+            let text = std::fs::read_to_string(&file).unwrap();
+            assert!(!text.contains(GUI_FIXTURE), "{text}");
+            assert!(text.contains("HTTP error 401"), "{text}");
+        }
+        // Other links keep their names.
+        for (url, name) in [
+            ("https://example.com/a.iso", "a.iso"),
+            ("ollama://llama3:8b", "llama3:8b"),
+            ("/data/list.meta4", "list.meta4"),
+        ] {
+            assert_eq!(item(url).filename, name);
+        }
     }
 
     #[test]
