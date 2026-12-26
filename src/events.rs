@@ -408,6 +408,51 @@ impl UpdateEvent {
     }
 }
 
+/// Result of `kget --expand-url --jsonl` (same `"v": 1` protocol): the URLs
+/// a pattern stands for. Nothing is downloaded.
+///
+/// ```text
+/// {"v":1,"event":"url_list","count":2,"urls":["https://h/f1","https://h/f2"],"outputs":["/abs/f1","/abs/f2"]}
+/// ```
+///
+/// `outputs` has one item per URL, in the same order: the path that
+/// `kget --glob` would save it to (pass it with `-O`), a folder for sources
+/// with several files, or `null` when the source chooses the place
+/// (`ollama://`). A pattern that cannot be expanded is an `error` event with
+/// code `invalid_url_pattern` or `too_many_urls`; several URLs with `-O`
+/// naming an existing file, one with code `output_is_a_file`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum UrlListEvent {
+    /// The expanded URLs.
+    UrlList {
+        count: usize,
+        urls: Vec<String>,
+        outputs: Vec<Option<String>>,
+    },
+}
+
+impl UrlListEvent {
+    /// The event for jobs from [`crate::expand_url_jobs`].
+    pub fn from_jobs(jobs: &[crate::DownloadJob]) -> Self {
+        UrlListEvent::UrlList {
+            count: jobs.len(),
+            urls: jobs.iter().map(|j| j.url.clone()).collect(),
+            outputs: jobs.iter().map(|j| j.output.clone()).collect(),
+        }
+    }
+
+    /// Serialize to a single JSON line (including `"v":1`).
+    pub fn to_line(&self) -> String {
+        versioned_line(self)
+    }
+
+    /// Print the event to stdout as one line.
+    pub fn emit(&self) {
+        print_line(&self.to_line());
+    }
+}
+
 impl DaemonJobEvent {
     /// Serialize to a single JSON line (including `"v":1`).
     pub fn to_line(&self) -> String {
