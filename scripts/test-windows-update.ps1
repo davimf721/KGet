@@ -205,7 +205,12 @@ function Test-Scoop([string] $name, [string] $exe, [bool] $fromPowerShell7) {
     Write-Host "== Scoop, $name"
     $tip = git -C $Bucket rev-parse '@{upstream}'
     $expected = BucketVersion $tip
-    Check ($expected -eq $Latest) "the bucket has $expected (latest release: $Latest)"
+    if ([version] $expected -lt [version] $Latest -and $Released -gt (Get-Date).ToUniversalTime().AddDays(-1)) {
+        # The bucket gets a new version some time after the release.
+        Write-Host "::warning::the bucket still has $expected; $Latest came out less than a day ago"
+        if ($expected -eq $OldVersion) { return } # nothing to update to
+    }
+    else { Check ($expected -eq $Latest) "the bucket has $expected (latest release: $Latest)" }
     $old = git -C $Bucket log --format=%H $tip | Where-Object { (BucketVersion $_) -eq $OldVersion } | Select-Object -First 1
     if (-not $old) { throw "no commit of the bucket has $OldVersion" }
     # Scoop syncs its buckets when the last sync is more than 3 hours old. Keep
@@ -267,7 +272,9 @@ New-Item -ItemType Directory $answer | Out-Null
 Invoke-WebRequest "https://api.github.com/repos/$Repo/releases/latest" -Headers $headers `
     -OutFile (Join-Path $answer 'latest.json') -MaximumRetryCount 3 -RetryIntervalSec 5
 Remove-Item Env:GITHUB_TOKEN -ErrorAction SilentlyContinue
-$Latest = (Get-Content -Raw (Join-Path $answer 'latest.json') | ConvertFrom-Json).tag_name.TrimStart('v')
+$release = Get-Content -Raw (Join-Path $answer 'latest.json') | ConvertFrom-Json
+$Latest = $release.tag_name.TrimStart('v')
+$Released = ([datetime] $release.published_at).ToUniversalTime()
 if ([version] $Latest -le [version] $OldVersion) { throw "the latest release, $Latest, is not newer than $OldVersion" }
 Write-Host "Updating $OldVersion to $Latest"
 
