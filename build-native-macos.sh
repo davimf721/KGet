@@ -122,6 +122,8 @@ swiftc \
     -o "$BUILD_DIR/KGet" \
     "$SWIFT_PROJECT_DIR/KGetApp.swift" \
     "$SWIFT_PROJECT_DIR/DownloadManager.swift" \
+    "$SWIFT_PROJECT_DIR/DaemonQueue.swift" \
+    "$SWIFT_PROJECT_DIR/UpdateManager.swift" \
     "$SWIFT_PROJECT_DIR/ContentView.swift" \
     "$SWIFT_PROJECT_DIR/MenuBarView.swift" \
     "$SWIFT_PROJECT_DIR/SettingsView.swift"
