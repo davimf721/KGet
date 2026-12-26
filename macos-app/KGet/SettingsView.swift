@@ -126,7 +126,7 @@ struct SettingsView: View {
                     GlassDivider()
 
                     GlassRow(icon: "speedometer", iconColor: .purple, title: "Speed limit (KB/s)",
-                             subtitle: "The downloads in the queue share this limit. Each download started in this app has its own.") {
+                             subtitle: "The downloads in the queue share this limit") {
                         TextField("0 = unlimited", text: $speedLimit)
                             .textFieldStyle(.roundedBorder)
                             .frame(width: 110)
