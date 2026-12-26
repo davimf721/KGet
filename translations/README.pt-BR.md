@@ -377,7 +377,7 @@ claude mcp add kget -- kget mcp --root ~/Downloads/agente # restringe o agente a
 
 `kget mcp` fala o Model Context Protocol em stdin/stdout. Ferramentas: `download`, `download_status`,
 `list_downloads`, `cancel_download`, `pause_download`, `resume_download`, `search_history`, `verify_checksum`,
-`get_config`. Toda gravação (e todo arquivo lido por `verify_checksum`) fica dentro de `--root` (padrão: o diretório
+`preview_zip`, `get_config`. Toda gravação (e todo arquivo lido por `verify_checksum` ou `preview_zip`) fica dentro de `--root` (padrão: o diretório
 de downloads do daemon). Usa o daemon em execução, então os downloads sobrevivem à sessão do agente
 (`--start-daemon` inicia um; `--no-daemon` mantém tudo no próprio processo).
 
@@ -400,6 +400,10 @@ kget tui --local    # sempre no próprio processo
 Teclas: `a` adiciona URL, `p`/Espaço pausa ou retoma, `c` cancela, `r` tenta de novo, `d` remove, `o` abre,
 `1`/`2` fila ou histórico, `/` busca no histórico, `f` filtra por status, `?` ajuda, `q` sai. Incluída nos builds
 padrão (feature `tui`).
+
+Um padrão como `https://example.com/f[01-10].zip` ou `{a,b}.zip` (veja `--glob`) pede confirmação antes de adicionar
+todos os links; `t` adiciona o texto como um link só. `z` lista os arquivos dentro do ZIP selecionado sem baixá-lo, e
+Tab faz o mesmo com o link que está sendo digitado.
 
 ### Extensão de navegador
 
@@ -492,7 +496,7 @@ Rode `kget --help` para a lista completa.
 | `--hf-cache` | `hf://`: grava no cache do hub do Hugging Face |
 | `-t, --torrent` | Força torrent |
 | `--list-files` | Torrent: lista numerada de arquivos e sai (`torrent-native`) |
-| `--expand-url` | Mostra as URLs que um padrão do `--glob` representa, sem baixar (com `--jsonl`, um evento `url_list` que também traz o caminho de cada arquivo) |
+| `--expand-url` | Mostra as URLs que um padrão do `--glob` representa, sem baixar (com `--jsonl`, um evento `url_list` que também traz o caminho de cada arquivo). O usuário e a senha da URL aparecem: não guarde a saída em logs |
 | `--preview-zip` | Lista os arquivos de um ZIP remoto ou local sem baixá-lo (exige `Range` HTTP para arquivos acima de 8 MiB; respeita `-H`, proxy e `--timeout`; com `--jsonl`, um evento `zip_preview`) |
 | `--select <lista>`, `--select-glob <padrão>` | Torrent: baixa só alguns arquivos (repetível) |
 | `--seed-ratio <r>`, `--seed-time <d>` | Torrent: continua semeando até um ratio / por um tempo (`30m`, `2h`) |

@@ -265,7 +265,8 @@ struct Args {
     preview_zip: bool,
 
     /// Print the URLs a pattern stands for (see --glob) and exit, without downloading.
-    /// With --jsonl, one `url_list` event that also has the path of each file
+    /// With --jsonl, one `url_list` event that also has the path of each file.
+    /// URLs come out as typed, with any user name and password: keep them out of logs
     #[arg(long = "expand-url", conflicts_with_all = ["batch", "via_daemon", "preview_zip"])]
     expand_url: bool,
 
