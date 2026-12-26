@@ -274,7 +274,25 @@ final class UpdateManagerTests: XCTestCase {
             } else {
                 RunLoop.main.run(until: Date().addingTimeInterval(0.3))
                 XCTAssertEqual(new.downloads.map(\.status), [.paused])
+                // Quitting again without resuming it: no question, still there.
+                XCTAssertTrue(new.quit(asking: person))
+                XCTAssertEqual(person.asked, ["0 1"])
+                let again = DownloadManager()
+                again.resumeAfterUpdate()
+                XCTAssertEqual(again.downloads.map(\.url), ["https://example.com/a.bin"])
+                XCTAssertEqual(again.downloads.map(\.status), [.paused])
             }
         }
+    }
+
+    func testTheQuestionCountsTheAppsDownloadsWithSignInDetails() {
+        let manager = DownloadManager()
+        for link in ["https://me:pw@example.com/a.bin", "https://example.com/b.bin"] {
+            manager.downloads.append(Download(id: UUID(), url: link, outputPath: dir.path, fullFilePath: dir.path + "/x",
+                                              status: .downloading, progress: 1, speed: "", eta: ""))
+        }
+        let person = FakePerson(.cancel)
+        XCTAssertFalse(manager.quit(asking: person))
+        XCTAssertEqual(person.asked, ["0 2 sign-in 1"])
     }
 }

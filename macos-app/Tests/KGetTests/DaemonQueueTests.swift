@@ -871,12 +871,27 @@ final class DaemonQueueTests: XCTestCase {
         XCTAssertEqual(person.texts, ["1 left. If you quit now, it goes on in the background."])
     }
 
+    func testAQueueThatStopsWhilePausingDoesNotCountAsPaused() throws {
+        try useRealDaemon()
+        connect()
+        _ = try add("slow.bin")
+        let pid = try XCTUnwrap(daemonPid())
+        manager.kgetBinaryPath = { nil } // it does not start again
+        kill(pid, SIGSTOP)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { kill(pid, SIGKILL) }
+        let person = FakePerson(.pause, limit: 2)
+        XCTAssertFalse(manager.quit(asking: person))
+        XCTAssertEqual(person.lastText, "The download queue stopped with 1 left. If you quit now, it goes on when it starts again.")
+    }
+
     func testTheQuestionSaysWhatHappensToEachDownload() {
         XCTAssertEqual(QuitAlerts.title(1), "Quit while a download is in progress?")
         XCTAssertEqual(QuitAlerts.title(3), "Quit while 3 downloads are in progress?")
-        XCTAssertFalse(QuitAlerts.text(queued: 2, own: 0).contains("in the app"))
-        XCTAssertTrue(QuitAlerts.text(queued: 2, own: 1).contains("One of them runs in the app and stops"))
-        XCTAssertFalse(QuitAlerts.text(queued: 0, own: 2).contains("queue"))
+        XCTAssertFalse(QuitAlerts.text(queued: 2, own: 0, signIn: 0).contains("in the app"))
+        XCTAssertTrue(QuitAlerts.text(queued: 2, own: 1, signIn: 0).contains("One of them runs in the app and stops"))
+        XCTAssertFalse(QuitAlerts.text(queued: 0, own: 2, signIn: 0).contains("queue"))
+        XCTAssertFalse(QuitAlerts.text(queued: 0, own: 2, signIn: 0).contains("sign-in"))
+        XCTAssertTrue(QuitAlerts.text(queued: 0, own: 1, signIn: 1).contains("one download needs its link added again"))
     }
 
     /// The person deletes the row while the daemon does not answer.
@@ -1382,7 +1397,7 @@ final class DaemonQueueTests: XCTestCase {
 /// there is something to wait for.
 final class FakePerson: QuitPrompts {
     private let choice: QuitChoice, waits: Bool, limit: TimeInterval
-    private(set) var asked: [String] = [], texts: [String] = []
+    private(set) var asked: [String] = [], texts: [String] = [], lastText = ""
 
     init(_ choice: QuitChoice, waits: Bool = true, limit: TimeInterval = 60) {
         self.choice = choice
@@ -1392,8 +1407,8 @@ final class FakePerson: QuitPrompts {
         CFRunLoopAddCommonMode(CFRunLoopGetMain(), CFRunLoopMode(RunLoop.Mode.modalPanel.rawValue as CFString))
     }
 
-    func ask(queued: Int, own: Int) -> QuitChoice {
-        asked.append("\(queued) \(own)")
+    func ask(queued: Int, own: Int, signIn: Int) -> QuitChoice {
+        asked.append("\(queued) \(own)" + (signIn > 0 ? " sign-in \(signIn)" : ""))
         return choice
     }
 
@@ -1402,6 +1417,7 @@ final class FakePerson: QuitPrompts {
         var count = left()
         if count > 0 { texts.append(text(count)) }
         while count > 0 {
+            lastText = text(count)
             if !waits || Date() > end { return false }
             // The mode the app's own windows wait in.
             RunLoop.main.run(mode: .modalPanel, before: Date().addingTimeInterval(0.01))

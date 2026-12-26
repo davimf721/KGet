@@ -12,8 +12,9 @@ enum QuitChoice { case goOn, pause, cancel }
 
 /// What the person sees when quitting; tests answer in their place.
 protocol QuitPrompts {
-    /// `queued` downloads can go on without the app; `own` run in it.
-    func ask(queued: Int, own: Int) -> QuitChoice
+    /// `queued` downloads can go on without the app; `own` run in it, and
+    /// `signIn` of those have a user or password, which is not kept.
+    func ask(queued: Int, own: Int, signIn: Int) -> QuitChoice
     /// Waits until `left` is 0, showing it if that takes long. False when the
     /// person changes their mind about quitting.
     func wait(_ title: String, left: @escaping () -> Int, text: @escaping (Int) -> String) -> Bool
@@ -39,9 +40,11 @@ extension DownloadManager {
     /// app stays open. Not from a block of the main queue, which could not
     /// serve the daemon's answers meanwhile.
     func quit(asking prompts: QuitPrompts) -> Bool {
-        let queued = activeInQueue.count, own = activeHere.count
+        let queued = activeInQueue.count, own = activeHere
         var choice = QuitChoice.goOn
-        if queued + own > 0 { choice = prompts.ask(queued: queued, own: own) }
+        if queued + own.count > 0 {
+            choice = prompts.ask(queued: queued, own: own.count, signIn: own.filter(hasAccessData).count)
+        }
         if choice == .cancel { return false }
 
         let sent = prompts.wait("Adding links to the download queue…", left: { self.unconfirmed.count }) {
@@ -51,11 +54,15 @@ extension DownloadManager {
         if choice == .pause {
             var asked = Set<UInt64>()
             let paused = prompts.wait("Pausing downloads…", left: { self.pauseQueue(&asked) }) {
-                "\($0) left. If you quit now, \($0 == 1 ? "it goes" : "they go") on in the background."
+                let they = $0 == 1 ? "it goes" : "they go"
+                return self.queueState == .connected
+                    ? "\($0) left. If you quit now, \(they) on in the background."
+                    : "The download queue stopped with \($0) left. If you quit now, \(they) on when it starts again."
             }
             guard paused else { return false }
         }
-        guard own > 0 || !activeHere.isEmpty else { return true }
+        // Paused ones too: they are only in this app's list.
+        guard !ownUnfinished.isEmpty else { return true }
         var stopped = false
         stopOwn(goOnLater: choice != .pause) { stopped = true }
         let done = prompts.wait("Stopping downloads…", left: { stopped ? 0 : 1 }) { _ in
@@ -68,7 +75,12 @@ extension DownloadManager {
     /// Pauses some more jobs and returns how many are still active. Those
     /// that wait go first: a paused one that ran would let them start.
     private func pauseQueue(_ asked: inout Set<UInt64>) -> Int {
-        let active = activeInQueue
+        let active = downloads.filter { $0.queueJobId != nil && isActive($0) }
+        guard queueState == .connected else {
+            // Nothing is paused without the daemon; ask again if it returns.
+            asked.removeAll()
+            return active.count
+        }
         let ids = (active.filter { $0.status == .pending } + active.filter { $0.status != .pending })
             .compactMap(\.queueJobId)
         // A few at a time, so none waits too long for its answer.
@@ -82,10 +94,10 @@ extension DownloadManager {
 }
 
 struct QuitAlerts: QuitPrompts {
-    func ask(queued: Int, own: Int) -> QuitChoice {
+    func ask(queued: Int, own: Int, signIn: Int) -> QuitChoice {
         let alert = NSAlert()
         alert.messageText = Self.title(queued + own)
-        alert.informativeText = Self.text(queued: queued, own: own)
+        alert.informativeText = Self.text(queued: queued, own: own, signIn: signIn)
         let choices: [(String, QuitChoice)] = queued > 0
             ? [("Continue in Background", .goOn), ("Pause and Quit", .pause), ("Cancel", .cancel)]
             : [("Quit", .goOn), ("Cancel", .cancel)]
@@ -99,7 +111,14 @@ struct QuitAlerts: QuitPrompts {
         "Quit while \(count == 1 ? "a download is" : "\(count) downloads are") in progress?"
     }
 
-    static func text(queued: Int, own: Int) -> String {
+    static func text(queued: Int, own: Int, signIn: Int) -> String {
+        let text = text(queued: queued, own: own)
+        guard signIn > 0 else { return text }
+        return text + "\n\nKGet does not keep sign-in details: "
+            + (signIn == 1 ? "one download needs its link" : "\(signIn) downloads need their links") + " added again."
+    }
+
+    private static func text(queued: Int, own: Int) -> String {
         let one = queued + own == 1
         if queued == 0 {
             return one ? "It runs in the app, so it stops now. It goes on when you open KGet again."

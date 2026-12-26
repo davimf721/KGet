@@ -264,8 +264,13 @@ private struct SavedDownload: Codable {
 extension DownloadManager {
     private static let savedKey = "downloadsToResumeAfterUpdate"
 
-    private var ownUnfinished: [Download] {
-        downloads.filter { $0.queueJobId == nil && $0.isInFlight }
+    /// Not those on their way to the queue.
+    var ownUnfinished: [Download] {
+        downloads.filter { $0.queueJobId == nil && $0.isInFlight && unconfirmed[$0.id] == nil }
+    }
+
+    func hasAccessData(_ download: Download) -> Bool {
+        SavedDownload.withoutAccessData(download.url) != download.url
     }
 
     /// Downloads the restart interrupts; the daemon's are not among them.
@@ -277,10 +282,9 @@ extension DownloadManager {
         stopOwn(goOnLater: true, defaults: defaults, done: done)
     }
 
-    /// With `goOnLater` false they come back paused. Links on their way to
-    /// the queue are not the app's.
+    /// With `goOnLater` false they come back paused.
     func stopOwn(goOnLater: Bool, defaults: UserDefaults = .standard, done: @escaping () -> Void) {
-        let saved = ownUnfinished.filter { unconfirmed[$0.id] == nil }.map { download in
+        let saved = ownUnfinished.map { download in
             let url = SavedDownload.withoutAccessData(download.url)
             return SavedDownload(
                 id: download.id, url: url, hadAccessData: url != download.url,
