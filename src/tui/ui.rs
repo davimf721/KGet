@@ -700,11 +700,17 @@ mod tests {
     #[test]
     fn the_password_of_a_url_is_not_on_the_screen() {
         let mut app = App::new("local");
-        let url = "http://me:marked-pw@host.example/f.iso";
-        app.sync(&[info(1, url, DownloadState::Failed)]);
-        let text = screen(&app, 140, 40).join("\n");
-        assert!(text.contains("http://host.example/f.iso"), "{text}");
-        assert!(!text.contains("marked-pw"), "{text}");
+        // Without a file name, the list shows the URL itself.
+        for path in ["f.iso", ""] {
+            let url = format!("http://me:marked-pw@host.example/{path}");
+            app.sync(&[info(1, &url, DownloadState::Failed)]);
+            let text = screen(&app, 140, 40).join("\n");
+            assert!(
+                text.contains(&format!("http://host.example/{path}")),
+                "{text}"
+            );
+            assert!(!text.contains("marked-pw"), "{text}");
+        }
     }
 
     #[test]
