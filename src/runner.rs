@@ -441,6 +441,11 @@ pub(crate) fn run_job_with(
     // `--no-clobber` kept an existing file: it was not downloaded, so it is
     // neither checked nor removed, and no checksum is claimed for it.
     let mut kept = false;
+    // The saved file was there before the job, which did not create it
+    // (`kept_existing`). Wider than `kept`: an engine may also find the
+    // complete file and download nothing (`hf://`, torrents). In doubt,
+    // true: a client may delete the file of a job that says false.
+    let mut existed = false;
     // A checksum was computed (or checked by the engine) for this file.
     let mut checked = false;
     let job_started = std::time::SystemTime::now();
@@ -458,6 +463,7 @@ pub(crate) fn run_job_with(
         Err(e) => Err(e),
         Ok(Some(Preempted::Skipped(path))) => {
             skipped = true;
+            existed = true;
             Ok(Outcome::Saved(Some(path)))
         }
         Ok(Some(Preempted::Linked(path, sha))) => {
@@ -467,6 +473,11 @@ pub(crate) fn run_job_with(
         Ok(None) => {
             let result = dispatch(job, ctx, reporter, proto, &creds, &mut kept);
             result.and_then(|outcome| {
+                // Before `dedupe_after`, which may put a link to an older
+                // file in the place of the one this job downloaded.
+                if let Outcome::Saved(Some(path)) = &outcome {
+                    existed = kept || untouched_since(path, job_started);
+                }
                 // Checksums and dedupe apply to single files, not hf:// directories.
                 if let Outcome::Saved(Some(path)) = &outcome
                     && path.is_file()
@@ -480,6 +491,7 @@ pub(crate) fn run_job_with(
                         || ((job.overwrite == OverwritePolicy::Skip || proto == Protocol::Video)
                             && (existing.as_deref() == Some(path.as_path())
                                 || untouched_since(path, job_started)));
+                    existed |= kept;
                     if kept {
                         note_kept(job, reporter, path);
                     } else {
@@ -532,6 +544,7 @@ pub(crate) fn run_job_with(
                 reporter.emit(&JsonEvent::Saved {
                     path: p.to_string_lossy().into_owned(),
                     bytes,
+                    kept_existing: Some(existed),
                 });
                 // The rule's command, for a file this job saved or linked
                 // (not one --no-clobber kept or a skipped duplicate).
