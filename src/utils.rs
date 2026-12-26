@@ -207,6 +207,33 @@ pub(crate) fn numbered_path(
         .unwrap_or_else(|| path.to_path_buf())
 }
 
+/// The last part of `path`, or `default` if it has none.
+pub(crate) fn file_name_or(path: &std::path::Path, default: &str) -> String {
+    path.file_name()
+        .map_or_else(|| default.into(), |n| n.to_string_lossy().into_owned())
+}
+
+/// `name.ext` as `name` and `.ext` (empty without an extension).
+pub(crate) fn split_name(name: &str) -> (String, String) {
+    let path = std::path::Path::new(name);
+    let text = |s: &std::ffi::OsStr| s.to_string_lossy().into_owned();
+    (
+        path.file_stem().map(text).unwrap_or_default(),
+        path.extension()
+            .map(|e| format!(".{}", text(e)))
+            .unwrap_or_default(),
+    )
+}
+
+/// Whether `name` is `stem (<number>)ext`.
+pub(crate) fn is_numbered(name: &str, stem: &str, ext: &str) -> bool {
+    name.strip_prefix(stem)
+        .and_then(|rest| rest.strip_suffix(ext))
+        .and_then(|rest| rest.strip_prefix(" ("))
+        .and_then(|rest| rest.strip_suffix(')'))
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// Free file names for a whole list of downloads: like [`unique_path`], but
 /// it remembers the last number given to each name, so thousands of URLs
 /// ending in the same name do not try every earlier number again.
