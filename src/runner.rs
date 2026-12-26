@@ -379,6 +379,17 @@ pub fn run_job(
     ctx: &RunContext,
     reporter: &Reporter,
 ) -> Result<Outcome, BoxError> {
+    run_job_with(job, ctx, reporter, &|_| {})
+}
+
+/// [`run_job`], with `place` called once the smart rules chose the folder and
+/// before anything is written: it may change the job's output.
+pub(crate) fn run_job_with(
+    job: &DownloadJob,
+    ctx: &RunContext,
+    reporter: &Reporter,
+    place: &dyn Fn(&mut DownloadJob),
+) -> Result<Outcome, BoxError> {
     let proto = job.protocol();
     if let Some(flag) = &ctx.cancel_aware {
         flag.store(is_cancel_aware(proto), Ordering::SeqCst);
@@ -391,6 +402,9 @@ pub fn run_job(
             Ok((tags, run)) => (tags, run, Ok(())),
             Err(e) => (job.tags.clone(), None, Err(e)),
         };
+    if rule_check.is_ok() {
+        place(&mut job);
+    }
     let job = &job;
     let ctx = &ruled_ctx;
     reporter.emit(&JsonEvent::Started {
@@ -1322,6 +1336,20 @@ fn history_url(job: &DownloadJob, proto: Protocol) -> String {
     } else {
         job.url.clone()
     }
+}
+
+/// The file `job` writes to, as far as its output and URL tell. `None` for the
+/// kinds that save into a folder.
+pub(crate) fn target_file(job: &DownloadJob) -> Option<PathBuf> {
+    let default_name = match job.protocol() {
+        Protocol::Http => "download",
+        Protocol::WebDav => "webdav_output",
+        Protocol::Ftp => "ftp_output",
+        Protocol::Sftp => "sftp_output",
+        _ => return None,
+    };
+    let path = utils::resolve_output_path(job.output.clone(), &job.url, default_name);
+    Some(absolute(&path))
 }
 
 fn absolute(p: &str) -> PathBuf {

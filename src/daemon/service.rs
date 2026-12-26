@@ -267,7 +267,8 @@ impl Service {
                             JobEvent::State { id, .. }
                             | JobEvent::Download {
                                 id,
-                                event: JsonEvent::Saved { .. },
+                                // Started: it may have got another file name.
+                                event: JsonEvent::Saved { .. } | JsonEvent::Started { .. },
                             } => match manager.get(*id) {
                                 Some(info) => store.save(&info),
                                 None => Ok(()),
