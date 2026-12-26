@@ -176,6 +176,19 @@ pub(crate) fn name_key(path: &std::path::Path) -> std::path::PathBuf {
     }
 }
 
+/// The folder of the file `path` without symbolic links, as far as it exists:
+/// one folder may be written in two ways (`/var` and `/private/var`).
+pub(crate) fn real_folder(path: &std::path::Path) -> std::path::PathBuf {
+    let folder = path.parent().unwrap_or(path);
+    folder
+        .ancestors()
+        .find_map(|up| {
+            let real = up.canonicalize().ok()?;
+            Some(real.join(folder.strip_prefix(up).ok()?))
+        })
+        .unwrap_or_else(|| folder.to_path_buf())
+}
+
 /// The first of `name (1).ext`, `name (2).ext`... next to `path` that is not
 /// `taken`.
 pub(crate) fn numbered_path(

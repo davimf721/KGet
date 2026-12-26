@@ -58,7 +58,7 @@ use crate::utils;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
@@ -377,14 +377,17 @@ impl State {
     /// It belongs to a job that started and is not finished, to a paused one
     /// (but its own URL continues it), and to one that completed while this
     /// one waited in the queue.
-    fn place(&mut self, id: JobId, job: &mut DownloadJob) {
+    ///
+    /// `folder` is the [`utils::real_folder`] of that file.
+    fn place(&mut self, id: JobId, job: &mut DownloadJob, folder: &Path) {
         let Some(waited_from) = self.jobs.get(&id).map(|e| e.waited_from) else {
             return;
         };
         let Some(file) = runner::target_file(job) else {
             return;
         };
-        let mut key = utils::name_key(&file);
+        let key_of = |p: &Path| utils::name_key(&folder.join(p.file_name().unwrap_or_default()));
+        let mut key = key_of(&file);
         let others = || {
             self.jobs
                 .values()
@@ -406,9 +409,8 @@ impl State {
         let mut free = None;
         if others().any(|f| *f == key) {
             let taken: HashSet<_> = others().collect();
-            let path =
-                utils::numbered_path(&file, |p| taken.contains(&utils::name_key(p)) || p.exists());
-            key = utils::name_key(&path);
+            let path = utils::numbered_path(&file, |p| taken.contains(&key_of(p)) || p.exists());
+            key = key_of(&path);
             free = Some(path.to_string_lossy().into_owned());
         }
         if free.is_some() {
@@ -431,7 +433,8 @@ impl State {
 
 struct Entry {
     info: JobInfo,
-    /// [`utils::name_key`] of the file it writes to, once it started
+    /// [`utils::name_key`] of the file it writes to, in its
+    /// [`utils::real_folder`], once it started
     file: Option<PathBuf>,
     /// [`State::completed`] when it was submitted
     waited_from: u64,
@@ -680,17 +683,20 @@ impl JobManager {
             info.finished_at = None;
             info.error = None;
         }
+        // It may have partial data there.
+        let file = (info.started_at.is_some() && info.job.output.is_some())
+            .then(|| runner::target_file(&info.job))
+            .flatten()
+            .map(|f| {
+                let name = f.file_name().unwrap_or_default();
+                utils::name_key(&utils::real_folder(&f).join(name))
+            });
         {
             let mut st = self.inner.lock();
             if st.jobs.contains_key(&id) {
                 return false;
             }
             let waited_from = st.completed;
-            // It may have partial data there.
-            let file = (info.started_at.is_some() && info.job.output.is_some())
-                .then(|| runner::target_file(&info.job))
-                .flatten()
-                .map(|f| utils::name_key(&f));
             self.inner.next_id.fetch_max(id + 1, Ordering::Relaxed);
             st.jobs.insert(
                 id,
@@ -1089,7 +1095,13 @@ impl Inner {
         let result = crate::guard::catch(|| {
             #[cfg(test)]
             tests::inject_panic(&job);
-            runner::run_job_with(&job, &ctx, &reporter, &|job| self.lock().place(id, job))
+            runner::run_job_with(&job, &ctx, &reporter, &|job| {
+                // Not under the lock: the disk may be slow.
+                if let Some(file) = runner::target_file(job) {
+                    let folder = utils::real_folder(&file);
+                    self.lock().place(id, job, &folder);
+                }
+            })
         })
         .unwrap_or_else(|msg| Err(format!("Download thread panicked: {msg}").into()));
         self.finish(id, result);
