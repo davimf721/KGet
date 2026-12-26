@@ -7,6 +7,57 @@ Todos los cambios notables en este proyecto serán documentados en este archivo.
 El formato está basado en [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 y este proyecto se adhiere al [Versionado Semántico](https://semver.org/spec/v2.0.0.html).
 
+## [1.9.3] - 2026-12-26
+
+**Actualización de seguridad: todos deben actualizar.** Corrige dos fallos, descritos en Seguridad, más abajo:
+KGet mostraba y guardaba la contraseña de una URL como `https://usuario:clave@host/archivo` (si usaste una así, cambia
+esa contraseña) y, con `--hf-cache`, un servidor malicioso podía crear o borrar archivos fuera de la caché.
+En Windows con Scoop, si vienes de la 1.9.1 o la 1.9.2, ejecuta `scoop update kget` en lugar de `kget update`.
+Si usas `kget daemon`, reinícialo después de actualizar: `kget daemon stop` y luego `kget daemon`.
+
+### Corregido
+- **`kget update` con Scoop:** desde PowerShell 7, decía que la actualización seguía en una ventana nueva, pero Scoop se
+  detenía allí con "Hash check failed!" y quedaba la versión antigua. En 1.9.1 y 1.9.2, ejecuta `scoop update kget`.
+- **App de escritorio (Linux y Windows):** un nombre largo de archivo o carpeta con acentos, o en
+  otro alfabeto, podía cerrar la ventana. Ahora el corte respeta los caracteres.
+- **Modo interactivo:** un comando desconocido como `não`, o Tab después de un espacio de no
+  separación, ya no cierra `kget --interactive` con un error.
+- **Hugging Face:** un nombre de revisión en otro alfabeto ya no cierra la
+  descarga y, en la biblioteca, `HfRef::parse` devuelve un error para un texto así en vez de un panic.
+- **Daemon:** un mensaje de error con un enlace justo después de comillas curvas o de una letra con
+  acento hacía que el daemon dejara de guardar la cola, y las descargas siguientes se perdían si se
+  cerraba a la fuerza.
+
+### Seguridad
+- **Las contraseñas en URL se mostraban y se guardaban:** el usuario y la contraseña de una URL como
+  `https://usuario:clave@host/archivo` se repetían en los mensajes de error (un inicio de sesión rechazado, por
+  ejemplo), en la terminal, en `--jsonl`, en los errores del daemon y del historial de descargas, en el archivo
+  `.kget` de una descarga parcial y en el progreso que el servidor MCP envía a un agente de IA. Ahora quedan fuera de
+  todo eso. Solo afecta a quien escribió una contraseña dentro de una URL.
+- **Lo que esta versión limpia:** el historial de descargas (`history.db`), la primera vez que se abre, y las
+  descargas completadas de la cola del daemon (`jobs.db`), cuando el daemon se inicia.
+- **Lo que no puede limpiar:** registros y salidas de terminal guardados, el historial de tu shell, copias de
+  seguridad, un historial dañado guardado como `history.db.corrupt` y lo que un agente de IA ya recibió. El archivo
+  `.kget` de una descarga parcial antigua solo se limpia cuando la descarga se reanuda; si renunciaste a ella, borra
+  los archivos `.part` y `.kget`. Los elementos en cola, en pausa, fallidos o cancelados conservan la contraseña en
+  `jobs.db`, porque la necesitan para volver a empezar; `kget queue cancel <id>` (si aún no terminó) y
+  `kget queue remove <id>` la borran. Si una contraseña tuya estuvo en una URL, cámbiala.
+- **`daemon.log` y `daemon.log.1` antiguos:** también pueden tener contraseñas, y esta versión no los limpia. Si usaste
+  una contraseña en una URL con el daemon, detenlo, borra los dos archivos y cambia la contraseña.
+- **Descargas sin terminar de la app de escritorio (Linux y Windows):** los nombres y los textos de error guardados en
+  `gui-downloads.json` por la 1.9.0 a la 1.9.2 pueden tener una contraseña. Se limpian cuando la ventana se abre con
+  el daemon apagado.
+- **`--hf-cache` con un servidor malicioso:** KGet usaba el id de commit enviado por el servidor de Hugging Face como
+  nombre de carpeta, sin comprobarlo. Un servidor malicioso podía hacer que KGet creara o borrara archivos fuera de la
+  caché y, en Windows o en un sistema de archivos sin enlaces simbólicos, escribiera un archivo con el contenido que
+  quisiera. Afecta de la 1.8.0 a la 1.9.2, solo con `--hf-cache` (o `hf_cache` en el daemon y la biblioteca), e
+  importa más si `HF_ENDPOINT` o `KGET_HF_ENDPOINT` apunta a un espejo que no controlas. Ahora el id tiene que ser un
+  id de commit real.
+
+### Desarrollo
+- El CI ejecuta un `kget update` real en Windows: de la 1.9.1 a la última release, con un `kget.exe` suelto, el `.msi` y
+  Scoop, tanto con la 1.9.1 publicada como con el código del pull request.
+
 ## [1.9.2] - 2026-12-25
 
 ### Añadido
