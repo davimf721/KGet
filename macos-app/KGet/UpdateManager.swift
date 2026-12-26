@@ -50,6 +50,8 @@ final class UpdateManager: ObservableObject {
     }
     var quit: () -> Void = { NSApp.terminate(nil) }
 
+    /// The person already clicked Update, so Try Again may download.
+    private var wantsUpdate = false
     private var updater: Process?
     private var updaterInput: FileHandle?
     /// Its downloads are stopped for the restart; they go on if it fails.
@@ -89,6 +91,7 @@ final class UpdateManager: ObservableObject {
         default: break
         }
         isPutOff = false
+        wantsUpdate = false
         state = .checking
         var result: State?
         run(["--check-update", "--jsonl"], onEvent: { [weak self] event in
@@ -123,6 +126,7 @@ final class UpdateManager: ObservableObject {
         default: return
         }
         isPutOff = false
+        wantsUpdate = true
         state = .downloading(version: version, fraction: nil)
         var failure: String?
         run(["update", "--jsonl", "--relaunch", "--wait-pid", "\(ProcessInfo.processInfo.processIdentifier)"],
@@ -152,6 +156,12 @@ final class UpdateManager: ObservableObject {
             default: break
             }
         })
+    }
+
+    /// After a failed check, checks again: nothing is downloaded before a
+    /// click on Update.
+    func tryAgain() {
+        if wantsUpdate { update() } else { check() }
     }
 
     /// Pauses this app's own downloads, saves them for the new version and
@@ -244,7 +254,10 @@ private struct SavedDownload: Codable {
     let wasRunning: Bool
 
     static func withoutAccessData(_ url: String) -> String {
-        url.replacingOccurrences(of: "^([^:/?#]+://[^/?#:@]*):[^/?#]*@", with: "$1@", options: .regularExpression)
+        // FTP and SFTP keep the user name, which SSH keys need.
+        let named = url.range(of: "^s?ftp://", options: [.regularExpression, .caseInsensitive]) != nil
+        return url.replacingOccurrences(of: named ? "^([^:/?#]+://[^/?#:@]*):[^/?#]*(@)" : "^([^:/?#]+://)[^/?#]*@()",
+                                        with: "$1$2", options: .regularExpression)
     }
 }
 
@@ -386,7 +399,7 @@ struct UpdateActions: View {
         case .restarting:
             ProgressView()
         case .failed:
-            Button("Try Again") { updates.update() }
+            Button("Try Again") { updates.tryAgain() }
             Link("Open Release Page", destination: updates.releasePage)
             later
         }

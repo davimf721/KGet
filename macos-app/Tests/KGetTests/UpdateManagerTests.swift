@@ -103,8 +103,18 @@ final class UpdateManagerTests: XCTestCase {
         updates.update()
         waitFor(.failed("bad sum"))
         try fake(update: "\(Self.found)\n\(Self.ready)\nread line")
-        updates.update()
+        updates.tryAgain()
         waitFor(.ready(version: "2.0.0"))
+    }
+
+    func testTryAgainAfterAFailedCheckDownloadsNothing() throws {
+        try fake(check: #"echo '{"v":1,"event":"error","code":"update_check_failed","message":"offline","retryable":true}'; exit 1"#)
+        updates.check()
+        waitFor(.failed("offline"))
+        try fake()
+        updates.tryAgain()
+        waitFor(.available(version: "2.0.0"))
+        XCTAssertFalse(text("args").contains("--wait-pid"))
     }
 
     func testAnUpdaterThatDiesBeforeTheRestartIsReported() throws {
@@ -163,7 +173,8 @@ final class UpdateManagerTests: XCTestCase {
         }
         let old = manager()
         let links = ["https://me:s3cret@example.com/a.bin", "ftp://me:p@s3cret@example.com/b.bin",
-                     "https://:s3cret@example.com/c.bin", "https://me@example.com/a:b@c.bin"]
+                     "https://s3cret@example.com/c.bin", "sftp://me@example.com/d.bin",
+                     "https://example.com/a:b@c.bin"]
         for link in links {
             var download = Download(id: UUID(), url: link, outputPath: dir.path, fullFilePath: dir.path + "/x",
                                     status: .paused, progress: 40, speed: "", eta: "")
@@ -178,9 +189,9 @@ final class UpdateManagerTests: XCTestCase {
 
         let new = manager()
         new.resumeAfterUpdate(defaults: defaults)
-        XCTAssertEqual(new.downloads.map(\.url), ["https://me@example.com/a.bin", "ftp://me@example.com/b.bin",
-                                                  "https://@example.com/c.bin", links[3]])
-        XCTAssertEqual(new.downloads.map(\.status), [.failed, .failed, .failed, .paused])
+        XCTAssertEqual(new.downloads.map(\.url), ["https://example.com/a.bin", "ftp://me@example.com/b.bin",
+                                                  "https://example.com/c.bin", links[3], links[4]])
+        XCTAssertEqual(new.downloads.map(\.status), [.failed, .failed, .failed, .paused, .paused])
         XCTAssertNotNil(new.downloads[0].error)
 
         // The update stopped with the app open: nothing is lost.
