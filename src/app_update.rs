@@ -108,7 +108,8 @@ pub struct LastUpdate {
     /// or nothing. When not: `update_cancelled` (the password or permission
     /// window was closed), `update_no_permission`, `update_app_open` (the
     /// app did not quit; it was not opened again), `update_scoop_behind` (Scoop
-    /// does not have that version yet), `update_bad_checksum` or
+    /// does not have that version yet), `update_in_use` (Scoop does not
+    /// update while a kget runs), `update_bad_checksum` or
     /// `update_failed`
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code: Option<String>,
@@ -552,11 +553,8 @@ impl Change {
         if found.as_deref() == Some(version) {
             return Ok(Done::Updated);
         }
-        if scoop.is_some_and(|folder| scoop_is_behind(&folder, version)) {
-            return Err(Failed::new(
-                "update_scoop_behind",
-                format!("Scoop does not have KGet {version} yet; try again tomorrow"),
-            ));
+        if let Some(why) = scoop.and_then(|f| scoop_did_nothing(&out.text, &f, version)) {
+            return Err(why);
         }
         let message = format!(
             "the installer finished, but the version installed is {}. {}",
@@ -573,6 +571,22 @@ enum Done {
     Updated,
     /// Windows has to restart to put the last files in place
     Restart,
+}
+
+/// Why Scoop ended without an error and without the new version, if known.
+fn scoop_did_nothing(text: &str, folder: &Path, version: &str) -> Option<Failed> {
+    // `test_running_process` of Scoop, which gives no exit code of its own.
+    if text.contains("Running process detected") {
+        let message = "a kget is still running, maybe for the browser extension; close the \
+                       browser and try again";
+        return Some(Failed::new("update_in_use", message));
+    }
+    scoop_is_behind(folder, version).then(|| {
+        Failed::new(
+            "update_scoop_behind",
+            format!("Scoop does not have KGet {version} yet; try again tomorrow"),
+        )
+    })
 }
 
 /// Do Scoop's lists have KGet, but not `version`? `folder` is `apps/kget`.
@@ -605,7 +619,8 @@ fn find(program: &str) -> Result<PathBuf, Failed> {
 #[derive(Debug)]
 struct Installed {
     done: Done,
-    /// The last lines it wrote
+    /// What it wrote, and the last lines of that
+    text: String,
     end: String,
 }
 
@@ -622,15 +637,15 @@ fn run_installer(
         .output()
         .map_err(|e| Failed::new("update_failed", format!("cannot run {name}: {e}")))?;
     let text = [out.stdout, out.stderr].concat();
-    let text = String::from_utf8_lossy(&text);
+    let text = String::from_utf8_lossy(&text).into_owned();
     let lines: Vec<_> = text.lines().filter(|l| !l.trim().is_empty()).collect();
     let end = lines[lines.len().saturating_sub(4)..].join(" / ");
     if out.status.success() {
         let done = Done::Updated;
-        return Ok(Installed { done, end });
+        return Ok(Installed { done, text, end });
     }
     if let Some(known) = out.status.code().and_then(explain) {
-        return known.map(|done| Installed { done, end });
+        return known.map(|done| Installed { done, text, end });
     }
     let code = out.status.code().map_or("?".into(), |c| c.to_string());
     let message = format!("{name} failed (exit {code}) {end}");
@@ -1515,6 +1530,13 @@ mod tests {
         assert!(scoop_is_behind(&app, "9.9.9"));
         std::fs::write(bucket.join("kget.json"), r#"{"version":"9.9.9"}"#).unwrap();
         assert!(!scoop_is_behind(&app, "9.9.9"));
+
+        // It has the version, but a kget is open.
+        let text = "The following instances of \"kget\" are still running.\n\
+                    Running process detected, skip updating.\n";
+        let code = |text| scoop_did_nothing(text, &app, "9.9.9").map(|f| f.code);
+        assert_eq!(code(text), Some("update_in_use"));
+        assert_eq!(code("something else"), None);
     }
 
     #[test]
