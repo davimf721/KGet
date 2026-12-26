@@ -2045,7 +2045,6 @@ pub fn wait_until(time: &str, quiet: bool) -> Result<(), BoxError> {
 mod tests {
     use super::*;
 
-    /// KGE-120: the event behind the JSONL output and the frontends.
     /// A KGet that was killed left its copy; the file may have changed since.
     #[test]
     fn a_copy_left_behind_never_costs_a_file() {
@@ -2090,6 +2089,7 @@ mod tests {
         assert_eq!(count(), 2);
     }
 
+    /// KGE-120: the event behind the JSONL output and the frontends.
     #[test]
     fn only_a_complete_torrent_is_100_percent() {
         let percent = |downloaded, size| {
