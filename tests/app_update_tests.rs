@@ -272,7 +272,7 @@ async fn a_wrong_sha256_changes_nothing() {
     let mut update = f.update(app.0.id());
     let events = update.events("");
     assert_eq!(events.last().unwrap()["event"], "error", "{events:?}");
-    assert_eq!(events.last().unwrap()["code"], "update_failed");
+    assert_eq!(events.last().unwrap()["code"], "update_bad_checksum");
     assert_eq!(update.0.wait().unwrap().code(), Some(1));
     assert_eq!(f.installed_version(), "1.0.0");
     assert_eq!(f.apps(), ["KGet.app"]);
