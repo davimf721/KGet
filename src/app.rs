@@ -268,17 +268,20 @@ impl fmt::Display for WorkerToGuiMessage {
     }
 }
 
+/// Jobs the desktop app runs at a time without a daemon: a link with a pattern
+/// can add thousands, and each opens connections of its own.
+const LOCAL_CONCURRENCY: usize = 8;
+
 /// Spawn the blocking download worker used by the desktop GUI.
 ///
 /// Uses the running daemon's queue if there is one (never starts a
-/// daemon); otherwise every started job runs at once in this process (no
-/// concurrency limit).
+/// daemon); otherwise the jobs run in this process, 8 at a time.
 pub fn spawn_download_worker(
     config: Config,
     download_rx: MpscReceiver<DownloadCommand>,
     status_tx: MpscSender<WorkerToGuiMessage>,
 ) -> thread::JoinHandle<()> {
-    let source = crate::source::connect_or_local(config.clone(), usize::MAX);
+    let source = crate::source::connect_or_local(config.clone(), LOCAL_CONCURRENCY);
     spawn_download_worker_with_source(source, config, download_rx, status_tx)
 }
 
@@ -849,7 +852,7 @@ impl Worker {
         for (job_id, tracked) in self.jobs.drain() {
             self.lost.insert(tracked.gui_id, (job_id, tracked));
         }
-        let manager = JobManager::with_concurrency(self.fallback.clone(), usize::MAX);
+        let manager = JobManager::with_concurrency(self.fallback.clone(), LOCAL_CONCURRENCY);
         self.source = Box::new(LocalSource::new(manager));
         self.send(WorkerToGuiMessage::Notice {
             text: "The KGet daemon stopped or does not answer; new downloads run in this app."

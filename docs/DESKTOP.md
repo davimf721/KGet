@@ -117,6 +117,20 @@ The row under the field sets the download:
 - **Tags**: comma-separated, recorded in the history like `--tag`.
 - For a torrent, **Choose files...** (see [Torrents](#torrents)).
 
+### Links with a pattern
+
+A link such as `https://example.com/f[01-10].zip` or `https://example.com/{us,eu}/f.zip` stands for several files (the
+patterns of `kget --glob`: `[01-10]`, `[a-z]`, `[1-9:2]`, `{us,eu}`, up to 10,000 files). The form says how many and
+lists them before anything starts, and **Download** adds them all, each with its own file. **Start** and **Tags** apply
+to every one; **SHA256** is for a single file. A pattern that cannot be used says why. Tick **Download the link exactly
+as written** when the brackets or braces are part of the name.
+
+Without the daemon, the app runs 8 downloads at a time and the others wait as Queued. With it, the daemon's limit
+applies (`daemon.max_concurrent`), and the files must go inside its folder.
+
+The patterns were contributed by [yehia2amer](https://github.com/yehia2amer)
+([#14](https://github.com/davimf721/KGet/pull/14)).
+
 ## Download cards
 
 <!-- SCREENSHOT: desktop-cards.png: cards in several states (downloading with the speed graph, completed with SHA256, failed with its error) -->
