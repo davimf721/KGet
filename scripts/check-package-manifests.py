@@ -3,12 +3,11 @@
 official JSON schemas of winget (1.28.0) and Scoop, plus a few rules the
 schemas do not cover.
 
-    scripts/check-package-manifests.py --out manifests/ --schemas schemas/
+    scripts/check-package-manifests.py --out manifests/
 
---schemas holds manifest.{version,installer,defaultLocale}.1.28.0.json from
-microsoft/winget-cli and schema.json from ScoopInstaller/Scoop, saved as
-scoop.schema.json (CI downloads them at pinned commits and checks their
-SHA-256). Needs the jsonschema and PyYAML packages.
+The schemas are the copies in packaging/schemas/, which
+scripts/package-schemas.sh checks and updates. Needs the jsonschema and PyYAML
+packages.
 """
 
 from __future__ import annotations
@@ -21,6 +20,8 @@ from pathlib import Path
 
 import jsonschema
 import yaml
+
+SCHEMAS = Path(__file__).resolve().parent.parent / "packaging" / "schemas"
 
 
 class NoDates(yaml.SafeLoader):
@@ -49,7 +50,7 @@ def validate(doc, schema_path: Path, label: str) -> list[str]:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--out", required=True, type=Path)
-    ap.add_argument("--schemas", required=True, type=Path)
+    ap.add_argument("--schemas", default=SCHEMAS, type=Path)
     args = ap.parse_args()
     errors: list[str] = []
 
