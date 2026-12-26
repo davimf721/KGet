@@ -70,6 +70,7 @@
     "invalid_url_pattern", "too_many_urls", "output_is_a_file",
     "config_unreadable", "config_unknown_key", "config_invalid_value", "config_write_failed",
     "update_not_app", "update_move_app", "update_check_failed", "update_failed", "update_manual",
+    "update_no_permission", "update_bad_checksum", "update_no_pkexec",
     "confirmation_required", "paused", "removed"
   ],
   "zip_preview": {
