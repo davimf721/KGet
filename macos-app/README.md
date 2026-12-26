@@ -23,7 +23,11 @@ A native macOS frontend for KGet built with SwiftUI, providing deep system integ
 - **Auto-extract archives** — toggle in Settings → Downloads
 
 ### System Integration
-- **Menu bar icon** — always accessible; its panel lists the active downloads and takes a URL
+- **Download queue** — shows and controls the queue of the background daemon (`kget daemon`), shared with the command
+  line and the browser extension; the app starts the daemon when it opens, and the daemon's downloads go on with the
+  window closed or the app quit. Downloads added in the app itself still run in the app
+- **Menu bar icon** — always accessible, with the number of downloads running; its panel lists the active downloads and
+  takes a URL
 - **Share Extension** — share URLs from Safari (or any app) to KGet's New Download sheet
 - **URL scheme** — `kget://download?url=<encoded>` opens KGet with the link in the New Download sheet; the download
   starts when you click Download, never on its own
@@ -88,6 +92,7 @@ The Rust backend (`kget-bin`) handles:
 |------|---------|
 | `KGet/ContentView.swift` | Main `NavigationSplitView` UI, sidebar, download list |
 | `KGet/DownloadManager.swift` | ObservableObject driving Rust subprocess, clipboard monitor, history |
+| `KGet/DaemonQueue.swift` | JSON-RPC client of the daemon's socket; its jobs in the download list |
 | `KGet/MenuBarView.swift` | Menu bar extra: quick URL field and active downloads |
 | `KGet/SettingsView.swift` | Settings panel (turbo by default, speed limit, ISO verification, yt-dlp quality and path, auto-extract, diagnostics) |
 | `KGet/KGetApp.swift` | App entry point, URL scheme handler (`kget://download?url=`) |

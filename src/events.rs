@@ -187,7 +187,7 @@ pub struct FileProgressEntry {
 /// {"v":1,"event":"phase","phase":"verifying","algorithm":"sha256"}
 /// {"v":1,"event":"verified","algorithm":"sha256","hash":"…","ok":true}
 /// {"v":1,"event":"phase","phase":"extracting"}
-/// {"v":1,"event":"saved","path":"/abs/x.iso","bytes":1048576}
+/// {"v":1,"event":"saved","path":"/abs/x.iso","bytes":1048576,"kept_existing":false}
 /// {"v":1,"event":"completed"}
 /// {"v":1,"event":"error","code":"http_404","message":"…","retryable":false}
 /// ```
@@ -294,8 +294,15 @@ pub enum JsonEvent {
         #[serde(skip_serializing_if = "Option::is_none")]
         sha256: Option<String>,
     },
-    /// The file was written to its final location.
-    Saved { path: String, bytes: u64 },
+    /// The file is at its final location. `kept_existing` is true when it
+    /// was there before the job, which downloaded nothing (KGet 1.10; absent
+    /// from older versions, where it is not known).
+    Saved {
+        path: String,
+        bytes: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kept_existing: Option<bool>,
+    },
     /// A matching rule's `run` command finished (after `saved`, before
     /// `completed`). `ok` is false when it could not start, exited with a
     /// non-zero status or ran out of time; the download still succeeded.

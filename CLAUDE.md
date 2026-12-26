@@ -107,6 +107,7 @@ The root package is the published `Kget` crate, with both a `lib` and a `bin` ta
 **macOS native app** (`macos-app/`):
 - SwiftUI shell that spawns `kget-bin` (the Rust binary renamed)
 - Runs `kget-bin <url> --jsonl` and consumes the JSONL protocol (`started`, `progress`, `phase`, `verified`, `saved`, `completed`, `error`, …); never parses human text — add a structured event/field to `src/events.rs` instead
+- `DaemonQueue.swift` shows and controls the daemon's queue: JSON-RPC over the local socket, no text parsing. Its tests need `KGET_TEST_BIN=<kget binary>` (skipped without it)
 - `DownloadManager.swift` drives the Rust process; `ContentView.swift` is the main UI; `MenuBarView.swift` is the menu bar extra
 
 ## Feature Flags

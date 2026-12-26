@@ -183,6 +183,11 @@ pub struct JobInfo {
     pub progress: JobProgress,
     /// Where the data was saved (single-file downloads)
     pub path: Option<String>,
+    /// The file at `path` was there before the job, which did not download
+    /// it: do not delete it with the job. `None` (jobs saved before KGet
+    /// 1.10, or not finished) means it is not known.
+    #[serde(default)]
+    pub kept_existing: Option<bool>,
     /// Error message of a failed job
     pub error: Option<String>,
     /// The data was handed to an external application (system torrent client)
@@ -569,6 +574,7 @@ impl JobManager {
             handed_off: false,
             scheduled_at: at,
             metered_pause: false,
+            kept_existing: None,
         };
         {
             let mut st = self.inner.lock();
@@ -977,6 +983,9 @@ impl Inner {
                 entry.info.state = DownloadState::Running;
                 entry.info.started_at = Some(unix_now());
                 entry.info.progress = JobProgress::default();
+                // Of an earlier run, if the job was resumed.
+                entry.info.path = None;
+                entry.info.kept_existing = None;
                 let mut ctx = RunContext::new(config).with_cancel(entry.cancel.clone());
                 ctx.record_history = record_history;
                 ctx.limiter = Some(self.limiter.clone());
@@ -1040,8 +1049,13 @@ impl Inner {
                 JsonEvent::TorrentStats(stats) => {
                     entry.info.progress.torrent = Some((**stats).clone());
                 }
-                JsonEvent::Saved { path, bytes } => {
+                JsonEvent::Saved {
+                    path,
+                    bytes,
+                    kept_existing,
+                } => {
                     entry.info.path = Some(path.clone());
+                    entry.info.kept_existing = *kept_existing;
                     entry.info.progress.bytes = *bytes;
                 }
                 _ => {}
@@ -1209,6 +1223,86 @@ mod tests {
         if job.url == PANIC_URL {
             panic!("injected test panic");
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn says_whether_the_job_or_an_earlier_file_is_at_the_path() {
+        use crate::OverwritePolicy;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+        let body = b"0123456789".to_vec();
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/a.bin"))
+            .respond_with(move |r: &Request| {
+                let range = r.headers.get("range").and_then(|v| v.to_str().ok());
+                let from = range
+                    .and_then(|v| v.strip_prefix("bytes="))
+                    .and_then(|v| v.split('-').next()?.parse::<usize>().ok());
+                match from {
+                    Some(n) if n >= body.len() => ResponseTemplate::new(416)
+                        .insert_header("content-range", format!("bytes */{}", body.len())),
+                    Some(n) => ResponseTemplate::new(206)
+                        .insert_header(
+                            "content-range",
+                            format!("bytes {n}-{}/{}", body.len() - 1, body.len()),
+                        )
+                        .set_body_bytes(&body[n..]),
+                    None => ResponseTemplate::new(200).set_body_bytes(body.clone()),
+                }
+            })
+            .mount(&server)
+            .await;
+        let url = format!("{}/a.bin", server.uri());
+        let dir = tempfile::tempdir().unwrap();
+        let m = JobManager::with_concurrency(Config::default(), 1);
+        m.set_record_history(false);
+        let job = |name: &str| {
+            let mut job = DownloadJob::new(&url);
+            job.output = Some(dir.path().join(name).to_string_lossy().into_owned());
+            job.retries = 1;
+            job
+        };
+        // A complete file from before the job.
+        let old = |name: &str| {
+            let file = std::fs::File::create(dir.path().join(name)).unwrap();
+            std::io::Write::write_all(&mut &file, b"0123456789").unwrap();
+            file.set_modified(std::time::SystemTime::now() - Duration::from_secs(3600))
+                .unwrap();
+        };
+        let run = |job: DownloadJob| {
+            let (m, name) = (m.clone(), job.output.clone().unwrap());
+            tokio::task::spawn_blocking(move || {
+                let id = m.submit(job);
+                let done = m.wait(id, Some(Duration::from_secs(20))).unwrap();
+                assert_eq!(done.state, DownloadState::Completed, "{:?}", done.error);
+                assert!(name.ends_with(done.path.as_deref().unwrap().rsplit('/').next().unwrap()));
+                done
+            })
+        };
+
+        let done = run(job("new.bin")).await.unwrap();
+        assert_eq!(done.kept_existing, Some(false), "a normal download");
+
+        old("skip.bin");
+        let mut skip = job("skip.bin");
+        skip.overwrite = OverwritePolicy::Skip;
+        let done = run(skip).await.unwrap();
+        assert_eq!(done.kept_existing, Some(true), "--no-clobber");
+
+        old("continue.bin");
+        let mut resumed = job("continue.bin");
+        resumed.resume = true;
+        let done = run(resumed).await.unwrap();
+        // HTTP continues only a `.part`: this file was downloaded again.
+        assert_eq!(done.kept_existing, Some(false), "--continue without .part");
+
+        old("replace.bin");
+        let mut replaced = job("replace.bin");
+        replaced.overwrite = OverwritePolicy::Overwrite;
+        let done = run(replaced).await.unwrap();
+        assert_eq!(done.kept_existing, Some(false), "a replaced file");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

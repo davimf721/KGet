@@ -814,7 +814,7 @@ fn download_event(id: u64, event: JsonEvent) -> JobEventRecord {
             existing_id,
             sha256,
         },
-        JsonEvent::Saved { path, bytes } => JobEventRecord::Saved { id, path, bytes },
+        JsonEvent::Saved { path, bytes, .. } => JobEventRecord::Saved { id, path, bytes },
         JsonEvent::RuleCommand {
             rule,
             program,
