@@ -1730,9 +1730,8 @@ impl KGetGui {
         for pattern in patterns {
             if let Some(idx) = s.find(pattern) {
                 let start = s[..idx]
-                    .rfind(|c: char| !c.is_numeric() && c != '.' && c != ' ')
-                    .map(|i| i + 1)
-                    .unwrap_or(0);
+                    .trim_end_matches(|c: char| c.is_numeric() || c == '.' || c == ' ')
+                    .len();
                 let speed = s[start..idx + pattern.len()].trim().to_string();
                 if !speed.is_empty() {
                     return Some(speed);
@@ -3814,6 +3813,14 @@ mod tests {
         window: mpsc::Receiver<WorkerToGuiMessage>,
         open: Arc<AtomicBool>,
         active: Arc<AtomicUsize>,
+    }
+
+    #[test]
+    fn the_speed_is_found_after_any_character() {
+        for before in ["", "a: ", "—", "é", "速度："] {
+            let speed = KGetGui::extract_speed(&format!("{before}1.5 MB/s"));
+            assert_eq!(speed.as_deref(), Some("1.5 MB/s"), "{before}");
+        }
     }
 
     #[test]

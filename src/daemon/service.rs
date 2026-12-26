@@ -226,39 +226,12 @@ impl Service {
                         Err(RecvTimeoutError::Timeout) => continue,
                         Err(RecvTimeoutError::Disconnected) => break,
                     };
-                    // A panic while saving one event is logged and skipped;
-                    // persistence carries on with the next one.
-                    // A rule's command: its result and output go to the log.
-                    if let JobEvent::Download {
-                        id,
-                        event:
-                            JsonEvent::RuleCommand {
-                                rule,
-                                ok,
-                                message,
-                                output,
-                                ..
-                            },
-                    } = &event
-                    {
-                        let mut line = format!("job {id}: rule '{rule}' command: {message}");
-                        if !output.is_empty() {
-                            line.push_str(&format!("\n{output}"));
-                        }
-                        if *ok {
-                            logger.info(&line);
-                        } else {
-                            logger.warn(&line);
-                        }
-                    }
-                    if let JobEvent::State { id, state, error } = &event
-                        && let Some((ok, line)) = end_line(*id, *state, error.as_deref())
-                    {
-                        if ok {
-                            logger.info(&line);
-                        } else {
-                            logger.warn(&line);
-                        }
+                    // A panic while logging or saving one event is logged and
+                    // skipped; persistence carries on with the next one.
+                    let logged = crate::guard::catch(|| log_event(&logger, &event));
+                    if logged.is_err() {
+                        // Not the panic's message: it can quote a URL.
+                        logger.warn(&format!("logging job {} panicked", event.id()));
                     }
                     let result = crate::guard::catch(|| {
                         let store = crate::guard::lock(&store);
@@ -1058,6 +1031,41 @@ fn end_line(id: JobId, state: DownloadState, error: Option<&str>) -> Option<(boo
     }
 }
 
+/// Log how a job ended, and the result and output of a rule's command.
+fn log_event(logger: &Logger, event: &JobEvent) {
+    if let JobEvent::Download {
+        id,
+        event:
+            JsonEvent::RuleCommand {
+                rule,
+                ok,
+                message,
+                output,
+                ..
+            },
+    } = event
+    {
+        let mut line = format!("job {id}: rule '{rule}' command: {message}");
+        if !output.is_empty() {
+            line.push_str(&format!("\n{output}"));
+        }
+        if *ok {
+            logger.info(&line);
+        } else {
+            logger.warn(&line);
+        }
+    }
+    if let JobEvent::State { id, state, error } = event
+        && let Some((ok, line)) = end_line(*id, *state, error.as_deref())
+    {
+        if ok {
+            logger.info(&line);
+        } else {
+            logger.warn(&line);
+        }
+    }
+}
+
 /// `text` with every URL in it passed through [`redact_url`] and cut at its
 /// query or fragment (`?...`): a signed URL (`?X-Amz-Signature=`,
 /// `?token=`) carries its secret there, and the log is meant to be shared.
@@ -1069,8 +1077,8 @@ fn redact_urls_in(text: &str) -> String {
             };
             // The scheme starts after the last character that cannot be in one.
             let start = word[..scheme_end]
-                .rfind(|c: char| !(c.is_ascii_alphanumeric() || "+-.".contains(c)))
-                .map_or(0, |p| p + 1);
+                .trim_end_matches(|c: char| c.is_ascii_alphanumeric() || "+-.".contains(c))
+                .len();
             let rest = &word[start..];
             let end = rest
                 .find([')', '(', ',', ';', '"', '\'', '>', '<'])
@@ -1120,6 +1128,12 @@ mod tests {
             "job 6 failed: HTTP 404 Not Found: https://h.example/a.bin (url \"ftp://f.example/x\")"
         );
         assert_eq!(redact_urls_in("no url here: a/b"), "no url here: a/b");
+        for before in ["\u{201c}", "é", "日本"] {
+            assert_eq!(
+                redact_urls_in(&format!("{before}https://e.example/a?token=x, no")),
+                format!("{before}https://e.example/a?..., no")
+            );
+        }
         // A signed URL keeps its secret in the query: the log never has it.
         let (_, line) = end_line(
             7,
