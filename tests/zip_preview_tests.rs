@@ -630,6 +630,43 @@ fn a_cancel_ends_the_preview_while_the_server_is_silent() {
     }
 }
 
+/// The request a cancelled preview leaves behind ends too, although a server
+/// that sends a byte now and then never lets it time out.
+#[test]
+fn a_cancel_closes_the_connection_to_a_slow_server() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/a.zip", listener.local_addr().unwrap());
+    let cancel = Arc::new(AtomicBool::new(false));
+    let options = ZipPreviewOptions {
+        cancel: Some(cancel.clone()),
+        ..Default::default()
+    };
+    let preview = std::thread::spawn(move || preview_zip(&url, &options));
+    let (mut stream, _) = listener.accept().unwrap();
+    let mut request = BufReader::new(stream.try_clone().unwrap());
+    let mut line = String::new();
+    while request.read_line(&mut line).unwrap_or(0) > 0 && line != "\r\n" {
+        line.clear();
+    }
+    let head = "HTTP/1.1 206 Partial Content\r\nContent-Length: 65577\r\n\
+                Content-Range: bytes 34423-99999/100000\r\n\r\n";
+    stream.write_all(head.as_bytes()).unwrap();
+    let mut drip = || {
+        std::thread::sleep(Duration::from_millis(50));
+        stream.write_all(b"x")
+    };
+    for _ in 0..10 {
+        drip().unwrap();
+    }
+    cancel.store(true, Ordering::Relaxed);
+    let cancelled = Instant::now();
+    while drip().is_ok() {
+        assert!(cancelled.elapsed().as_secs() < 10, "still connected");
+    }
+    let error = preview.join().unwrap().unwrap_err();
+    assert!(matches!(error, KgetError::Cancelled), "{error:?}");
+}
+
 #[test]
 fn a_cancelled_preview_sends_no_other_request() {
     let (url, seen) = serve(big_zip(), Mode::Ranges);

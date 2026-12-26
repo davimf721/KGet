@@ -454,7 +454,7 @@ fn zip_preview_reads_only_inside_the_root() {
     assert_eq!(data["truncated"], true);
 
     let outside = outside.to_str().unwrap();
-    let mut refused = vec![
+    let refused = vec![
         json!({"path": outside}),
         json!({"path": "../secret.zip"}),
         json!({"path": "."}),
@@ -466,10 +466,10 @@ fn zip_preview_reads_only_inside_the_root() {
         json!({}),
     ];
     #[cfg(unix)]
-    {
+    let refused = {
         std::os::unix::fs::symlink(outside, env.root.join("link.zip")).unwrap();
-        refused.push(json!({"path": "link.zip"}));
-    }
+        [refused, vec![json!({"path": "link.zip"})]].concat()
+    };
     for (id, args) in (20..).zip(&refused) {
         let r = s.tool(id, "preview_zip", args.clone());
         assert_eq!(r["result"]["isError"], true, "{args}: {r}");

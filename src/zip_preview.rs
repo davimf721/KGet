@@ -14,7 +14,7 @@ use humansize::{DECIMAL, format_size};
 use reqwest::header;
 use std::error::Error;
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
@@ -36,7 +36,7 @@ const MAX_DIRECTORY_SIZE: u64 = 64 * 1024 * 1024;
 /// Largest file accepted from a server that ignores `Range`.
 const MAX_FULL_RESPONSE: u64 = 8 * 1024 * 1024;
 /// Body bytes read between two looks at the cancel flag.
-const READ_BLOCK: u64 = 256 * 1024;
+const READ_BLOCK: usize = 64 * 1024;
 /// How often [`preview_zip`] looks at the cancel flag while it waits.
 const CANCEL_POLL: Duration = Duration::from_millis(50);
 
@@ -450,13 +450,18 @@ impl Remote<'_> {
         limit: u64,
     ) -> Result<Vec<u8>, BoxError> {
         let mut body = Vec::new();
+        let mut block = vec![0; READ_BLOCK];
         while (body.len() as u64) < limit {
+            // Before every read: a slow server may send a few bytes at a time.
             if self.cancel.load(Ordering::Relaxed) {
                 return Err(Box::new(KgetError::Cancelled));
             }
-            let block = (limit - body.len() as u64).min(READ_BLOCK);
-            if response.by_ref().take(block).read_to_end(&mut body)? == 0 {
-                break;
+            let left = usize::try_from(limit - body.len() as u64).unwrap_or(READ_BLOCK);
+            match response.read(&mut block[..left.min(READ_BLOCK)]) {
+                Ok(0) => break,
+                Ok(n) => body.extend_from_slice(&block[..n]),
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) => return Err(e.into()),
             }
         }
         Ok(body)
@@ -642,7 +647,9 @@ impl ZipPreviewOptions {
 ///
 /// Blocks until the list is ready. When `options.cancel` becomes true it
 /// returns at once, even if the server is not answering; the request left
-/// behind ends in the background, at the latest at its timeout.
+/// behind ends in the background with the next bytes from the server, or
+/// `options.timeout_secs` after the last ones (with 0, not before the server
+/// answers or closes the connection).
 ///
 /// ```rust,no_run
 /// use kget::{Config, ZipPreviewOptions, preview_zip};
