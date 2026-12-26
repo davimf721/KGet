@@ -42,14 +42,26 @@ struct SettingsView: View {
             autoExtract         = downloadManager.autoExtract
             videoQuality        = downloadManager.videoQuality
             ytdlpPath           = downloadManager.ytdlpPath
+            downloadManager.syncSharedSettings()
         }
+        // Changed by another program (`kget config set`).
+        .onChange(of: downloadManager.speedLimitKBPerSecond) { v in speedLimit = v }
+        .onChange(of: downloadManager.ytdlpPath)             { v in ytdlpPath = v }
         .onChange(of: verifyISOIntegrity)   { v in downloadManager.verifyISOIntegrity = v;      downloadManager.saveSettings() }
         .onChange(of: showNotifications)    { v in downloadManager.showNotifications = v;        downloadManager.saveSettings() }
         .onChange(of: useAdvancedByDefault) { v in downloadManager.useAdvancedByDefault = v;    downloadManager.saveSettings() }
-        .onChange(of: speedLimit)           { v in downloadManager.speedLimitKBPerSecond = v;   downloadManager.saveSettings() }
+        .onChange(of: speedLimit) { v in
+            guard v != downloadManager.speedLimitKBPerSecond else { return }
+            downloadManager.speedLimitKBPerSecond = v
+            downloadManager.sharedSettingChanged(.limit)
+        }
         .onChange(of: autoExtract)          { v in downloadManager.autoExtract = v;             downloadManager.saveSettings() }
         .onChange(of: videoQuality)         { v in downloadManager.videoQuality = v;            downloadManager.saveSettings() }
-        .onChange(of: ytdlpPath)            { v in downloadManager.ytdlpPath = v;               downloadManager.saveSettings() }
+        .onChange(of: ytdlpPath) { v in
+            guard v != downloadManager.ytdlpPath else { return }
+            downloadManager.ytdlpPath = v
+            downloadManager.sharedSettingChanged(.ytdlp)
+        }
     }
 
     // MARK: - General Tab
@@ -73,6 +85,7 @@ struct SettingsView: View {
                                 .controlSize(.small)
                         }
                     }
+                    SettingNoticeRow(notice: downloadManager.folderNotice)
                 }
 
                 // Notifications section
@@ -112,12 +125,14 @@ struct SettingsView: View {
 
                     GlassDivider()
 
-                    GlassRow(icon: "speedometer", iconColor: .purple, title: "Speed limit (KB/s)") {
+                    GlassRow(icon: "speedometer", iconColor: .purple, title: "Speed limit (KB/s)",
+                             subtitle: "The downloads in the queue share this limit. Each download started in this app has its own.") {
                         TextField("0 = unlimited", text: $speedLimit)
                             .textFieldStyle(.roundedBorder)
                             .frame(width: 110)
                             .font(.system(size: 12, design: .monospaced))
                     }
+                    SettingNoticeRow(notice: downloadManager.settingNotices[.limit])
                 }
 
                 // ISO Files section
@@ -163,6 +178,7 @@ struct SettingsView: View {
                             }
                         }
                     }
+                    SettingNoticeRow(notice: downloadManager.settingNotices[.ytdlp])
                 }
 
                 // Diagnostics section
@@ -347,7 +363,35 @@ struct SettingsView: View {
         if panel.runModal() == .OK, let url = panel.url {
             downloadPath = url.path
             downloadManager.defaultDownloadPath = url
-            downloadManager.saveSettings()
+            downloadManager.sharedSettingChanged(.folder)
+        }
+    }
+}
+
+/// Under a setting the download queue does not use yet.
+struct SettingNoticeRow: View {
+    @EnvironmentObject var downloadManager: DownloadManager
+    let notice: SettingNotice?
+
+    var body: some View {
+        if let notice {
+            HStack(spacing: 10) {
+                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                    .accessibilityHidden(true)
+                Text(notice.message)
+                    .font(.caption)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 8)
+                if notice.canRestart {
+                    Button(downloadManager.restartingQueue ? "Restarting…" : "Restart Queue") {
+                        downloadManager.restartQueue()
+                    }
+                    .disabled(downloadManager.restartingQueue)
+                    .help("Downloads in the queue pause and then go on.")
+                }
+            }
+            .controlSize(.small)
+            .padding(.horizontal, 14).padding(.bottom, 11)
         }
     }
 }

@@ -265,6 +265,15 @@ class DownloadManager: ObservableObject {
     /// State changes seen per job, to notice an answer older than them.
     var queueRevisions: [UInt64: Int] = [:]
 
+    /// Settings the daemon shares (SharedSettings.swift) that it does not use,
+    /// and why.
+    @Published var settingNotices: [SharedSetting: SettingNotice] = [:]
+    @Published var restartingQueue = false
+    /// Counts the changes, to notice an answer older than the last one.
+    var settingEdits: [SharedSetting: Int] = [:]
+    var settingDelay: TimeInterval = 0.6
+    let settingWrites = DispatchQueue(label: "kget.settings.writes", qos: .userInitiated)
+
     // Main queue only.
     private var processes: [UUID: Process] = [:]
     private var stdoutBuffers: [UUID: Data] = [:]
@@ -822,10 +831,11 @@ class DownloadManager: ObservableObject {
             || n.hasSuffix(".7z")
     }
 
-    private func speedLimitBytesPerSecond() -> Int? {
+    func speedLimitBytesPerSecond() -> Int? {
         let trimmed = speedLimitKBPerSecond.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, let kb = Int(trimmed), kb > 0 else { return nil }
-        return kb * 1024
+        let bytes = kb.multipliedReportingOverflow(by: 1024)
+        return bytes.overflow ? nil : bytes.partialValue
     }
 
     func buildEnvironment() -> [String: String] {

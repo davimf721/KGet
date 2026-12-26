@@ -438,7 +438,8 @@ kget daemon reload                   # reread config.json (rules, bandwidth); `k
 
 The daemon keeps a persistent queue (`jobs.db`), runs `daemon.max_concurrent` jobs at a time (`-j`), and saves into
 `daemon.download_dir` (default `~/Downloads`); clients cannot write outside it unless
-`daemon.allow_outside_download_dir` is set. It listens on a `0600` Unix socket (loopback TCP with a token on Windows).
+`daemon.allow_outside_download_dir` is set. The macOS app saves its download folder, speed limit and yt-dlp path
+in the same `config.json`. It listens on a `0600` Unix socket (loopback TCP with a token on Windows).
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#daemon-and-mcp) for the protocol and security model.
 
 `kget queue add --at` takes `HH:MM` (the next time the clock shows it) or a local date and time
