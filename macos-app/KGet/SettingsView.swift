@@ -33,7 +33,7 @@ struct SettingsView: View {
             aboutTab
                 .tabItem { Label("About", systemImage: "info.circle") }
         }
-        .frame(width: 540, height: 380)
+        .frame(width: 540, height: 500)
         .onAppear {
             downloadPath    = downloadManager.defaultDownloadPath.path
             verifyISOIntegrity  = downloadManager.verifyISOIntegrity
@@ -229,7 +229,7 @@ struct SettingsView: View {
             )
             .ignoresSafeArea()
 
-            VStack(spacing: 0) {
+            ScrollView { VStack(spacing: 0) {
                 Spacer(minLength: 18)
 
                 // Floating glass icon
@@ -311,7 +311,7 @@ struct SettingsView: View {
                     .foregroundStyle(.tertiary)
 
                 Spacer(minLength: 10)
-            }
+            } }
         }
     }
 
