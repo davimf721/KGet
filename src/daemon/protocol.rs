@@ -637,6 +637,8 @@ fn string_or_list<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Err
 pub fn redact_info(info: &JobInfo) -> Value {
     let mut info = info.clone();
     info.job.url = crate::queue::redact_url(&info.job.url);
+    // A job saved by KGet 1.9.2 or older may have them in its error.
+    info.error = info.error.as_deref().map(crate::queue::redact_urls_in_text);
     info.job.checksum_url = info
         .job
         .checksum_url
