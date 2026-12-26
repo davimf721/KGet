@@ -87,7 +87,7 @@ La mayoría de las herramientas de descarga son demasiado simples (clones de wge
 - **REPL interactivo** (`--interactive`) — todas las opciones de descarga de la CLI, lotes, retry, checksums, autocompletado con Tab, historial persistente, Ctrl+C para pausar
 
 ### GUIs
-- **App macOS nativa** — SwiftUI, sidebar `NavigationSplitView`, monitor de portapapeles, drag-and-drop de URLs, sparkline de velocidad, pestaña de historial, Share Extension, menú bar
+- **App macOS nativa** — SwiftUI, sidebar `NavigationSplitView`, monitor de portapapeles, drag-and-drop de URLs, sparkline de velocidad, pestaña de historial, contenido de un ZIP antes de descargar, Share Extension, menú bar
 - **GUI multiplataforma egui** (`kget-gui`, o `kget --gui`) — diseño inspirado en Apple, modo oscuro/claro adaptativo, navegación en sidebar, barra de progreso con shimmer
 - **Interfaz de terminal** (`kget tui`) — cola, detalles e historial a pantalla completa en cualquier terminal
 - **Extensión de navegador** — Chrome, Edge, Brave, Firefox: envía enlaces (o todas las descargas) a KGet

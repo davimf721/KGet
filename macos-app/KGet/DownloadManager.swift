@@ -22,7 +22,7 @@ private enum Constants {
 // MARK: - JSONL Events
 
 /// One line of `kget --jsonl` output (protocol version 1).
-private struct KEvent {
+struct KEvent {
     let event: String
     let raw: [String: Any]
 
@@ -74,7 +74,7 @@ private struct Formatters {
 
 // MARK: - Filename Extractor
 
-private struct FilenameExtractor {
+struct FilenameExtractor {
     static func extract(from urlString: String) -> String {
         urlString.hasPrefix("magnet:") ? extractFromMagnet(urlString) : extractFromURL(urlString)
     }
@@ -802,7 +802,7 @@ class DownloadManager: ObservableObject {
         return kb * 1024
     }
 
-    private func buildEnvironment() -> [String: String] {
+    func buildEnvironment() -> [String: String] {
         var env = ProcessInfo.processInfo.environment
 
         // GUI apps get a minimal PATH from launchd; add the usual install

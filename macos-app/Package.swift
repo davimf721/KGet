@@ -21,7 +21,8 @@ let package = Package(
                 "DownloadManager.swift",
                 "ContentView.swift",
                 "MenuBarView.swift",
-                "SettingsView.swift"
+                "SettingsView.swift",
+                "ZipPreview.swift"
             ]
         ),
         // The share extension's link handling, without AppKit, so it can be
