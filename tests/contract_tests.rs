@@ -21,7 +21,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
@@ -57,6 +57,14 @@ impl Contract {
         c["types"] = daemon["types"].clone();
         c["types"]["daemon_version"] = daemon["methods"]["version"].clone();
         Self(c)
+    }
+
+    /// The shape of a `--jsonl` event, whichever list it is in.
+    fn event(&self, name: &str) -> Option<&Value> {
+        let lists = self.0.as_object().unwrap().iter();
+        lists
+            .filter(|(key, _)| key.ends_with("_events") || *key == "events")
+            .find_map(|(_, list)| list.get(name))
     }
 
     /// The object at `key` (`events`, `methods`, ...).
@@ -206,6 +214,298 @@ fn lost(wanted: &Value, got: &Value, at: &str) -> Vec<String> {
     }
 }
 
+/// Fields of `value` that `shape` does not list.
+fn unlisted(c: &Contract, shape: &Value, value: &Value, at: &str) -> Vec<String> {
+    match (c.resolve(shape), value) {
+        (Value::Object(fields), Value::Object(object)) => object
+            .iter()
+            .flat_map(|(name, v)| {
+                let at = format!("{at}.{name}");
+                match fields.get(name).or_else(|| fields.get(&format!("{name}?"))) {
+                    Some(shape) => unlisted(c, shape, v, &at),
+                    None => vec![at],
+                }
+            })
+            .collect(),
+        (Value::Array(item), Value::Array(list)) => list
+            .iter()
+            .flat_map(|v| unlisted(c, &item[0], v, &format!("{at}[]")))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Rust types that become JSON, read from a source file as rustfmt lays it
+/// out: type -> (its serde tag, variant -> fields). A struct has one variant,
+/// `""`. Unlike a sample, the source also shows a field that is left out
+/// when it is empty.
+#[derive(Debug, Default, PartialEq)]
+struct SourceType {
+    tag: Option<String>,
+    variants: BTreeMap<String, BTreeSet<String>>,
+}
+
+/// Panics at a serializable type or a field written in a way it does not
+/// know: skipping it would leave it without protection.
+fn source_types(source: &str) -> BTreeMap<String, SourceType> {
+    /// `pub(crate) r#type: String,` -> `type`
+    fn field(text: &str) -> Option<String> {
+        let name = text.split_once(':')?.0;
+        let name = match name.strip_prefix("pub") {
+            Some(rest) if rest.starts_with(['(', ' ']) => rest.rsplit(' ').next()?,
+            _ => name,
+        };
+        let name = name.strip_prefix("r#").unwrap_or(name);
+        let ident = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_';
+        (!name.is_empty() && name.chars().all(ident)).then(|| name.to_string())
+    }
+    fn snake(name: &str) -> String {
+        let mut out = String::new();
+        for c in name.chars() {
+            if c.is_uppercase() && !out.is_empty() {
+                out.push('_');
+            }
+            out.extend(c.to_lowercase());
+        }
+        out
+    }
+    /// The attribute that starts at `line`, up to its closing bracket.
+    fn attribute<'a>(line: &str, lines: &mut impl Iterator<Item = &'a str>) -> String {
+        let mut text = line.trim().to_string();
+        while text.matches('[').count() > text.matches(']').count() {
+            text.push_str(lines.next().expect("the end of an attribute").trim());
+        }
+        text
+    }
+    let mut types = BTreeMap::new();
+    let mut attributes = String::new();
+    let mut lines = source.lines();
+    while let Some(line) = lines.next() {
+        if line.starts_with("#[") {
+            attributes.push_str(&attribute(line, &mut lines));
+            continue;
+        }
+        if line.starts_with("//") {
+            continue;
+        }
+        let attributes = std::mem::take(&mut attributes);
+        if !attributes.contains("Serialize") {
+            continue;
+        }
+        let name = ["pub struct ", "pub enum "]
+            .iter()
+            .find_map(|k| line.strip_prefix(k)?.strip_suffix(" {"))
+            .unwrap_or_else(|| panic!("source_types cannot read this type: {line}"));
+        let mut ty = SourceType {
+            tag: attributes
+                .split_once("tag = \"")
+                .map(|(_, t)| t[..t.find('"').unwrap()].to_string()),
+            ..Default::default()
+        };
+        let is_enum = line.starts_with("pub enum");
+        let mut variant = String::new();
+        if !is_enum {
+            ty.variants.insert(String::new(), BTreeSet::new());
+        }
+        while let Some(line) = lines.next().filter(|l| *l != "}") {
+            let text = line.trim_start();
+            let indent = line.len() - text.len();
+            let field = |text: &str| {
+                field(text).unwrap_or_else(|| panic!("source_types cannot read {name}: {text}"))
+            };
+            if text.starts_with("#[") {
+                let text = attribute(text, &mut lines);
+                assert!(
+                    !text.contains("rename") && !text.contains("flatten"),
+                    "source_types does not know the JSON name in {name}: {text}"
+                );
+            } else if text.is_empty() || text.starts_with("//") || text == "}," {
+                // Between fields.
+            } else if is_enum && indent == 4 {
+                assert!(
+                    text.starts_with(|c: char| c.is_ascii_uppercase()),
+                    "source_types cannot read {name}: {text}"
+                );
+                variant = snake(text.split(|c: char| !c.is_alphanumeric()).next().unwrap());
+                let inline = text
+                    .split_once("{ ")
+                    .and_then(|(_, f)| f.strip_suffix(" },"));
+                let fields = inline.into_iter().flat_map(|f| f.split(", ")).map(field);
+                ty.variants.insert(variant.clone(), fields.collect());
+            } else if indent == if is_enum { 8 } else { 4 } {
+                ty.variants.get_mut(&variant).unwrap().insert(field(text));
+            }
+        }
+        types.insert(name.to_string(), ty);
+    }
+    types
+}
+
+#[test]
+fn the_source_reader_sees_every_layout_or_stops() {
+    let types = source_types(
+        r#"
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Default, serde::Serialize,
+)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum Event {
+    One { a: u8, b: Vec<String> },
+    /// Two
+    TwoWords {
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none"
+        )]
+        long_name:
+            Option<BTreeMap<String, String>>,
+    },
+    Boxed(Box<Thing>),
+}
+
+#[derive(Serialize)]
+pub struct Thing {
+    pub r#type: String,
+    pub(crate) inner: u8,
+    pub public:
+        u8,
+}
+"#,
+    );
+    let read = |ty: &str, variant: &str| -> Vec<_> {
+        types[ty].variants[variant]
+            .iter()
+            .map(|f| f.as_str())
+            .collect()
+    };
+    assert_eq!(types["Event"].tag.as_deref(), Some("event"));
+    assert_eq!(read("Event", "one"), ["a", "b"]);
+    assert_eq!(read("Event", "two_words"), ["long_name"]);
+    assert!(read("Event", "boxed").is_empty());
+    assert_eq!(read("Thing", ""), ["inner", "public", "type"]);
+
+    for unknown in [
+        "pub struct A(u8);",
+        "struct A {\n    a: u8,\n}",
+        "pub struct A {\n    #[serde(rename = \"b\")]\n    a: u8,\n}",
+        "pub struct A {\n    #[serde(flatten)]\n    a: B,\n}",
+        "pub struct A {\n    ?\n}",
+        "pub enum A {\n    B(\n        Box<C>,\n    ),\n}",
+    ] {
+        let source = format!("#[derive(Serialize)]\n{unknown}\n");
+        let read = std::panic::catch_unwind(|| source_types(&source));
+        assert!(read.is_err(), "{unknown}: {read:?}");
+    }
+}
+
+/// Without this, a new event or field passes every test and stays without
+/// protection.
+#[test]
+fn every_event_and_field_of_the_source_is_in_the_contract() {
+    let (c, d) = (Contract::jsonl(), Contract::daemon());
+    let mut missing = Vec::new();
+    let mut compare = |what: String, fields: &BTreeSet<String>, shape: Option<&Value>| {
+        let Some(shape) = shape else {
+            missing.push(what);
+            return;
+        };
+        let Some(listed) = shape.as_object() else {
+            // `"@type"`: a struct, compared on its own below.
+            assert!(fields.is_empty(), "{what}: {shape} hides {fields:?}");
+            return;
+        };
+        for f in fields {
+            if !listed.contains_key(f) && !listed.contains_key(&format!("{f}?")) {
+                missing.push(format!("{what}.{f}"));
+            }
+        }
+    };
+    for (name, ty) in source_types(include_str!("../src/events.rs")) {
+        let shape = match name.as_str() {
+            "FileEntry" => Some("file"),
+            "FileProgressEntry" => Some("file_progress"),
+            "TrackerStatus" => Some("tracker"),
+            "TorrentStats" => Some("torrent_stats"),
+            // Text values, listed where they are used.
+            "Phase" | "DaemonApply" => continue,
+            _ => None,
+        };
+        for (variant, fields) in &ty.variants {
+            if ty.tag.as_deref() == Some("event") {
+                // The fields of a boxed struct are checked on the struct.
+                compare(format!("event {variant}"), fields, c.event(variant));
+            } else {
+                compare(name.clone(), fields, shape.map(|s| &c.0["types"][s]));
+            }
+        }
+    }
+    let jobs = source_types(include_str!("../src/jobs.rs"));
+    for (variant, fields) in &jobs["JobEvent"].variants {
+        compare(
+            format!("job event {variant}"),
+            fields,
+            d.map("notifications").get(variant),
+        );
+    }
+    for (ty, shape) in [("JobInfo", "job"), ("JobProgress", "progress")] {
+        compare(
+            ty.into(),
+            &jobs[ty].variants[""],
+            Some(&d.0["types"][shape]),
+        );
+    }
+    assert!(
+        missing.is_empty(),
+        "add to tests/contract/ (see its README.md): {missing:#?}"
+    );
+}
+
+/// The reader must not go blind when the source changes its looks.
+#[test]
+fn the_source_is_read_as_serde_sees_it() {
+    let types = source_types(include_str!("../src/events.rs"));
+    for name in [
+        "ConfigEvent",
+        "DaemonJobEvent",
+        "FileEntry",
+        "FileProgressEntry",
+        "TorrentStats",
+        "TrackerStatus",
+        "UpdateEvent",
+        "UrlListEvent",
+    ] {
+        assert!(types.contains_key(name), "{name} was not read");
+    }
+    let read: BTreeSet<_> = types["JsonEvent"].variants.keys().cloned().collect();
+    let error = serde_json::from_value::<kget::JsonEvent>(json!({"event": "?"})).unwrap_err();
+    let error = error.to_string();
+    let known = error
+        .split_once("expected")
+        .unwrap()
+        .1
+        .split('`')
+        .skip(1)
+        .step_by(2);
+    assert_eq!(read, known.map(String::from).collect());
+    let c = Contract::jsonl();
+    for (name, shape) in c.map("events") {
+        if name == "torrent_stats" {
+            continue; // a boxed struct
+        }
+        let fields: BTreeSet<_> = shape
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(|k| k.trim_end_matches('?').to_string())
+            .collect();
+        assert!(
+            fields.is_subset(&types["JsonEvent"].variants[name]),
+            "{name}: read {:?}, the contract has {fields:?}",
+            types["JsonEvent"].variants[name]
+        );
+    }
+}
+
 /// Read `sample` as a `T` and write it back: nothing may get lost.
 fn round_trip<T: Serialize + DeserializeOwned>(what: &str, sample: &Value) -> Value {
     let read: T = serde_json::from_value(sample.clone()).unwrap_or_else(|e| {
@@ -228,6 +528,11 @@ fn whole_type<T: Serialize + DeserializeOwned>(c: &Contract, what: &str, shape: 
         let back = round_trip::<T>(what, &c.sample(shape, n, false));
         let problems = c.problems(shape, &back, true);
         assert!(problems.is_empty(), "{what}: {problems:#?}\n{back}");
+        let new = unlisted(c, shape, &back, "");
+        assert!(
+            new.is_empty(),
+            "{what}: not in tests/contract/ yet: {new:?}"
+        );
         round_trip::<T>(what, &c.sample(shape, n, true));
     }
 }
@@ -287,7 +592,7 @@ fn tagged(c: &Contract, tag: &str, name: &str, shape: &Value) -> Value {
 
 #[test]
 fn every_jsonl_event_keeps_its_fields() {
-    use kget::events::{DaemonJobEvent, JSONL_VERSION, UpdateEvent};
+    use kget::events::{ConfigEvent, DaemonJobEvent, JSONL_VERSION, UpdateEvent, UrlListEvent};
     let c = Contract::jsonl();
     assert_eq!(c.0["version"], JSONL_VERSION);
     for (name, shape) in c.map("events") {
@@ -298,6 +603,12 @@ fn every_jsonl_event_keeps_its_fields() {
     }
     for (name, shape) in c.map("update_events") {
         whole_type::<UpdateEvent>(&c, name, &tagged(&c, "event", name, shape));
+    }
+    for (name, shape) in c.map("url_list_events") {
+        whole_type::<UrlListEvent>(&c, name, &tagged(&c, "event", name, shape));
+    }
+    for (name, shape) in c.map("config_events") {
+        whole_type::<ConfigEvent>(&c, name, &tagged(&c, "event", name, shape));
     }
 }
 
@@ -349,6 +660,35 @@ fn error_codes_keep_their_names() {
         (codes::VERSION_MISMATCH, -32007),
     ] {
         assert_eq!(code, number);
+    }
+}
+
+/// The codes that are not of a `KgetError`. Some need a macOS app or a folder
+/// without write permission, so this looks for all of them in the source.
+/// `paused` and `removed` are there for other reasons too: see
+/// `via_daemon_says_that_a_job_was_paused`.
+#[test]
+fn error_codes_of_single_commands_keep_their_names() {
+    fn read(dir: &Path, source: &mut String) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                read(&path, source);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                source.push_str(&std::fs::read_to_string(&path).unwrap());
+            }
+        }
+    }
+    let mut source = String::new();
+    read(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+        &mut source,
+    );
+    let c = Contract::jsonl();
+    let codes = c.0["error_codes"].as_array().unwrap();
+    assert!(!codes.is_empty());
+    for code in codes {
+        assert!(source.contains(&code.to_string()), "{code} is gone");
     }
 }
 
@@ -538,7 +878,12 @@ impl Dirs {
 
     /// Run `kget --jsonl` and check every line against the contract.
     fn jsonl(&self, c: &Contract, args: &[&str], seen: &mut BTreeSet<String>) -> Vec<Value> {
-        let out = self.command().arg("--jsonl").args(args).output().unwrap();
+        self.lines(c, &[&["--jsonl"], args].concat(), seen)
+    }
+
+    /// The same for a command that has its own flag for JSON.
+    fn lines(&self, c: &Contract, args: &[&str], seen: &mut BTreeSet<String>) -> Vec<Value> {
+        let out = self.command().args(args).output().unwrap();
         let text = String::from_utf8(out.stdout).unwrap();
         assert!(!text.is_empty(), "{args:?}: {:?}", out.stderr);
         text.lines()
@@ -547,10 +892,7 @@ impl Dirs {
                     serde_json::from_str(line).unwrap_or_else(|e| panic!("{args:?}: {e}: {line}"));
                 assert_eq!(v["v"], 1, "{line}");
                 let name = v["event"].as_str().expect("event").to_string();
-                let shape = ["events", "daemon_job_events", "update_events"]
-                    .iter()
-                    .find_map(|group| c.map(group).get(&name))
-                    .or_else(|| c.0.get(&name));
+                let shape = c.event(&name).or_else(|| c.0.get(&name));
                 // An event that is not listed is an addition.
                 if let Some(shape) = shape {
                     assert_shape(c, &name, shape, &v);
@@ -634,6 +976,48 @@ fn the_command_line_prints_events_of_the_contract() {
         assert!(!list.as_array().unwrap().is_empty(), "{:#}", events[0]);
     }
 
+    let list = format!("{base}/f[1-2].dat");
+    let events = dirs.jsonl(&c, &["--expand-url", &list], &mut seen);
+    assert_eq!(events[0]["count"], 2, "{events:#?}");
+    let set = ["config", "set", "bandwidth.limit", "1GB", "--json"];
+    let events = dirs.lines(&c, &set, &mut seen);
+    assert_eq!(events[0]["daemon"], "not_running", "{events:#?}");
+
+    let zip = zip.to_str().unwrap();
+    let not_zip = dirs.downloads.join("list.txt");
+    for (code, args) in [
+        (
+            "zip_preview_failed",
+            &["--preview-zip", not_zip.to_str().unwrap(), "--jsonl"][..],
+        ),
+        (
+            "invalid_url_pattern",
+            &["--jsonl", "--expand-url", "http://a.test/[1-5:0]"],
+        ),
+        (
+            "too_many_urls",
+            &["--jsonl", "--expand-url", "http://a.test/[1-99999999]"],
+        ),
+        (
+            "output_is_a_file",
+            &["--jsonl", "--expand-url", "-O", zip, &list],
+        ),
+        (
+            "config_unknown_key",
+            &["config", "set", "nope", "1", "--json"],
+        ),
+        (
+            "config_invalid_value",
+            &["config", "set", "bandwidth.limit", "fast", "--json"],
+        ),
+    ] {
+        let events = dirs.lines(&c, args, &mut seen);
+        assert_eq!(events[0]["code"], code, "{args:?}: {events:#?}");
+    }
+    std::fs::write(dirs.config.join("config.json"), "{").unwrap();
+    let events = dirs.lines(&c, &set, &mut seen);
+    assert_eq!(events[0]["code"], "config_unreadable", "{events:#?}");
+
     for name in [
         "started",
         "progress",
@@ -647,6 +1031,8 @@ fn the_command_line_prints_events_of_the_contract() {
         "error",
         "zip_preview",
         "doctor",
+        "url_list",
+        "config",
     ] {
         assert!(seen.contains(name), "no {name} event; got {seen:?}");
     }
@@ -902,12 +1288,65 @@ fn the_daemon_speaks_json_rpc_as_in_the_contract() {
 fn via_daemon_starts_with_a_queued_event() {
     let c = Contract::jsonl();
     let dirs = Dirs::new();
-    let url = format!("{}/file.dat", serve());
+    let base = serve();
+    let url = format!("{base}/file.dat");
     let (_daemon, _client) = Daemon::start(&dirs);
     let mut seen = BTreeSet::new();
     let events = dirs.jsonl(&c, &["--via-daemon", &url], &mut seen);
     assert_eq!(events[0]["event"], "queued", "{events:#?}");
     assert_eq!(events.last().unwrap()["event"], "completed", "{events:#?}");
+
+    // With several URLs, every line names its URL and its job.
+    let urls = format!("{base}/g[1-2].dat");
+    let events = dirs.jsonl(&c, &["--glob", "--via-daemon", &urls], &mut seen);
+    let mut jobs = BTreeSet::new();
+    for e in &events {
+        let url = e["url"].as_str().unwrap_or_else(|| panic!("no url: {e}"));
+        let job = e["job_id"].as_u64();
+        jobs.insert((url, job.unwrap_or_else(|| panic!("no job_id: {e}"))));
+    }
+    assert_eq!(jobs.len(), 2, "{events:#?}");
+
+    let set = ["config", "set", "bandwidth.limit", "1GB", "--json"];
+    let events = dirs.lines(&c, &set, &mut seen);
+    assert_eq!(events[0]["daemon"], "reloaded", "{events:#?}");
+}
+
+/// A job paused by another client ends the command with a code of its own.
+/// `removed` needs a lost connection: `end_event` has a unit test for it.
+#[test]
+fn via_daemon_says_that_a_job_was_paused() {
+    let c = Contract::jsonl();
+    let dirs = Dirs::new();
+    let url = format!("{}/later.dat", serve());
+    let (_daemon, client) = Daemon::start(&dirs);
+    // Tomorrow: it must not start before it is paused.
+    let at = chrono::Local::now() - chrono::Duration::minutes(2);
+    let at = at.format("%H:%M").to_string();
+    let child = dirs
+        .command()
+        .args(["--jsonl", "--via-daemon", "--at", &at, &url])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut child = Daemon(child); // killed on drop
+    let out = child.0.stdout.take().unwrap();
+    let (tx, lines) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(out).lines().map_while(Result::ok) {
+            let _ = tx.send(serde_json::from_str::<Value>(&line).unwrap());
+        }
+    });
+    let next = || lines.recv_timeout(Duration::from_secs(30)).unwrap();
+    let queued = next();
+    assert_eq!(queued["event"], "queued", "{queued}");
+    client
+        .call("pause", json!({"id": queued["job_id"]}))
+        .unwrap();
+    let last = next();
+    assert_shape(&c, "error", &c.0["events"]["error"], &last);
+    assert_eq!(last["code"], "paused", "{last}");
 }
 
 // ============================================================================

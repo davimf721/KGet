@@ -1201,6 +1201,19 @@ pub fn daemon_running() -> bool {
 mod tests {
     use super::*;
 
+    /// Part of the `--jsonl` contract (`tests/contract/jsonl-v1.json`).
+    #[test]
+    fn the_codes_of_a_job_that_ended_in_the_queue_stay() {
+        let code = |job: Option<Value>| match end_event(job.as_ref()) {
+            crate::events::JsonEvent::Error { code, .. } => code,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(code(None), "removed");
+        assert_eq!(code(Some(json!({"state": "paused"}))), "paused");
+        assert_eq!(code(Some(json!({"state": "cancelled"}))), "cancelled");
+        assert_eq!(code(Some(json!({"state": "failed"}))), "error");
+    }
+
     #[test]
     fn glob_submits_never_share_or_replace_a_file() {
         use crate::OverwritePolicy::{Overwrite, Rename, Skip};

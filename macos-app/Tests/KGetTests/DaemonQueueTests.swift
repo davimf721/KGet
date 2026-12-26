@@ -400,11 +400,140 @@ final class DaemonQueueTests: XCTestCase {
         XCTAssertFalse(job(.paused).canCancel)
         XCTAssertTrue(job(.failed).canRestart)
         XCTAssertFalse(job(.completed).canRestart)
+        XCTAssertTrue(job(.completed).isRepeatable)
+        XCTAssertFalse(job(.failed).isRepeatable)
 
         var later = job(.pending)
         XCTAssertNil(later.startsAt)
         later.scheduledAt = Date().addingTimeInterval(3600)
         XCTAssertNotNil(later.startsAt)
+    }
+
+    // MARK: - Download again
+
+    private func names() -> [String] { manager.downloads.map(\.filename).sorted() }
+
+    private func files() throws -> [String] {
+        try FileManager.default.contentsOfDirectory(atPath: dir.appendingPathComponent("dl").path).sorted()
+    }
+
+    func testDownloadAgainReplacesTheFileAndAddsARow() throws {
+        try useRealDaemon()
+        connect()
+        let first = try add("fast.bin", until: .completed)
+        let saved = dir.appendingPathComponent("dl/fast.bin")
+        XCTAssertEqual(DownloadManager.repeatTitle(first), "Download Again and Replace File")
+        XCTAssertFalse(manager.sharesFile(first))
+        try Data("mine".utf8).write(to: saved)
+        XCTAssertTrue(manager.canRepeat(first))
+        // The second click comes before the answer to the first.
+        manager.repeatDownload(first)
+        manager.repeatDownload(first)
+        XCTAssertTrue(waitUntil {
+            self.manager.downloads.count == 2 && self.manager.downloads.allSatisfy { $0.status == .completed }
+        }, daemonReport())
+        XCTAssertEqual(names(), ["fast.bin", "fast.bin"])
+        XCTAssertEqual(manager.downloads.last?.queueJobId, first.queueJobId, "the new one is on top")
+        XCTAssertEqual(try files(), ["fast.bin"])
+        XCTAssertEqual(try Data(contentsOf: saved).count, 1 << 20)
+        XCTAssertEqual(try daemonJobs().count, 2)
+        XCTAssertNil(manager.queueError)
+        XCTAssertTrue(manager.downloads.allSatisfy(manager.sharesFile))
+
+        // Removing one from the list only leaves the file to the other.
+        manager.deleteDownload(first)
+        XCTAssertTrue(waitUntil { self.manager.downloads.count == 1 })
+        XCTAssertEqual(try files(), ["fast.bin"])
+        XCTAssertFalse(manager.sharesFile(manager.downloads[0]))
+        XCTAssertTrue(manager.canRepeat(manager.downloads[0]))
+    }
+
+    func testDownloadAgainIsNotOfferedWhileTheLinkDownloads() throws {
+        try useRealDaemon()
+        connect()
+        let first = try add("slow.bin", until: .completed)
+        manager.repeatDownload(first)
+        XCTAssertFalse(manager.canRepeat(first), "before the answer")
+        XCTAssertTrue(waitUntil { self.manager.repeatingJobs.isEmpty })
+        XCTAssertEqual(manager.downloads.count, 2, "the row comes with the answer")
+        XCTAssertFalse(manager.canRepeat(first), "while it runs")
+        // The first file stays until the new one is complete.
+        XCTAssertEqual(try Data(contentsOf: dir.appendingPathComponent("dl/slow.bin")).count, 1 << 20)
+        manager.cancelDownload(manager.downloads[0])
+        XCTAssertTrue(waitUntil { self.manager.downloads[0].status == .cancelled }, daemonReport())
+        XCTAssertEqual(try Data(contentsOf: dir.appendingPathComponent("dl/slow.bin")).count, 1 << 20)
+        XCTAssertTrue(manager.canRepeat(first))
+    }
+
+    func testDownloadAgainSaysWhyTheFolderIsRefused() throws {
+        try useRealDaemon()
+        connect()
+        _ = try add("fast.bin", until: .completed)
+        manager.queue.disconnect()
+        try kget("daemon", "stop")
+        try write(config: ["daemon": ["download_dir": try newFolder("other").path]])
+        manager.defaultDownloadPath = dir.appendingPathComponent("other")
+        connect()
+        XCTAssertTrue(waitUntil { self.row("fast.bin")?.status == .completed })
+        manager.repeatDownload(try XCTUnwrap(row("fast.bin")))
+        XCTAssertTrue(waitUntil { self.manager.queueError != nil })
+        let message = try XCTUnwrap(manager.queueError)
+        XCTAssertTrue(message.hasPrefix("“fast.bin” was not downloaded again"), message)
+        XCTAssertEqual(manager.downloads.count, 1)
+        XCTAssertTrue(manager.repeatingJobs.isEmpty)
+    }
+
+    func testDownloadAgainOfAJobThatIsGoneRemovesTheRow() throws {
+        try useRealDaemon()
+        connect()
+        let old = try add("fast.bin", until: .completed)
+        manager.deleteDownload(old)
+        XCTAssertTrue(waitUntil { self.manager.downloads.isEmpty })
+        manager.repeatDownload(old)
+        XCTAssertTrue(waitUntil { self.manager.repeatingJobs.isEmpty })
+        XCTAssertNil(manager.queueError)
+        XCTAssertTrue(manager.downloads.isEmpty)
+    }
+
+    /// Answers as a daemon with these `methods` and one completed job.
+    private func useFakeDaemon(methods: String, handedOff: Bool) throws {
+        let script = """
+        import json, socket, sys
+        s = socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(5); print("ready", flush=True)
+        job = {"id": 1, "state": "completed", "protocol": "torrent", "handed_off": sys.argv[3] == "true",
+               "job": {"url": "magnet:?xt=urn:btih:abc", "output": "/tmp"}}
+        answers = {"version": {"protocol": 1, "methods": sys.argv[2].split()}, "list": {"jobs": [job]}}
+        while True:
+            c = s.accept()[0]
+            for line in c.makefile():
+                r = json.loads(line)
+                c.sendall((json.dumps({"id": r["id"], "result": answers.get(r["method"], {})}) + "\\n").encode())
+        """
+        server?.terminate()
+        server?.waitUntilExit()
+        let socket = dir.appendingPathComponent("daemon.sock").path
+        try? FileManager.default.removeItem(atPath: socket)
+        let python = Process(), output = Pipe()
+        python.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+        python.arguments = ["python3", "-c", script, socket, methods, "\(handedOff)"]
+        python.standardOutput = output
+        try python.run()
+        server = python
+        XCTAssertFalse(output.fileHandleForReading.availableData.isEmpty)
+    }
+
+    func testDownloadAgainIsOfferedOnlyWhenTheDaemonCanDoIt() throws {
+        try useFake(#"{"v":1,"event":"config","key":"x","value":null,"daemon":"reloaded"}"#)
+        for (methods, handedOff, expected) in [("list repeat", false, true), ("list resume", false, false),
+                                               ("list repeat", true, false)] {
+            try useFakeDaemon(methods: methods, handedOff: handedOff)
+            connect()
+            XCTAssertTrue(waitUntil { self.manager.downloads.count == 1 })
+            XCTAssertEqual(DownloadManager.repeatTitle(manager.downloads[0]), "Download Again", "a torrent")
+            XCTAssertEqual(manager.canRepeat(manager.downloads[0]), expected, "\(methods) \(handedOff)")
+            manager.queue.disconnect()
+            XCTAssertFalse(manager.canRepeat(manager.downloads[0]), "without a queue")
+        }
     }
 
     // MARK: - New downloads
@@ -671,6 +800,100 @@ final class DaemonQueueTests: XCTestCase {
         var quit = false
         XCTAssertEqual(manager.queueAtQuit(limit: 0.3) { quit = true }, .terminateLater)
         XCTAssertTrue(waitUntil(5) { quit })
+    }
+
+    // MARK: - The question when quitting
+
+    func testQuittingAsksOnlyWhenSomethingDownloads() throws {
+        try useRealDaemon()
+        connect()
+        let person = FakePerson(.cancel)
+        XCTAssertTrue(manager.quit(asking: person), "an empty list")
+        _ = try add("fast.bin", until: .completed)
+        let time = DateFormatter()
+        time.locale = Locale(identifier: "en_US_POSIX")
+        time.dateFormat = "yyyy-MM-dd HH:mm"
+        try kget("queue", "add", link("slow1.bin"), "--at", time.string(from: Date().addingTimeInterval(7200)))
+        XCTAssertTrue(waitUntil { self.row("slow1.bin")?.startsAt != nil })
+        let held = try add("slow2.bin")
+        manager.pauseDownload(held)
+        XCTAssertTrue(waitUntil { self.row("slow2.bin")?.status == .paused })
+        XCTAssertTrue(manager.quit(asking: person), "completed, scheduled and paused")
+        XCTAssertEqual(person.asked, [])
+
+        _ = try add("slow3.bin")
+        XCTAssertFalse(manager.quit(asking: person))
+        XCTAssertEqual(person.asked, ["1 0"])
+        XCTAssertEqual(row("slow3.bin")?.status, .downloading)
+    }
+
+    func testQuittingCanLeaveTheQueueRunningOrPauseIt() throws {
+        var settings = try config()
+        settings["daemon"] = ["download_dir": dir.appendingPathComponent("dl").path, "max_concurrent": 2]
+        try write(config: settings)
+        try useRealDaemon()
+        connect()
+        for i in 1...4 { start("slow\(i).bin") }
+        XCTAssertTrue(waitUntil { self.manager.runningCount == 2 && self.manager.unconfirmed.isEmpty })
+        XCTAssertTrue(manager.quit(asking: FakePerson(.goOn)))
+        XCTAssertEqual(try daemonJobs().filter { $0["state"] as? String == "running" }.count, 2)
+
+        let person = FakePerson(.pause)
+        XCTAssertTrue(manager.quit(asking: person))
+        XCTAssertEqual(person.asked, ["4 0"])
+        XCTAssertEqual(try daemonJobs().compactMap { $0["state"] as? String }, Array(repeating: "paused", count: 4))
+        // Those that waited did not start in the place of the others.
+        XCTAssertEqual(try files().filter { $0.contains("slow3") || $0.contains("slow4") }, [])
+    }
+
+    func testQuittingShowsTheLinksStillToSend() throws {
+        try useRealDaemon()
+        connect()
+        let links = (1...300).map { link("slow\($0).bin") }
+        XCTAssertTrue(manager.startDownloads(links, outputPath: dir.appendingPathComponent("dl").path, advanced: false))
+        XCTAssertTrue(waitUntil { self.manager.unconfirmed.count > 200 })
+        let changesMind = FakePerson(.goOn, waits: false)
+        XCTAssertFalse(manager.quit(asking: changesMind))
+        XCTAssertEqual(changesMind.asked, ["300 0"])
+        XCTAssertTrue(try XCTUnwrap(changesMind.texts.first).contains(" left. If you quit now, KGet does not download them."))
+
+        XCTAssertTrue(manager.quit(asking: FakePerson(.goOn)))
+        XCTAssertEqual(manager.unconfirmed.count, 0)
+        XCTAssertEqual(try daemonJobs().count, 300)
+    }
+
+    /// The daemon stops answering: the person decides, not a time limit.
+    func testAPauseWithoutAnAnswerDoesNotQuitByItself() throws {
+        try useRealDaemon()
+        connect()
+        _ = try add("slow.bin")
+        kill(try XCTUnwrap(daemonPid()), SIGSTOP)
+        let person = FakePerson(.pause, waits: true, limit: 0.5)
+        XCTAssertFalse(manager.quit(asking: person))
+        XCTAssertEqual(person.texts, ["1 left. If you quit now, it goes on in the background."])
+    }
+
+    func testAQueueThatStopsWhilePausingDoesNotCountAsPaused() throws {
+        try useRealDaemon()
+        connect()
+        _ = try add("slow.bin")
+        let pid = try XCTUnwrap(daemonPid())
+        manager.kgetBinaryPath = { nil } // it does not start again
+        kill(pid, SIGSTOP)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { kill(pid, SIGKILL) }
+        let person = FakePerson(.pause, limit: 2)
+        XCTAssertFalse(manager.quit(asking: person))
+        XCTAssertEqual(person.lastText, "The download queue stopped with 1 left. If you quit now, it goes on when it starts again.")
+    }
+
+    func testTheQuestionSaysWhatHappensToEachDownload() {
+        XCTAssertEqual(QuitAlerts.title(1), "Quit while a download is in progress?")
+        XCTAssertEqual(QuitAlerts.title(3), "Quit while 3 downloads are in progress?")
+        XCTAssertFalse(QuitAlerts.text(queued: 2, own: 0, signIn: 0).contains("in the app"))
+        XCTAssertTrue(QuitAlerts.text(queued: 2, own: 1, signIn: 0).contains("One of them runs in the app and stops"))
+        XCTAssertFalse(QuitAlerts.text(queued: 0, own: 2, signIn: 0).contains("queue"))
+        XCTAssertFalse(QuitAlerts.text(queued: 0, own: 2, signIn: 0).contains("sign-in"))
+        XCTAssertTrue(QuitAlerts.text(queued: 0, own: 1, signIn: 1).contains("one download needs its link added again"))
     }
 
     /// The person deletes the row while the daemon does not answer.
@@ -1054,6 +1277,113 @@ final class DaemonQueueTests: XCTestCase {
         XCTAssertNotNil(manager.folderNotice)
     }
 
+    private func restarted(from old: String?) -> Bool {
+        waitUntil(30) {
+            !self.manager.restartingQueue && self.manager.queueDaemon != nil && self.manager.queueDaemon?.process != old
+        }
+    }
+
+    func testTheAppRestartsTheQueueItStartedWithoutAsking() throws {
+        try useRealDaemon()
+        XCTAssertEqual(manager.queueStatus, "Stopped")
+        connect()
+        XCTAssertEqual(manager.queueStatus, "Running")
+        XCTAssertTrue(manager.startedQueueDaemon)
+        let daemon = try XCTUnwrap(manager.queueDaemon)
+        XCTAssertEqual(daemon.version, try kget("--version").split(separator: " ").last.map { $0.trimmingCharacters(in: .newlines) })
+        manager.appVersion = daemon.version
+        XCTAssertFalse(manager.queueIsOld)
+        XCTAssertEqual(manager.queueDetails, "Version \(daemon.version)")
+
+        let job = try XCTUnwrap(try add("slow.bin").queueJobId)
+        manager.confirmQueueRestart = { XCTFail("asked"); return false }
+        manager.askToRestartQueue()
+        XCTAssertEqual(manager.queueStatus, "Restarting…")
+        XCTAssertTrue(restarted(from: daemon.process))
+        XCTAssertTrue(manager.startedQueueDaemon)
+        XCTAssertNil(manager.queueError)
+        XCTAssertTrue(waitUntil(20) { self.row("slow.bin")?.status == .completed })
+        XCTAssertEqual(row("slow.bin")?.queueJobId, job)
+    }
+
+    func testAQueueOfAnotherProgramRestartsOnlyAfterAsking() throws {
+        try useRealDaemon()
+        try kget("daemon")
+        manager.appVersion = "99.0.0" // old and idle, but not the app's
+        connect()
+        let first = try XCTUnwrap(manager.queueDaemon)
+        XCTAssertFalse(manager.startedQueueDaemon)
+        XCTAssertTrue(manager.queueIsOld)
+        XCTAssertEqual(manager.queueDetails, "Version \(first.version) (KGet is 99.0.0), started by another program")
+        XCTAssertFalse(manager.restartingQueue)
+
+        var asked = 0
+        manager.confirmQueueRestart = { asked += 1; return false }
+        manager.askToRestartQueue()
+        XCTAssertFalse(manager.restartingQueue)
+        manager.confirmQueueRestart = { asked += 1; return true }
+        manager.askToRestartQueue()
+        XCTAssertTrue(restarted(from: first.process))
+        XCTAssertEqual(asked, 2)
+        XCTAssertTrue(manager.startedQueueDaemon)
+    }
+
+    func testAnOldQueueRestartsByItselfOnceWhenNothingDownloads() throws {
+        try useRealDaemon()
+        connect()
+        let first = try XCTUnwrap(manager.queueDaemon)
+        manager.queue.disconnect()
+        manager.appVersion = "99.0.0"
+        manager.startQueue()
+        XCTAssertTrue(restarted(from: first.process))
+        // The new one is as old: no second time, only the notice.
+        let second = manager.queueDaemon
+        XCTAssertFalse(waitUntil(1.5) { self.manager.restartingQueue })
+        XCTAssertEqual(manager.queueDaemon, second)
+        XCTAssertTrue(manager.queueIsOld)
+    }
+
+    func testAnOldQueueThatDownloadsWaitsForThePerson() throws {
+        try useRealDaemon()
+        connect()
+        let first = try XCTUnwrap(manager.queueDaemon)
+        _ = try add("slow.bin")
+        manager.queue.disconnect()
+        manager.appVersion = "99.0.0"
+        connect()
+        XCTAssertFalse(waitUntil(1) { self.manager.restartingQueue })
+        XCTAssertEqual(manager.queueDaemon, first)
+        XCTAssertTrue(manager.queueIsOld)
+
+        // The old version stays until a restart, so it must not hide an error.
+        manager.queueLacksTorrent = true
+        XCTAssertEqual(manager.queueProblem, .old(version: first.version))
+        manager.queueError = "It did not stop."
+        XCTAssertEqual(manager.queueProblem, .error("It did not stop."))
+        manager.queueError = nil
+        manager.appVersion = first.version
+        XCTAssertEqual(manager.queueProblem, .noTorrent)
+        manager.queueLacksTorrent = false
+        XCTAssertNil(manager.queueProblem)
+        manager.queue.disconnect()
+        manager.queueError = "x"
+        manager.queueState = .unavailable("Stopped.")
+        XCTAssertEqual(manager.queueProblem, .unavailable("Stopped."))
+    }
+
+    /// A daemon the app started died before it answered; another program's,
+    /// started later, is not the app's.
+    func testAQueueStartedAfterTheAppsOneDiedIsNotTheApps() throws {
+        try useRealDaemon()
+        let real = manager.queue.launch
+        manager.queue.launch = { ("/usr/bin/true", real().environment) } // ends well, and nothing answers
+        manager.startQueue()
+        XCTAssertTrue(waitUntil { if case .unavailable = self.manager.queueState { return true } else { return false } })
+        try kget("daemon")
+        XCTAssertTrue(waitUntil(30) { self.manager.queueState == .connected })
+        XCTAssertFalse(manager.startedQueueDaemon)
+    }
+
     func testTheNoticeStaysWhenAFrozenDaemonDidNotRestart() throws {
         try useRealDaemon()
         connect()
@@ -1063,9 +1393,11 @@ final class DaemonQueueTests: XCTestCase {
         kill(pid, SIGSTOP)
         manager.restartQueue(useFolder: false)
         XCTAssertTrue(waitUntil(40) { !self.manager.restartingQueue })
+        XCTAssertTrue(waitUntil { self.manager.queueStatus == "Not available" }, manager.queueStatus)
         kill(pid, SIGCONT)
         XCTAssertTrue(waitUntil(30) { self.manager.queueState == .connected })
         XCTAssertEqual(daemonPid(), pid)
+        XCTAssertTrue(waitUntil { self.manager.queueError?.contains("was not restarted") == true })
         XCTAssertNotNil(manager.settingNotices[.limit])
     }
 
@@ -1218,5 +1550,39 @@ final class DaemonQueueTests: XCTestCase {
     func testAnAbsurdSpeedLimitDoesNotCrash() {
         manager.speedLimitKBPerSecond = "9223372036854775807"
         XCTAssertNil(manager.speedLimitBytesPerSecond())
+    }
+}
+
+/// Answers the questions of quitting. With `waits` false, gives up as soon as
+/// there is something to wait for.
+final class FakePerson: QuitPrompts {
+    private let choice: QuitChoice, waits: Bool, limit: TimeInterval
+    private(set) var asked: [String] = [], texts: [String] = [], lastText = ""
+
+    init(_ choice: QuitChoice, waits: Bool = true, limit: TimeInterval = 60) {
+        self.choice = choice
+        self.waits = waits
+        self.limit = limit
+        // As NSApplication does; there is none in the tests.
+        CFRunLoopAddCommonMode(CFRunLoopGetMain(), CFRunLoopMode(RunLoop.Mode.modalPanel.rawValue as CFString))
+    }
+
+    func ask(queued: Int, own: Int, signIn: Int) -> QuitChoice {
+        asked.append("\(queued) \(own)" + (signIn > 0 ? " sign-in \(signIn)" : ""))
+        return choice
+    }
+
+    func wait(_ title: String, left: @escaping () -> Int, text: @escaping (Int) -> String) -> Bool {
+        let end = Date().addingTimeInterval(limit)
+        var count = left()
+        if count > 0 { texts.append(text(count)) }
+        while count > 0 {
+            lastText = text(count)
+            if !waits || Date() > end { return false }
+            // The mode the app's own windows wait in.
+            RunLoop.main.run(mode: .modalPanel, before: Date().addingTimeInterval(0.01))
+            count = left()
+        }
+        return true
     }
 }
