@@ -187,7 +187,7 @@ started, removed from the queue) gets a final `error`: a cancel has code
 
 | Event | Fields | Meaning |
 |-------|--------|---------|
-| `config` | `key`, `value` (`null` = the default), `daemon`, `daemon_message` (only with `failed`) | The setting was saved (exit 0) |
+| `config` | `key`, `value` (`null` = the default; always `true` or `false` for `optimization.auto_referer`), `daemon`, `daemon_message` (only with `failed`) | The setting was saved (exit 0) |
 
 `daemon` is `reloaded` (it uses the setting now), `not_running`,
 `restart_required` (saved, used after a restart: always so for a new
@@ -203,6 +203,9 @@ meaning). When a frontend needs information that is only in a `status`
 message, add a structured event or field instead of parsing the text — the
 `phase` event replaced the macOS app's `"SHA256"`/`"Calculating"` string match
 this way (the app keeps that match only as a fallback for older binaries).
+
+`tests/contract/` lists the events, daemon methods and fields that frontends rely on,
+and `tests/contract_tests.rs` fails when one is removed, renamed or changes type.
 
 ## Feature Flags
 

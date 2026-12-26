@@ -13,6 +13,7 @@ enum SharedSetting: String, CaseIterable {
     case folder = "daemon.download_dir"
     case ytdlp = "ytdlp_path"
     case limit = "bandwidth.limit"
+    case referer = "optimization.auto_referer"
 
     /// What the app knows about the value in config.json.
     enum Sync: String {
@@ -42,10 +43,12 @@ extension DownloadManager {
         case .folder: return defaultDownloadPath.path
         case .ytdlp: return ytdlpPath.trimmingCharacters(in: .whitespacesAndNewlines)
         case .limit: return speedLimitBytesPerSecond().map(String.init) ?? ""
+        case .referer: return String(autoReferer)
         }
     }
 
     private func isDefault(_ setting: SharedSetting) -> Bool {
+        if setting == .referer { return autoReferer }
         guard setting == .folder else { return value(of: setting).isEmpty }
         let downloads = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
         return defaultDownloadPath.path == downloads?.path
@@ -66,6 +69,8 @@ extension DownloadManager {
         case .ytdlp:
             let path = stored as? String ?? ""
             if path != value(of: .ytdlp) { ytdlpPath = path }
+        case .referer:
+            autoReferer = stored as? Bool ?? true
         case .limit:
             let bytes = (stored as? NSNumber).map { Int(clamping: $0.uint64Value) } ?? 0
             if bytes != speedLimitBytesPerSecond() ?? 0 {
