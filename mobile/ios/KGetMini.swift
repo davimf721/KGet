@@ -18,10 +18,11 @@ final class Listener: KgetEventListener, @unchecked Sendable {
 final class Model: ObservableObject {
     @Published var url = UserDefaults.standard.string(forKey: "url") ?? "https://proof.ovh.net/files/10Mb.dat"
     @Published var state: JobState?
-    @Published var progress = JobProgressRecord(
-        bytes: 0, total: nil, percent: nil, speedBps: 0, etaSecs: nil, torrent: nil)
+    @Published var progress = Model.noProgress
     @Published var message = ""
 
+    private static let noProgress = JobProgressRecord(
+        bytes: 0, total: nil, percent: nil, speedBps: 0, etaSecs: nil, torrent: nil)
     private var engine: KgetEngine?
     private var job: UInt64?
 
@@ -45,6 +46,9 @@ final class Model: ObservableObject {
     func start() {
         guard let engine else { return }
         message = ""
+        // Nothing of the last download stays on the screen.
+        state = nil
+        progress = Self.noProgress
         // The current directory of an iOS app is `/`: always say where to save.
         let folder = URL.documentsDirectory.path + "/"
         do {

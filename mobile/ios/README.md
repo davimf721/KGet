@@ -19,6 +19,10 @@ server on this Mac and compares it with the original. The first start of a new s
 takes a few minutes. `--build-only` stops before the simulator.
 Set `KGET_SIM_SET` to a folder to keep the simulated devices on another disk.
 
+If you set `CARGO_TARGET_DIR`, do not use `/tmp`: the simulator does not write the log of the app
+there, and the script fails. Write the path with the same upper and lower case as on the disk, or the
+app does not open ("No such process").
+
 There is no Xcode project: the app is one Swift file. A real device needs signing, so it needs one.
 
 Tested on 2026-12-26 in the iOS 27.3 simulator (Xcode's arm64 runtime): 20 MB downloaded, with

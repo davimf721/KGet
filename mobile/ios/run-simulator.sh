@@ -83,10 +83,15 @@ simctl install "$ID" "$APP"
 LOG="$WORK/app.log"
 simctl launch --terminate-running-process --stdout="$LOG" --stderr="$WORK/app.err" \
     "$ID" "$APP_ID" -url "http://127.0.0.1:$(cat "$WORK/port")/sample.bin" -autostart YES
+events() { # how many; 0 without a log
+    local n
+    n="$(grep -c '^KGET progress' "$LOG" 2>/dev/null)" || true
+    echo "${n:-0}"
+}
 SHOT=
 for _ in $(seq 120); do
     # Not at once: the first events arrive while the app is still opening.
-    if [ -z "$SHOT" ] && [ "$(grep -c '^KGET progress' "$LOG" 2>/dev/null)" -ge 6 ]; then
+    if [ -z "$SHOT" ] && [ "$(events)" -ge 6 ]; then
         simctl io "$ID" screenshot "$WORK/downloading.png" >/dev/null 2>&1 || true
         SHOT=1
     fi
@@ -96,7 +101,12 @@ done
 simctl io "$ID" screenshot "$WORK/done.png" >/dev/null 2>&1 || true
 
 FILE="$(simctl get_app_container "$ID" "$APP_ID" data)/Documents/sample.bin"
-PROGRESS="$(grep -c '^KGET progress' "$LOG" || true)"
+PROGRESS="$(events)"
+if [ ! -s "$LOG" ]; then
+    echo "FAIL: the simulator did not write the log of the app: $LOG" >&2
+    echo "Build in another folder (CARGO_TARGET_DIR), not in /tmp." >&2
+    exit 1
+fi
 if ! cmp "$WORK/sample.bin" "$FILE" || [ "$PROGRESS" -lt 3 ]; then
     echo "FAIL: $PROGRESS progress events; the app said:" >&2
     tail -5 "$LOG" "$WORK/app.err" >&2
