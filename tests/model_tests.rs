@@ -535,6 +535,35 @@ async fn hf_rejects_path_traversal_from_listing() {
     assert!(err.to_string().contains("unsafe"), "{err}");
 }
 
+/// A server that names no commit: the revision itself is shortened for the
+/// status line, between characters.
+#[tokio::test(flavor = "multi_thread")]
+async fn hf_accepts_a_revision_in_any_alphabet() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(wiremock::matchers::path_regex(
+            "^/api/models/org/repo/revision/",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "siblings": [{"rfilename": "a.txt", "size": 1, "blobId": "d".repeat(40)}]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(wiremock::matchers::path_regex("/resolve/.*/a.txt$"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"x".to_vec()))
+        .mount(&server)
+        .await;
+    let dir = tmp();
+    let opts = hf_opts(&server, &dir.path().join("repo"));
+    // Byte 12 is inside the last character.
+    let url = "hf://org/repo@11-letters-é";
+    let done = blocking(move || hf::download(url, &opts, &transfer()))
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(done.path.join("a.txt")).unwrap(), b"x");
+}
+
 // ============================================================================
 // Ollama
 // ============================================================================

@@ -1730,9 +1730,8 @@ impl KGetGui {
         for pattern in patterns {
             if let Some(idx) = s.find(pattern) {
                 let start = s[..idx]
-                    .rfind(|c: char| !c.is_numeric() && c != '.' && c != ' ')
-                    .map(|i| i + 1)
-                    .unwrap_or(0);
+                    .trim_end_matches(|c: char| c.is_numeric() || c == '.' || c == ' ')
+                    .len();
                 let speed = s[start..idx + pattern.len()].trim().to_string();
                 if !speed.is_empty() {
                     return Some(speed);
@@ -2297,7 +2296,9 @@ impl KGetGui {
                 parts.last().unwrap_or(&"")
             )
         } else {
-            format!("…{}", &path[path.len().saturating_sub(max_len - 1)..])
+            let from = path.len().saturating_sub(max_len - 1);
+            let start = (from..path.len()).find(|i| path.is_char_boundary(*i));
+            format!("…{}", &path[start.unwrap_or(path.len())..])
         }
     }
 
@@ -3048,12 +3049,7 @@ impl KGetGui {
                     );
 
                     // Filename
-                    let max_chars = ((item_width - 320.0) / 7.5).max(20.0) as usize;
-                    let display_name = if download.filename.len() > max_chars {
-                        format!("{}…", &download.filename[..max_chars])
-                    } else {
-                        download.filename.clone()
-                    };
+                    let display_name = card_name(&download.filename, item_width);
                     ui.label(
                         egui::RichText::new(&display_name)
                             .size(14.0)
@@ -3478,6 +3474,12 @@ fn ellipsize(text: &str, max: usize) -> String {
     format!("{}…", &text[..end])
 }
 
+/// The file name on a download card `card_width` points wide.
+fn card_name(filename: &str, card_width: f32) -> String {
+    let max = ((card_width - 320.0) / 7.5).max(20.0) as usize;
+    ellipsize(filename, max)
+}
+
 /// The "Tags" field: comma-separated, as `--tag` takes them; blank entries
 /// are skipped, so an empty field means no tags.
 fn parse_tags(text: &str) -> Result<Vec<String>, String> {
@@ -3811,6 +3813,14 @@ mod tests {
         window: mpsc::Receiver<WorkerToGuiMessage>,
         open: Arc<AtomicBool>,
         active: Arc<AtomicUsize>,
+    }
+
+    #[test]
+    fn the_speed_is_found_after_any_character() {
+        for before in ["", "a: ", "—", "é", "速度："] {
+            let speed = KGetGui::extract_speed(&format!("{before}1.5 MB/s"));
+            assert_eq!(speed.as_deref(), Some("1.5 MB/s"), "{before}");
+        }
     }
 
     #[test]
@@ -4223,6 +4233,40 @@ mod tests {
             let cut = ellipsize(&path, max);
             assert!(cut.len() <= max + '…'.len_utf8(), "{max}: {cut}");
         }
+    }
+
+    #[test]
+    fn long_file_names_fit_the_card_in_any_alphabet() {
+        for name in [
+            "relatório de manutenção e ação técnica à distância.pdf",
+            "отчёт о техническом обслуживании.pdf",
+            "年度技术维护报告最终版本下载.pdf",
+        ] {
+            // From the narrowest card to one where the whole name fits.
+            for width in (300..1200).step_by(5) {
+                let shown = card_name(name, width as f32);
+                let start = shown.trim_end_matches('…');
+                assert!(name.starts_with(start) && !start.is_empty(), "{shown}");
+            }
+            assert!(card_name(name, 300.0).ends_with('…'));
+            assert_eq!(card_name(name, 1200.0), name);
+        }
+        assert_eq!(card_name("a.iso", 300.0), "a.iso");
+    }
+
+    #[test]
+    fn long_folder_names_are_cut_between_characters() {
+        // One folder: its end is shown. "a" moves the cut by one byte.
+        for start in ["", "a", "aa"] {
+            for folder in ["ação".repeat(12), "下载".repeat(12)] {
+                let folder = format!("{start}{folder}");
+                let shown = KGetGui::truncate_path(&folder, 36);
+                let end = shown.strip_prefix('…').unwrap();
+                assert!(folder.ends_with(end) && !end.is_empty(), "{shown}");
+                assert!(end.len() < 36, "{shown}");
+            }
+        }
+        assert_eq!(KGetGui::truncate_path("下载", 36), "下载");
     }
 
     #[test]
