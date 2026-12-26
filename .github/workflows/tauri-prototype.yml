@@ -72,12 +72,23 @@ jobs:
         run: |
           (cd prototypes/tauri && cargo tauri build --bundles deb,appimage)
           find target/release/bundle -maxdepth 2 -type f \( -name '*.deb' -o -name '*.AppImage' \) -printf 'RESULT linux tauri-bundle %s %f\n'
+          cp target/release/bundle/appimage/*.AppImage tauri.AppImage
+      - name: Downloads through the page, from the AppImage
+        shell: bash
+        env: { APPIMAGE_EXTRACT_AND_RUN: "1" }
+        run: dbus-run-session -- xvfb-run -a -s "-screen 0 1280x900x24" timeout 150 python3 prototypes/tauri/measure/e2e.py ./tauri.AppImage
       - uses: actions/upload-artifact@v4
         if: always()
         with: { name: tauri-linux, path: out, retention-days: 14 }
-      - name: What the user has to install (clean Ubuntu 22.04)
-        run: |
-          apt-get download --print-uris libwebkit2gtk-4.1-0 | awk '{print "RESULT linux webkitgtk .deb bytes", $3}'
+  webkit:
+    # What the .deb brings along on a system without WebKitGTK.
+    runs-on: ubuntu-latest
+    container: mirror.gcr.io/library/ubuntu:22.04
+    steps:
+      - run: |
+          apt-get update > /dev/null
+          apt-get install -s --no-install-recommends libwebkit2gtk-4.1-0 | grep newly
+          apt-get install -y --no-install-recommends --print-uris libwebkit2gtk-4.1-0 | awk '/^.http/ {s += $3; n++} END {print "RESULT webkitgtk with dependencies on a bare system:", n, "packages,", s, "bytes to download"}'
   windows:
     runs-on: windows-latest
     env:

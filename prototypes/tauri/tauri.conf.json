@@ -14,7 +14,7 @@
   "bundle": {
     "active": true,
     "targets": "all",
-    "category": "Network",
+    "category": "Utility",
     "shortDescription": "KGet download manager (Tauri prototype)",
     "icon": ["icons/icon.png", "icons/icon.ico", "icons/icon.icns"]
   }
