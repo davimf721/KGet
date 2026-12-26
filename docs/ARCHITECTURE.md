@@ -189,6 +189,9 @@ message, add a structured event or field instead of parsing the text — the
 `phase` event replaced the macOS app's `"SHA256"`/`"Calculating"` string match
 this way (the app keeps that match only as a fallback for older binaries).
 
+`tests/contract/` lists the events, daemon methods and fields that frontends rely on,
+and `tests/contract_tests.rs` fails when one is removed, renamed or changes type.
+
 ## Feature Flags
 
 | Flag | Adds |
