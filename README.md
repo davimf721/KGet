@@ -780,6 +780,7 @@ RUSTFLAGS="--cfg reqwest_unstable" cargo build --release --features http3
 # UniFFI bindings (Swift/Kotlin) for native apps
 ./scripts/gen-bindings.sh            # into bindings/
 ./scripts/build-xcframework.sh       # macOS/iOS XCFramework
+./mobile/ios/run-simulator.sh        # smallest iOS app, tested in the simulator
 
 # Native macOS app + DMG (requires Xcode)
 ./build-native-macos.sh
