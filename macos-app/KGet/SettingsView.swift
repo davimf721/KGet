@@ -89,6 +89,7 @@ struct SettingsView: View {
                                 .lineLimit(1)
                                 .truncationMode(.middle)
                                 .frame(maxWidth: 200, alignment: .trailing)
+                                .help(downloadPath)
                             Button("Choose…") { selectDownloadFolder() }
                                 .buttonStyle(.bordered)
                                 .controlSize(.small)
@@ -213,6 +214,7 @@ struct SettingsView: View {
                             TextField("/opt/homebrew/bin/yt-dlp", text: $ytdlpPath)
                                 .textFieldStyle(.roundedBorder)
                                 .frame(width: 170)
+                                .help(ytdlpPath)
                             Button("Choose…") {
                                 let panel = NSOpenPanel()
                                 panel.canChooseFiles = true
@@ -220,6 +222,8 @@ struct SettingsView: View {
                                 panel.allowsMultipleSelection = false
                                 if panel.runModal() == .OK, let url = panel.url { ytdlpPath = url.path }
                             }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
                         }
                     }
                     SettingNoticeRow(notice: downloadManager.settingNotices[.ytdlp])
@@ -525,7 +529,8 @@ struct GlassRow<Trailing: View>: View {
             }
 
             Spacer()
-            trailing
+            // Before the labels, which can wrap; a button would be cut.
+            trailing.layoutPriority(1)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 11)
