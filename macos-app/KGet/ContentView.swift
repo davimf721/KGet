@@ -560,7 +560,7 @@ struct ContentView: View {
 
     private func startDownload() {
         guard !urlInput.isEmpty else { return }
-        if downloadManager.startDownload(url: urlInput, advanced: useAdvancedMode) { urlInput = "" }
+        if downloadManager.startOrList(urlInput, advanced: useAdvancedMode) { urlInput = "" }
     }
 
     private func pasteAndDownload() {

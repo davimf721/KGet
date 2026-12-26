@@ -640,7 +640,9 @@ extension DownloadManager {
         if event["type"] as? String == "state" { queueRevisions[id, default: 0] += 1 }
         guard let index = downloads.firstIndex(where: { $0.queueJobId == id }) else {
             // Added by another program: `kget queue add`, the extension...
-            if event["type"] as? String != "removed" { refreshJob(id) }
+            guard event["type"] as? String != "removed" else { return }
+            // Or one just sent from here, whose answer is on its way.
+            if unconfirmed.values.contains(where: { $0.step == .sent }) { unknownJobs.insert(id) } else { refreshJob(id) }
             return
         }
         switch event["type"] as? String {

@@ -110,7 +110,7 @@ class ServiceProvider: NSObject {
         
         for item in items {
             if let urlString = item.string(forType: .URL) ?? item.string(forType: .string) {
-                DownloadManager.shared.startDownload(url: urlString)
+                DownloadManager.shared.startOrList(urlString)
             }
         }
     }

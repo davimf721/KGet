@@ -127,7 +127,7 @@ struct MenuBarView: View {
                     .font(.system(size: 13))
                     .onSubmit {
                         guard !quickURL.isEmpty else { return }
-                        downloadManager.startDownload(url: quickURL)
+                        downloadManager.startOrList(quickURL)
                         quickURL = ""
                     }
 
@@ -170,7 +170,7 @@ struct MenuBarView: View {
             // Paste button
             Button {
                 if let string = NSPasteboard.general.string(forType: .string) {
-                    downloadManager.startDownload(url: string)
+                    downloadManager.startOrList(string)
                 }
             } label: {
                 Image(systemName: "doc.on.clipboard")

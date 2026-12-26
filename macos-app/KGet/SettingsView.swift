@@ -504,8 +504,34 @@ struct NewDownloadSheet: View {
     @State private var verifyChecksum = false
     @State private var expectedSHA256 = ""
     @State private var validationError: String?
+    @State private var answer = UrlPattern.none
+    @State private var answeredLink = ""
+    @State private var usesPattern = true
 
-    var isISO: Bool { url.lowercased().hasSuffix(".iso") }
+    /// Never the answer for an earlier link.
+    private var pattern: UrlPattern {
+        guard usesPattern, UrlPattern.isLikely(url) else { return .none }
+        return answeredLink == url ? answer : .checking
+    }
+    private var patternLinks: [String]? {
+        if case .links(let links) = pattern { return links }
+        return nil
+    }
+    private var canStart: Bool {
+        guard !url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+        if case .invalid = pattern { return false }
+        return pattern != .checking && !(patternLinks != nil && patternProblem != nil)
+    }
+    private var patternProblem: String? {
+        patternLinks == nil ? nil : downloadManager.patternProblem(folder: outputPath)
+    }
+
+    /// The one file to download, if the link does not stand for several.
+    private var singleLink: String {
+        if case .one(let link) = pattern { return link }
+        return url
+    }
+    var isISO: Bool { patternLinks == nil && singleLink.lowercased().hasSuffix(".iso") }
 
     var body: some View {
         VStack(spacing: 20) {
@@ -538,6 +564,11 @@ struct NewDownloadSheet: View {
                         TextField("https://…", text: $url).textFieldStyle(.plain).font(.system(size: 13))
                     }
                     .padding(.horizontal, 14).padding(.vertical, 10)
+
+                    if UrlPattern.isLikely(url) {
+                        GlassDivider()
+                        UrlPatternRow(pattern: pattern, isOn: $usesPattern)
+                    }
                 }
 
                 GlassSection(header: "Save to") {
@@ -574,7 +605,7 @@ struct NewDownloadSheet: View {
                 }
             }
 
-            if let err = validationError ?? downloadManager.lastStartError {
+            if let err = patternProblem ?? validationError ?? downloadManager.lastStartError {
                 HStack(spacing: 6) {
                     Image(systemName: "exclamationmark.triangle.fill")
                     Text(err)
@@ -588,10 +619,10 @@ struct NewDownloadSheet: View {
                     .keyboardShortcut(.escape)
                     .buttonStyle(GlassButtonStyle())
                 Spacer()
-                Button("Download") { startDownload() }
+                Button(patternLinks.map { "Download \($0.count.formatted()) Files" } ?? "Download") { startDownload() }
                     .keyboardShortcut(.return)
                     .buttonStyle(.borderedProminent)
-                    .disabled(url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(!canStart)
             }
         }
         .padding(20)
@@ -607,6 +638,15 @@ struct NewDownloadSheet: View {
                clip.hasPrefix("http") || clip.hasPrefix("magnet:") || clip.hasPrefix("ftp:") {
                 url = clip
             }
+        }
+        .task(id: PatternQuery(link: url, isOn: usesPattern)) {
+            guard pattern == .checking else { return }
+            // Until the person stops typing.
+            guard (try? await Task.sleep(nanoseconds: 300_000_000)) != nil else { return }
+            let link = url, result = await downloadManager.expand(link)
+            guard !Task.isCancelled else { return }
+            answer = result
+            answeredLink = link
         }
         // Another link while the sheet is open replaces the one shown.
         .onChange(of: downloadManager.incomingLink) { link in
@@ -626,9 +666,22 @@ struct NewDownloadSheet: View {
         if panel.runModal() == .OK, let u = panel.url { outputPath = u.path }
     }
 
+    private struct PatternQuery: Equatable {
+        let link: String
+        let isOn: Bool
+    }
+
     private func startDownload() {
+        if let links = patternLinks {
+            if downloadManager.startDownloads(links, outputPath: outputPath, advanced: useAdvancedMode) {
+                dismiss()
+            } else {
+                validationError = downloadManager.lastStartError
+            }
+            return
+        }
         let ok = downloadManager.startDownload(
-            url: url, outputPath: outputPath,
+            url: singleLink, outputPath: outputPath,
             advanced: useAdvancedMode, verifyISO: verifyChecksum,
             expectedSHA256: expectedSHA256
         )
