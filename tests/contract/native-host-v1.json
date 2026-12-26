@@ -1,0 +1,109 @@
+{
+  "version": 1,
+  "requests": {
+    "ping": { "fields": {}, "example": { "id": 1, "type": "ping" } },
+    "version": { "fields": {}, "example": { "id": 2, "type": "version" } },
+    "download": {
+      "fields": {
+        "url": "string", "filename?": "string", "referrer?": "string", "turbo?": "bool",
+        "headers?": "object", "send_cookies?": "bool", "cookies?": "string", "tags?": ["string"]
+      },
+      "example": {
+        "id": 3, "type": "download", "url": "https://example.com/a.iso", "filename": "a.iso",
+        "referrer": "https://example.com/", "turbo": true, "headers": { "X-Test": "1" },
+        "send_cookies": true, "cookies": "sid=1", "tags": ["web"]
+      }
+    },
+    "list": { "fields": { "limit?": "int" }, "example": { "id": 4, "type": "list", "limit": 5 } },
+    "get": { "fields": { "job": "int" }, "example": { "id": 5, "type": "get", "job": 7 } },
+    "pause": { "fields": { "job": "int" }, "example": { "id": 6, "type": "pause", "job": 7 } },
+    "resume": { "fields": { "job": "int" }, "example": { "id": 7, "type": "resume", "job": 7 } },
+    "cancel": { "fields": { "job": "int" }, "example": { "id": 8, "type": "cancel", "job": 7 } },
+    "remove": { "fields": { "job": "int" }, "example": { "id": 9, "type": "remove", "job": 7 } },
+    "subscribe": {
+      "fields": { "ids?": ["int"], "progress?": "bool" },
+      "example": { "id": 10, "type": "subscribe", "ids": [7], "progress": false }
+    },
+    "open": { "fields": { "job": "int" }, "example": { "id": 11, "type": "open", "job": 7 } },
+    "reveal": { "fields": { "job": "int" }, "example": { "id": 12, "type": "reveal", "job": 7 } }
+  },
+  "results": {
+    "ping": { "pong": "bool", "kget": "string", "protocol": "int" },
+    "version": { "kget": "string", "protocol": "int", "daemon": "@daemon_version" },
+    "download": "@job",
+    "list": { "jobs": ["@job"] },
+    "get": "@job",
+    "pause": "@job",
+    "resume": "@job",
+    "cancel": "@job",
+    "remove": "@job",
+    "subscribe": { "subscribed": "bool" },
+    "open": { "path": "string", "launched": "bool" },
+    "reveal": { "path": "string", "launched": "bool" }
+  },
+  "messages": {
+    "reply": { "id": "any", "type": "string", "ok": "bool", "result": "object" },
+    "error": {
+      "id": "any|null", "type": "string", "ok": "bool",
+      "error": { "code": "int", "message": "string" }
+    },
+    "event": { "type": "=event", "event": "object" },
+    "event_stream_closed": { "type": "=event_stream_closed" }
+  },
+  "examples": {
+    "job": {
+      "id": 7,
+      "job": {
+        "url": "https://example.com/a.iso", "output": "/home/ana/Downloads/a.iso",
+        "protocol": null, "advanced": false, "verify_iso": false, "sha256": null,
+        "checksum": null, "checksum_url": null, "headers": [], "quality": "best",
+        "resume": false, "overwrite": "rename", "retries": 3, "timeout": 30, "extract": false,
+        "save_credentials": false, "include": [], "exclude": [], "revision": null,
+        "hf_cache": false, "parallel_files": 4, "tags": [], "organize": null, "base_dir": null,
+        "duplicates": null, "dedupe": false
+      },
+      "protocol": "http", "state": "running", "created_at": 1797735600,
+      "started_at": 1797735601, "finished_at": null,
+      "progress": {
+        "bytes": 50, "total": 200, "percent": 25.0, "speed_bps": 10, "eta_secs": 15
+      },
+      "path": null, "error": null, "handed_off": false, "scheduled_at": null,
+      "metered_pause": false
+    },
+    "events": [
+      { "type": "event", "event": { "type": "state", "id": 7, "state": "running", "error": null } },
+      {
+        "type": "event",
+        "event": {
+          "type": "download", "id": 7,
+          "event": {
+            "event": "started", "url": "https://example.com/a.iso", "protocol": "http",
+            "advanced": false, "output": "/home/ana/Downloads/a.iso"
+          }
+        }
+      },
+      {
+        "type": "event",
+        "event": {
+          "type": "download", "id": 7,
+          "event": {
+            "event": "progress", "bytes": 100, "total": 200, "percent": 50.0, "speed_bps": 10,
+            "eta_secs": 10, "progress": 0.5
+          }
+        }
+      },
+      {
+        "type": "event",
+        "event": {
+          "type": "download", "id": 7,
+          "event": { "event": "saved", "path": "/home/ana/Downloads/a (1).iso", "bytes": 200 }
+        }
+      },
+      {
+        "type": "event",
+        "event": { "type": "state", "id": 7, "state": "failed", "error": "HTTP error 503" }
+      },
+      { "type": "event", "event": { "type": "removed", "id": 7 } }
+    ]
+  }
+}
