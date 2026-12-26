@@ -58,6 +58,11 @@ impl Fixture {
     /// Version 1.0.0 installed and [`VERSION`] released; `sums` changes the
     /// published SHA-256.
     async fn new(sums: impl Fn(String) -> String) -> Self {
+        Self::slow(sums, Duration::ZERO).await
+    }
+
+    /// The question for the newest release is answered after `delay`.
+    async fn slow(sums: impl Fn(String) -> String, delay: Duration) -> Self {
         // Short: the daemon's socket path has at most 103 bytes.
         let root = tempfile::Builder::new().prefix("ku").tempdir().unwrap();
         let dir = |name: &str| {
@@ -98,7 +103,11 @@ impl Fixture {
         });
         Mock::given(method("GET"))
             .and(path("/latest"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(release))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(release)
+                    .set_delay(delay),
+            )
             .mount(&server)
             .await;
         for (name, body) in files {
@@ -296,4 +305,25 @@ async fn says_when_the_app_cannot_be_replaced_where_it_is() {
         .stdout(Stdio::piped());
     let events = Killed(c.spawn().unwrap()).events("");
     assert_eq!(events[0]["code"], "update_not_app", "{events:?}");
+}
+
+/// Cancelled while GitHub has not answered yet: nothing is downloaded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelling_before_the_answer_downloads_nothing() {
+    for delay in [2, 60] {
+        let f = Fixture::slow(|h| h, Duration::from_secs(delay)).await;
+        let app = f.open_the_app();
+        let mut update = f.update(app.0.id());
+        while f.server.received_requests().await.unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let start = Instant::now();
+        drop(update.0.stdin.take());
+        update.events("");
+        assert!(update.0.wait().unwrap().success());
+        assert!(start.elapsed() < Duration::from_secs(20), "{delay}");
+        let asked = f.server.received_requests().await.unwrap();
+        assert_eq!(asked.len(), 1, "{delay}: {asked:?}");
+        assert_eq!(f.apps(), ["KGet.app"]);
+    }
 }
