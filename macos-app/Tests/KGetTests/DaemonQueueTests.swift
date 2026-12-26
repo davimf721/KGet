@@ -379,6 +379,14 @@ final class DaemonQueueTests: XCTestCase {
                       manager.lastStartError ?? "")
     }
 
+    /// For a failure: what the daemon has, and its log.
+    private func daemonReport() -> String {
+        let log = try? String(contentsOf: dir.appendingPathComponent("daemon.log"), encoding: .utf8)
+        let config = try? String(contentsOf: dir.appendingPathComponent("config.json"), encoding: .utf8)
+        let jobs = (try? daemonJobs()) ?? []
+        return "\(jobs.map { "\($0["id"] ?? "") \($0["state"] ?? "") \($0["error"] ?? "") \($0["progress"] ?? "")" })\n\(config ?? "")\n\(log?.suffix(3000) ?? "")"
+    }
+
     private func daemonJobs() throws -> [[String: Any]] {
         try XCTUnwrap(JSONSerialization.jsonObject(with: Data(try kget("queue", "list", "--json").utf8)) as? [[String: Any]])
     }
@@ -414,7 +422,7 @@ final class DaemonQueueTests: XCTestCase {
             XCTAssertLessThanOrEqual(try daemonJobs().filter { $0["state"] as? String == "running" }.count, 2)
             RunLoop.main.run(until: Date().addingTimeInterval(0.2))
         }
-        XCTAssertTrue(waitUntil { self.manager.downloads.contains { $0.progress > 20 } })
+        XCTAssertTrue(waitUntil { self.manager.downloads.contains { $0.progress > 20 } }, daemonReport())
 
         // The app closes and opens again.
         manager.queue.disconnect()
