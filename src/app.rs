@@ -242,7 +242,12 @@ impl fmt::Display for WorkerToGuiMessage {
             },
             WorkerToGuiMessage::Started { id } => write!(f, "[{id}] Started"),
             WorkerToGuiMessage::Attached { id, info } => {
-                write!(f, "[{id}] Attached: {} ({})", info.job.url, info.state)
+                write!(
+                    f,
+                    "[{id}] Attached: {} ({})",
+                    crate::queue::redact_url(&info.job.url),
+                    info.state
+                )
             }
             WorkerToGuiMessage::Removed { id } => write!(f, "[{id}] Removed"),
             WorkerToGuiMessage::Forgotten { id } => write!(f, "[{id}] Not in the queue"),
@@ -672,7 +677,7 @@ impl Worker {
             } => {
                 self.send(WorkerToGuiMessage::StatusUpdate {
                     id,
-                    text: format!("Initializing: {url}"),
+                    text: format!("Initializing: {}", crate::queue::redact_url(&url)),
                 });
                 let mut job = gui_job(&url, &output_path, is_advanced, verify_iso, expected_sha256);
                 options.apply(&mut job);
