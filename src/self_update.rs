@@ -28,6 +28,9 @@
 //! `KGET_UPDATE_URL` is set, and a file is replaced only when it is the one
 //! [`EXE_ENV`] names (or the `kget-gui` next to it): a test never changes
 //! the binary that runs it.
+//!
+//! The macOS app updates itself through `app_update.rs`, which gets the new
+//! app ready while the old one is open and swaps them after it quits.
 
 use crate::config::ProxyConfig;
 use crate::update::{LatestRelease, ReleaseAsset};
@@ -549,32 +552,19 @@ pub fn execute(
         test && std::env::var_os(crate::update::UPDATE_URL_ENV).is_some_and(|v| !v.is_empty());
     let mut outcome = Outcome::Updated;
     let sums = std::cell::OnceCell::new();
-    let checksums = || -> Result<&Vec<(String, String)>, UpdateFailed> {
-        if sums.get().is_none() {
-            let name = format!("SHA256SUMS-{}.txt", release.info.latest);
-            let url = asset_url(release, &name, custom_server)?;
-            let _ = sums.set(parse_sums(&download_text(&url, proxy)?));
-        }
-        sums.get()
-            .ok_or_else(|| UpdateFailed("cannot read the release's SHA256SUMS".into()))
-    };
     let fetch = |asset: &str, dir: &Path| -> Result<tempfile::NamedTempFile, UpdateFailed> {
-        let expected = checksums()?
-            .iter()
-            .find(|(_, n)| n == asset)
-            .map(|(h, _)| h.clone())
-            .ok_or_else(|| UpdateFailed(format!("{asset} is not in the release's SHA256SUMS")))?;
-        let url = asset_url(release, asset, custom_server)?;
-        status(format!("Downloading {asset}"));
-        let file = download_to(&url, dir, proxy)?;
-        status(format!("Checking the SHA-256 of {asset}"));
-        let got = sha256_file(file.path())?;
-        if !got.eq_ignore_ascii_case(&expected) {
-            return fail(format!(
-                "{asset} does not match the release's SHA256SUMS (expected {expected}, got {got}); \
-                 nothing was changed"
-            ));
+        if sums.get().is_none() {
+            let _ = sums.set(release_sums(release, proxy, custom_server)?);
         }
+        let sums = sums
+            .get()
+            .ok_or_else(|| UpdateFailed("cannot read the release's SHA256SUMS".into()))?;
+        let url = asset_url(release, asset, custom_server)?;
+        let expected = expected_sum(sums, asset)?;
+        status(format!("Downloading {asset}"));
+        let file = download_to(&url, dir, proxy, &mut |_, _| {})?;
+        status(format!("Checking the SHA-256 of {asset}"));
+        check_sum(&file, asset, expected)?;
         Ok(file)
     };
     if let Some(m) = steps.iter().find_map(|s| match s {
@@ -713,18 +703,74 @@ pub fn execute(
                         "The KGet app is open: quit it (KGet menu, Quit) and run kget update again",
                     );
                 }
-                let parent = bundle
-                    .parent()
-                    .ok_or_else(|| UpdateFailed(format!("{} has no folder", bundle.display())))?;
                 let work = tempfile::tempdir()
                     .map_err(|e| UpdateFailed(format!("cannot create a temporary folder: {e}")))?;
                 let dmg = fetch(asset, work.path())?;
                 status(format!("Replacing {}", bundle.display()));
-                replace_app(dmg.path(), work.path(), bundle, parent)?;
+                let fresh = copy_new_app(dmg.path(), work.path(), bundle)?;
+                swap_app(&fresh, bundle).inspect_err(|_| {
+                    let _ = std::fs::remove_dir_all(&fresh);
+                })?;
             }
         }
     }
     Ok(outcome)
+}
+
+fn release_sums(
+    release: &LatestRelease,
+    proxy: &ProxyConfig,
+    custom_server: bool,
+) -> Result<Vec<(String, String)>, UpdateFailed> {
+    let name = format!("SHA256SUMS-{}.txt", release.info.latest);
+    let url = asset_url(release, &name, custom_server)?;
+    Ok(parse_sums(&download_text(&url, proxy)?))
+}
+
+fn expected_sum<'a>(sums: &'a [(String, String)], asset: &str) -> Result<&'a str, UpdateFailed> {
+    sums.iter()
+        .find(|(_, n)| n == asset)
+        .map(|(h, _)| h.as_str())
+        .ok_or_else(|| UpdateFailed(format!("{asset} is not in the release's SHA256SUMS")))
+}
+
+fn check_sum(
+    file: &tempfile::NamedTempFile,
+    asset: &str,
+    expected: &str,
+) -> Result<(), UpdateFailed> {
+    let got = sha256_file(file.path())?;
+    if !got.eq_ignore_ascii_case(expected) {
+        return fail(format!(
+            "{asset} does not match the release's SHA256SUMS (expected {expected}, got {got}); \
+             nothing was changed"
+        ));
+    }
+    Ok(())
+}
+
+/// Downloads `asset` into `dir` and checks it as [`execute`] does.
+/// `progress` gets the bytes so far and the total; `checking` is called
+/// between the download and the check.
+#[cfg(target_os = "macos")]
+pub(crate) fn fetch_release_file(
+    release: &LatestRelease,
+    proxy: &ProxyConfig,
+    asset: &str,
+    dir: &Path,
+    progress: &mut dyn FnMut(u64, Option<u64>),
+    checking: &dyn Fn(),
+) -> Result<tempfile::NamedTempFile, UpdateFailed> {
+    // As in `execute`: another server only for tests.
+    let custom_server = std::env::var_os(crate::system_open::TEST_ENV).is_some()
+        && std::env::var_os(crate::update::UPDATE_URL_ENV).is_some_and(|v| !v.is_empty());
+    let sums = release_sums(release, proxy, custom_server)?;
+    let expected = expected_sum(&sums, asset)?;
+    let url = asset_url(release, asset, custom_server)?;
+    let file = download_to(&url, dir, proxy, progress)?;
+    checking();
+    check_sum(&file, asset, expected)?;
+    Ok(file)
 }
 
 /// Under `KGET_TEST`: is `target` the file `named` ([`EXE_ENV`]), or the
@@ -830,19 +876,34 @@ fn download_text(url: &str, proxy: &ProxyConfig) -> Result<String, UpdateFailed>
     Ok(text)
 }
 
-/// Download `url` into a new temporary file in `dir`.
+/// Download `url` into a new temporary file in `dir`. `progress` gets the
+/// bytes so far and the total.
 fn download_to(
     url: &str,
     dir: &Path,
     proxy: &ProxyConfig,
+    progress: &mut dyn FnMut(u64, Option<u64>),
 ) -> Result<tempfile::NamedTempFile, UpdateFailed> {
     let mut file = tempfile::Builder::new()
         .prefix(".kget-update-")
         .tempfile_in(dir)
         .map_err(|e| UpdateFailed(format!("cannot write to {}: {e}", dir.display())))?;
     let mut resp = get(url, proxy)?;
-    std::io::copy(&mut resp, file.as_file_mut())
-        .map_err(|e| UpdateFailed(format!("cannot download {url}: {e}")))?;
+    let (mut bytes, total) = (0, resp.content_length());
+    let mut buffer = vec![0; 64 * 1024];
+    loop {
+        let n = match resp.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return fail(format!("cannot download {url}: {e}")),
+        };
+        file.as_file_mut()
+            .write_all(&buffer[..n])
+            .map_err(|e| UpdateFailed(format!("cannot write {}: {e}", file.path().display())))?;
+        bytes += n as u64;
+        progress(bytes, total);
+    }
     file.as_file_mut()
         .flush()
         .map_err(|e| UpdateFailed(format!("cannot write {}: {e}", file.path().display())))?;
@@ -963,9 +1024,17 @@ fn replace_file(
         .map_err(|e| UpdateFailed(format!("cannot write {}: {}", target.display(), e.error)))
 }
 
-/// Mount `dmg`, copy its `KGet.app` next to `bundle`, swap the two and
-/// remove the old app. The DMG is always detached.
-fn replace_app(dmg: &Path, work: &Path, bundle: &Path, parent: &Path) -> Result<(), UpdateFailed> {
+/// Name of the new app next to the old one, until [`swap_app`].
+pub(crate) const FRESH_APP: &str = ".KGet.app.kget-update";
+
+/// Mount `dmg` and copy its `KGet.app` next to `bundle`; returns the copy.
+/// The DMG is always detached.
+pub(crate) fn copy_new_app(
+    dmg: &Path,
+    work: &Path,
+    bundle: &Path,
+) -> Result<PathBuf, UpdateFailed> {
+    let parent = app_folder(bundle)?;
     let mount = work.join("mnt");
     std::fs::create_dir_all(&mount)
         .map_err(|e| UpdateFailed(format!("cannot create {}: {e}", mount.display())))?;
@@ -993,10 +1062,8 @@ fn replace_app(dmg: &Path, work: &Path, bundle: &Path, parent: &Path) -> Result<
             .map(|n| mount.join(n))
             .find(|p| p.is_dir())
             .ok_or_else(|| UpdateFailed("the DMG has no KGet.app".into()))?;
-        let fresh = parent.join(".KGet.app.kget-update");
-        let old = parent.join(".KGet.app.old");
+        let fresh = parent.join(FRESH_APP);
         let _ = std::fs::remove_dir_all(&fresh);
-        let _ = std::fs::remove_dir_all(&old);
         let copied = Command::new("ditto")
             .arg(&source)
             .arg(&fresh)
@@ -1010,17 +1077,7 @@ fn replace_app(dmg: &Path, work: &Path, bundle: &Path, parent: &Path) -> Result<
                 parent.display()
             ));
         }
-        std::fs::rename(bundle, &old)
-            .map_err(|e| UpdateFailed(format!("cannot move {} aside: {e}", bundle.display())))?;
-        if let Err(e) = std::fs::rename(&fresh, bundle) {
-            let _ = std::fs::rename(&old, bundle);
-            return fail(format!(
-                "cannot put the new app at {}: {e}",
-                bundle.display()
-            ));
-        }
-        let _ = std::fs::remove_dir_all(&old);
-        Ok(())
+        Ok(fresh)
     })();
     let _ = Command::new("hdiutil")
         .args(["detach", "-quiet"])
@@ -1030,8 +1087,39 @@ fn replace_app(dmg: &Path, work: &Path, bundle: &Path, parent: &Path) -> Result<
     result
 }
 
+fn app_folder(bundle: &Path) -> Result<&Path, UpdateFailed> {
+    bundle
+        .parent()
+        .ok_or_else(|| UpdateFailed(format!("{} has no folder", bundle.display())))
+}
+
+/// Put the app at `fresh` in the place of `bundle` and remove the old one.
+/// If that fails, the old app is back in its place.
+pub(crate) fn swap_app(fresh: &Path, bundle: &Path) -> Result<(), UpdateFailed> {
+    let old = app_folder(bundle)?.join(".KGet.app.old");
+    let _ = std::fs::remove_dir_all(&old);
+    std::fs::rename(bundle, &old)
+        .map_err(|e| UpdateFailed(format!("cannot move {} aside: {e}", bundle.display())))?;
+    if let Err(e) = std::fs::rename(fresh, bundle) {
+        let _ = std::fs::rename(&old, bundle);
+        return fail(format!(
+            "cannot put the new app at {}: {e}",
+            bundle.display()
+        ));
+    }
+    let _ = std::fs::remove_dir_all(&old);
+    Ok(())
+}
+
+/// `CFBundleShortVersionString` of the app at `bundle`.
+#[cfg(target_os = "macos")]
+pub(crate) fn app_version(bundle: &Path) -> Option<String> {
+    let plist = std::fs::read_to_string(bundle.join("Contents/Info.plist")).ok()?;
+    plist_string(&plist, "CFBundleShortVersionString")
+}
+
 /// Is the app at `bundle` open? Its main executable is `KGet`.
-fn app_is_running(bundle: &Path) -> bool {
+pub(crate) fn app_is_running(bundle: &Path) -> bool {
     let exe = bundle.join("Contents/MacOS/KGet");
     // pgrep takes a regular expression: a folder such as `Apps (old)`
     // must match itself.

@@ -31,6 +31,7 @@ struct MenuBarView: View {
         VStack(alignment: .leading, spacing: 0) {
             headerSection
             Divider().opacity(0.35)
+            UpdateNotice()
             QueueNotice()
             quickInputSection
             Divider().opacity(0.35)
@@ -460,6 +461,6 @@ struct MenuBarDownloadRow: View {
 
 #if DEBUG
 #Preview {
-    MenuBarView().environmentObject(DownloadManager.shared)
+    MenuBarView().environmentObject(DownloadManager.shared).environmentObject(UpdateManager.shared)
 }
 #endif
