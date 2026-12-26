@@ -44,8 +44,19 @@ enum UrlPattern: Equatable {
         return .invalid(event.string("message") ?? "KGet could not read this pattern.")
     }
 
-    /// Without the user and password, for the screen.
-    static func shown(_ link: String) -> String { splitLogin(link).link }
+    /// Without the user and password, for the screen and for copying.
+    static func shown(_ link: String) -> String {
+        let bare = splitLogin(link).link
+        // A password with "/", "?" or "#" not encoded: what looks like the
+        // port is not a number, and the link does not work anyway.
+        guard bare == link, let scheme = link.range(of: "://"), !link.lowercased().hasPrefix("magnet:") else { return bare }
+        let rest = link[scheme.upperBound...]
+        let end = rest.firstIndex { "/?#".contains($0) } ?? rest.endIndex
+        guard !rest.hasPrefix("["), let colon = rest[..<end].firstIndex(of: ":"),
+              !rest[rest.index(after: colon)..<end].allSatisfy(\.isNumber),
+              let at = rest.lastIndex(of: "@") else { return link }
+        return String(link[..<scheme.upperBound]) + String(rest[rest.index(after: at)...])
+    }
 }
 
 extension DownloadManager {
