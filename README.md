@@ -631,7 +631,7 @@ Run `kget --help` for the full list.
 | `--save-credentials` | Save the passwords this download uses in the system keychain |
 | `--credentials <action> [target]` | `list`, `status`, `add <target>`, `delete <target>` |
 | `-H, --header "Name: Value"` | Extra HTTP header (repeatable) |
-| `--no-auto-referer` | Do not send the URL's origin as `Referer` with HTTP downloads; config: `optimization.auto_referer` |
+| `--no-auto-referer` | Do not send the URL's origin as `Referer` with HTTP downloads and `--preview-zip`; config: `optimization.auto_referer` |
 | `--sha256 <hash>` | Verify SHA-256 after download |
 | `--checksum <alg:hex>` | Verify with sha256, sha512, sha1, md5 or blake3 |
 | `--checksum-url <url>` | Verify against a checksum file (GNU, BSD or hash-only) |
