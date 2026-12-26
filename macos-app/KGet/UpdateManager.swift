@@ -232,12 +232,20 @@ final class UpdateManager: ObservableObject {
 
 /// What is needed to go on with a download of the app itself after the update.
 private struct SavedDownload: Codable {
-    let url, outputPath, fullFilePath: String
+    let id: UUID
+    /// Without access data: this is written to the app's preferences.
+    let url: String
+    let hadAccessData: Bool
+    let outputPath, fullFilePath: String
     let progress: Double
     let isISO, isTorrent, verifyIntegrity, isAdvanced: Bool
     let expectedSHA256: String?
     /// It was running, so it starts again by itself.
     let wasRunning: Bool
+
+    static func withoutAccessData(_ url: String) -> String {
+        url.replacingOccurrences(of: "^([^:/?#]+://[^/?#:@]*):[^/?#]*@", with: "$1@", options: .regularExpression)
+    }
 }
 
 extension DownloadManager {
@@ -253,11 +261,14 @@ extension DownloadManager {
     /// Saves the app's unfinished downloads, stops them as Pause does, and
     /// calls `done` when their processes are gone.
     func stopForUpdate(defaults: UserDefaults = .standard, done: @escaping () -> Void) {
-        let saved = ownUnfinished.map {
-            SavedDownload(url: $0.url, outputPath: $0.outputPath, fullFilePath: $0.fullFilePath,
-                          progress: $0.progress, isISO: $0.isISO, isTorrent: $0.isTorrent,
-                          verifyIntegrity: $0.verifyIntegrity, isAdvanced: $0.isAdvanced,
-                          expectedSHA256: $0.expectedSHA256, wasRunning: $0.status != .paused)
+        let saved = ownUnfinished.map { download in
+            let url = SavedDownload.withoutAccessData(download.url)
+            return SavedDownload(
+                id: download.id, url: url, hadAccessData: url != download.url,
+                outputPath: download.outputPath, fullFilePath: download.fullFilePath,
+                progress: download.progress, isISO: download.isISO, isTorrent: download.isTorrent,
+                verifyIntegrity: download.verifyIntegrity, isAdvanced: download.isAdvanced,
+                expectedSHA256: download.expectedSHA256, wasRunning: download.status != .paused)
         }
         if let data = try? JSONEncoder().encode(saved), !saved.isEmpty {
             defaults.set(data, forKey: Self.savedKey)
@@ -270,16 +281,23 @@ extension DownloadManager {
         guard let data = defaults.data(forKey: Self.savedKey) else { return }
         defaults.removeObject(forKey: Self.savedKey)
         guard let saved = try? JSONDecoder().decode([SavedDownload].self, from: data) else { return }
-        // Still there when the update stopped before the app quit.
-        downloads.removeAll { $0.queueJobId == nil && $0.status == .paused }
         for item in saved.reversed() {
-            let download = Download(
-                id: UUID(), url: item.url, outputPath: item.outputPath, fullFilePath: item.fullFilePath,
+            // Still in the list when the update stopped before the app quit.
+            if let download = downloads.first(where: { $0.id == item.id }) {
+                if item.wasRunning { resumeDownload(download) }
+                continue
+            }
+            var download = Download(
+                id: item.id, url: item.url, outputPath: item.outputPath, fullFilePath: item.fullFilePath,
                 status: .paused, progress: item.progress, speed: "", eta: "", isISO: item.isISO,
                 isTorrent: item.isTorrent, verifyIntegrity: item.verifyIntegrity,
                 expectedSHA256: item.expectedSHA256, isAdvanced: item.isAdvanced)
+            if item.hadAccessData {
+                download.status = .failed
+                download.error = "KGet does not keep sign-in details. Add the link again."
+            }
             downloads.insert(download, at: 0)
-            if item.wasRunning { resumeDownload(download) }
+            if item.wasRunning && !item.hadAccessData { resumeDownload(download) }
         }
     }
 }

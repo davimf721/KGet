@@ -154,6 +154,42 @@ final class UpdateManagerTests: XCTestCase {
         XCTAssertEqual(new.state, .idle)
     }
 
+    func testAccessDataIsNotSaved() throws {
+        func manager() -> DownloadManager {
+            let manager = DownloadManager()
+            manager.showNotifications = false
+            manager.kgetBinaryPath = { nil }
+            return manager
+        }
+        let old = manager()
+        let links = ["https://me:s3cret@example.com/a.bin", "ftp://me:p@s3cret@example.com/b.bin",
+                     "https://:s3cret@example.com/c.bin", "https://me@example.com/a:b@c.bin"]
+        for link in links {
+            var download = Download(id: UUID(), url: link, outputPath: dir.path, fullFilePath: dir.path + "/x",
+                                    status: .paused, progress: 40, speed: "", eta: "")
+            download.isAdvanced = true
+            old.downloads.append(download)
+        }
+        var done = false
+        old.stopForUpdate(defaults: defaults) { done = true }
+        wait("never stopped") { done }
+        let data = try XCTUnwrap(defaults.data(forKey: "downloadsToResumeAfterUpdate"))
+        XCTAssertFalse(String(decoding: data, as: UTF8.self).contains("s3cret"))
+
+        let new = manager()
+        new.resumeAfterUpdate(defaults: defaults)
+        XCTAssertEqual(new.downloads.map(\.url), ["https://me@example.com/a.bin", "ftp://me@example.com/b.bin",
+                                                  "https://@example.com/c.bin", links[3]])
+        XCTAssertEqual(new.downloads.map(\.status), [.failed, .failed, .failed, .paused])
+        XCTAssertNotNil(new.downloads[0].error)
+
+        // The update stopped with the app open: nothing is lost.
+        old.stopForUpdate(defaults: defaults) {}
+        old.resumeAfterUpdate(defaults: defaults)
+        XCTAssertEqual(old.downloads.map(\.url), links)
+        XCTAssertEqual(Set(old.downloads.map(\.status)), [.paused])
+    }
+
     func testRunningDownloadsStopForTheRestartAndGoOnAfterIt() throws {
         let kget = dir.appendingPathComponent("fake-kget")
         try """
