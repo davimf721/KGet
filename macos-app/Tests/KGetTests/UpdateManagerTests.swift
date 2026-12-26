@@ -339,7 +339,8 @@ final class UpdateManagerTests: XCTestCase {
         let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
         defer { defaults.removePersistentDomain(forName: name) }
         let manager = DownloadManager()
-        for link in ["https://me:marked@example.com/a", "https://me:marked/pw@example.com/a", "ftp://me:marked?pw@example.com/a"] {
+        for link in ["https://me:marked@example.com/a", "https://me:marked/pw@example.com/a", "ftp://me:marked?pw@example.com/a",
+                     "ftp://me@site.com:marked@example.com/a", "sftp://me@site.com:marked@pw@example.com:22/a"] {
             manager.downloads.append(Download(id: UUID(), url: link, outputPath: dir.path, fullFilePath: dir.path + "/a",
                                               status: .paused, progress: 1, speed: "", eta: ""))
         }
@@ -352,12 +353,12 @@ final class UpdateManagerTests: XCTestCase {
 
     func testTheQuestionCountsTheAppsDownloadsWithSignInDetails() {
         let manager = DownloadManager()
-        for link in ["https://me:pw@example.com/a.bin", "https://example.com/b.bin"] {
+        for link in ["https://me:pw@example.com/a.bin", "ftp://me@site.com:pw@example.com/a.bin", "ftp://me@example.com:21/b.bin"] {
             manager.downloads.append(Download(id: UUID(), url: link, outputPath: dir.path, fullFilePath: dir.path + "/x",
                                               status: .downloading, progress: 1, speed: "", eta: ""))
         }
         let person = FakePerson(.cancel)
         XCTAssertFalse(manager.quit(asking: person))
-        XCTAssertEqual(person.asked, ["0 2 sign-in 1"])
+        XCTAssertEqual(person.asked, ["0 3 sign-in 2"])
     }
 }
