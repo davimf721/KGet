@@ -254,6 +254,7 @@ private struct SavedDownload: Codable {
     let wasRunning: Bool
 
     static func withoutAccessData(_ url: String) -> String {
+        if UrlPattern.hasBrokenLogin(url) { return UrlPattern.shown(url) }
         // FTP and SFTP keep the user name, which SSH keys need.
         let named = url.range(of: "^s?ftp://", options: [.regularExpression, .caseInsensitive]) != nil
         return url.replacingOccurrences(of: named ? "^([^:/?#]+://[^/?#:@]*):[^/?#]*(@)" : "^([^:/?#]+://)[^/?#]*@()",

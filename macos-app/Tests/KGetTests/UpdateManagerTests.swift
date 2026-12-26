@@ -285,6 +285,22 @@ final class UpdateManagerTests: XCTestCase {
         }
     }
 
+    func testNoPasswordIsWrittenWithTheDownloadsToResume() throws {
+        let name = "kget-test-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let manager = DownloadManager()
+        for link in ["https://me:marked@example.com/a", "https://me:marked/pw@example.com/a", "ftp://me:marked?pw@example.com/a"] {
+            manager.downloads.append(Download(id: UUID(), url: link, outputPath: dir.path, fullFilePath: dir.path + "/a",
+                                              status: .paused, progress: 1, speed: "", eta: ""))
+        }
+        manager.stopForUpdate(defaults: defaults) {}
+        let values = try XCTUnwrap(defaults.persistentDomain(forName: name)).values.compactMap { $0 as? Data }
+        let written = values.map { String(decoding: $0, as: UTF8.self) }.joined()
+        XCTAssertTrue(written.contains("example.com"), written)
+        XCTAssertFalse(written.contains("marked"), written)
+    }
+
     func testTheQuestionCountsTheAppsDownloadsWithSignInDetails() {
         let manager = DownloadManager()
         for link in ["https://me:pw@example.com/a.bin", "https://example.com/b.bin"] {
