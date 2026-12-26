@@ -1,0 +1,611 @@
+//
+//  DaemonQueue.swift
+//  KGet
+//
+//  The download queue of the background daemon: JSON-RPC over its local
+//  socket (protocol in src/daemon/protocol.rs). Only structured messages are
+//  read; the daemon's messages are shown, never interpreted.
+//
+
+import Foundation
+
+// MARK: - Connection
+
+/// An error answered by the daemon, or by this client in its place.
+struct DaemonError: Error, Equatable {
+    /// Same codes as `daemon::protocol::codes`.
+    static let internalError = -32603
+    static let jobNotFound = -32001
+    static let invalidState = -32002
+    static let timeout = -32008
+
+    let code: Int
+    let message: String
+}
+
+/// One connection to the daemon's socket. The callbacks run on the main
+/// queue, where every method but `open` must be called.
+final class DaemonConnection {
+    typealias Reply = (Result<[String: Any], DaemonError>) -> Void
+
+    /// A job event, from the moment `subscribe` is answered.
+    var onEvent: (([String: Any]) -> Void)?
+    /// The daemon went away (not called after `close`).
+    var onClose: (() -> Void)?
+
+    private let descriptor: Int32
+    private let writes = DispatchQueue(label: "kget.daemon.writes")
+    private var pending: [Int: Reply] = [:]
+    private var nextId = 1
+    private var closed = false
+
+    /// The daemon's socket, where `DaemonPaths::resolve` puts it on macOS.
+    static func socketPath(environment: [String: String] = ProcessInfo.processInfo.environment) -> String {
+        for name in ["KGET_RUNTIME_DIR", "KGET_CONFIG_DIR"] {
+            if let dir = environment[name], !dir.isEmpty {
+                return (dir as NSString).appendingPathComponent("daemon.sock")
+            }
+        }
+        return NSHomeDirectory() + "/Library/Application Support/kget/daemon.sock"
+    }
+
+    /// Nil when nothing listens at `path`. May block: call it off the main queue.
+    static func open(path: String) -> DaemonConnection? {
+        var address = sockaddr_un()
+        address.sun_family = sa_family_t(AF_UNIX)
+        let bytes = Array(path.utf8)
+        guard bytes.count < MemoryLayout.size(ofValue: address.sun_path) else { return nil }
+        withUnsafeMutableBytes(of: &address.sun_path) { $0.copyBytes(from: bytes) }
+
+        let descriptor = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard descriptor >= 0 else { return nil }
+        // Not inherited by the kget-bin processes the app starts.
+        _ = fcntl(descriptor, F_SETFD, FD_CLOEXEC)
+        // A write to a daemon that is gone fails instead of killing the app,
+        // and one to a frozen daemon gives up.
+        var on: Int32 = 1
+        setsockopt(descriptor, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
+        var limit = timeval(tv_sec: 10, tv_usec: 0)
+        setsockopt(descriptor, SOL_SOCKET, SO_SNDTIMEO, &limit, socklen_t(MemoryLayout<timeval>.size))
+
+        let connected = withUnsafePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                connect(descriptor, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        guard connected == 0 else {
+            Darwin.close(descriptor)
+            return nil
+        }
+        return DaemonConnection(descriptor: descriptor)
+    }
+
+    private init(descriptor: Int32) {
+        self.descriptor = descriptor
+        // Reads until the daemon closes the connection or `close` shuts it
+        // down. The descriptor is freed in deinit, after both queues are done
+        // with it, so its number is never reused under them.
+        let thread = Thread { [weak self] in
+            var buffer = Data()
+            var chunk = [UInt8](repeating: 0, count: 64 * 1024)
+            while true {
+                let count = read(descriptor, &chunk, chunk.count)
+                if count < 0 && errno == EINTR { continue }
+                guard count > 0 else { break }
+                buffer.append(contentsOf: chunk[0..<count])
+                var messages: [[String: Any]] = []
+                while let newline = buffer.firstIndex(of: 0x0A) {
+                    let line = buffer[buffer.startIndex..<newline]
+                    if let message = try? JSONSerialization.jsonObject(with: line) as? [String: Any] {
+                        messages.append(message)
+                    }
+                    buffer.removeSubrange(buffer.startIndex...newline)
+                }
+                if !messages.isEmpty {
+                    DispatchQueue.main.async { messages.forEach { self?.receive($0) } }
+                }
+            }
+            DispatchQueue.main.async {
+                guard let self, !self.closed else { return }
+                self.close()
+                self.onClose?()
+            }
+        }
+        thread.name = "kget.daemon.reads"
+        reader = thread
+        thread.start()
+    }
+
+    private var reader: Thread?
+
+    deinit {
+        shutdown(descriptor, SHUT_RDWR)
+        let descriptor = self.descriptor, reader = self.reader
+        writes.async {
+            while let reader, !reader.isFinished { usleep(1_000) }
+            Darwin.close(descriptor)
+        }
+    }
+
+    /// `reply` is always called once: with the answer, or with an error if
+    /// the connection ends or nothing comes within `timeout`.
+    func call(_ method: String, _ params: [String: Any] = [:], timeout: TimeInterval = 10, reply: @escaping Reply) {
+        let id = nextId
+        nextId += 1
+        let request: [String: Any] = ["jsonrpc": "2.0", "id": id, "method": method, "params": params]
+        guard !closed, var line = try? JSONSerialization.data(withJSONObject: request) else {
+            reply(.failure(Self.gone))
+            return
+        }
+        line.append(0x0A)
+        pending[id] = reply
+        let descriptor = self.descriptor
+        // Holds self, so the descriptor stays open until the write is over.
+        writes.async { [self] in
+            var sent = 0
+            while sent < line.count {
+                let count = line.withUnsafeBytes { write(descriptor, $0.baseAddress! + sent, line.count - sent) }
+                if count < 0 && errno == EINTR { continue }
+                guard count > 0 else {
+                    DispatchQueue.main.async { self.finish(id, .failure(Self.gone)) }
+                    return
+                }
+                sent += count
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + timeout) { [weak self] in
+            self?.finish(id, .failure(DaemonError(code: DaemonError.timeout,
+                                                  message: "The download queue is not answering.")))
+        }
+    }
+
+    func close() {
+        guard !closed else { return }
+        closed = true
+        shutdown(descriptor, SHUT_RDWR)
+        pending.keys.sorted().forEach { finish($0, .failure(Self.gone)) }
+    }
+
+    private static let gone = DaemonError(code: DaemonError.internalError,
+                                          message: "The download queue is not running.")
+
+    private func finish(_ id: Int, _ result: Result<[String: Any], DaemonError>) {
+        pending.removeValue(forKey: id)?(result)
+    }
+
+    private func receive(_ message: [String: Any]) {
+        guard !closed else { return }
+        if message["method"] as? String == "job.event" {
+            if let event = message["params"] as? [String: Any] { onEvent?(event) }
+            return
+        }
+        guard let id = (message["id"] as? NSNumber)?.intValue else { return }
+        if let error = message["error"] as? [String: Any] {
+            finish(id, .failure(DaemonError(
+                code: (error["code"] as? NSNumber)?.intValue ?? DaemonError.internalError,
+                message: error["message"] as? String ?? "The download queue reported an error.")))
+        } else {
+            finish(id, .success(message["result"] as? [String: Any] ?? [:]))
+        }
+    }
+}
+
+// MARK: - Queue
+
+/// Keeps the app connected to the daemon: starts it when the app opens,
+/// follows its events, and connects again when it comes back. Main queue only.
+final class DaemonQueue {
+    enum State: Equatable {
+        case off            // `start` was not called (unit tests, previews)
+        case connecting
+        case connected
+        /// What happened and how to fix it, for the person using the app.
+        case unavailable(String)
+    }
+
+    /// The version of src/daemon/protocol.rs this app speaks.
+    static let protocolVersion = 1
+
+    private(set) var state: State = .off {
+        didSet { if state != oldValue { onState?(state) } }
+    }
+    var onState: ((State) -> Void)?
+    /// Every job of the daemon, oldest first; sent on each connection.
+    var onJobs: (([[String: Any]]) -> Void)?
+    var onEvent: (([String: Any]) -> Void)?
+
+    /// The kget binary and the environment it runs with.
+    var launch: () -> (binary: String?, environment: [String: String]) = { (nil, [:]) }
+    /// Time between attempts to find the daemon again.
+    var retryInterval: TimeInterval = 3
+    var replyTimeout: TimeInterval = 10
+
+    private var connection: DaemonConnection?
+    /// Events that came before the list, which may be older than them.
+    private var early: [[String: Any]] = []
+    private var starting = false
+
+    /// Connects, starting the daemon if none is running.
+    func start() {
+        guard state != .connected, !starting else { return }
+        state = .connecting
+        starting = true
+        connect { [weak self] found in
+            guard let self else { return }
+            if found { self.starting = false } else { self.launchDaemon() }
+        }
+    }
+
+    /// Leaves the daemon running, with its downloads.
+    func disconnect() {
+        state = .off
+        connection?.close()
+        connection = nil
+    }
+
+    func call(_ method: String, _ params: [String: Any], reply: @escaping DaemonConnection.Reply) {
+        guard let connection, state == .connected else {
+            reply(.failure(DaemonError(code: DaemonError.internalError,
+                                       message: "The download queue is not running.")))
+            return
+        }
+        connection.call(method, params, timeout: replyTimeout, reply: reply)
+    }
+
+    /// `kget daemon` returns once the daemon answers, or says on stderr why
+    /// it does not.
+    private func launchDaemon() {
+        var (binary, environment) = launch()
+        guard let binary else {
+            starting = false
+            fail("KGet's download engine (kget-bin) is missing. Install KGet again.")
+            return
+        }
+        // The app speaks to the socket only.
+        environment.removeValue(forKey: "KGET_DAEMON_TRANSPORT")
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: binary)
+            process.arguments = ["daemon"]
+            process.environment = environment
+            process.standardInput = FileHandle.nullDevice
+            process.standardOutput = FileHandle.nullDevice
+            let errors = Pipe()
+            process.standardError = errors
+            var reason: String?
+            do {
+                try process.run()
+                let output = errors.fileHandleForReading.readDataToEndOfFile()
+                process.waitUntilExit()
+                if process.terminationStatus != 0 {
+                    reason = String(decoding: output, as: UTF8.self)
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+            } catch {
+                reason = error.localizedDescription
+            }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.starting = false
+                guard self.state == .connecting else { return }
+                if let reason {
+                    self.fail("The download queue did not start. \(reason)")
+                } else {
+                    self.connect { [weak self] found in
+                        if !found { self?.fail("The download queue stopped right after starting. Try again.") }
+                    }
+                }
+            }
+        }
+    }
+
+    /// `done` tells whether something listens on the socket; what comes of
+    /// it (also a daemon that does not answer) goes to `state`.
+    private func connect(_ done: @escaping (Bool) -> Void) {
+        let path = DaemonConnection.socketPath()
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let connection = DaemonConnection.open(path: path)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                guard self.state != .off else { return }
+                if let connection { self.greet(connection) }
+                done(connection != nil)
+            }
+        }
+    }
+
+    /// Checks the protocol, then subscribes before listing, so no change
+    /// falls between the two.
+    private func greet(_ connection: DaemonConnection) {
+        guard self.connection == nil else { return connection.close() } // two attempts at once
+        self.connection = connection
+        early = []
+        connection.onClose = { [weak self] in
+            self?.fail("The download queue stopped. Its downloads are saved and go on when it starts again.")
+        }
+        connection.onEvent = { [weak self] event in
+            guard let self else { return }
+            if self.state == .connected { self.onEvent?(event) } else { self.early.append(event) }
+        }
+        connection.call("version", timeout: replyTimeout) { [weak self, weak connection] result in
+            guard let self, let connection, self.connection === connection else { return }
+            switch result {
+            case .failure(let error): self.refuse(error)
+            case .success(let version):
+                guard (version["protocol"] as? NSNumber)?.intValue == Self.protocolVersion else {
+                    self.fail("The download queue was started by another version of KGet. "
+                        + "Run \"kget daemon stop\" in Terminal, then start it here.")
+                    return
+                }
+                connection.call("subscribe", ["progress": true], timeout: self.replyTimeout) { [weak self] result in
+                    if case .failure(let error) = result { self?.refuse(error) }
+                }
+                connection.call("list", timeout: self.replyTimeout) { [weak self, weak connection] result in
+                    guard let self, let connection, self.connection === connection else { return }
+                    switch result {
+                    case .failure(let error): self.refuse(error)
+                    case .success(let list):
+                        self.state = .connected
+                        self.onJobs?(list["jobs"] as? [[String: Any]] ?? [])
+                        // Events come in order, so the last ones win.
+                        let early = self.early
+                        self.early = []
+                        early.forEach { self.onEvent?($0) }
+                    }
+                }
+            }
+        }
+    }
+
+    private func refuse(_ error: DaemonError) {
+        guard connection != nil else { return }
+        fail(error.code == DaemonError.timeout
+            ? "The download queue is not answering. Quit \"kget-bin\" in Activity Monitor, then start it again."
+            : error.message)
+    }
+
+    /// Shows the problem and keeps looking for a daemon, without starting
+    /// one: it may have been stopped on purpose.
+    private func fail(_ message: String) {
+        guard state != .off else { return }
+        let old = connection
+        connection = nil
+        state = .unavailable(message)
+        old?.close()
+        lookAgain()
+    }
+
+    private var looking = false
+
+    private func lookAgain() {
+        guard !looking else { return }
+        looking = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + retryInterval) { [weak self] in
+            guard let self else { return }
+            self.looking = false
+            guard case .unavailable = self.state else { return }
+            self.connect { [weak self] found in
+                if !found { self?.lookAgain() }
+            }
+        }
+    }
+}
+
+// MARK: - Jobs in the app's list
+
+extension DownloadManager {
+    /// Shows the daemon's queue in the app and follows it.
+    func startQueue() {
+        queue.start()
+    }
+
+    func connectQueueCallbacks() {
+        queue.launch = { [weak self] in (self?.kgetBinaryPath(), self?.buildEnvironment() ?? [:]) }
+        queue.onState = { [weak self] state in
+            guard let self else { return }
+            self.queueState = state
+            guard case .unavailable = state else { return }
+            // Nothing is running in a daemon that is gone.
+            self.queueRemovals.removeAll()
+            for index in self.downloads.indices
+            where self.downloads[index].queueJobId != nil && self.downloads[index].isInFlight
+                && self.downloads[index].status != .paused {
+                self.downloads[index].status = .pending
+                self.downloads[index].speed = ""
+                self.downloads[index].eta = ""
+            }
+        }
+        queue.onJobs = { [weak self] jobs in self?.replaceQueue(with: jobs) }
+        queue.onEvent = { [weak self] event in self?.handleQueueEvent(event) }
+    }
+
+    /// Downloads running now, here or in the daemon (menu bar icon).
+    var runningCount: Int {
+        downloads.filter { [.downloading, .verifying, .extracting].contains($0.status) }.count
+    }
+
+    // MARK: Actions
+
+    /// Sends `method` for a job. The row changes with the daemon's events, not
+    /// with the answer, which may be older than an event that came before it.
+    func queueAction(_ method: String, _ job: UInt64, done: (([String: Any]) -> Void)? = nil) {
+        queueError = nil
+        queue.call(method, ["id": job]) { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .success(let snapshot):
+                done?(snapshot)
+            case .failure(let error) where error.code == DaemonError.jobNotFound:
+                self.dropJob(job)
+            case .failure(let error) where error.code == DaemonError.invalidState:
+                // It changed state meanwhile: show the current one.
+                self.refreshJob(job)
+            case .failure(let error):
+                self.queueRemovals.removeValue(forKey: job)
+                self.queueError = error.message
+            }
+        }
+    }
+
+    /// Removes a job from the daemon's queue. The daemon only forgets jobs
+    /// that stopped, so a running one is cancelled first and removed when
+    /// its final state arrives.
+    func removeJob(_ job: UInt64, status: DownloadStatus, deleteFile: Bool) {
+        if [.pending, .downloading, .verifying, .extracting].contains(status) {
+            queueRemovals[job] = deleteFile
+            queueAction("cancel", job)
+            return
+        }
+        queueRemovals.removeValue(forKey: job)
+        queueAction("remove", job) { [weak self] snapshot in
+            self?.dropJob(job)
+            if deleteFile { Self.deleteSavedFile(of: snapshot) }
+        }
+    }
+
+    /// Only the file the daemon says it saved: a job's `output` may be a
+    /// folder with other things in it (torrents, models).
+    static func deleteSavedFile(of snapshot: [String: Any]) {
+        guard let path = snapshot["path"] as? String,
+              let type = try? FileManager.default.attributesOfItem(atPath: path)[.type] as? FileAttributeType,
+              type == .typeRegular else { return }
+        try? FileManager.default.removeItem(atPath: path)
+    }
+
+    // MARK: From the daemon
+
+    private func replaceQueue(with jobs: [[String: Any]]) {
+        let ids = Set(jobs.compactMap(Self.jobId))
+        downloads.removeAll { $0.queueJobId.map { !ids.contains($0) } ?? false }
+        jobs.forEach(showJob)
+    }
+
+    private static func jobId(_ object: [String: Any]) -> UInt64? {
+        (object["id"] as? NSNumber)?.uint64Value
+    }
+
+    private func dropJob(_ job: UInt64) {
+        queueRemovals.removeValue(forKey: job)
+        queueRevisions.removeValue(forKey: job)
+        downloads.removeAll { $0.queueJobId == job }
+    }
+
+    private func refreshJob(_ job: UInt64) {
+        let revision = queueRevisions[job]
+        queue.call("get", ["id": job]) { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .success(let snapshot):
+                // The job changed after this answer was made: ask again.
+                if self.queueRevisions[job] != revision { self.refreshJob(job) } else { self.showJob(snapshot) }
+            case .failure(let error) where error.code == DaemonError.jobNotFound: self.dropJob(job)
+            case .failure: break // the connection's own error is shown
+            }
+        }
+    }
+
+    /// Adds or updates the row of a job; new ones go on top.
+    private func showJob(_ snapshot: [String: Any]) {
+        guard let id = Self.jobId(snapshot),
+              let job = snapshot["job"] as? [String: Any],
+              let url = job["url"] as? String,
+              let state = snapshot["state"] as? String else { return }
+
+        var index = downloads.firstIndex { $0.queueJobId == id }
+        if let found = index, downloads[found].url != url {
+            // The daemon's database was replaced: the number is another job's.
+            downloads.remove(at: found)
+            index = nil
+        }
+        let saved = snapshot["path"] as? String
+        let output = saved ?? job["output"] as? String ?? ""
+        let isTorrent = snapshot["protocol"] as? String == "torrent"
+        // The output of a torrent is the folder it goes to.
+        let folder = isTorrent && saved == nil ? output : (output as NSString).deletingLastPathComponent
+        var row = index.map { downloads[$0] } ?? Download(
+            id: UUID(), url: url, outputPath: folder,
+            fullFilePath: isTorrent && saved == nil
+                ? (folder as NSString).appendingPathComponent(FilenameExtractor.extract(from: url)) : output,
+            status: .pending, progress: 0, speed: "", eta: "",
+            isISO: output.lowercased().hasSuffix(".iso"),
+            isTorrent: isTorrent,
+            isAdvanced: job["advanced"] as? Bool ?? false)
+        row.queueJobId = id
+        if let saved { row.fullFilePath = saved }
+        row.scheduledAt = (snapshot["scheduled_at"] as? NSNumber)
+            .map { Date(timeIntervalSince1970: $0.doubleValue) }
+        if var progress = snapshot["progress"] as? [String: Any] {
+            // Same fields as a `progress` event; speed only means something
+            // while the job runs.
+            if state != "running" {
+                progress["speed_bps"] = nil
+                progress["eta_secs"] = nil
+            }
+            row.progress = 0
+            Self.apply(KEvent(event: "progress", raw: progress), to: &row)
+        }
+        Self.setState(state, error: snapshot["error"] as? String, of: &row)
+        if let index { downloads[index] = row } else { downloads.insert(row, at: 0) }
+        if let deleteFile = queueRemovals[id], !row.isInFlight || row.status == .paused {
+            removeJob(id, status: row.status, deleteFile: deleteFile)
+        }
+    }
+
+    private static func setState(_ state: String, error: String?, of row: inout Download) {
+        switch state {
+        case "queued": row.status = .pending
+        // `extracting` comes from a phase event; the job is still running.
+        case "running": if row.status != .extracting { row.status = .downloading }
+        case "verifying": row.status = .verifying
+        case "paused": row.status = .paused
+        case "cancelled": row.status = .cancelled
+        case "completed": row.status = .completed
+        case "failed": row.status = .failed
+        default: return // a state newer than this app
+        }
+        row.error = row.status == .failed ? error ?? row.error : nil
+        if row.status == .completed { row.progress = 100 }
+        if row.status != .downloading {
+            row.speed = ""
+            row.eta = ""
+        }
+    }
+
+    private func handleQueueEvent(_ event: [String: Any]) {
+        guard let id = Self.jobId(event) else { return }
+        if event["type"] as? String == "state" { queueRevisions[id, default: 0] += 1 }
+        guard let index = downloads.firstIndex(where: { $0.queueJobId == id }) else {
+            // Added by another program: `kget queue add`, the extension...
+            if event["type"] as? String != "removed" { refreshJob(id) }
+            return
+        }
+        switch event["type"] as? String {
+        case "state":
+            guard let state = event["state"] as? String else { return }
+            let before = downloads[index].status
+            Self.setState(state, error: event["error"] as? String, of: &downloads[index])
+            let row = downloads[index]
+            guard ["paused", "cancelled", "completed", "failed"].contains(state) else { return }
+            if let deleteFile = queueRemovals[id] {
+                removeJob(id, status: row.status, deleteFile: deleteFile)
+                return
+            }
+            refreshJob(id) // where the file was saved
+            if row.status == .completed && before != .completed {
+                sendNotification(title: "Download Complete", body: row.filename)
+            }
+        case "download":
+            guard let raw = event["event"] as? [String: Any], let name = raw["event"] as? String else { return }
+            var row = downloads[index]
+            if name == "started" { row.progress = 0 } // a retry may start over
+            // A failure comes with the job's state; before that, it is an
+            // attempt the engine may repeat.
+            if name != "error" { Self.apply(KEvent(event: name, raw: raw), to: &row) }
+            downloads[index] = row
+        case "removed":
+            dropJob(id)
+        default:
+            break
+        }
+    }
+}

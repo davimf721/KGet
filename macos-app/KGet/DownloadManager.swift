@@ -22,9 +22,14 @@ private enum Constants {
 // MARK: - JSONL Events
 
 /// One line of `kget --jsonl` output (protocol version 1).
-private struct KEvent {
+struct KEvent {
     let event: String
     let raw: [String: Any]
+
+    init(event: String, raw: [String: Any]) {
+        self.event = event
+        self.raw = raw
+    }
 
     init?(line: String) {
         guard let data = line.data(using: .utf8),
@@ -74,7 +79,7 @@ private struct Formatters {
 
 // MARK: - Filename Extractor
 
-private struct FilenameExtractor {
+struct FilenameExtractor {
     static func extract(from urlString: String) -> String {
         urlString.hasPrefix("magnet:") ? extractFromMagnet(urlString) : extractFromURL(urlString)
     }
@@ -249,6 +254,16 @@ class DownloadManager: ObservableObject {
     @Published var historyEntries: [HistoryEntry] = []
     @Published var clipboardDetectedURL: String?
     @Published var diagnostics = ""
+    /// The daemon's queue (DaemonQueue.swift). Its jobs are in `downloads`,
+    /// with a `queueJobId`.
+    @Published var queueState = DaemonQueue.State.off
+    /// Why the last action on a queue job failed.
+    @Published var queueError: String?
+    let queue = DaemonQueue()
+    /// Jobs to remove once they stop, and whether to delete their file too.
+    var queueRemovals: [UInt64: Bool] = [:]
+    /// State changes seen per job, to notice an answer older than them.
+    var queueRevisions: [UInt64: Int] = [:]
 
     // Main queue only.
     private var processes: [UUID: Process] = [:]
@@ -268,6 +283,7 @@ class DownloadManager: ObservableObject {
         defaultDownloadPath = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first!
         loadSettings()
         startClipboardMonitoring()
+        connectQueueCallbacks()
     }
     
     // MARK: - Public API
@@ -319,6 +335,7 @@ class DownloadManager: ObservableObject {
     }
     
     func cancelDownload(_ download: Download) {
+        if let job = download.queueJobId { return queueAction("cancel", job) }
         updateStatus(for: download.id, to: .cancelled)
         DispatchQueue.main.async { self.pendingRelaunch.remove(download.id) }
         terminateProcess(for: download.id)
@@ -326,6 +343,7 @@ class DownloadManager: ObservableObject {
 
     /// Pause = SIGINT: kget saves its resume state (.part / .kget) and exits.
     func pauseDownload(_ download: Download) {
+        if let job = download.queueJobId { return queueAction("pause", job) }
         DispatchQueue.main.async {
             guard let process = self.processes[download.id], process.isRunning,
                   let index = self.downloads.firstIndex(where: { $0.id == download.id }),
@@ -341,6 +359,7 @@ class DownloadManager: ObservableObject {
     /// download is still paused, so a double click or a repeated Resume All
     /// starts only one process.
     func resumeDownload(_ download: Download) {
+        if let job = download.queueJobId { return queueAction("resume", job) }
         DispatchQueue.main.async {
             guard let index = self.downloads.firstIndex(where: { $0.id == download.id }),
                   self.downloads[index].canResume else { return }
@@ -361,6 +380,7 @@ class DownloadManager: ObservableObject {
     }
 
     func retryDownload(_ download: Download) {
+        if let job = download.queueJobId { return queueAction("resume", job) }
         DispatchQueue.main.async {
             guard let index = self.downloads.firstIndex(where: { $0.id == download.id }),
                   [.failed, .cancelled, .completed].contains(self.downloads[index].status) else { return }
@@ -393,13 +413,19 @@ class DownloadManager: ObservableObject {
     }
     
     func deleteDownload(_ download: Download, deleteFile: Bool = false) {
+        if let job = download.queueJobId {
+            return removeJob(job, status: download.status, deleteFile: deleteFile)
+        }
         cancelDownload(download)
         if deleteFile { try? FileManager.default.removeItem(atPath: download.fullFilePath) }
         DispatchQueue.main.async { self.downloads.removeAll { $0.id == download.id } }
     }
     
     func clearCompleted() {
-        downloads.removeAll { [.completed, .cancelled, .failed].contains($0.status) }
+        let finished = downloads.filter { [.completed, .cancelled, .failed].contains($0.status) }
+        downloads.removeAll { $0.queueJobId == nil && [.completed, .cancelled, .failed].contains($0.status) }
+        // The daemon's jobs leave the list when it removes them.
+        finished.filter { $0.queueJobId != nil }.forEach { deleteDownload($0) }
     }
 
     func cancelSelectedDownload() {
@@ -802,7 +828,7 @@ class DownloadManager: ObservableObject {
         return kb * 1024
     }
 
-    private func buildEnvironment() -> [String: String] {
+    func buildEnvironment() -> [String: String] {
         var env = ProcessInfo.processInfo.environment
 
         // GUI apps get a minimal PATH from launchd; add the usual install
@@ -883,8 +909,12 @@ class DownloadManager: ObservableObject {
     private func handleLine(_ line: String, downloadId: UUID) {
         guard let ev = KEvent(line: line),
               let index = downloads.firstIndex(where: { $0.id == downloadId }) else { return }
-        var dl = downloads[index]
+        Self.apply(ev, to: &downloads[index])
+    }
 
+    /// Shared by the app's own processes and the daemon's jobs, which report
+    /// the same events.
+    static func apply(_ ev: KEvent, to dl: inout Download) {
         switch ev.event {
         case "started":
             if dl.status == .pending { dl.status = .downloading }
@@ -973,7 +1003,6 @@ class DownloadManager: ObservableObject {
         default:
             break
         }
-        downloads[index] = dl
     }
 
     private func setupTerminationHandler(for process: Process, downloadId: UUID) {
@@ -1086,7 +1115,7 @@ class DownloadManager: ObservableObject {
 
     // MARK: - Notifications
     
-    private func sendNotification(title: String, body: String) {
+    func sendNotification(title: String, body: String) {
         guard showNotifications else { return }
         let content = UNMutableNotificationContent()
         content.title = title
@@ -1138,6 +1167,8 @@ struct Download: Identifiable {
     var verifyingAlgorithm: String?  // from `phase` events, e.g. "sha256"
     var reportsPhases: Bool          // the binary sends structured `phase` events
     var torrentStats: String?        // from `torrent_stats` events
+    var queueJobId: UInt64?          // set when the daemon runs it, not the app
+    var scheduledAt: Date?           // the daemon starts it no earlier than this
 
     init(id: UUID, url: String, outputPath: String, fullFilePath: String, status: DownloadStatus,
          progress: Double, speed: String, eta: String, totalSize: String = "", downloadedSize: String = "",
@@ -1183,10 +1214,25 @@ struct Download: Identifiable {
 
     // Which controls apply, shared by the main window and the menu bar panel.
     // Torrents cannot pause: SIGINT keeps resume state only for HTTP transfers.
-    var canPause: Bool { status == .downloading && !isTorrent }
+    var canPause: Bool {
+        (status == .downloading || (status == .pending && queueJobId != nil)) && !isTorrent
+    }
     var canResume: Bool { status == .paused }
     /// Includes .pending, so a resume waiting on a slow-to-exit process can be cancelled.
-    var canCancel: Bool { [.pending, .downloading, .paused].contains(status) }
+    /// The daemon does not cancel a paused job: it is resumed or removed.
+    var canCancel: Bool {
+        [.pending, .downloading].contains(status) || (status == .paused && queueJobId == nil)
+    }
+    /// The daemon continues a job that stopped; it does not repeat one that finished.
+    var canRestart: Bool {
+        [.failed, .cancelled].contains(status) || (status == .completed && queueJobId == nil)
+    }
+    /// "Starts at 14:30", for a job waiting for its time.
+    var startsAt: String? {
+        guard status == .pending, let scheduledAt, scheduledAt > Date() else { return nil }
+        let sameDay = Calendar.current.isDateInToday(scheduledAt)
+        return "Starts at " + scheduledAt.formatted(date: sameDay ? .omitted : .abbreviated, time: .shortened)
+    }
     /// Shown in the window's Active list and in the menu bar panel.
     var isInFlight: Bool { [.pending, .downloading, .paused, .verifying, .extracting].contains(status) }
     var fileSize: String? {

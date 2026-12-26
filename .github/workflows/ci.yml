@@ -461,7 +461,15 @@ jobs:
       - uses: actions/checkout@v4
       - name: Build SwiftUI app
         run: cd macos-app && swift build -c release
+      # The app's queue is tested against a real daemon. Running it once first
+      # keeps macOS's check of a new binary out of the tests' time limits.
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build kget for the daemon tests
+        run: cargo build --bin kget && ./target/debug/kget --version
       - name: Test SwiftUI app
+        env:
+          KGET_TEST_BIN: ${{ github.workspace }}/target/debug/kget
         run: cd macos-app && swift test
 
   # Test DMG for pull requests: the same build as the release DMG

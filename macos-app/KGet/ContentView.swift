@@ -220,6 +220,8 @@ struct ContentView: View {
                     .transition(.move(edge: .top).combined(with: .opacity))
             }
 
+            QueueNotice()
+
             urlInputBar
 
             if filteredDownloads.isEmpty {
@@ -656,6 +658,43 @@ struct HistoryRowView: View {
     }
 }
 
+// MARK: - Queue Notice
+
+/// Says when the daemon's queue is not available and how to fix it, or why
+/// the last action on it failed. Shown in the window and the menu bar panel.
+struct QueueNotice: View {
+    @EnvironmentObject var downloadManager: DownloadManager
+
+    var body: some View {
+        if case .unavailable(let message) = downloadManager.queueState {
+            notice(message) {
+                Button("Start Queue") { downloadManager.startQueue() }
+            }
+        } else if let error = downloadManager.queueError {
+            notice(error) {
+                Button("Dismiss") { downloadManager.queueError = nil }
+            }
+        }
+    }
+
+    private func notice<Action: View>(_ message: String, @ViewBuilder action: () -> Action) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                .accessibilityHidden(true)
+            Text(message)
+                .font(.callout)
+                .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
+            Spacer(minLength: 8)
+            action().controlSize(.small)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
+        .background(Color.orange.opacity(0.10))
+        .overlay(alignment: .bottom) { Divider().opacity(0.35) }
+    }
+}
+
 // MARK: - Download Row
 
 struct DownloadRowView: View {
@@ -712,6 +751,9 @@ struct DownloadRowView: View {
                 }
             }
 
+            if let startsAt = download.startsAt {
+                Label(startsAt, systemImage: "clock").font(.caption).foregroundStyle(.secondary)
+            }
             if download.isTorrent && !download.torrentFiles.isEmpty { torrentFilesSection }
             if download.status == .completed { completedInfoRow }
 
@@ -902,7 +944,7 @@ struct DownloadRowView: View {
             Button("Open Folder") { downloadManager.openFolder(download) }
         }
         if download.sha256Checksum != nil { Button("Copy SHA256") { downloadManager.copySHA256(download) } }
-        if download.status == .failed || download.status == .cancelled || download.status == .completed {
+        if download.canRestart {
             Button("Restart") { downloadManager.retryDownload(download) }
         }
         Divider()
