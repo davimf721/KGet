@@ -1871,6 +1871,7 @@ fn many_requests_in_a_row_are_answered_at_once() {
     let took = started.elapsed();
     // 5 s when each connection waits 50 ms to be accepted.
     assert!(took < Duration::from_secs(3), "{took:?}");
+    daemon.shutdown(&dirs);
 }
 
 /// KGE-131: the client expands the pattern and submits one job per URL.
