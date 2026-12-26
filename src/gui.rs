@@ -1260,6 +1260,8 @@ struct SavedList {
     written_at: Option<Instant>,
     /// How long that took
     took: Duration,
+    /// A list slow to write, being written on its own thread
+    writing: Option<std::thread::JoinHandle<(std::io::Result<()>, Duration)>>,
 }
 
 /// A change of progress alone is written at most this often (each write
@@ -1267,7 +1269,8 @@ struct SavedList {
 const SAVED_PROGRESS_EVERY: Duration = Duration::from_secs(5);
 
 /// Writing a list of thousands takes long enough to stop the window: when
-/// it took more than this, no change is written at once.
+/// it took more than this, the next writes go to another thread, and no
+/// change is written at once.
 const SAVED_SLOW: Duration = Duration::from_millis(30);
 
 /// The two lists differ only in their percentages.
@@ -1290,7 +1293,30 @@ impl SavedList {
             written: None,
             written_at: None,
             took: Duration::ZERO,
+            writing: None,
         }
+    }
+
+    /// Whether nothing would be written now, whatever changed.
+    fn waits(&self) -> bool {
+        self.took > SAVED_SLOW
+            && (self.writing.as_ref().is_some_and(|w| !w.is_finished())
+                || self
+                    .written_at
+                    .is_some_and(|at| at.elapsed() < SAVED_PROGRESS_EVERY))
+    }
+
+    /// The end of a write on another thread, waiting for it if needed;
+    /// returns its error.
+    fn finish_writing(&mut self) -> Option<String> {
+        let path = self.path.as_ref()?;
+        let (result, took) = match self.writing.take()?.join() {
+            Ok(done) => done,
+            Err(_) => return Some(format!("{}: writing stopped", path.display())),
+        };
+        self.took = took;
+        self.written_at = Some(Instant::now());
+        result.err().map(|e| format!("{}: {e}", path.display()))
     }
 
     /// The kept downloads, the first time only (later calls get none).
@@ -1319,9 +1345,13 @@ impl SavedList {
     /// write; with `always`, whenever it differs.
     /// Returns the error, if writing failed.
     fn update(&mut self, now: Vec<saved::SavedDownload>, always: bool) -> Option<String> {
+        if !always && self.waits() {
+            return None;
+        }
+        let failed = self.finish_writing();
         let path = self.path.as_ref()?;
         if !self.loaded || self.broken || self.written.as_ref() == Some(&now) {
-            return None;
+            return failed;
         }
         let recent = self
             .written_at
@@ -1334,15 +1364,27 @@ impl SavedList {
                     .as_deref()
                     .is_some_and(|old| same_but_progress(old, &now)))
         {
-            return None;
+            return failed;
         }
-        let started = Instant::now();
-        let result = saved::save(path, &now);
-        self.took = started.elapsed();
-        self.written_at = Some(Instant::now());
         // Not tried again every frame: only when the list changes again.
-        self.written = Some(now);
-        result.err().map(|e| format!("{}: {e}", path.display()))
+        self.written = Some(now.clone());
+        self.written_at = Some(Instant::now());
+        let file = path.clone();
+        let write = move || {
+            let started = Instant::now();
+            (saved::save(&file, &now), started.elapsed())
+        };
+        // When the window closes, it is written before the app goes on.
+        if !always && self.took > SAVED_SLOW {
+            self.writing = Some(std::thread::spawn(write));
+            return failed;
+        }
+        let (result, took) = write();
+        self.took = took;
+        result
+            .err()
+            .map(|e| format!("{}: {e}", path.display()))
+            .or(failed)
     }
 }
 
@@ -2334,6 +2376,9 @@ impl KGetGui {
     /// `always` also writes a change of progress alone (when the window
     /// closes).
     fn persist_saved(&mut self, always: bool) {
+        if !always && self.saved.waits() {
+            return;
+        }
         let now = self
             .downloads
             .iter()
@@ -3616,24 +3661,25 @@ impl KGetGui {
     // ========================================================================
 
     fn render_status_bar(&self, ui: &mut egui::Ui, c: &Colors) {
-        let active = self
-            .downloads
-            .iter()
-            .filter(|d| d.status.is_active())
-            .count();
-        let completed = self
-            .downloads
-            .iter()
-            .filter(|d| d.status == DownloadStatus::Completed)
-            .count();
+        let count = |wanted: fn(&DownloadStatus) -> bool| {
+            self.downloads.iter().filter(|d| wanted(&d.status)).count()
+        };
+        let queued = count(|s| *s == DownloadStatus::Pending);
+        let active = count(DownloadStatus::is_active) - queued;
+        let completed = count(|s| *s == DownloadStatus::Completed);
 
-        if active > 0 {
-            ui.label(
-                egui::RichText::new(format!("{active} downloading"))
-                    .size(11.0)
-                    .color(c.accent),
-            );
-            ui.label(egui::RichText::new("·").size(11.0).color(c.text_muted));
+        for (n, what, color) in [
+            (active, "downloading", c.accent),
+            (queued, "queued", c.text_muted),
+        ] {
+            if n > 0 {
+                ui.label(
+                    egui::RichText::new(format!("{n} {what}"))
+                        .size(11.0)
+                        .color(color),
+                );
+                ui.label(egui::RichText::new("·").size(11.0).color(c.text_muted));
+            }
         }
         ui.label(
             egui::RichText::new(format!("{completed} completed"))
@@ -4469,10 +4515,16 @@ mod tests {
         further[0].state = saved::SavedState::Failed;
         // Unless the list is slow to write.
         list.took = SAVED_SLOW * 2;
+        assert!(list.waits());
         assert_eq!(list.update(further.clone(), false), None);
         assert_ne!(saved::load(&path).unwrap(), further);
-        list.took = Duration::ZERO;
+        // Later, on another thread; closing the window waits for it.
+        list.written_at = None;
+        assert!(!list.waits());
         assert_eq!(list.update(further.clone(), false), None);
+        assert!(list.writing.is_some());
+        assert_eq!(list.update(further.clone(), true), None);
+        assert!(list.writing.is_none());
         assert_eq!(saved::load(&path).unwrap(), further);
         saved::save(&path, &[]).unwrap();
 
@@ -5284,6 +5336,9 @@ mod tests {
         screen.gui.start_download();
         assert_eq!(started(&commands).len(), 10_000);
         let out = screen.settled();
+        let texts = screen.widgets(&out);
+        assert!(texts.iter().any(|(t, _)| t == "10000 queued"), "{texts:?}");
+        assert!(!texts.iter().any(|(t, _)| t.ends_with(" downloading")));
         let names: Vec<_> = (screen.widgets(&out).into_iter())
             .map(|(text, _)| text)
             .filter(|t| t.starts_with('f') && t.ends_with(".zip"))
