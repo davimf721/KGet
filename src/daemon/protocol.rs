@@ -54,12 +54,15 @@
 //! `INVALID_STATE` (`resume` continues those). It downloads again even if the
 //! URL is in the history. By default no existing file is touched: a file is
 //! saved next to the first one as `name (1).ext`, and a torrent, Metalink,
-//! video or model in a new folder. With `replace: true` a file takes the
-//! place of the first one once it is complete, and the other kinds run again
-//! in the same folder, like a new `submit` of the link: what is complete there
-//! may be kept. Models in the Ollama or Hugging Face stores always run again
-//! in place. A daemon without `repeat` does not list it in `methods` of
-//! `version`.
+//! video or model in a new folder, beside the first file or, for torrents and
+//! Metalink, which report no path, in the download directory of the job. With
+//! `replace: true` a file takes the place of the first one once it is complete
+//! and its checksum is right, and the other kinds run again in the same
+//! folder, like a new `submit` of the link: what is complete there may be
+//! kept. Models in the Ollama or Hugging Face stores always run again in
+//! place. A login written in the URL is only sure to be there until the daemon
+//! restarts; one saved in the keychain stays. A daemon without `repeat` does
+//! not list it in `methods` of `version`.
 //!
 //! ```json
 //! {"jsonrpc":"2.0","id":1,"method":"repeat","params":{"id":7,"replace":false}}

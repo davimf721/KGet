@@ -458,8 +458,12 @@ pub(crate) fn run_job_with(
             Ok(Outcome::Saved(Some(path)))
         }
         Ok(None) => {
-            let result = dispatch(job, ctx, reporter, proto, &creds, &mut kept);
-            result.and_then(|outcome| {
+            let first = FirstFile::keep(job, proto);
+            let result = match &first {
+                Ok(_) => dispatch(job, ctx, reporter, proto, &creds, &mut kept),
+                Err(e) => Err(format!("Cannot keep the existing file: {e}").into()),
+            };
+            let result = result.and_then(|outcome| {
                 // Checksums and dedupe apply to single files, not hf:// directories.
                 if let Outcome::Saved(Some(path)) = &outcome
                     && path.is_file()
@@ -482,7 +486,11 @@ pub(crate) fn run_job_with(
                     }
                 }
                 Ok(outcome)
-            })
+            });
+            if let (Ok(_), Ok(Some(first))) = (&result, first) {
+                first.discard();
+            }
+            result
         }
     };
     // Offer to save / save accepted passwords once the progress output is done.
@@ -731,6 +739,57 @@ fn record_history(
 /// `--sha256`, `--checksum` or `--checksum-url` was given.
 fn has_checksum(job: &DownloadJob) -> bool {
     job.sha256.is_some() || job.checksum.is_some() || job.checksum_url.is_some()
+}
+
+/// The file a job replaces, kept under a second name while its checksum can
+/// still fail: [`post_verify`] runs once the new file is in its place.
+/// Dropped, it brings the first file back.
+struct FirstFile {
+    file: PathBuf,
+    kept: PathBuf,
+}
+
+impl FirstFile {
+    /// `None` when `job` replaces nothing or its engine checks the file
+    /// before it takes the place of the first one.
+    fn keep(job: &DownloadJob, proto: Protocol) -> std::io::Result<Option<Self>> {
+        let checked_later = job.checksum.is_some()
+            || job.checksum_url.is_some()
+            || (job.sha256.is_some() && !engine_checks_sha256(proto));
+        if !checked_later || job.overwrite != OverwritePolicy::Overwrite {
+            return Ok(None);
+        }
+        let Some(file) = target_file(job) else {
+            return Ok(None);
+        };
+        // Short, as `<name>.old` could be too long for the file system.
+        let name = file.file_name().unwrap_or_default().to_string_lossy();
+        let id = hex::encode(&<sha2::Sha256 as sha2::Digest>::digest(name.as_bytes())[..6]);
+        let kept = file.with_file_name(format!(".kget-{id}.old"));
+        // Left by a KGet that was killed: it is the first file, and the one
+        // in its place was not checked.
+        if !kept.exists() {
+            if !file.is_file() {
+                return Ok(None);
+            }
+            crate::dedupe::link_or_copy(&file, &kept)?;
+        }
+        Ok(Some(Self { file, kept }))
+    }
+
+    /// The new file is good.
+    fn discard(self) {
+        let _ = std::fs::remove_file(&self.kept);
+    }
+}
+
+impl Drop for FirstFile {
+    fn drop(&mut self) {
+        // Renaming a hard link to its own file succeeds and leaves both.
+        if std::fs::rename(&self.kept, &self.file).is_ok() {
+            let _ = std::fs::remove_file(&self.kept);
+        }
+    }
 }
 
 /// `path` was last modified more than two seconds before `since`, so it

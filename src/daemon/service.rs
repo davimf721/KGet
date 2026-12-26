@@ -927,7 +927,14 @@ impl Service {
             return Ok(job);
         }
 
-        let folder = job.output.as_deref().or(job.base_dir.as_deref());
+        // With smart rules only the saved path tells the folder of the rule.
+        let ruled = match (&job.output, &saved) {
+            (None, Some(path)) if !replace => path.parent().map(|d| d.to_string_lossy()),
+            _ => None,
+        };
+        let folder = (job.output.as_deref())
+            .or(ruled.as_deref())
+            .or(job.base_dir.as_deref());
         let folder = policy.resolve_dir(folder)?;
         if !replace {
             let name = match &saved {
@@ -1480,6 +1487,17 @@ mod tests {
             Some(&again.join("Llama-3.2-1B")),
         );
         assert_eq!(output(&hf, false), in_root("Llama-3.2-1B (2)"));
+        // In the folder a smart rule chose.
+        std::fs::create_dir(root.join("Movies")).unwrap();
+        let clip = root.join("Movies").join("clip.mp4");
+        std::fs::write(&clip, b"x").unwrap();
+        let mut video = done("https://youtu.be/abc", None, Some(&clip));
+        video.job.base_dir = Some(root.to_string_lossy().into_owned());
+        assert_eq!(
+            output(&video, false),
+            Some(root.join("Movies").join("clip"))
+        );
+        assert_eq!(output(&video, true), None, "the rule chooses again");
         let magnet = done("magnet:?xt=urn:btih:abc", Some(&root), None);
         assert_eq!(output(&magnet, false), in_root("torrent"));
         let list = done("http://127.0.0.1:9/set.meta4", Some(&root), None);

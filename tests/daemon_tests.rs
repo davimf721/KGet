@@ -1729,3 +1729,70 @@ async fn a_completed_job_can_be_repeated() {
     assert_eq!(code(json!({"id": 999})), codes::JOB_NOT_FOUND);
     daemon.shutdown(&dirs);
 }
+
+/// The checksum is checked once the new file is in place: a mismatch must not
+/// take the first file with it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replacement_that_fails_its_checksum_brings_the_first_file_back() {
+    use sha2::{Digest, Sha256};
+    let server = MockServer::start().await;
+    let good = hex::encode(Sha256::digest(b"good"));
+    let answer = |file: &'static str, body: String, times| {
+        Mock::given(method("GET"))
+            .and(path(file))
+            .respond_with(ResponseTemplate::new(200).set_body_string(body))
+            .up_to_n_times(times)
+            .mount(&server)
+    };
+    answer("/f.bin", "good".into(), 1).await;
+    answer("/f.bin", "other".into(), 1).await;
+    answer("/f.bin", "good".into(), 9).await;
+    answer("/g.bin", "good".into(), 9).await;
+    // The checksum file is gone when the job is repeated.
+    answer("/g.sha256", format!("{good}  g.bin"), 1).await;
+
+    let dirs = Dirs::new();
+    let daemon = Daemon::start(&dirs, &[], &[]);
+    let c = client(&dirs);
+    let run = |method: &str, params: Value| {
+        let id = c.call(method, params).unwrap()["id"].as_u64().unwrap();
+        wait_state(&c, id, &["completed", "failed"])
+    };
+    let files = || {
+        let mut all: Vec<_> = std::fs::read_dir(&dirs.downloads)
+            .unwrap()
+            .map(|f| f.unwrap().path())
+            .map(|p| {
+                (
+                    p.file_name().unwrap().to_owned(),
+                    std::fs::read_to_string(p).unwrap(),
+                )
+            })
+            .collect();
+        all.sort();
+        all
+    };
+    let uri = server.uri();
+    let f = run(
+        "submit",
+        json!({"url": format!("{uri}/f.bin"), "checksum": format!("sha256:{good}"), "retries": 1}),
+    );
+    let g = run(
+        "submit",
+        json!({"url": format!("{uri}/g.bin"), "checksum_url": format!("{uri}/g.sha256"), "retries": 1}),
+    );
+    let first: Vec<(std::ffi::OsString, String)> = vec![
+        ("f.bin".into(), "good".into()),
+        ("g.bin".into(), "good".into()),
+    ];
+    assert_eq!(files(), first);
+    for job in [&f, &g] {
+        let again = run("repeat", json!({"id": job["id"], "replace": true}));
+        assert_eq!(again["state"], "failed", "{again:#}");
+        assert_eq!(files(), first);
+    }
+    let again = run("repeat", json!({"id": f["id"], "replace": true}));
+    assert_eq!(again["state"], "completed", "{again:#}");
+    assert_eq!(files(), first, "nothing else is left in the folder");
+    daemon.shutdown(&dirs);
+}
