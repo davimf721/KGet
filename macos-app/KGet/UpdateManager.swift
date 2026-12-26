@@ -274,14 +274,20 @@ extension DownloadManager {
     /// Saves the app's unfinished downloads, stops them as Pause does, and
     /// calls `done` when their processes are gone.
     func stopForUpdate(defaults: UserDefaults = .standard, done: @escaping () -> Void) {
-        let saved = ownUnfinished.map { download in
+        stopOwn(goOnLater: true, defaults: defaults, done: done)
+    }
+
+    /// With `goOnLater` false they come back paused. Links on their way to
+    /// the queue are not the app's.
+    func stopOwn(goOnLater: Bool, defaults: UserDefaults = .standard, done: @escaping () -> Void) {
+        let saved = ownUnfinished.filter { unconfirmed[$0.id] == nil }.map { download in
             let url = SavedDownload.withoutAccessData(download.url)
             return SavedDownload(
                 id: download.id, url: url, hadAccessData: url != download.url,
                 outputPath: download.outputPath, fullFilePath: download.fullFilePath,
                 progress: download.progress, isISO: download.isISO, isTorrent: download.isTorrent,
                 verifyIntegrity: download.verifyIntegrity, isAdvanced: download.isAdvanced,
-                expectedSHA256: download.expectedSHA256, wasRunning: download.status != .paused)
+                expectedSHA256: download.expectedSHA256, wasRunning: goOnLater && download.status != .paused)
         }
         if let data = try? JSONEncoder().encode(saved), !saved.isEmpty {
             defaults.set(data, forKey: Self.savedKey)

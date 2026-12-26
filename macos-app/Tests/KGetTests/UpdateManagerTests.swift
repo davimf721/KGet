@@ -73,10 +73,10 @@ final class UpdateManagerTests: XCTestCase {
         try fake(update: """
         \(Self.found)
         echo '{"v":1,"event":"progress","bytes":50,"total":100,"percent":50.0,"speed_bps":1,"eta_secs":1,"progress":0.5}'
-        while [ ! -e go ]; do sleep 0.05; done
+        while [ ! -e go ] && [ -e args ]; do sleep 0.05; done
         \(Self.ready)
         read line; echo "$line" > answer
-        while [ ! -e end ]; do sleep 0.05; done
+        while [ ! -e end ] && [ -e args ]; do sleep 0.05; done
         """)
         updates.check()
         waitFor(.available(version: "2.0.0"))
@@ -207,7 +207,7 @@ final class UpdateManagerTests: XCTestCase {
         #!/bin/sh
         trap 'sleep 0.3; echo stopped >> "\(dir.path)/runs"; exit 130' INT
         echo "run $@" >> "\(dir.path)/runs"
-        while true; do sleep 0.05; done
+        while [ -e "$0" ]; do sleep 0.05; done
         """.write(to: kget, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: kget.path)
         func manager() -> DownloadManager {
@@ -238,5 +238,43 @@ final class UpdateManagerTests: XCTestCase {
         XCTAssertTrue(again.downloads.isEmpty, "saved downloads come back only once")
         new.downloads.forEach(new.cancelDownload)
         wait("still running") { text("runs").components(separatedBy: "stopped").count == 3 }
+    }
+
+    /// Downloads that run in the app cannot go on without it.
+    func testQuittingStopsTheAppsOwnDownloadsAndKeepsThemForLater() throws {
+        let key = "downloadsToResumeAfterUpdate"
+        defer { UserDefaults.standard.removeObject(forKey: key) }
+        let kget = dir.appendingPathComponent("fake-kget")
+        try """
+        #!/bin/sh
+        trap 'exit 130' INT
+        echo "run $@" >> "\(dir.path)/runs"
+        while [ -e "$0" ]; do sleep 0.05; done
+        """.write(to: kget, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: kget.path)
+        for (choice, runsAgain) in [(QuitChoice.pause, false), (.goOn, true)] {
+            try? FileManager.default.removeItem(at: dir.appendingPathComponent("runs"))
+            let old = DownloadManager(), new = DownloadManager()
+            for manager in [old, new] {
+                manager.showNotifications = false
+                manager.kgetBinaryPath = { kget.path }
+            }
+            XCTAssertTrue(old.startDownload(url: "https://example.com/a.bin", outputPath: dir.path, advanced: false))
+            wait("never ran") { text("runs").contains("run ") }
+            let person = FakePerson(choice)
+            XCTAssertTrue(old.quit(asking: person))
+            XCTAssertEqual(person.asked, ["0 1"])
+            XCTAssertEqual(old.downloads.map(\.status), [.paused])
+
+            new.resumeAfterUpdate()
+            XCTAssertEqual(new.downloads.map(\.url), ["https://example.com/a.bin"])
+            if runsAgain {
+                wait("not resumed") { text("runs").components(separatedBy: "run ").count == 3 }
+                new.downloads.forEach(new.cancelDownload)
+            } else {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+                XCTAssertEqual(new.downloads.map(\.status), [.paused])
+            }
+        }
     }
 }
