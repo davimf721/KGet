@@ -13,7 +13,7 @@ final class DaemonQueueTests: XCTestCase {
 
     /// Sends 1 MB in about 4 s, and honours Range so a paused job continues.
     private static let slowServer = """
-    import http.server, sys, time
+    import http.server, socketserver, time
     DATA = bytes(range(256)) * 4096
     class H(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -38,7 +38,11 @@ final class DaemonQueueTests: XCTestCase {
                     self.wfile.write(body[i:i + step]); self.wfile.flush()
                     if step == 16384: time.sleep(0.06)
             except OSError: self.close_connection = True
-    s = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+    class S(http.server.ThreadingHTTPServer):
+        # HTTPServer looks up the machine's name here: 30 s on CI's Macs.
+        def server_bind(self):
+            socketserver.TCPServer.server_bind(self); self.server_name, self.server_port = self.server_address
+    s = S(("127.0.0.1", 0), H)
     print(s.server_address[1], flush=True); s.serve_forever()
     """
 
