@@ -48,6 +48,13 @@ final class ZipPreviewTests: XCTestCase {
         XCTAssertEqual(zip.size, .max)
     }
 
+    func testJoinersInNamesAreKept() {
+        for name in ["\u{0645}\u{06CC}\u{200C}\u{062E}\u{0648}\u{0627}\u{0647}\u{0645}.txt", "a\u{200D}b.txt"] {
+            // Scalars: String equality would hide a change of form.
+            XCTAssertEqual(Array(ZipContents.visible(name).unicodeScalars), Array(name.unicodeScalars))
+        }
+    }
+
     func testEmptyZip() throws {
         XCTAssertEqual(try contents(#"{"v":1,"event":"zip_preview","files":0,"size":0,"compressed_size":0,"entries":[]}"#).summary,
                        "This ZIP has no files.")

@@ -41,6 +41,8 @@ struct ZipContents: Equatable {
     /// the direction of the text could make one file look like another.
     static func visible(_ name: String) -> String {
         String(String.UnicodeScalarView(name.unicodeScalars.map { scalar in
+            // Joiners are part of normal text, such as Persian.
+            if scalar == "\u{200C}" || scalar == "\u{200D}" { return scalar }
             switch scalar.properties.generalCategory {
             case .control, .format, .lineSeparator, .paragraphSeparator: return "\u{FFFD}"
             default: return scalar
