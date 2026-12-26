@@ -760,6 +760,26 @@ class DownloadManager: ObservableObject {
         }
     }
     
+    /// Pauses every process the app runs (SIGINT, as Pause does) and calls
+    /// `done` when they are gone, or after 30 seconds.
+    func interruptAll(done: @escaping () -> Void) {
+        for index in downloads.indices where downloads[index].queueJobId == nil && downloads[index].isInFlight {
+            downloads[index].status = .paused
+            downloads[index].speed = ""
+            downloads[index].eta = ""
+        }
+        pendingRelaunch.removeAll()
+        processes.values.filter(\.isRunning).forEach { $0.interrupt() }
+        waitForProcesses(until: Date().addingTimeInterval(30), done: done)
+    }
+
+    private func waitForProcesses(until deadline: Date, done: @escaping () -> Void) {
+        if Date() >= deadline || !processes.values.contains(where: \.isRunning) { return done() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
+            self?.waitForProcesses(until: deadline, done: done)
+        }
+    }
+
     // MARK: - Download Execution
     
     private func executeDownload(_ download: Download, advanced: Bool, extraArgs: [String] = []) {

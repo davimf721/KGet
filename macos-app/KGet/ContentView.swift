@@ -220,6 +220,7 @@ struct ContentView: View {
                     .transition(.move(edge: .top).combined(with: .opacity))
             }
 
+            UpdateNotice()
             QueueNotice()
 
             urlInputBar
@@ -1096,6 +1097,6 @@ struct SparklineView: View {
 
 #if DEBUG
 #Preview {
-    ContentView().environmentObject(DownloadManager.shared)
+    ContentView().environmentObject(DownloadManager.shared).environmentObject(UpdateManager.shared)
 }
 #endif
