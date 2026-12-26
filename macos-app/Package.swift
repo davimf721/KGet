@@ -19,6 +19,7 @@ let package = Package(
             sources: [
                 "KGetApp.swift",
                 "SharedSettings.swift",
+                "QueueDownloads.swift",
                 "DownloadManager.swift",
                 "DaemonQueue.swift",
                 "ContentView.swift",

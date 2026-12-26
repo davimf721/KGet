@@ -153,6 +153,7 @@ async fn submit_streams_events_until_completed() {
         let c = client(&dirs);
 
         let v = c.call("version", Value::Null).unwrap();
+        assert_eq!(v["torrent_native"], cfg!(feature = "torrent-native"));
         assert_eq!(v["protocol"], 1);
         // Unix sockets by default; Windows falls back to token-guarded TCP.
         let expected_transport = if cfg!(unix) { "unix" } else { "tcp" };

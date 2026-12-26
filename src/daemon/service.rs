@@ -602,6 +602,8 @@ impl Service {
             "transport": *self.inner.transport.lock().unwrap_or_else(|e| e.into_inner()),
             "download_dir": self.inner.policy.root(),
             "allow_outside_download_dir": self.inner.policy.allows_outside(),
+            // Without it, a torrent goes to the system's torrent app.
+            "torrent_native": cfg!(feature = "torrent-native"),
             "methods": protocol::METHODS,
         })
     }

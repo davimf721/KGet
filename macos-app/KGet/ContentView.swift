@@ -667,8 +667,14 @@ struct QueueNotice: View {
 
     var body: some View {
         if case .unavailable(let message) = downloadManager.queueState {
-            notice(message) {
+            notice(message + " New downloads run in the app until then.") {
                 Button("Start Queue") { downloadManager.startQueue() }
+            }
+        } else if downloadManager.queueLacksTorrent {
+            notice("The download queue was started by a version of KGet without torrent support, "
+                + "so torrents run in the app. Restart the queue to use it for torrents too.") {
+                Button("Restart Queue") { downloadManager.restartQueue(useFolder: false) }
+                    .disabled(downloadManager.restartingQueue)
             }
         } else if let error = downloadManager.queueError {
             notice(error) {

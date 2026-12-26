@@ -262,6 +262,10 @@ class DownloadManager: ObservableObject {
     let queue = DaemonQueue()
     /// Jobs to remove once they stop, and whether to delete their file too.
     var queueRemovals: [UInt64: Bool] = [:]
+    /// New downloads on their way to the daemon (QueueDownloads.swift).
+    var unconfirmed: [UUID: UnconfirmedDownload] = [:]
+    /// A torrent runs in the app because this daemon cannot download it.
+    @Published var queueLacksTorrent = false
     /// State changes seen per job, to notice an answer older than them.
     var queueRevisions: [UInt64: Int] = [:]
 
@@ -337,14 +341,14 @@ class DownloadManager: ObservableObject {
         DispatchQueue.main.async {
             self.downloads.insert(download, at: 0)
             self.selectedDownloadId = download.id
+            self.submit(download)
         }
-        
-        executeDownload(download, advanced: config.effectiveAdvanced)
         return true
     }
     
     func cancelDownload(_ download: Download) {
         if let job = download.queueJobId { return queueAction("cancel", job) }
+        if unconfirmed[download.id]?.step == .waiting { unconfirmed[download.id] = nil }
         updateStatus(for: download.id, to: .cancelled)
         DispatchQueue.main.async { self.pendingRelaunch.remove(download.id) }
         terminateProcess(for: download.id)
@@ -391,7 +395,9 @@ class DownloadManager: ObservableObject {
     func retryDownload(_ download: Download) {
         if let job = download.queueJobId { return queueAction("resume", job) }
         DispatchQueue.main.async {
-            guard let index = self.downloads.firstIndex(where: { $0.id == download.id }),
+            // The daemon may still take it (cancelled before its answer).
+            guard self.unconfirmed[download.id] == nil,
+                  let index = self.downloads.firstIndex(where: { $0.id == download.id }),
                   [.failed, .cancelled, .completed].contains(self.downloads[index].status) else { return }
             self.downloads[index].status = .pending
             self.downloads[index].progress = 0
@@ -771,7 +777,7 @@ class DownloadManager: ObservableObject {
     
     // MARK: - Download Execution
     
-    private func executeDownload(_ download: Download, advanced: Bool, extraArgs: [String] = []) {
+    func executeDownload(_ download: Download, advanced: Bool, extraArgs: [String] = []) {
         guard let binaryPath = kgetBinaryPath() else {
             updateDownload(download.id) { $0.status = .failed; $0.error = "kget binary not found" }
             return
@@ -823,7 +829,7 @@ class DownloadManager: ObservableObject {
         return args
     }
 
-    private func isArchiveFilename(_ name: String) -> Bool {
+    func isArchiveFilename(_ name: String) -> Bool {
         let n = name.lowercased()
         return n.hasSuffix(".zip") || n.hasSuffix(".tar.gz") || n.hasSuffix(".tgz")
             || n.hasSuffix(".tar.bz2") || n.hasSuffix(".tbz2")
@@ -1151,7 +1157,7 @@ struct TorrentFile: Identifiable {
 
 struct Download: Identifiable {
     let id: UUID
-    let url: String
+    var url: String
     var outputPath: String
     var fullFilePath: String
     var status: DownloadStatus
