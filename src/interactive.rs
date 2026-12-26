@@ -981,7 +981,7 @@ fn show_config(config: &Config) {
         if config.proxy.enabled {
             format!(
                 "{} ({:?})",
-                config.proxy.url.as_deref().unwrap_or("(no URL)"),
+                kget::queue::redact_url(config.proxy.url.as_deref().unwrap_or("(no URL)")),
                 config.proxy.proxy_type
             )
         } else {
@@ -1108,6 +1108,11 @@ fn cmd_config(parts: &[&str], config: &mut Config) -> Result<(), BoxError> {
                 }
             }
             config.save()?;
+            let value = if key == "proxy" {
+                kget::queue::redact_url(value)
+            } else {
+                value.to_string()
+            };
             println!("Saved: {key} = {value}");
         }
         other => {
@@ -1282,11 +1287,8 @@ impl Completer for ReplHelper {
         ctx: &Context<'_>,
     ) -> rustyline::Result<(usize, Vec<Pair>)> {
         let before = &line[..pos];
-        let start = before
-            .rfind(char::is_whitespace)
-            .map(|i| i + 1)
-            .unwrap_or(0);
-        let word = &before[start..];
+        let word = before.rsplit(char::is_whitespace).next().unwrap_or(before);
+        let start = before.len() - word.len();
         let words: Vec<&str> = before[..start].split_whitespace().collect();
 
         let candidates = match words.as_slice() {
@@ -1394,9 +1396,10 @@ fn execute(s: &mut Session, parts: &[&str]) -> Result<bool, BoxError> {
             kget::rules::command(&args, &mut s.config, opts)?;
         }
         other => {
+            let start: String = other.chars().take(2).collect();
             let suggestion = COMMANDS
                 .iter()
-                .find(|c| c.starts_with(&other[..other.len().min(2)]))
+                .find(|c| c.starts_with(&start))
                 .map(|c| format!(" Did you mean '{c}'?"))
                 .unwrap_or_default();
             return Err(format!("Unknown command '{other}'.{suggestion} Type 'help'.").into());
@@ -1459,7 +1462,7 @@ pub fn interactive_mode() {
                 match execute(&mut session, &parts) {
                     Ok(true) => {}
                     Ok(false) => break,
-                    Err(e) => eprintln!("✗ {e}"),
+                    Err(e) => eprintln!("✗ {}", kget::queue::redact_urls_in_text(&e.to_string())),
                 }
             }
             Err(ReadlineError::Interrupted) => {
@@ -1485,6 +1488,34 @@ pub fn interactive_mode() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unknown_command_in_any_alphabet_is_an_error() {
+        let mut s = Session::new(Config::default());
+        // "não" and "aé" have a character across byte 2.
+        for other in ["não", "aé", "é", "下载", "ação"] {
+            let e = execute(&mut s, &[other]).unwrap_err().to_string();
+            assert!(e.contains(&format!("Unknown command '{other}'")), "{e}");
+        }
+        let e = execute(&mut s, &["dowload"]).unwrap_err().to_string();
+        assert!(e.contains("Did you mean 'download'?"), "{e}");
+    }
+
+    #[test]
+    fn tab_completes_after_a_space_of_any_kind() {
+        let history = DefaultHistory::new();
+        let ctx = Context::new(&history);
+        let helper = ReplHelper {
+            files: FilenameCompleter::new(),
+        };
+        // Option+Space on a Mac types a no-break space (2 bytes).
+        for space in [" ", "\u{a0}", "\u{3000}"] {
+            let line = format!("config{space}sh");
+            let (start, found) = helper.complete(&line, line.len(), &ctx).unwrap();
+            assert_eq!(start, line.len() - 2, "{space:?}");
+            assert_eq!(found[0].replacement, "show ");
+        }
+    }
 
     #[test]
     fn parses_download_flags() {

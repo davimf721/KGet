@@ -137,7 +137,10 @@ impl HfRef {
     pub fn parse(url: &str) -> Result<HfRef, KgetError> {
         let trimmed = url.trim();
         let no_query = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
-        if no_query.len() >= 5 && no_query[..5].eq_ignore_ascii_case("hf://") {
+        if no_query
+            .get(..5)
+            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("hf://"))
+        {
             return Self::parse_hf(trimmed, &no_query[5..]);
         }
         Self::parse_web(trimmed)
@@ -559,9 +562,10 @@ impl HfClient {
             .get(&url, r, revision)?
             .json()
             .map_err(|e| KgetError::Protocol(format!("Unexpected Hub API answer: {e}")))?;
+        // Anything else counts as no answer: the revision asked for.
         let commit = info
             .sha
-            .filter(|s| !s.is_empty())
+            .filter(|s| is_commit_id(s))
             .unwrap_or_else(|| revision.to_string());
         let siblings = info.siblings.unwrap_or_default();
         // `blobs=true` gives sizes and LFS hashes; without them use the tree API.
@@ -847,7 +851,7 @@ pub fn download(
     let total: u64 = files.iter().filter_map(|f| f.size).sum();
     transfer.status(format!(
         "Commit {}: {} file(s), {}",
-        &listing.commit[..listing.commit.len().min(12)],
+        listing.commit.chars().take(12).collect::<String>(),
         files.len(),
         humansize::format_size(total, humansize::BINARY)
     ));
@@ -856,6 +860,13 @@ pub fn download(
     let target: PathBuf;
     let mut cache: Option<(PathBuf, Vec<(PathBuf, String)>)> = None;
     if opts.hf_cache {
+        // It names a folder of the cache.
+        if !is_commit_id(&listing.commit) {
+            return Err(KgetError::Protocol(format!(
+                "The Hub gave no valid commit id for '{}', which its cache needs",
+                listing.commit
+            )));
+        }
         let root = opts
             .output
             .as_deref()
@@ -956,6 +967,11 @@ pub fn download(
     })
 }
 
+/// A Git commit id: 40 hex digits (SHA-1) or 64 (SHA-256).
+fn is_commit_id(s: &str) -> bool {
+    matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 fn unsafe_path(p: &str) -> KgetError {
     KgetError::Protocol(format!("Refusing unsafe file path from the Hub: '{p}'"))
 }
@@ -1049,6 +1065,15 @@ fn symlink(_target: &Path, _link: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_in_any_alphabet_is_not_a_hub_url() {
+        // In the first two, a character lies across byte 5.
+        for text in ["modeé/x", "下载/模型", "não", "hf:/é"] {
+            assert!(HfRef::parse(text).is_err(), "{text}");
+        }
+        assert_eq!(HfRef::parse("HF://org/repo").unwrap().repo, "org/repo");
+    }
 
     #[test]
     fn parses_hf_urls() {
