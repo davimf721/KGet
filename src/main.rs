@@ -38,6 +38,7 @@ use kget::config::Config;
 use kget::daemon::cli as daemon_cli;
 use kget::daemon::protocol::SubmitParams;
 use kget::protocol::Protocol;
+use kget::queue::redact_urls_in_text;
 use kget::runner::{self, DownloadJob, Reporter, RunContext};
 use kget::utils;
 use kget::ytdlp::VideoQuality;
@@ -414,6 +415,17 @@ struct UpdateArgs {
     /// Print JSON Lines events instead of text
     #[arg(long = "jsonl")]
     jsonl: bool,
+    /// Used by the macOS app: get the new app ready, then replace it once this process quits
+    #[arg(
+        long = "wait-pid",
+        value_name = "PID",
+        hide = true,
+        conflicts_with = "check"
+    )]
+    wait_pid: Option<u32>,
+    /// With --wait-pid: open the app again after replacing it
+    #[arg(long = "relaunch", hide = true, requires = "wait_pid")]
+    relaunch: bool,
 }
 
 #[derive(clap::Args, Debug)]
@@ -1045,7 +1057,7 @@ fn main() {
                 eprintln!("Download cancelled; run the same command again to resume.");
                 130
             } else {
-                eprintln!("Error: {e}");
+                eprintln!("Error: {}", redact_urls_in_text(&e.to_string()));
                 1
             }
         }
@@ -1075,14 +1087,14 @@ fn preview_zip(args: &Args, mut config: Config) -> i32 {
         Err(e) if args.jsonl => {
             kget::events::JsonEvent::Error {
                 code: "zip_preview_failed".into(),
-                message: e.to_string(),
+                message: redact_urls_in_text(&e.to_string()),
                 retryable: false,
             }
             .emit();
             1
         }
         Err(e) => {
-            eprintln!("Error: {e}");
+            eprintln!("Error: {}", redact_urls_in_text(&e.to_string()));
             1
         }
     }
@@ -1117,7 +1129,7 @@ fn expand_url(args: &Args, config: &Config) -> Result<i32, BoxError> {
         Err((code, e)) if args.jsonl => {
             kget::events::JsonEvent::Error {
                 code,
-                message: e.to_string(),
+                message: redact_urls_in_text(&e.to_string()),
                 retryable: false,
             }
             .emit();
@@ -1182,7 +1194,16 @@ fn quit_quietly_on_a_closed_stdout() {
 }
 
 fn real_main() -> Result<i32, BoxError> {
-    let args = on_parse_stack(Args::parse)?;
+    let args = on_parse_stack(Args::try_parse)?.unwrap_or_else(|e| {
+        // It repeats what was typed, a URL with its password included.
+        let text = e.render().to_string();
+        let clean = redact_urls_in_text(&text);
+        if clean == text {
+            e.exit();
+        }
+        eprint!("{clean}");
+        std::process::exit(e.exit_code())
+    });
     if let Some(Command::Tui(t)) = &args.command {
         // Global flags (`--proxy`, `--limit`…) apply to in-process downloads.
         let mut config = Config::load()?;
@@ -1193,6 +1214,13 @@ fn real_main() -> Result<i32, BoxError> {
         // Global flags (`--proxy`, `--jsonl`) apply to the update too.
         let mut config = Config::load()?;
         args.overrides().apply(&mut config);
+        #[cfg(target_os = "macos")]
+        if let Some(pid) = u.wait_pid {
+            return Ok(kget::app_update::run(&config, pid, u.relaunch));
+        }
+        if u.wait_pid.is_some() || u.relaunch {
+            return Err("--wait-pid works only on macOS".into());
+        }
         let jsonl = args.jsonl || u.jsonl;
         return Ok(cli::self_update_with(&config, jsonl, u.check, u.yes));
     }
