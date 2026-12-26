@@ -46,6 +46,11 @@ impl Fixture {
     /// `new <file>` released for each file, sent after `delay`; `sums`
     /// changes the published SHA-256.
     async fn new(sums: impl Fn(String) -> String, delay: Duration) -> Self {
+        Self::slow(sums, delay, Duration::ZERO).await
+    }
+
+    /// The question for the newest release is answered after `answer`.
+    async fn slow(sums: impl Fn(String) -> String, delay: Duration, answer: Duration) -> Self {
         let root = TempDir::new().unwrap();
         std::fs::create_dir(root.path().join("app")).unwrap();
         std::fs::create_dir(root.path().join("config")).unwrap();
@@ -84,7 +89,9 @@ impl Fixture {
         });
         get(
             "/latest".into(),
-            ResponseTemplate::new(200).set_body_json(release),
+            ResponseTemplate::new(200)
+                .set_body_json(release)
+                .set_delay(answer),
         )
         .await;
         let f = Self { root, server };
@@ -242,4 +249,24 @@ async fn closing_stdin_cancels_a_stalled_download_and_leaves_nothing() {
         (["old", "old"].map(String::from), 2)
     );
     assert_eq!(f.result(), None);
+}
+
+/// Cancelled while GitHub has not answered yet: nothing is downloaded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelling_before_the_answer_downloads_nothing() {
+    for answer in [2, 60] {
+        let f = Fixture::slow(|h| h, Duration::ZERO, Duration::from_secs(answer)).await;
+        let app = open_app();
+        let mut update = f.update(app.0.id());
+        while f.server.received_requests().await.unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let start = Instant::now();
+        drop(update.0.stdin.take());
+        events(&mut update, "");
+        assert!(start.elapsed() < Duration::from_secs(20), "{answer}");
+        let asked = f.server.received_requests().await.unwrap();
+        assert_eq!(asked.len(), 1, "{answer}: {asked:?}");
+        assert_eq!(f.files(), 2);
+    }
 }

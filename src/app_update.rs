@@ -104,9 +104,12 @@ pub struct LastUpdate {
     /// The version it was going to install
     pub version: String,
     pub updated: bool,
-    /// When not updated: `update_cancelled` (the password or permission
+    /// When updated: `update_restart`, if Windows has to restart to finish,
+    /// or nothing. When not: `update_cancelled` (the password or permission
     /// window was closed), `update_no_permission`, `update_app_open` (the
-    /// app did not quit; it was not opened again), `update_bad_checksum` or
+    /// app did not quit; it was not opened again), `update_scoop_behind` (Scoop
+    /// does not have that version yet), `update_in_use` (Scoop does not
+    /// update while a kget runs), `update_bad_checksum` or
     /// `update_failed`
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code: Option<String>,
@@ -290,33 +293,45 @@ fn refuse((code, message, retryable): Refusal) -> i32 {
 struct Orders {
     install: mpsc::Receiver<bool>,
     cancelled: Arc<AtomicBool>,
-    /// Folder of the download in progress
-    downloading: Arc<Mutex<Option<PathBuf>>>,
+    network: Arc<Mutex<Network>>,
+}
+
+/// Is the update waiting for a server? Such a wait can last a minute, so a
+/// cancelled update does not wait: it ends the process.
+enum Network {
+    /// With the folder of the download, once there is one
+    Waiting(Option<PathBuf>),
+    /// Between downloads and the end; what is done there removes its files
+    Done,
 }
 
 impl Orders {
     fn listen() -> Self {
         let (tx, install) = mpsc::channel();
         let cancelled = Arc::new(AtomicBool::new(false));
-        let downloading = Arc::new(Mutex::new(None));
-        let (flag, dir) = (cancelled.clone(), downloading.clone());
+        let network = Arc::new(Mutex::new(Network::Waiting(None)));
+        let (flag, state) = (cancelled.clone(), network.clone());
         std::thread::spawn(move || {
             let yes = asked_to_install(std::io::stdin().lock());
             flag.store(!yes, Ordering::Relaxed);
             let _ = tx.send(yes);
-            if !yes {
-                std::thread::sleep(CANCEL_LIMIT);
-                let dir = dir.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(dir) = &*dir {
-                    let _ = std::fs::remove_dir_all(dir);
-                    std::process::exit(0);
+            if yes {
+                return;
+            }
+            std::thread::sleep(CANCEL_LIMIT);
+            // Held to the end: nothing starts to download meanwhile.
+            let state = state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Network::Waiting(folder) = &*state {
+                if let Some(folder) = folder {
+                    let _ = std::fs::remove_dir_all(folder);
                 }
+                std::process::exit(0);
             }
         });
         Self {
             install,
             cancelled,
-            downloading,
+            network,
         }
     }
 
@@ -328,8 +343,25 @@ impl Orders {
         self.install.recv().unwrap_or(false)
     }
 
-    fn set_downloading(&self, dir: Option<&Path>) {
-        *self.downloading.lock().unwrap_or_else(|e| e.into_inner()) = dir.map(Path::to_path_buf);
+    /// Before each request.
+    fn go_on(&self) -> Result<(), Refusal> {
+        if self.cancelled() {
+            return Err(failed("the update was cancelled"));
+        }
+        Ok(())
+    }
+
+    /// Creates the folder of the download, unless the update was cancelled.
+    fn work_folder(&self, beside: Option<&Path>) -> Result<tempfile::TempDir, Refusal> {
+        let mut network = self.network.lock().unwrap_or_else(|e| e.into_inner());
+        self.go_on()?;
+        let work = work_folder(beside)?;
+        *network = Network::Waiting(Some(work.path().to_path_buf()));
+        Ok(work)
+    }
+
+    fn downloaded(&self) {
+        *self.network.lock().unwrap_or_else(|e| e.into_inner()) = Network::Done;
     }
 }
 
@@ -461,19 +493,31 @@ impl Change {
         }
     }
 
-    fn apply(self, app: &App, version: &str) -> Result<(), Failed> {
-        match self {
+    fn apply(self, app: &App, version: &str) -> Result<Done, Failed> {
+        let mut scoop = None;
+        let out = match self {
             #[cfg(target_os = "macos")]
-            Change::MacApp { fresh } => return Ok(su::swap_app(&fresh.0, &app.exe)?),
-            Change::Files(files) => return Ok(su::replace_all(files)?),
+            Change::MacApp { fresh } => {
+                su::swap_app(&fresh.0, &app.exe)?;
+                return Ok(Done::Updated);
+            }
+            Change::Files(files) => {
+                su::replace_all(files)?;
+                return Ok(Done::Updated);
+            }
             Change::Msi(package) => {
                 package.check()?;
                 let mut msiexec = Command::new(find("msiexec")?);
                 msiexec.arg("/i").arg(&package.path);
                 msiexec.args(["/passive", "/norestart"]);
-                run_installer(msiexec, "the installer", msi_failure)?;
+                let out = run_installer(msiexec, "the installer", msi_exit)?;
+                if out.done == Done::Restart {
+                    // A file in use is still the old one: do not look at it.
+                    return Ok(Done::Restart);
+                }
+                out
             }
-            Change::Scoop { .. } => {
+            Change::Scoop { folder } => {
                 let mut powershell = Command::new(find("powershell")?);
                 powershell.args(["-NoProfile", "-NonInteractive", "-Command"]);
                 // The first one brings the list of new versions.
@@ -481,7 +525,8 @@ impl Change {
                 // Modules of PowerShell 7 break the Scoop of Windows
                 // PowerShell (see `self_update::window_environment`).
                 powershell.env_remove("PSModulePath");
-                run_installer(powershell, "Scoop", |_| None)?;
+                scoop = Some(folder);
+                run_installer(powershell, "Scoop", |_| None)?
             }
             Change::Deb { package, pkexec } => {
                 package.check()?;
@@ -496,25 +541,73 @@ impl Change {
                 command.args(["install", "-y", "-o", "DPkg::Lock::Timeout=60"]);
                 command.arg(&package.path);
                 let explain = if pkexec.is_some() {
-                    pkexec_failure
+                    pkexec_exit
                 } else {
                     |_| None
                 };
-                run_installer(command, "apt-get", explain)?;
+                run_installer(command, "apt-get", explain)?
             }
-        }
+        };
         // A package manager may succeed without having the new version.
-        match version_of(&app.exe) {
-            Some(found) if found == version => Ok(()),
-            found => Err(Failed::new(
-                "update_failed",
-                format!(
-                    "the installer finished, but the version installed is {}",
-                    found.as_deref().unwrap_or("unknown")
-                ),
-            )),
+        let found = version_of(&app.exe);
+        if found.as_deref() == Some(version) {
+            return Ok(Done::Updated);
+        }
+        if let Some(why) = scoop.and_then(|f| scoop_did_nothing(&out.text, &f, version)) {
+            return Err(why);
+        }
+        let message = format!(
+            "the installer finished, but the version installed is {}. {}",
+            found.as_deref().unwrap_or("unknown"),
+            out.end
+        );
+        Err(Failed::new("update_failed", message.trim_end()))
+    }
+}
+
+/// How a change that worked ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Done {
+    Updated,
+    /// Windows has to restart to put the last files in place
+    Restart,
+}
+
+/// Why Scoop ended without an error and without the new version, if known.
+fn scoop_did_nothing(text: &str, folder: &Path, version: &str) -> Option<Failed> {
+    // `test_running_process` of Scoop, which gives no exit code of its own.
+    if text.contains("Running process detected") {
+        let message = "a kget is still running, maybe for the browser extension; close the \
+                       browser and try again";
+        return Some(Failed::new("update_in_use", message));
+    }
+    scoop_is_behind(folder, version).then(|| {
+        Failed::new(
+            "update_scoop_behind",
+            format!("Scoop does not have KGet {version} yet; try again tomorrow"),
+        )
+    })
+}
+
+/// Do Scoop's lists have KGet, but not `version`? `folder` is `apps/kget`.
+fn scoop_is_behind(folder: &Path, version: &str) -> bool {
+    let Some(buckets) = folder.ancestors().nth(2).map(|root| root.join("buckets")) else {
+        return false;
+    };
+    let mut found = false;
+    for bucket in std::fs::read_dir(buckets).into_iter().flatten().flatten() {
+        for list in ["bucket/kget.json", "kget.json"] {
+            let Ok(text) = std::fs::read(bucket.path().join(list)) else {
+                continue;
+            };
+            let list: serde_json::Value = serde_json::from_slice(&text).unwrap_or_default();
+            if list["version"] == version {
+                return false;
+            }
+            found |= list["version"].is_string();
         }
     }
+    found
 }
 
 fn find(program: &str) -> Result<PathBuf, Failed> {
@@ -522,35 +615,45 @@ fn find(program: &str) -> Result<PathBuf, Failed> {
         .ok_or_else(|| Failed::new("update_failed", format!("{program} not found")))
 }
 
+/// An installer that worked.
+#[derive(Debug)]
+struct Installed {
+    done: Done,
+    /// What it wrote, and the last lines of that
+    text: String,
+    end: String,
+}
+
 /// Runs an installer without a window of its own. `explain` knows the exit
-/// codes that mean something else than "failed"; `Some(Ok)` is a success.
+/// codes that say more than "failed".
 fn run_installer(
     mut command: Command,
     name: &str,
-    explain: impl Fn(i32) -> Option<Result<(), Failed>>,
-) -> Result<(), Failed> {
+    explain: impl Fn(i32) -> Option<Result<Done, Failed>>,
+) -> Result<Installed, Failed> {
     no_window(&mut command);
     let out = command
         .stdin(Stdio::null())
         .output()
         .map_err(|e| Failed::new("update_failed", format!("cannot run {name}: {e}")))?;
-    if out.status.success() {
-        return Ok(());
-    }
-    if let Some(known) = out.status.code().and_then(explain) {
-        return known;
-    }
     let text = [out.stdout, out.stderr].concat();
-    let text = String::from_utf8_lossy(&text);
+    let text = String::from_utf8_lossy(&text).into_owned();
     let lines: Vec<_> = text.lines().filter(|l| !l.trim().is_empty()).collect();
     let end = lines[lines.len().saturating_sub(4)..].join(" / ");
+    if out.status.success() {
+        let done = Done::Updated;
+        return Ok(Installed { done, text, end });
+    }
+    if let Some(known) = out.status.code().and_then(explain) {
+        return known.map(|done| Installed { done, text, end });
+    }
     let code = out.status.code().map_or("?".into(), |c| c.to_string());
     let message = format!("{name} failed (exit {code}) {end}");
     Err(Failed::new("update_failed", message.trim_end()))
 }
 
 /// `pkexec`: 126 is the password window closed, 127 a refusal.
-fn pkexec_failure(code: i32) -> Option<Result<(), Failed>> {
+fn pkexec_exit(code: i32) -> Option<Result<Done, Failed>> {
     let (code, message) = match code {
         126 => ("update_cancelled", "the password window was closed"),
         127 => (
@@ -563,10 +666,9 @@ fn pkexec_failure(code: i32) -> Option<Result<(), Failed>> {
 }
 
 /// Exit codes of Windows Installer.
-fn msi_failure(code: i32) -> Option<Result<(), Failed>> {
+fn msi_exit(code: i32) -> Option<Result<Done, Failed>> {
     let (code, message) = match code {
-        // Installed; Windows wants to restart to finish.
-        3010 | 1641 => return Some(Ok(())),
+        3010 | 1641 => return Some(Ok(Done::Restart)),
         1602 => ("update_cancelled", "the installation was cancelled"),
         1625 | 1925 => (
             "update_no_permission",
@@ -726,6 +828,7 @@ fn prepare(config: &Config, args: &EngineArgs, orders: &Orders) -> Result<Option
     if let Some(exe) = &args.installed {
         probe.exe = std::fs::canonicalize(exe).unwrap_or_else(|_| exe.clone());
     }
+    su::cleanup_old(&probe.exe);
     let is_app = args.app || su::is_gui_name(&probe.exe);
     if cfg!(target_os = "macos") {
         return prepare_mac(config, &probe, orders);
@@ -759,6 +862,7 @@ fn prepare(config: &Config, args: &EngineArgs, orders: &Orders) -> Result<Option
     }
     let release = crate::update::latest_release(&config.proxy)
         .map_err(|e| ("update_check_failed", e.to_string(), e.retryable))?;
+    orders.go_on()?;
     UpdateEvent::from_info(&release.info).emit();
     if !release.info.newer {
         return Ok(None);
@@ -799,8 +903,7 @@ fn prepare(config: &Config, args: &EngineArgs, orders: &Orders) -> Result<Option
     // Files are downloaded next to what they replace: the same disk, and the
     // place that has to be writable.
     let beside = files.iter().find_map(|(_, t)| t.as_ref()?.parent());
-    let work = work_folder(beside)?;
-    orders.set_downloading(Some(work.path()));
+    let work = orders.work_folder(beside)?;
     let count = files.len();
     let mut meter = Meter::new(count);
     let mut fetched = Vec::new();
@@ -812,7 +915,7 @@ fn prepare(config: &Config, args: &EngineArgs, orders: &Orders) -> Result<Option
         ));
         meter.next_file();
     }
-    orders.set_downloading(None);
+    orders.downloaded();
     let change = if count == 1 && fetched[0].2.is_none() {
         let (file, name, _) = fetched.remove(0);
         let path = work.path().join(&name);
@@ -894,6 +997,7 @@ fn fetch(
     meter: &mut Meter,
     orders: &Orders,
 ) -> Result<su::Fetched, Refusal> {
+    orders.go_on()?;
     su::fetch_release_file(
         release,
         &config.proxy,
@@ -943,6 +1047,7 @@ fn prepare_mac(
     }
     let release = crate::update::latest_release(&config.proxy)
         .map_err(|e| ("update_check_failed", e.to_string(), e.retryable))?;
+    orders.go_on()?;
     UpdateEvent::from_info(&release.info).emit();
     if !release.info.newer {
         return Ok(None);
@@ -955,10 +1060,9 @@ fn prepare_mac(
         [su::Step::Manual(m)] => return Err(("update_manual", m.clone(), false)),
         _ => return Err(("update_failed", "bug: unexpected update plan".into(), false)),
     };
-    let work = work_folder(None)?;
-    orders.set_downloading(Some(work.path()));
+    let work = orders.work_folder(None)?;
     let dmg = fetch(config, &release, asset, &work, &mut Meter::new(1), orders)?;
-    orders.set_downloading(None);
+    orders.downloaded();
     let fresh = su::copy_new_app(dmg.file.path(), work.path(), bundle).map_err(failed)?;
     let fresh = FreshApp(fresh);
     check_new_app(&fresh.0, &version).map_err(failed)?;
@@ -1023,7 +1127,7 @@ struct Steps<'a> {
     app_quit: Box<dyn FnOnce() -> bool + 'a>,
     /// `true`: it was running, and has to be started again
     stop_daemon: Box<dyn FnOnce() -> Result<bool, String> + 'a>,
-    change: Box<dyn FnOnce() -> Result<(), Failed> + 'a>,
+    change: Box<dyn FnOnce() -> Result<Done, Failed> + 'a>,
     start_daemon: Box<dyn FnOnce() -> Result<(), String> + 'a>,
     /// Before `relaunch`: the app reads it when it opens
     record: Box<dyn FnOnce(&LastUpdate) + 'a>,
@@ -1032,17 +1136,28 @@ struct Steps<'a> {
 
 /// Step 3. The app is opened again unless it never quit.
 fn install(app: &Path, version: &str, steps: Steps, log: &mut dyn FnMut(&str)) -> bool {
-    let result = |failure: Option<Failed>| LastUpdate {
-        version: version.into(),
-        updated: failure.is_none(),
-        code: failure.as_ref().map(|f| f.code.into()),
-        message: failure.map_or_else(|| format!("updated to {version}"), |f| f.message),
+    let result = |end: Result<Done, Failed>| {
+        let (updated, code, message) = match end {
+            Ok(Done::Updated) => (true, None, format!("updated to {version}")),
+            Ok(Done::Restart) => (
+                true,
+                Some("update_restart"),
+                format!("updated to {version}; restart Windows to finish"),
+            ),
+            Err(f) => (false, Some(f.code), f.message),
+        };
+        LastUpdate {
+            version: version.into(),
+            updated,
+            code: code.map(String::from),
+            message,
+        }
     };
     log(&format!("updating {} to {version}", app.display()));
     if !(steps.app_quit)() {
         let message = "the app did not quit; nothing was changed";
         log(message);
-        (steps.record)(&result(Some(Failed::new("update_app_open", message))));
+        (steps.record)(&result(Err(Failed::new("update_app_open", message))));
         return false;
     }
     let stopped = (steps.stop_daemon)().unwrap_or_else(|e| {
@@ -1050,10 +1165,10 @@ fn install(app: &Path, version: &str, steps: Steps, log: &mut dyn FnMut(&str)) -
         log(&format!("the daemon was not stopped: {e}"));
         false
     });
-    let done = result((steps.change)().err());
+    let done = result((steps.change)());
     match &done.code {
-        None => log(&done.message),
-        Some(code) => log(&format!("not updated: {} ({code})", done.message)),
+        Some(code) if !done.updated => log(&format!("not updated: {} ({code})", done.message)),
+        _ => log(&done.message),
     }
     if stopped && let Err(e) = (steps.start_daemon)() {
         log(&format!("the daemon was not started again: {e}"));
@@ -1346,7 +1461,7 @@ mod tests {
     fn run_steps(
         quits: bool,
         daemon: Result<bool, String>,
-        change: Result<(), Failed>,
+        change: Result<Done, Failed>,
     ) -> (Vec<&'static str>, String, LastUpdate) {
         let done = RefCell::new(Vec::new());
         let did = |what| done.borrow_mut().push(what);
@@ -1386,13 +1501,42 @@ mod tests {
 
     #[test]
     fn the_daemon_comes_back_and_the_result_is_there_when_the_app_opens() {
-        let (done, log, result) = run_steps(true, Ok(true), Ok(()));
+        let (done, log, result) = run_steps(true, Ok(true), Ok(Done::Updated));
         assert_eq!(done, ["stop", "change", "start", "record", "open"]);
         assert!(result.updated && result.code.is_none(), "{result:?}");
         assert_eq!(log, "updating /k/kget-gui to 9.9.9\nupdated to 9.9.9\n");
         // Without a daemon of this installation none is started.
-        let (done, ..) = run_steps(true, Ok(false), Ok(()));
+        let (done, ..) = run_steps(true, Ok(false), Ok(Done::Updated));
         assert_eq!(done, ["stop", "change", "record", "open"]);
+    }
+
+    #[test]
+    fn a_restart_that_windows_wants_is_told_and_is_not_a_failure() {
+        let (_, log, result) = run_steps(true, Ok(false), Ok(Done::Restart));
+        assert!(result.updated, "{result:?}");
+        assert_eq!(result.code.as_deref(), Some("update_restart"));
+        assert!(log.contains("restart Windows"), "{log}");
+        assert!(!log.contains("not updated"), "{log}");
+    }
+
+    #[test]
+    fn knows_when_scoop_has_no_new_version_yet() {
+        let root = tempfile::tempdir().unwrap();
+        let app = root.path().join("apps/kget");
+        let bucket = root.path().join("buckets/kget/bucket");
+        std::fs::create_dir_all(&bucket).unwrap();
+        assert!(!scoop_is_behind(&app, "9.9.9"), "no list, no claim");
+        std::fs::write(bucket.join("kget.json"), r#"{"version":"9.9.8"}"#).unwrap();
+        assert!(scoop_is_behind(&app, "9.9.9"));
+        std::fs::write(bucket.join("kget.json"), r#"{"version":"9.9.9"}"#).unwrap();
+        assert!(!scoop_is_behind(&app, "9.9.9"));
+
+        // It has the version, but a kget is open.
+        let text = "The following instances of \"kget\" are still running.\n\
+                    Running process detected, skip updating.\n";
+        let code = |text| scoop_did_nothing(text, &app, "9.9.9").map(|f| f.code);
+        assert_eq!(code(text), Some("update_in_use"));
+        assert_eq!(code("something else"), None);
     }
 
     #[test]
@@ -1411,7 +1555,7 @@ mod tests {
 
     #[test]
     fn an_app_that_does_not_quit_stays_and_is_not_opened_again() {
-        let (done, log, result) = run_steps(false, Ok(true), Ok(()));
+        let (done, log, result) = run_steps(false, Ok(true), Ok(Done::Updated));
         assert_eq!(done, ["record"]);
         assert_eq!(result.code.as_deref(), Some("update_app_open"));
         assert!(log.contains("did not quit"), "{log}");
@@ -1470,14 +1614,14 @@ mod tests {
 
     #[test]
     fn exit_codes_of_the_installers() {
-        let code = |r: Option<Result<(), Failed>>| r.map(|r| r.map_err(|f| f.code));
-        assert_eq!(code(pkexec_failure(126)), Some(Err("update_cancelled")));
-        assert_eq!(code(pkexec_failure(127)), Some(Err("update_no_permission")));
-        assert_eq!(code(pkexec_failure(100)), None, "of apt-get");
-        assert_eq!(code(msi_failure(3010)), Some(Ok(())));
-        assert_eq!(code(msi_failure(1602)), Some(Err("update_cancelled")));
-        assert_eq!(code(msi_failure(1925)), Some(Err("update_no_permission")));
-        assert_eq!(code(msi_failure(1603)), None);
+        let code = |r: Option<Result<Done, Failed>>| r.map(|r| r.map_err(|f| f.code));
+        assert_eq!(code(pkexec_exit(126)), Some(Err("update_cancelled")));
+        assert_eq!(code(pkexec_exit(127)), Some(Err("update_no_permission")));
+        assert_eq!(code(pkexec_exit(100)), None, "of apt-get");
+        assert_eq!(code(msi_exit(3010)), Some(Ok(Done::Restart)));
+        assert_eq!(code(msi_exit(1602)), Some(Err("update_cancelled")));
+        assert_eq!(code(msi_exit(1925)), Some(Err("update_no_permission")));
+        assert_eq!(code(msi_exit(1603)), None);
     }
 
     /// An installed app that prints `version`, a package and a `pkexec`
@@ -1519,7 +1663,7 @@ mod tests {
         };
         let record = r#"echo "$@" > "$(dirname "$0")/args""#;
         let (result, args) = apply("9.9.9", record);
-        assert_eq!(result, Ok(()));
+        assert_eq!(result, Ok(Done::Updated));
         assert!(args.starts_with("apt-get install -y "), "{args}");
         assert!(args.trim_end().ends_with("/kget.deb"), "{args}");
 
