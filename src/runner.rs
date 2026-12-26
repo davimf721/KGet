@@ -1407,14 +1407,87 @@ impl GlobPart {
     }
 }
 
-fn too_many_urls() -> String {
-    format!("--glob would produce more than {MAX_URL_EXPANSION_LIMIT} URLs")
+/// Why a URL pattern cannot be expanded (see [`UrlPatternError`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum UrlPatternErrorKind {
+    /// More than [`MAX_URL_EXPANSION_LIMIT`] URLs
+    TooManyUrls,
+    /// The step is zero or not a number (`[1-9:0]`)
+    InvalidStep,
+    /// The ends of a letter range differ in case (`[a-Z]`)
+    MixedCase,
+    /// A number over 64 bits
+    NumberTooLarge,
 }
+
+/// A URL pattern that cannot be expanded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct UrlPatternError {
+    /// What is wrong
+    pub kind: UrlPatternErrorKind,
+    /// The text between the brackets, when one range is at fault
+    pub range: Option<String>,
+    /// The URL at fault, without its password, when several were expanded
+    pub url: Option<String>,
+}
+
+impl UrlPatternError {
+    fn too_many() -> Self {
+        UrlPatternError {
+            kind: UrlPatternErrorKind::TooManyUrls,
+            range: None,
+            url: None,
+        }
+    }
+
+    fn in_range(kind: UrlPatternErrorKind, range: &str) -> Self {
+        UrlPatternError {
+            kind,
+            range: Some(range.to_string()),
+            url: None,
+        }
+    }
+
+    /// Stable machine-readable code (the JSONL `error` event):
+    /// `too_many_urls` or `invalid_url_pattern`.
+    pub fn code(&self) -> &'static str {
+        match self.kind {
+            UrlPatternErrorKind::TooManyUrls => "too_many_urls",
+            _ => "invalid_url_pattern",
+        }
+    }
+}
+
+impl std::fmt::Display for UrlPatternError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(url) = &self.url {
+            write!(f, "{url}: ")?;
+        }
+        let range = self.range.as_deref().unwrap_or_default();
+        match self.kind {
+            UrlPatternErrorKind::TooManyUrls => write!(
+                f,
+                "the URL patterns give more than {MAX_URL_EXPANSION_LIMIT} URLs"
+            ),
+            UrlPatternErrorKind::InvalidStep => write!(f, "invalid step in range '{range}'"),
+            UrlPatternErrorKind::MixedCase => {
+                write!(f, "range '{range}' mixes upper and lower case")
+            }
+            UrlPatternErrorKind::NumberTooLarge => {
+                write!(f, "number too large in range '{range}'")
+            }
+        }
+    }
+}
+
+impl Error for UrlPatternError {}
 
 /// The pattern written between a pair of brackets or braces: `Ok(None)` when
 /// it is not one (it stays literal), an error when it is a range that cannot
 /// be expanded.
-fn parse_glob_group(content: &str) -> Result<Option<GlobPart>, String> {
+fn parse_glob_group(content: &str) -> Result<Option<GlobPart>, UrlPatternError> {
     let content = content.trim();
     if content.contains(',') {
         let items: Vec<String> = content
@@ -1439,24 +1512,27 @@ fn parse_glob_group(content: &str) -> Result<Option<GlobPart>, String> {
     if !letters && !(digits(from) && digits(to)) {
         return Ok(None);
     }
-    let step = match step {
-        None => 1,
-        Some(s) => s
-            .parse::<u64>()
-            .ok()
-            .filter(|s| *s > 0)
-            .ok_or_else(|| format!("invalid step in range '{content}'"))?,
-    };
+    let step =
+        match step {
+            None => 1,
+            Some(s) => s.parse::<u64>().ok().filter(|s| *s > 0).ok_or_else(|| {
+                UrlPatternError::in_range(UrlPatternErrorKind::InvalidStep, content)
+            })?,
+        };
     let (start, end, width) = if letters {
         let (a, b) = (from.as_bytes()[0], to.as_bytes()[0]);
         if a.is_ascii_lowercase() != b.is_ascii_lowercase() {
-            return Err(format!("range '{content}' mixes upper and lower case"));
+            return Err(UrlPatternError::in_range(
+                UrlPatternErrorKind::MixedCase,
+                content,
+            ));
         }
         (u64::from(a), u64::from(b), 0)
     } else {
         let number = |s: &str| {
-            s.parse::<u64>()
-                .map_err(|_| format!("number too large in range '{content}'"))
+            s.parse::<u64>().map_err(|_| {
+                UrlPatternError::in_range(UrlPatternErrorKind::NumberTooLarge, content)
+            })
         };
         let padded = |s: &str| if s.starts_with('0') { s.len() } else { 0 };
         (number(from)?, number(to)?, padded(from).max(padded(to)))
@@ -1464,7 +1540,7 @@ fn parse_glob_group(content: &str) -> Result<Option<GlobPart>, String> {
     let count = (start.abs_diff(end) / step)
         .checked_add(1)
         .filter(|n| *n <= MAX_URL_EXPANSION_LIMIT as u64)
-        .ok_or_else(too_many_urls)?;
+        .ok_or_else(UrlPatternError::too_many)?;
     Ok(Some(GlobPart::Range {
         start,
         step,
@@ -1510,7 +1586,7 @@ fn closing_bracket(bytes: &[u8], open: usize) -> Option<usize> {
     None
 }
 
-fn parse_glob(url: &str) -> Result<Vec<GlobPart>, String> {
+fn parse_glob(url: &str) -> Result<Vec<GlobPart>, UrlPatternError> {
     let bytes = url.as_bytes();
     let ipv6 = ipv6_host(url);
     let mut parts = Vec::new();
@@ -1573,6 +1649,11 @@ fn parse_glob(url: &str) -> Result<Vec<GlobPart>, String> {
 /// More than [`MAX_URL_EXPANSION_LIMIT`] URLs, or a range that cannot be
 /// expanded (step 0, mixed case, numbers over 64 bits).
 pub fn expand_url_patterns(url: &str) -> Result<Vec<String>, String> {
+    expand_url(url).map_err(|e| e.to_string())
+}
+
+/// [`expand_url_patterns`] with a typed error.
+fn expand_url(url: &str) -> Result<Vec<String>, UrlPatternError> {
     let supported = url.split_once("://").is_some_and(|(scheme, _)| {
         ["http", "https", "ftp", "sftp"]
             .iter()
@@ -1590,7 +1671,7 @@ pub fn expand_url_patterns(url: &str) -> Result<Vec<String>, String> {
                 .checked_mul(part.count())
                 .filter(|n| *n <= MAX_URL_EXPANSION_LIMIT)
         })
-        .ok_or_else(too_many_urls)?;
+        .ok_or_else(UrlPatternError::too_many)?;
     let mut urls = vec![String::new()];
     for part in &parts {
         if let GlobPart::Literal(text) = part {
@@ -1611,16 +1692,62 @@ pub fn expand_url_patterns(url: &str) -> Result<Vec<String>, String> {
 ///
 /// Same as [`expand_url_patterns`].
 pub fn expand_url_list(urls: &[String]) -> Result<Vec<String>, String> {
+    expand_urls(urls).map_err(|e| e.to_string())
+}
+
+/// [`expand_url_list`] with a typed error.
+fn expand_urls(urls: &[String]) -> Result<Vec<String>, UrlPatternError> {
     let mut all = Vec::new();
     for url in urls {
-        let expanded = expand_url_patterns(url)
-            .map_err(|e| format!("{}: {e}", crate::queue::redact_url(url)))?;
+        let expanded = expand_url(url).map_err(|e| UrlPatternError {
+            url: Some(crate::queue::redact_url(url)),
+            ..e
+        })?;
         all.extend(expanded);
         if all.len() > MAX_URL_EXPANSION_LIMIT {
-            return Err(too_many_urls());
+            return Err(UrlPatternError::too_many());
         }
     }
     Ok(all)
+}
+
+/// The downloads described by `text` (one URL per line, with the patterns of
+/// [`expand_url_patterns`]), ready for [`run_job`] or
+/// [`JobManager`](crate::JobManager). Nothing is downloaded or created.
+///
+/// Options are copied from `template`. Every file gets its own destination
+/// inside `output_dir`, also when two URLs end in the same name. Without an
+/// explicit `template.output`, the smart rules of `config` choose a folder
+/// inside `output_dir`; with one, files go straight into `output_dir`.
+/// For several URLs, these are the destinations `kget --glob` uses. (For one
+/// URL, the CLI does as without `--glob`: `-O` may name the file.)
+///
+/// ```rust
+/// use kget::{Config, DownloadJob, expand_url_jobs};
+///
+/// let jobs = expand_url_jobs(
+///     "https://example.com/{us,eu}/file.zip",
+///     "downloads".as_ref(),
+///     &DownloadJob::default(),
+///     &Config::default(),
+/// )?;
+/// assert_eq!(jobs.len(), 2);
+/// assert_ne!(jobs[0].output, jobs[1].output);
+/// # Ok::<(), kget::UrlPatternError>(())
+/// ```
+///
+/// # Errors
+///
+/// More than [`MAX_URL_EXPANSION_LIMIT`] URLs in total, or a range that
+/// cannot be expanded; see [`UrlPatternErrorKind`].
+pub fn expand_url_jobs(
+    text: &str,
+    output_dir: &Path,
+    template: &DownloadJob,
+    config: &Config,
+) -> Result<Vec<DownloadJob>, UrlPatternError> {
+    let urls = expand_urls(&parse_url_list(text))?;
+    Ok(batch_jobs_with(&urls, output_dir, template, config))
 }
 
 /// URLs listed in a batch file: one per line, blank lines and `#` comments
@@ -1647,7 +1774,7 @@ fn batch_jobs_with(
     template: &DownloadJob,
     config: &Config,
 ) -> Vec<DownloadJob> {
-    let mut taken = std::collections::HashSet::new();
+    let mut names = utils::UniqueNames::default();
     urls.iter()
         .map(|url| {
             let mut job = template.clone();
@@ -1671,15 +1798,10 @@ fn batch_jobs_with(
                 Protocol::Http | Protocol::WebDav | Protocol::Ftp | Protocol::Sftp => {
                     let name = utils::get_filename_from_url_or_default(url, "download");
                     let path = if template.overwrite == OverwritePolicy::Overwrite {
-                        utils::unique_path(output_dir, &name, &mut taken)
+                        names.free(output_dir, &name)
                     } else {
                         // -c / --no-clobber must find the existing file under its own name
-                        let p = output_dir.join(&name);
-                        if taken.insert(p.clone()) {
-                            p
-                        } else {
-                            utils::unique_path(output_dir, &name, &mut taken)
-                        }
+                        names.first_or_free(output_dir, &name)
                     };
                     path.to_string_lossy().into_owned()
                 }
@@ -1688,6 +1810,18 @@ fn batch_jobs_with(
             job
         })
         .collect()
+}
+
+/// Error when `-O` names a file but several URLs need a folder.
+pub fn check_output_folder(output_dir: &Path) -> Result<(), BoxError> {
+    if output_dir.exists() && !output_dir.is_dir() {
+        return Err(format!(
+            "'{}' is an existing file: with several URLs, -O is the folder they are saved in",
+            output_dir.display()
+        )
+        .into());
+    }
+    Ok(())
 }
 
 /// Download `urls` into `output_dir`, `jobs` at a time, and return
@@ -1704,13 +1838,7 @@ pub fn run_urls(
     ctx: &RunContext,
     jsonl: bool,
 ) -> Result<(usize, usize), BoxError> {
-    if output_dir.exists() && !output_dir.is_dir() {
-        return Err(format!(
-            "'{}' is an existing file: with several URLs, -O is the folder they are saved in",
-            output_dir.display()
-        )
-        .into());
-    }
+    check_output_folder(output_dir)?;
     std::fs::create_dir_all(output_dir)
         .map_err(|e| format!("Cannot create the folder '{}': {e}", output_dir.display()))?;
     let jobs = jobs.clamp(1, 64);
@@ -2120,6 +2248,112 @@ mod tests {
 
     fn glob(url: &str) -> Vec<String> {
         expand_url_patterns(url).unwrap()
+    }
+
+    /// KGE-126: the list the apps, the daemon and the MCP server build on.
+    #[test]
+    fn url_jobs_have_their_own_destinations() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("f.zip"), b"mine").unwrap();
+        let config = Config {
+            rules_enabled: false,
+            ..Default::default()
+        };
+        let template = DownloadJob {
+            retries: 7,
+            ..Default::default()
+        };
+        let jobs = expand_url_jobs(
+            "# list\nhttps://h/{us,eu}/f.zip\n\nhttps://h/g[1-2]",
+            dir.path(),
+            &template,
+            &config,
+        )
+        .unwrap();
+        let got: Vec<_> = jobs
+            .iter()
+            .map(|j| (j.url.as_str(), j.output.clone().unwrap()))
+            .collect();
+        let at = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+        assert_eq!(
+            got,
+            [
+                ("https://h/us/f.zip", at("f (1).zip")),
+                ("https://h/eu/f.zip", at("f (2).zip")),
+                ("https://h/g1", at("g1")),
+                ("https://h/g2", at("g2")),
+            ]
+        );
+        assert!(jobs.iter().all(|j| j.retries == 7));
+    }
+
+    #[test]
+    fn url_jobs_follow_the_rules_unless_the_folder_is_explicit() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config {
+            rules_enabled: true,
+            rules: vec![
+                serde_json::from_value(serde_json::json!({
+                    "name": "zips",
+                    "match": { "extensions": ["zip"] },
+                    "action": { "folder": "Zips" }
+                }))
+                .unwrap(),
+            ],
+            ..Default::default()
+        };
+        let outputs = |template: &DownloadJob| -> Vec<_> {
+            expand_url_jobs("https://h/{a,b}/f.zip", dir.path(), template, &config)
+                .unwrap()
+                .into_iter()
+                .map(|j| PathBuf::from(j.output.unwrap()))
+                .collect()
+        };
+        let zips = dir.path().join("Zips");
+        assert_eq!(
+            outputs(&DownloadJob::default()),
+            [zips.join("f.zip"), zips.join("f (1).zip")]
+        );
+        let explicit = DownloadJob {
+            output: Some(dir.path().to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        assert_eq!(
+            outputs(&explicit),
+            [dir.path().join("f.zip"), dir.path().join("f (1).zip")]
+        );
+        assert!(!zips.exists(), "nothing is created");
+    }
+
+    #[test]
+    fn url_job_errors_are_typed() {
+        use UrlPatternErrorKind::*;
+        for (pattern, kind, code, range) in [
+            ("[1-5:0]", InvalidStep, "invalid_url_pattern", Some("1-5:0")),
+            ("[a-Z]", MixedCase, "invalid_url_pattern", Some("a-Z")),
+            (
+                "[1-99999999999999999999]",
+                NumberTooLarge,
+                "invalid_url_pattern",
+                Some("1-99999999999999999999"),
+            ),
+            ("[1-10001]", TooManyUrls, "too_many_urls", None),
+        ] {
+            let e = expand_url_jobs(
+                &format!("https://h/ok\nhttps://me:hunter2@h/{pattern}"),
+                Path::new("."),
+                &DownloadJob::default(),
+                &Config::default(),
+            )
+            .unwrap_err();
+            assert_eq!(
+                (e.kind, e.code(), e.range.as_deref()),
+                (kind, code, range),
+                "{pattern}"
+            );
+            let text = e.to_string();
+            assert!(e.url.is_some() && !text.contains("hunter2"), "{text}");
+        }
     }
 
     fn under(paths: &[&str]) -> Vec<String> {
