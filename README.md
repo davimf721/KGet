@@ -525,6 +525,10 @@ kget tui --local    # always in-process
 Keys: `a` add a URL, `p`/Space pause or resume, `c` cancel, `r` retry, `d` remove, `o` open, `1`/`2` queue or
 history, `/` search history, `f` filter by status, `?` help, `q` quit. Included in default builds (`tui` feature).
 
+A pattern such as `https://example.com/f[01-10].zip` or `{a,b}.zip` (see `--glob`) asks before it adds all its links;
+`t` adds the text as one link. `z` lists the files inside the selected ZIP without downloading it, and Tab does the same
+for the link being typed.
+
 ### Browser extension
 
 ```bash

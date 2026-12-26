@@ -400,6 +400,10 @@ Teclas: `a` adiciona URL, `p`/Espaço pausa ou retoma, `c` cancela, `r` tenta de
 `1`/`2` fila ou histórico, `/` busca no histórico, `f` filtra por status, `?` ajuda, `q` sai. Incluída nos builds
 padrão (feature `tui`).
 
+Um padrão como `https://example.com/f[01-10].zip` ou `{a,b}.zip` (veja `--glob`) pede confirmação antes de adicionar
+todos os links; `t` adiciona o texto como um link só. `z` lista os arquivos dentro do ZIP selecionado sem baixá-lo, e
+Tab faz o mesmo com o link que está sendo digitado.
+
 ### Extensão de navegador
 
 ```bash

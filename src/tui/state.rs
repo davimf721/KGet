@@ -120,6 +120,62 @@ pub fn display_name(url: &str) -> String {
     }
 }
 
+/// `url` for a line on the screen, without its credentials (as in the history).
+pub fn shown_url(url: &str) -> String {
+    match (url::Url::parse(url), url.split_once("://")) {
+        (Err(_), Some((scheme, rest))) => {
+            format!("{scheme}://{}", rest.rsplit('@').next().unwrap_or(rest))
+        }
+        _ => kget::queue::redact_url(url),
+    }
+}
+
+/// A pattern typed in the URL box, waiting for an answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PatternPrompt {
+    /// As typed
+    pub text: String,
+    /// How many links it stands for, with the first and the last one, or why
+    /// it cannot be expanded
+    pub links: Result<(usize, String, String), String>,
+}
+
+impl PatternPrompt {
+    /// `None` when `text` is one plain link.
+    fn new(text: &str) -> Option<Self> {
+        let links = match kget::runner::expand_url_patterns(text) {
+            Ok(urls) if urls.len() == 1 && urls[0] == text => return None,
+            Ok(urls) => Ok((
+                urls.len(),
+                urls.first().map(|u| shown_url(u)).unwrap_or_default(),
+                urls.last().map(|u| shown_url(u)).unwrap_or_default(),
+            )),
+            Err(e) => Err(e),
+        };
+        Some(Self {
+            text: text.to_string(),
+            links,
+        })
+    }
+}
+
+/// The contents of a ZIP, on screen while the mode is [`Mode::Zip`].
+#[derive(Debug, Clone)]
+pub struct ZipView {
+    pub title: String,
+    pub state: ZipState,
+    pub scroll: usize,
+    /// Text of the URL box it was opened from, to go back to
+    back: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub enum ZipState {
+    Loading,
+    Ready(Vec<kget::ZipEntryInfo>),
+    Failed(String),
+}
+
 /// Top-level view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
@@ -142,6 +198,10 @@ pub enum Mode {
     Normal,
     /// Typing a URL to add
     AddUrl(String),
+    /// The URL typed is a pattern: add all its links?
+    Pattern(PatternPrompt),
+    /// Showing [`App::zip`]
+    Zip,
     /// Typing a history search
     Search(String),
     Help,
@@ -153,6 +213,12 @@ pub enum Mode {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
     Submit(String),
+    /// Queue every link of a pattern
+    SubmitPattern(String),
+    /// List the ZIP at this URL or path into [`App::zip`]
+    PreviewZip(String),
+    /// The ZIP list was closed
+    ClosePreview,
     Pause(JobId),
     Resume(JobId),
     Cancel(JobId),
@@ -192,6 +258,10 @@ pub struct App {
     pub when_done: Option<WhenDoneStatus>,
     /// The jobs belong to a daemon: they keep going when the window quits
     pub daemon: bool,
+    /// The ZIP contents shown in [`Mode::Zip`]
+    pub zip: Option<ZipView>,
+    /// Links of a pattern not queued yet
+    pub adding: usize,
 }
 
 impl App {
@@ -213,6 +283,8 @@ impl App {
             needs_sync: false,
             when_done: None,
             daemon: false,
+            zip: None,
+            adding: 0,
         }
     }
 
@@ -355,6 +427,24 @@ impl App {
             return vec![Action::Quit];
         }
         match self.mode.clone() {
+            Mode::Zip => self.on_zip_key(key.code),
+            Mode::Pattern(prompt) => {
+                self.mode = Mode::Normal;
+                match key.code {
+                    KeyCode::Enter | KeyCode::Char('y') if prompt.links.is_ok() => {
+                        vec![Action::SubmitPattern(prompt.text)]
+                    }
+                    KeyCode::Char('t') => vec![Action::Submit(prompt.text)],
+                    KeyCode::Esc | KeyCode::Char('n') => {
+                        self.mode = Mode::AddUrl(prompt.text);
+                        Vec::new()
+                    }
+                    _ => {
+                        self.mode = Mode::Pattern(prompt);
+                        Vec::new()
+                    }
+                }
+            }
             Mode::Help => {
                 self.mode = Mode::Normal;
                 Vec::new()
@@ -377,9 +467,16 @@ impl App {
                     let url = text.trim().to_string();
                     if url.is_empty() {
                         Vec::new()
+                    } else if let Some(prompt) = PatternPrompt::new(&url) {
+                        self.mode = Mode::Pattern(prompt);
+                        Vec::new()
                     } else {
                         vec![Action::Submit(url)]
                     }
+                }
+                KeyCode::Tab => {
+                    let target = text.trim().to_string();
+                    self.open_zip(target, Some(text))
                 }
                 KeyCode::Backspace => {
                     text.pop();
@@ -430,12 +527,70 @@ impl App {
         }
     }
 
+    /// Show the contents of the ZIP at `target`, a URL or a local file.
+    fn open_zip(&mut self, target: String, back: Option<String>) -> Vec<Action> {
+        let web = url::Url::parse(&target).is_ok_and(|u| matches!(u.scheme(), "http" | "https"));
+        if !web && !std::path::Path::new(&target).is_file() {
+            self.message = Some("Only the ZIP of an http(s) link or a local file".into());
+            return Vec::new();
+        }
+        self.message = None;
+        self.mode = Mode::Zip;
+        self.zip = Some(ZipView {
+            title: shown_url(&target),
+            state: ZipState::Loading,
+            scroll: 0,
+            back,
+        });
+        vec![Action::PreviewZip(target)]
+    }
+
+    fn on_zip_key(&mut self, code: KeyCode) -> Vec<Action> {
+        let delta = match code {
+            KeyCode::Up | KeyCode::Char('k') => -1,
+            KeyCode::Down | KeyCode::Char('j') => 1,
+            KeyCode::PageUp => -10,
+            KeyCode::PageDown => 10,
+            KeyCode::Home | KeyCode::Char('g') => i64::MIN / 2,
+            KeyCode::End | KeyCode::Char('G') => i64::MAX / 2,
+            KeyCode::Esc | KeyCode::Enter | KeyCode::Tab | KeyCode::Char('z' | 'q') => {
+                self.mode = match self.zip.take().and_then(|z| z.back) {
+                    Some(text) => Mode::AddUrl(text),
+                    None => Mode::Normal,
+                };
+                return vec![Action::ClosePreview];
+            }
+            _ => 0,
+        };
+        self.scroll_zip(delta);
+        Vec::new()
+    }
+
+    fn scroll_zip(&mut self, delta: i64) {
+        if let Some(ZipView {
+            state: ZipState::Ready(entries),
+            scroll,
+            ..
+        }) = &mut self.zip
+        {
+            let last = entries.len().saturating_sub(1) as i64;
+            *scroll = (*scroll as i64).saturating_add(delta).clamp(0, last) as usize;
+        }
+    }
+
     fn on_normal_key(&mut self, key: KeyEvent) -> Vec<Action> {
         self.message = None;
         match key.code {
             KeyCode::Char('q') => {
                 let paused = self.paused_on_quit();
-                if paused > 0 {
+                if self.adding > 0 {
+                    self.mode = Mode::ConfirmQuit;
+                    self.message = Some(format!(
+                        "{} link(s) not added yet. Quit? (y/n)",
+                        self.adding
+                    ));
+                    Vec::new()
+                } else if paused > 0 {
                     self.mode = Mode::ConfirmQuit;
                     self.message = Some(format!(
                         "{paused} unfinished download(s) will be paused. Quit? (y/n)"
@@ -552,6 +707,13 @@ impl App {
                     Vec::new()
                 }
             },
+            KeyCode::Char('z') => {
+                let saved = job.path.clone().filter(|p| {
+                    state == DownloadState::Completed && std::path::Path::new(p).is_file()
+                });
+                let target = saved.unwrap_or_else(|| job.url.clone());
+                self.open_zip(target, None)
+            }
             _ => Vec::new(),
         }
     }
@@ -581,6 +743,18 @@ impl App {
                 Some(e) => {
                     let path = std::path::Path::new(&e.output_dir).join(&e.filename);
                     vec![Action::Reveal(path.to_string_lossy().into_owned())]
+                }
+                None => Vec::new(),
+            },
+            KeyCode::Char('z') => match self.selected_history() {
+                Some(e) => {
+                    let path = std::path::Path::new(&e.output_dir).join(&e.filename);
+                    let target = if e.status == EntryStatus::Completed && path.is_file() {
+                        path.to_string_lossy().into_owned()
+                    } else {
+                        e.url.clone()
+                    };
+                    self.open_zip(target, None)
                 }
                 None => Vec::new(),
             },
@@ -618,6 +792,11 @@ impl App {
 
     /// Move the cursor of the focused list by `delta` rows.
     pub fn move_selection(&mut self, delta: i64) {
+        match self.mode {
+            Mode::Zip => return self.scroll_zip(delta),
+            Mode::Pattern(_) => return,
+            _ => {}
+        }
         let step = |cur: usize, len: usize| -> usize {
             if len == 0 {
                 return 0;
@@ -953,6 +1132,91 @@ pub(crate) mod tests {
         app.sync(&[info(9, "https://e.com/x", DownloadState::Queued)]);
         assert!(!app.needs_sync);
         assert_eq!(app.jobs.len(), 1);
+    }
+
+    #[test]
+    fn a_pattern_asks_before_it_adds_links() {
+        let enter = || KeyEvent::from(KeyCode::Enter);
+        let type_url = |text: &str| {
+            let mut app = App::new("test");
+            app.on_key(key('a'));
+            app.on_paste(text);
+            let actions = app.on_key(enter());
+            (app, actions)
+        };
+        let text = "https://e.com/f[1-12].zip";
+        let (mut app, actions) = type_url(text);
+        assert!(actions.is_empty());
+        let Mode::Pattern(prompt) = &app.mode else {
+            panic!("{:?}", app.mode);
+        };
+        let (first, last) = ("https://e.com/f1.zip", "https://e.com/f12.zip");
+        assert_eq!(prompt.links, Ok((12, first.into(), last.into())));
+        assert!(app.on_key(key('x')).is_empty());
+        let actions = app.on_key(enter());
+        assert_eq!(actions, vec![Action::SubmitPattern(text.into())]);
+        assert_eq!(app.mode, Mode::Normal);
+
+        // Brackets that are part of the link.
+        let (mut app, _) = type_url(text);
+        assert_eq!(app.on_key(key('t')), vec![Action::Submit(text.into())]);
+        let (mut app, _) = type_url(text);
+        assert!(app.on_key(KeyCode::Esc.into()).is_empty());
+        assert_eq!(app.mode, Mode::AddUrl(text.into()));
+
+        // Too many links: Enter does nothing.
+        let (mut app, _) = type_url("https://e.com/f[1-99999].zip");
+        assert!(app.on_key(enter()).is_empty());
+        assert!(matches!(&app.mode, Mode::Pattern(p) if p.links.is_err()));
+
+        for plain in [
+            "https://e.com/f.zip",
+            "http://[::1]/f.zip",
+            "magnet:?xt=urn:btih:abc&dn=[Group]+Show[1-3]",
+        ] {
+            assert_eq!(type_url(plain).1, vec![Action::Submit(plain.into())]);
+        }
+    }
+
+    #[test]
+    fn z_lists_a_zip_and_scrolls() {
+        let mut app = App::new("test");
+        app.sync(&[
+            info(1, "https://e.com/a.zip", DownloadState::Failed),
+            info(2, "ftp://e.com/b.zip", DownloadState::Failed),
+        ]);
+        let url = "https://e.com/a.zip".to_string();
+        assert_eq!(app.on_key(key('z')), vec![Action::PreviewZip(url)]);
+        let entry = kget::ZipEntryInfo {
+            name: "a".into(),
+            uncompressed_size: 1,
+            compressed_size: 1,
+            is_directory: false,
+            crc32: 0,
+            compression_method: 0,
+        };
+        app.zip.as_mut().unwrap().state = ZipState::Ready(vec![entry; 30]);
+        app.on_key(key('j'));
+        app.move_selection(1); // the wheel
+        assert_eq!(app.zip.as_ref().unwrap().scroll, 2);
+        app.on_key(key('G'));
+        assert_eq!(app.zip.as_ref().unwrap().scroll, 29);
+        assert_eq!(app.selected, 0);
+        assert_eq!(app.on_key(KeyCode::Esc.into()), vec![Action::ClosePreview]);
+        assert_eq!((&app.mode, app.zip.is_none()), (&Mode::Normal, true));
+
+        app.selected = 1;
+        assert!(app.on_key(key('z')).is_empty());
+        assert!(app.message.as_deref().unwrap().contains("http(s)"));
+    }
+
+    #[test]
+    fn quitting_with_links_left_to_add_asks() {
+        let mut app = App::new("daemon");
+        (app.daemon, app.adding) = (true, 7);
+        assert!(app.on_key(key('q')).is_empty());
+        assert!(app.message.as_deref().unwrap().contains("7 link(s)"));
+        assert_eq!(app.on_key(key('y')), vec![Action::Quit]);
     }
 
     #[test]
