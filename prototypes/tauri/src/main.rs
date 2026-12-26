@@ -92,7 +92,11 @@ fn start(engine: State<'_, Engine>) -> Start {
     Start {
         jobs: views(source.as_ref()),
         folder: engine.folder.clone(),
-        queue: source.label(),
+        // The local label counts slots, and here they are unlimited.
+        queue: match source.is_daemon() {
+            true => source.label(),
+            false => "in this app".into(),
+        },
     }
 }
 
