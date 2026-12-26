@@ -4,7 +4,7 @@
 //! used, and the selection is shown reversed, so the UI reads the same on
 //! light and dark themes.
 
-use super::state::{App, Focus, JobRow, Mode, Tab, unix_now};
+use super::state::{App, Focus, JobRow, Mode, PatternPrompt, Tab, ZipState, ZipView, unix_now};
 use kget::jobs::DownloadState;
 use kget::queue::{EntryStatus, HistoryEntry};
 use ratatui::Frame;
@@ -93,8 +93,18 @@ pub fn render(f: &mut Frame, app: &App) {
     }
     render_footer(f, app, areas.footer);
     match &app.mode {
-        Mode::AddUrl(text) => render_input(f, "Add download (Enter to start, Esc to cancel)", text),
+        Mode::AddUrl(text) => render_input(
+            f,
+            "Add download (Enter to start, Tab to look inside a ZIP, Esc to cancel)",
+            text,
+        ),
         Mode::Search(text) => render_input(f, "Search history (Enter to apply)", text),
+        Mode::Pattern(prompt) => render_pattern(f, prompt),
+        Mode::Zip => {
+            if let Some(zip) = &app.zip {
+                render_zip(f, zip);
+            }
+        }
         Mode::Help => render_help(f),
         _ => {}
     }
@@ -180,6 +190,7 @@ fn render_footer(f: &mut Frame, app: &App, area: Rect) {
                 ("r", "retry"),
                 ("d", "remove"),
                 ("o", "reveal"),
+                ("z", "zip"),
                 ("tab", "pane"),
                 ("q", "quit"),
             ],
@@ -555,9 +566,81 @@ fn render_input(f: &mut Frame, title: &str, text: &str) {
     f.set_cursor_position((area.x + 1 + shown.chars().count() as u16, area.y + 1));
 }
 
+fn render_pattern(f: &mut Frame, prompt: &PatternPrompt) {
+    let area = popup(f.area(), f.area().width.saturating_sub(8).max(20), 6);
+    f.render_widget(Clear, area);
+    let (title, mut lines, keys) = match &prompt.links {
+        Ok((count, first, last)) => (
+            format!(" This will add {count} link(s) "),
+            vec![kv("First", first), kv("Last ", last)],
+            "Enter add all   t add the text as one link   Esc back",
+        ),
+        Err(e) => (
+            " Not a valid pattern ".to_string(),
+            vec![Line::from(e.clone()), Line::default()],
+            "t add the text as one link   Esc back",
+        ),
+    };
+    lines.extend([Line::default(), Line::from(Span::styled(keys, bold()))]);
+    f.render_widget(
+        Paragraph::new(lines).block(Block::bordered().title(title)),
+        area,
+    );
+}
+
+fn render_zip(f: &mut Frame, zip: &ZipView) {
+    let screen = f.area();
+    let area = popup(
+        screen,
+        screen.width.saturating_sub(4),
+        screen.height.saturating_sub(2),
+    );
+    f.render_widget(Clear, area);
+    let block = Block::bordered()
+        .title(format!(" {} ", kget::zip_preview::escape_name(&zip.title)))
+        .title_bottom(" ↑↓ move   Esc close ");
+    let entries = match &zip.state {
+        ZipState::Ready(entries) => entries,
+        ZipState::Loading => {
+            return f.render_widget(
+                Paragraph::new("Reading the list of files...").block(block),
+                area,
+            );
+        }
+        ZipState::Failed(e) => {
+            let text = kget::zip_preview::escape_name(e);
+            let text = Paragraph::new(Span::styled(text, Style::new().fg(Color::Red)));
+            return f.render_widget(text.block(block).wrap(Wrap { trim: true }), area);
+        }
+    };
+    let files = entries.iter().filter(|e| !e.is_directory).count();
+    // The archive says these sizes: they can be anything.
+    let total = entries
+        .iter()
+        .fold(0u64, |sum, e| sum.saturating_add(e.uncompressed_size));
+    let rows = area.height.saturating_sub(3) as usize;
+    let first = zip.scroll.min(entries.len().saturating_sub(rows));
+    let mut lines = vec![Line::from(Span::styled(
+        format!("{files} file(s), {} unpacked", size(total)),
+        bold(),
+    ))];
+    lines.extend(entries.iter().skip(first).take(rows).map(|e| {
+        let name = kget::zip_preview::escape_name(&e.name);
+        let packed = if e.is_directory {
+            String::new()
+        } else {
+            size(e.uncompressed_size)
+        };
+        Line::from(format!("{packed:>12}  {name}"))
+    }));
+    f.render_widget(Paragraph::new(lines).block(block), area);
+}
+
 /// Keymap shown by `?`.
 pub const HELP: &[(&str, &str)] = &[
     ("a", "add a URL, magnet link or .torrent path"),
+    ("", "a pattern like f[1-9].zip or {a,b}.zip adds many"),
+    ("z", "list the files inside a ZIP (Tab while adding a URL)"),
     ("p / space", "pause or resume the selected job"),
     ("c", "cancel the selected job (partial data kept)"),
     ("r", "retry a failed/cancelled job; history: download again"),
@@ -665,6 +748,7 @@ mod tests {
     use kget::jobs::JobEvent;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
+    use ratatui::crossterm::event::KeyCode;
 
     fn screen(app: &App, w: u16, h: u16) -> Vec<String> {
         let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
@@ -694,6 +778,43 @@ mod tests {
             info(2, "magnet:?xt=urn:btih:abc&dn=Show", DownloadState::Queued),
         ]);
         app
+    }
+
+    #[test]
+    fn pattern_and_zip_windows() {
+        let mut app = sample_app();
+        app.on_key(KeyCode::Char('a').into());
+        app.on_paste("https://e.com/f[1-3].zip");
+        app.on_key(KeyCode::Enter.into());
+        let text = screen(&app, 90, 24).join("\n");
+        assert!(text.contains("This will add 3 link(s)"), "{text}");
+        assert!(text.contains("https://e.com/f3.zip"), "{text}");
+
+        let entry = |name: &str, is_directory| kget::ZipEntryInfo {
+            name: name.into(),
+            uncompressed_size: 2048,
+            compressed_size: 1,
+            is_directory,
+            crc32: 0,
+            compression_method: 0,
+        };
+        let mut entries = vec![entry("docs/", true), entry("docs/evil\u{1b}[2J.txt", false)];
+        entries.extend((0..100).map(|i| entry(&format!("n{i}"), false)));
+        app.mode = Mode::AddUrl("https://e.com/a.zip".into());
+        app.on_key(KeyCode::Tab.into());
+        assert!(screen(&app, 90, 24).join("\n").contains("Reading the list"));
+        app.zip.as_mut().unwrap().state = ZipState::Ready(entries);
+        let text = screen(&app, 90, 24).join("\n");
+        assert!(text.contains("101 file(s), 204 KiB unpacked"), "{text}");
+        assert!(text.contains("2 KiB  docs/evil"), "{text}");
+        assert!(!text.contains('\u{1b}'));
+        // The end of the list fills the window; tiny terminals do not panic.
+        app.on_key(KeyCode::End.into());
+        let text = screen(&app, 90, 24).join("\n");
+        assert!(text.contains("n99") && text.contains("n85"), "{text}");
+        for (w, h) in [(1, 1), (10, 3), (30, 5)] {
+            screen(&app, w, h);
+        }
     }
 
     #[test]

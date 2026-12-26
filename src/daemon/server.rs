@@ -24,6 +24,10 @@ type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 /// Simultaneous client connections; more are refused.
 const MAX_CONNECTIONS: usize = 64;
+
+/// Wait before looking for a new connection again: short right after one, as
+/// clients open one per request, and doubled up to the longest when idle.
+const ACCEPT_WAIT: (Duration, Duration) = (Duration::from_millis(1), Duration::from_millis(50));
 /// How long a shutdown waits for running jobs to stop.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
@@ -194,9 +198,11 @@ pub fn run(options: DaemonOptions) -> Result<(), BoxError> {
 fn accept_loop(listener: &Listener, service: &Service, shutdown: &Arc<AtomicBool>) {
     let connections = Arc::new(AtomicUsize::new(0));
     let token: Option<Arc<str>> = listener.token().map(Arc::from);
+    let mut wait = ACCEPT_WAIT.0;
     while !shutdown.load(Ordering::SeqCst) {
         match listener.poll_accept() {
             Ok(Some(stream)) => {
+                wait = ACCEPT_WAIT.0;
                 if connections.load(Ordering::SeqCst) >= MAX_CONNECTIONS {
                     service.logger().warn("too many connections; refusing one");
                     stream.shutdown();
@@ -229,7 +235,10 @@ fn accept_loop(listener: &Listener, service: &Service, shutdown: &Arc<AtomicBool
                     connections.fetch_sub(1, Ordering::SeqCst);
                 }
             }
-            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+            Ok(None) => {
+                std::thread::sleep(wait);
+                wait = (wait * 2).min(ACCEPT_WAIT.1);
+            }
             Err(e) => {
                 service.logger().warn(&format!("accept failed: {e}"));
                 std::thread::sleep(Duration::from_millis(200));

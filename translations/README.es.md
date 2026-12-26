@@ -402,6 +402,10 @@ Teclas: `a` añade una URL, `p`/Espacio pausa o reanuda, `c` cancela, `r` reinte
 `1`/`2` cola o historial, `/` busca en el historial, `f` filtra por estado, `?` ayuda, `q` sale. Incluida en los
 builds por defecto (feature `tui`).
 
+Un patrón como `https://example.com/f[01-10].zip` o `{a,b}.zip` (véase `--glob`) pide confirmación antes de añadir
+todos los enlaces; `t` añade el texto como un solo enlace. `z` lista los archivos dentro del ZIP seleccionado sin
+descargarlo, y Tab hace lo mismo con el enlace que se está escribiendo.
+
 ### Extensión de navegador
 
 ```bash
@@ -479,7 +483,7 @@ Ejecuta `kget --help` para la lista completa.
 | `--save-credentials` | Guarda en el llavero las contraseñas que usa esta descarga |
 | `--credentials <acción> [destino]` | `list`, `status`, `add <destino>`, `delete <destino>` |
 | `-H, --header "Nombre: Valor"` | Header HTTP extra (repetible) |
-| `--no-auto-referer` | No envía el origen de la URL como `Referer` en las descargas HTTP; config: `optimization.auto_referer` |
+| `--no-auto-referer` | No envía el origen de la URL como `Referer` en las descargas HTTP y en `--preview-zip`; config: `optimization.auto_referer` |
 | `--sha256 <hash>` | Verificar SHA-256 después de la descarga |
 | `--checksum <alg:hex>` | Verificar con sha256, sha512, sha1, md5 o blake3 |
 | `--checksum-url <url>` | Verificar contra un archivo de checksums (GNU, BSD o solo hash) |
@@ -493,6 +497,7 @@ Ejecuta `kget --help` para la lista completa.
 | `--hf-cache` | `hf://`: escribe en la caché del hub de Hugging Face |
 | `-t, --torrent` | Fuerza torrent |
 | `--list-files` | Torrent: lista numerada de archivos y sale (`torrent-native`) |
+| `--expand-url` | Muestra las URLs que representa un patrón de `--glob`, sin descargar (con `--jsonl`, un evento `url_list` que también trae la ruta de cada archivo) |
 | `--preview-zip` | Lista los archivos de un ZIP remoto o local sin descargarlo (requiere `Range` HTTP para archivos de más de 8 MiB; respeta `-H`, proxy y `--timeout`; con `--jsonl`, un evento `zip_preview`) |
 | `--select <lista>`, `--select-glob <patrón>` | Torrent: descarga solo algunos archivos (repetible) |
 | `--seed-ratio <r>`, `--seed-time <d>` | Torrent: sigue compartiendo hasta un ratio / durante un tiempo (`30m`, `2h`) |

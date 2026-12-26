@@ -4,6 +4,7 @@
 //!   [`LocalSource`] over a [`JobManager`](kget::jobs::JobManager)
 //! - [`state`] — the model, the event reducer and the key map
 //! - [`ui`] — rendering
+//! - [`work`] — adding the links of a pattern, ZIP previews
 //!
 //! This module only owns the terminal and the event loop: it feeds job
 //! events and input into the model and runs the resulting actions.
@@ -11,6 +12,7 @@
 mod source;
 mod state;
 mod ui;
+mod work;
 
 use kget::config::Config;
 use kget::jobs::JobManager;
@@ -30,12 +32,20 @@ use std::io::{self, Stdout};
 use std::time::{Duration, Instant};
 
 pub use source::{DaemonSource, JobSource, LocalSource};
-use state::{Action, App, Focus, Tab};
+use state::{Action, App, Focus, Mode as InputMode, Tab};
+use work::Work;
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 /// How often the screen is redrawn and events are drained.
 const TICK: Duration = Duration::from_millis(200);
+
+/// The same while links of a pattern are being added: no reason to wait.
+const ADDING_TICK: Duration = Duration::from_millis(5);
+
+/// The whole list is read again at most this often meanwhile: with the daemon
+/// it is a request that grows with the queue.
+const ADDING_SYNC: Duration = Duration::from_millis(500);
 
 /// Where `kget tui` runs downloads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,20 +66,20 @@ pub fn run(config: Config, mode: Mode) -> Result<(), BoxError> {
         Mode::Daemon => Some(DaemonSource::connect(true)?),
     };
     match daemon {
-        Some(mut source) => run_with_source(&mut source),
+        Some(mut source) => run_with_source(&mut source, config),
         None => {
-            let manager = JobManager::new(config);
+            let manager = JobManager::new(config.clone());
             let mut source = LocalSource::new(manager);
-            run_with_source(&mut source)
+            run_with_source(&mut source, config)
         }
     }
 }
 
 /// Run the terminal UI against any job source (in-process, daemon…).
-pub fn run_with_source(source: &mut dyn JobSource) -> Result<(), BoxError> {
+pub fn run_with_source(source: &mut dyn JobSource, config: Config) -> Result<(), BoxError> {
     install_panic_hook();
     let mut terminal = TerminalGuard::enter()?;
-    let result = event_loop(terminal.terminal(), source);
+    let result = event_loop(terminal.terminal(), source, config);
     drop(terminal);
     source.shutdown();
     result
@@ -148,6 +158,7 @@ fn install_panic_hook() {
 fn event_loop<B: Backend>(
     terminal: &mut Terminal<B>,
     source: &mut dyn JobSource,
+    config: Config,
 ) -> Result<(), BoxError>
 where
     B::Error: Send + Sync + 'static,
@@ -155,7 +166,9 @@ where
     let mut app = App::new(source.label());
     app.daemon = source.is_daemon();
     app.sync(&source.snapshot());
+    let mut work = Work::new(config);
     let mut last_sample = Instant::now();
+    let mut last_sync = Instant::now();
 
     loop {
         for ev in source.poll_events() {
@@ -165,11 +178,13 @@ where
             );
             app.apply(ev);
             if finished && app.tab == Tab::History {
-                run_action(&mut app, source, Action::LoadHistory);
+                run_action(&mut app, source, &mut work, Action::LoadHistory);
             }
         }
-        if app.needs_sync {
+        work.step(&mut app, source);
+        if app.needs_sync && (app.adding == 0 || last_sync.elapsed() >= ADDING_SYNC) {
             app.sync(&source.snapshot());
+            last_sync = Instant::now();
         }
         if last_sample.elapsed() >= Duration::from_secs(1) {
             app.sample_speed();
@@ -184,7 +199,8 @@ where
 
         terminal.draw(|f| ui::render(f, &app))?;
 
-        if !event::poll(TICK)? {
+        let tick = if app.adding > 0 { ADDING_TICK } else { TICK };
+        if !event::poll(tick)? {
             continue;
         }
         let actions = match event::read()? {
@@ -203,13 +219,13 @@ where
             if action == Action::Quit {
                 return Ok(());
             }
-            run_action(&mut app, source, action);
+            run_action(&mut app, source, &mut work, action);
         }
     }
 }
 
 /// Run one action against the source; failures go to the footer.
-fn run_action(app: &mut App, source: &mut dyn JobSource, action: Action) {
+fn run_action(app: &mut App, source: &mut dyn JobSource, work: &mut Work, action: Action) {
     let result = match action {
         Action::Submit(url) | Action::Redownload(url) => {
             let mut job = DownloadJob::new(url);
@@ -224,6 +240,19 @@ fn run_action(app: &mut App, source: &mut dyn JobSource, action: Action) {
                 }
                 app.message = Some(format!("Queued job {id}"));
             })
+        }
+        Action::SubmitPattern(text) => {
+            app.tab = Tab::Queue;
+            app.focus = Focus::List;
+            work.add_pattern(app, source, &text)
+        }
+        Action::PreviewZip(target) => {
+            work.start_preview(target);
+            Ok(())
+        }
+        Action::ClosePreview => {
+            work.stop_preview();
+            Ok(())
         }
         Action::Pause(id) => source.pause(id),
         Action::Resume(id) => source.resume(id),
@@ -245,6 +274,16 @@ fn run_action(app: &mut App, source: &mut dyn JobSource, action: Action) {
 
 /// Click to select a row or a tab, wheel to scroll the list under the cursor.
 fn on_mouse(app: &mut App, m: MouseEvent, screen: Rect) -> Vec<Action> {
+    // Only the wheel works in a window over the lists.
+    let popup = matches!(app.mode, InputMode::Zip | InputMode::Pattern(_));
+    if popup
+        && !matches!(
+            m.kind,
+            MouseEventKind::ScrollDown | MouseEventKind::ScrollUp
+        )
+    {
+        return Vec::new();
+    }
     let areas = ui::layout(screen, app.tab);
     let pos = Position::new(m.column, m.row);
     match m.kind {
@@ -295,7 +334,9 @@ fn on_mouse(app: &mut App, m: MouseEvent, screen: Rect) -> Vec<Action> {
             } else {
                 -1
             };
-            if app.tab == Tab::Queue && areas.detail.contains(pos) {
+            if popup {
+                // Keep the pane behind it as it is.
+            } else if app.tab == Tab::Queue && areas.detail.contains(pos) {
                 app.focus = Focus::Detail;
             } else if areas.list.contains(pos) {
                 app.focus = Focus::List;
@@ -318,10 +359,13 @@ mod tests {
 
     /// In-memory source recording the commands it receives.
     #[derive(Default)]
-    struct FakeSource {
-        jobs: Vec<JobInfo>,
-        events: Vec<JobEvent>,
-        calls: RefCell<Vec<String>>,
+    pub(super) struct FakeSource {
+        pub(super) jobs: Vec<JobInfo>,
+        pub(super) events: Vec<JobEvent>,
+        pub(super) calls: RefCell<Vec<String>>,
+        pub(super) submitted: RefCell<Vec<DownloadJob>>,
+        pub(super) refuse_after: Option<usize>,
+        pub(super) daemon: bool,
     }
 
     impl JobSource for FakeSource {
@@ -329,8 +373,13 @@ mod tests {
             "fake".into()
         }
         fn submit(&self, job: DownloadJob) -> Result<JobId, String> {
+            let mut submitted = self.submitted.borrow_mut();
+            if self.refuse_after == Some(submitted.len()) {
+                return Err("refused".into());
+            }
             self.calls.borrow_mut().push(format!("submit {}", job.url));
-            Ok(1)
+            submitted.push(job);
+            Ok(submitted.len() as JobId)
         }
         fn pause(&self, id: JobId) -> Result<(), String> {
             self.calls.borrow_mut().push(format!("pause {id}"));
@@ -347,7 +396,13 @@ mod tests {
             Ok(())
         }
         fn snapshot(&self) -> Vec<JobInfo> {
-            self.jobs.clone()
+            let submitted = self.submitted.borrow();
+            let added = submitted.iter().zip(1..).map(|(job, id)| {
+                let mut info = state::tests::info(id, &job.url, DownloadState::Queued);
+                info.job = job.clone();
+                info
+            });
+            self.jobs.iter().cloned().chain(added).collect()
         }
         fn poll_events(&mut self) -> Vec<JobEvent> {
             std::mem::take(&mut self.events)
@@ -356,6 +411,9 @@ mod tests {
             Ok(vec![HistoryEntry::new("https://e.com/h.zip", "/tmp", None)])
         }
         fn shutdown(&mut self) {}
+        fn is_daemon(&self) -> bool {
+            self.daemon
+        }
     }
 
     #[test]
@@ -370,15 +428,21 @@ mod tests {
         };
         let mut app = App::new(src.label());
         app.sync(&src.snapshot());
-        run_action(&mut app, &mut src, Action::Submit("https://e.com/a".into()));
-        run_action(&mut app, &mut src, Action::Pause(1));
-        run_action(&mut app, &mut src, Action::Cancel(1));
+        let mut work = Work::new(Config::default());
+        run_action(
+            &mut app,
+            &mut src,
+            &mut work,
+            Action::Submit("https://e.com/a".into()),
+        );
+        run_action(&mut app, &mut src, &mut work, Action::Pause(1));
+        run_action(&mut app, &mut src, &mut work, Action::Cancel(1));
         assert_eq!(
             *src.calls.borrow(),
             vec!["submit https://e.com/a".to_string(), "pause 1".into()]
         );
         assert_eq!(app.message.as_deref(), Some("cannot cancel 1"));
-        run_action(&mut app, &mut src, Action::LoadHistory);
+        run_action(&mut app, &mut src, &mut work, Action::LoadHistory);
         assert_eq!(app.history.len(), 1);
     }
 
