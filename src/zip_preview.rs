@@ -8,12 +8,17 @@
 //! Everything read here is untrusted: offsets and sizes are checked, reads are
 //! bounded, and names are escaped before they are printed.
 
+use crate::config::{Config, ProxyConfig};
 use crate::error::KgetError;
 use humansize::{DECIMAL, format_size};
 use reqwest::header;
 use std::error::Error;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::RecvTimeoutError;
+use std::time::Duration;
 
 const EOCD_SIGNATURE: u32 = 0x0605_4b50;
 const CDFH_SIGNATURE: u32 = 0x0201_4b50;
@@ -30,6 +35,10 @@ const TAIL_SIZE: u64 = ZIP64_LOCATOR_SIZE + EOCD_SIZE as u64 + 0xFFFF;
 const MAX_DIRECTORY_SIZE: u64 = 64 * 1024 * 1024;
 /// Largest file accepted from a server that ignores `Range`.
 const MAX_FULL_RESPONSE: u64 = 8 * 1024 * 1024;
+/// Body bytes read between two looks at the cancel flag.
+const READ_BLOCK: u64 = 256 * 1024;
+/// How often [`preview_zip`] looks at the cancel flag while it waits.
+const CANCEL_POLL: Duration = Duration::from_millis(50);
 
 type BoxError = Box<dyn Error + Send + Sync>;
 
@@ -408,6 +417,7 @@ struct Remote<'a> {
     url: &'a str,
     client: &'a reqwest::blocking::Client,
     headers: &'a [(String, String)],
+    cancel: &'a AtomicBool,
     len: u64,
     /// Validators of the first response: the file must not change in between
     etag: Option<header::HeaderValue>,
@@ -422,18 +432,48 @@ impl Remote<'_> {
     fn whole(&self) -> reqwest::blocking::RequestBuilder {
         crate::http::apply_headers(self.client.get(self.url), self.headers)
     }
-}
 
-/// Exactly `len` body bytes, never reading more than that.
-fn read_body(response: reqwest::blocking::Response, len: u64) -> Result<Vec<u8>, BoxError> {
-    let mut body = Vec::new();
-    response
-        .take(len.saturating_add(1))
-        .read_to_end(&mut body)?;
-    if body.len() as u64 != len {
-        return Err("Server sent a body that does not match the requested range".into());
+    fn send(
+        &self,
+        request: reqwest::blocking::RequestBuilder,
+    ) -> Result<reqwest::blocking::Response, BoxError> {
+        if self.cancel.load(Ordering::Relaxed) {
+            return Err(Box::new(KgetError::Cancelled));
+        }
+        Ok(crate::http::send(self.client, request)?)
     }
-    Ok(body)
+
+    /// At most `limit` bytes of a body.
+    fn read(
+        &self,
+        mut response: reqwest::blocking::Response,
+        limit: u64,
+    ) -> Result<Vec<u8>, BoxError> {
+        let mut body = Vec::new();
+        while (body.len() as u64) < limit {
+            if self.cancel.load(Ordering::Relaxed) {
+                return Err(Box::new(KgetError::Cancelled));
+            }
+            let block = (limit - body.len() as u64).min(READ_BLOCK);
+            if response.by_ref().take(block).read_to_end(&mut body)? == 0 {
+                break;
+            }
+        }
+        Ok(body)
+    }
+
+    /// Exactly `len` body bytes, never reading more than one past that.
+    fn read_exactly(
+        &self,
+        response: reqwest::blocking::Response,
+        len: u64,
+    ) -> Result<Vec<u8>, BoxError> {
+        let body = self.read(response, len.saturating_add(1))?;
+        if body.len() as u64 != len {
+            return Err("Server sent a body that does not match the requested range".into());
+        }
+        Ok(body)
+    }
 }
 
 impl Archive for Remote<'_> {
@@ -453,13 +493,13 @@ impl Archive for Remote<'_> {
         if let Some(validator) = strong.or(self.last_modified.as_ref()) {
             req = req.header(header::IF_RANGE, validator);
         }
-        let mut response = crate::http::send(self.client, req)?;
+        let mut response = self.send(req)?;
         if response.status() == reqwest::StatusCode::NOT_MODIFIED {
             // WEBrick answers a matching If-Range with 304 instead of the
             // range. Without If-Range, only the same validator in the answer
             // shows that this is still the same file.
             let again = self.request(format!("bytes={offset}-{end}"));
-            response = crate::http::send(self.client, again)?;
+            response = self.send(again)?;
             let same = if strong.is_some() {
                 response.headers().get(header::ETAG) == strong
             } else {
@@ -484,7 +524,7 @@ impl Archive for Remote<'_> {
         if content_range(headers) != Some((offset, end, self.len)) {
             return Err("Server answered with a different range than requested".into());
         }
-        read_body(response, len)
+        self.read_exactly(response, len)
     }
 }
 
@@ -493,20 +533,22 @@ fn inspect_remote(
     url: &str,
     client: &reqwest::blocking::Client,
     headers: &[(String, String)],
+    cancel: &AtomicBool,
 ) -> Result<Vec<ZipEntryInfo>, BoxError> {
     let mut remote = Remote {
         url,
         client,
         headers,
+        cancel,
         len: 0,
         etag: None,
         last_modified: None,
     };
-    let mut response = crate::http::send(client, remote.request(format!("bytes=-{TAIL_SIZE}")))?;
+    let mut response = remote.send(remote.request(format!("bytes=-{TAIL_SIZE}")))?;
     if response.status() == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
         // Some servers (WEBrick) refuse a suffix longer than the file instead
         // of sending all of it: ask for the file, read only if it is small.
-        response = crate::http::send(client, remote.whole())?;
+        response = remote.send(remote.whole())?;
     }
     match response.status() {
         reqwest::StatusCode::PARTIAL_CONTENT => {
@@ -518,7 +560,7 @@ fn inspect_remote(
             remote.len = total;
             remote.etag = response.headers().get(header::ETAG).cloned();
             remote.last_modified = response.headers().get(header::LAST_MODIFIED).cloned();
-            let tail = read_body(response, end - start + 1)?;
+            let tail = remote.read_exactly(response, end - start + 1)?;
             list_entries(&mut remote, total, &tail)
         }
         // No Range support: only a file known or found to be small is read.
@@ -534,10 +576,7 @@ fn inspect_remote(
             {
                 return Err(refused().into());
             }
-            let mut body = Vec::new();
-            response
-                .take(MAX_FULL_RESPONSE + 1)
-                .read_to_end(&mut body)?;
+            let body = remote.read(response, MAX_FULL_RESPONSE + 1)?;
             if body.len() as u64 > MAX_FULL_RESPONSE {
                 return Err(refused().into());
             }
@@ -547,7 +586,126 @@ fn inspect_remote(
     }
 }
 
+fn is_remote(target: &str) -> bool {
+    target.split_once("://").is_some_and(|(scheme, _)| {
+        scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
+    })
+}
+
+/// How [`preview_zip`] reaches a remote archive.
+///
+/// Build it with [`ZipPreviewOptions::from_config`] or
+/// `..Default::default()`, so new fields do not break your code.
+#[derive(Clone)]
+pub struct ZipPreviewOptions {
+    /// Proxy, with its password
+    pub proxy: ProxyConfig,
+    /// Extra HTTP headers
+    pub headers: Vec<(String, String)>,
+    /// Send the archive's origin as `Referer`, as downloads do, unless
+    /// `headers` has one
+    pub auto_referer: bool,
+    /// Connect and response timeout in seconds (0 = no response timeout)
+    pub timeout_secs: u64,
+    /// Set to `true` from another thread to give up
+    pub cancel: Option<Arc<AtomicBool>>,
+}
+
+impl Default for ZipPreviewOptions {
+    fn default() -> Self {
+        ZipPreviewOptions {
+            proxy: ProxyConfig::default(),
+            headers: Vec::new(),
+            auto_referer: true,
+            timeout_secs: crate::http::DEFAULT_TIMEOUT_SECS,
+            cancel: None,
+        }
+    }
+}
+
+impl ZipPreviewOptions {
+    /// The proxy and `optimization.auto_referer` of `config`. A proxy
+    /// password that is not in `config` is looked up in the keychain.
+    pub fn from_config(config: &Config) -> Self {
+        let mut proxy = config.proxy.clone();
+        crate::credentials::fill_proxy_password(&mut proxy);
+        ZipPreviewOptions {
+            proxy,
+            auto_referer: config.optimization.auto_referer,
+            ..Default::default()
+        }
+    }
+}
+
+/// List the entries of the ZIP at `target` (an `http`/`https` URL or a local
+/// path) without downloading it.
+///
+/// Blocks until the list is ready. When `options.cancel` becomes true it
+/// returns at once, even if the server is not answering; the request left
+/// behind ends in the background, at the latest at its timeout.
+///
+/// ```rust,no_run
+/// use kget::{Config, ZipPreviewOptions, preview_zip};
+///
+/// let options = ZipPreviewOptions::from_config(&Config::default());
+/// for entry in preview_zip("https://example.com/a.zip", &options)? {
+///     println!("{} {}", entry.uncompressed_size, entry.name);
+/// }
+/// # Ok::<(), kget::KgetError>(())
+/// ```
+///
+/// # Errors
+///
+/// [`KgetError::Cancelled`], or the errors of [`inspect_zip_target`].
+pub fn preview_zip(
+    target: &str,
+    options: &ZipPreviewOptions,
+) -> Result<Vec<ZipEntryInfo>, KgetError> {
+    let cancel = options.cancel.clone().unwrap_or_default();
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let (target, options, stop) = (target.to_string(), options.clone(), cancel.clone());
+    // A blocking request cannot be interrupted, so it runs on its own thread.
+    std::thread::Builder::new()
+        .name("kget-zip-preview".into())
+        .spawn(move || {
+            let result = crate::guard::catch(|| preview_on_this_thread(&target, &options, &stop))
+                .unwrap_or_else(|panic| Err(format!("ZIP preview failed: {panic}").into()));
+            let _ = tx.send(result);
+        })?;
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(KgetError::Cancelled);
+        }
+        match rx.recv_timeout(CANCEL_POLL) {
+            Ok(result) => return result.map_err(KgetError::from),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => {
+                return Err(KgetError::Other("ZIP preview ended early".into()));
+            }
+        }
+    }
+}
+
+fn preview_on_this_thread(
+    target: &str,
+    options: &ZipPreviewOptions,
+    cancel: &AtomicBool,
+) -> Result<Vec<ZipEntryInfo>, BoxError> {
+    if !is_remote(target) {
+        return inspect_local(target);
+    }
+    let client = crate::http::build_download_client(
+        &options.proxy,
+        &crate::http::ClientOptions::with_timeout_secs(options.timeout_secs),
+    )?;
+    let headers = crate::http::download_headers(target, &options.headers, options.auto_referer);
+    inspect_remote(target, &client, &headers, cancel)
+}
+
 /// Inspect remote or local ZIP contents without downloading the whole file.
+///
+/// Sends `extra_headers` only; [`preview_zip`] also adds the automatic
+/// `Referer` and can be cancelled.
 ///
 /// # Errors
 ///
@@ -558,12 +716,13 @@ pub fn inspect_zip_target(
     client: &reqwest::blocking::Client,
     extra_headers: &[(String, String)],
 ) -> Result<Vec<ZipEntryInfo>, BoxError> {
-    let remote = target.split_once("://").is_some_and(|(scheme, _)| {
-        scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
-    });
-    if remote {
-        return inspect_remote(target, client, extra_headers);
+    if is_remote(target) {
+        return inspect_remote(target, client, extra_headers, &AtomicBool::new(false));
     }
+    inspect_local(target)
+}
+
+fn inspect_local(target: &str) -> Result<Vec<ZipEntryInfo>, BoxError> {
     let mut file = File::open(target).map_err(|e| format!("Cannot open '{target}': {e}"))?;
     let len = file.metadata()?.len();
     let tail_len = len.min(TAIL_SIZE);
