@@ -672,11 +672,15 @@ struct QueueNotice: View {
             notice(message + " New downloads run in the app until then.") {
                 Button("Start Queue") { downloadManager.startQueue() }
             }
+        } else if downloadManager.queueIsOld && !downloadManager.restartingQueue {
+            notice("The download queue still runs KGet \(downloadManager.queueDaemon?.version ?? ""). "
+                + "Restart it to use \(downloadManager.appVersion). Its downloads pause and then go on.") {
+                RestartQueueButton()
+            }
         } else if downloadManager.queueLacksTorrent {
             notice("The download queue was started by a version of KGet without torrent support, "
                 + "so torrents run in the app. Restart the queue to use it for torrents too.") {
-                Button("Restart Queue") { downloadManager.restartQueue(useFolder: false) }
-                    .disabled(downloadManager.restartingQueue)
+                RestartQueueButton()
             }
         } else if let error = downloadManager.queueError {
             notice(error) {

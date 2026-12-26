@@ -233,6 +233,13 @@ final class DaemonQueue {
     private(set) var hasTorrent = false
     /// The connected daemon can download a completed job again.
     private(set) var hasRepeat = false
+    private(set) var version = ""
+    /// Something runs, but the app cannot use it.
+    private(set) var isStuck = false
+    /// When the daemon the app started last was launched, until it answers.
+    private var launchedAt: Date?
+    /// The app started this process.
+    var onOwnProcess: ((String) -> Void)?
     /// Which daemon process answered last.
     private(set) var process: String?
     /// The connection is to another daemon process than the one before.
@@ -288,6 +295,7 @@ final class DaemonQueue {
         // It would win over `ytdlp_path`, and a change in Settings with it.
         environment.removeValue(forKey: "KGET_YTDLP_PATH")
         let attempt = attempt
+        let now = Date()
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let process = Process()
             process.executableURL = URL(fileURLWithPath: binary)
@@ -316,6 +324,7 @@ final class DaemonQueue {
                 if let reason {
                     self.fail("The download queue did not start. \(reason)")
                 } else {
+                    self.launchedAt = now
                     self.connect { [weak self] found in
                         if !found { self?.fail("The download queue stopped right after starting. Try again.") }
                     }
@@ -358,7 +367,7 @@ final class DaemonQueue {
             case .success(let version):
                 guard (version["protocol"] as? NSNumber)?.intValue == Self.protocolVersion else {
                     self.fail("The download queue was started by another version of KGet. "
-                        + "Run \"kget daemon stop\" in Terminal, then start it here.")
+                        + "Run \"kget daemon stop\" in Terminal, then start it here.", stuck: true)
                     return
                 }
                 self.folder = version["allow_outside_download_dir"] as? Bool == true
@@ -368,6 +377,13 @@ final class DaemonQueue {
                 let process = "\(version["pid"] ?? "") \(version["started_at"] ?? "")"
                 if let last = self.process, last != process { self.onNewProcess?() }
                 self.process = process
+                self.version = version["kget"] as? String ?? ""
+                // `kget daemon` also ends well when another program was faster.
+                if let launched = self.launchedAt, let start = (version["started_at"] as? NSNumber)?.doubleValue,
+                   start >= launched.timeIntervalSince1970.rounded(.down) {
+                    self.onOwnProcess?(process)
+                }
+                self.launchedAt = nil
                 connection.call("subscribe", ["progress": true], timeout: self.replyTimeout) { [weak self] result in
                     if case .failure(let error) = result { self?.refuse(error) }
                 }
@@ -392,13 +408,14 @@ final class DaemonQueue {
         guard connection != nil else { return }
         fail(error.code == DaemonError.timeout
             ? "The download queue is not answering. Quit \"kget-bin\" in Activity Monitor, then start it again."
-            : error.message)
+            : error.message, stuck: true)
     }
 
     /// Shows the problem and keeps looking for a daemon, without starting
     /// one: it may have been stopped on purpose.
-    private func fail(_ message: String) {
+    private func fail(_ message: String, stuck: Bool = false) {
         guard state != .off else { return }
+        isStuck = stuck
         let old = connection
         connection = nil
         state = .unavailable(message)
@@ -438,6 +455,8 @@ extension DownloadManager {
         queue.onState = { [weak self] state in
             guard let self else { return }
             self.queueState = state
+            self.queueDaemon = state == .connected
+                ? QueueDaemon(version: self.queue.version, process: self.queue.process ?? "") : nil
             self.sendWaiting()
             guard case .unavailable = state else { return }
             // Nothing is running in a daemon that is gone.
@@ -456,7 +475,11 @@ extension DownloadManager {
             self.settingNotices = self.settingNotices.filter { !$0.value.canRestart }
             self.queueLacksTorrent = false
         }
-        queue.onJobs = { [weak self] jobs in self?.replaceQueue(with: jobs) }
+        queue.onOwnProcess = { [weak self] process in self?.queueWasStarted(process) }
+        queue.onJobs = { [weak self] jobs in
+            self?.replaceQueue(with: jobs)
+            self?.queueAnswered()
+        }
         queue.onEvent = { [weak self] event in self?.handleQueueEvent(event) }
     }
 

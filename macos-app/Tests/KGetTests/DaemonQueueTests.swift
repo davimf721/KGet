@@ -1275,6 +1275,85 @@ final class DaemonQueueTests: XCTestCase {
         XCTAssertNotNil(manager.folderNotice)
     }
 
+    private func restarted(from old: String?) -> Bool {
+        waitUntil(30) {
+            !self.manager.restartingQueue && self.manager.queueDaemon != nil && self.manager.queueDaemon?.process != old
+        }
+    }
+
+    func testTheAppRestartsTheQueueItStartedWithoutAsking() throws {
+        try useRealDaemon()
+        XCTAssertEqual(manager.queueStatus, "Stopped")
+        connect()
+        XCTAssertEqual(manager.queueStatus, "Running")
+        XCTAssertTrue(manager.startedQueueDaemon)
+        let daemon = try XCTUnwrap(manager.queueDaemon)
+        XCTAssertEqual(daemon.version, try kget("--version").split(separator: " ").last.map { $0.trimmingCharacters(in: .newlines) })
+        manager.appVersion = daemon.version
+        XCTAssertFalse(manager.queueIsOld)
+        XCTAssertEqual(manager.queueDetails, "Version \(daemon.version)")
+
+        let job = try XCTUnwrap(try add("slow.bin").queueJobId)
+        manager.confirmQueueRestart = { XCTFail("asked"); return false }
+        manager.askToRestartQueue()
+        XCTAssertEqual(manager.queueStatus, "Restarting…")
+        XCTAssertTrue(restarted(from: daemon.process))
+        XCTAssertTrue(manager.startedQueueDaemon)
+        XCTAssertNil(manager.queueError)
+        XCTAssertTrue(waitUntil(20) { self.row("slow.bin")?.status == .completed })
+        XCTAssertEqual(row("slow.bin")?.queueJobId, job)
+    }
+
+    func testAQueueOfAnotherProgramRestartsOnlyAfterAsking() throws {
+        try useRealDaemon()
+        try kget("daemon")
+        manager.appVersion = "99.0.0" // old and idle, but not the app's
+        connect()
+        let first = try XCTUnwrap(manager.queueDaemon)
+        XCTAssertFalse(manager.startedQueueDaemon)
+        XCTAssertTrue(manager.queueIsOld)
+        XCTAssertEqual(manager.queueDetails, "Version \(first.version) (KGet is 99.0.0), started by another program")
+        XCTAssertFalse(manager.restartingQueue)
+
+        var asked = 0
+        manager.confirmQueueRestart = { asked += 1; return false }
+        manager.askToRestartQueue()
+        XCTAssertFalse(manager.restartingQueue)
+        manager.confirmQueueRestart = { asked += 1; return true }
+        manager.askToRestartQueue()
+        XCTAssertTrue(restarted(from: first.process))
+        XCTAssertEqual(asked, 2)
+        XCTAssertTrue(manager.startedQueueDaemon)
+    }
+
+    func testAnOldQueueRestartsByItselfOnceWhenNothingDownloads() throws {
+        try useRealDaemon()
+        connect()
+        let first = try XCTUnwrap(manager.queueDaemon)
+        manager.queue.disconnect()
+        manager.appVersion = "99.0.0"
+        manager.startQueue()
+        XCTAssertTrue(restarted(from: first.process))
+        // The new one is as old: no second time, only the notice.
+        let second = manager.queueDaemon
+        XCTAssertFalse(waitUntil(1.5) { self.manager.restartingQueue })
+        XCTAssertEqual(manager.queueDaemon, second)
+        XCTAssertTrue(manager.queueIsOld)
+    }
+
+    func testAnOldQueueThatDownloadsWaitsForThePerson() throws {
+        try useRealDaemon()
+        connect()
+        let first = try XCTUnwrap(manager.queueDaemon)
+        _ = try add("slow.bin")
+        manager.queue.disconnect()
+        manager.appVersion = "99.0.0"
+        connect()
+        XCTAssertFalse(waitUntil(1) { self.manager.restartingQueue })
+        XCTAssertEqual(manager.queueDaemon, first)
+        XCTAssertTrue(manager.queueIsOld)
+    }
+
     func testTheNoticeStaysWhenAFrozenDaemonDidNotRestart() throws {
         try useRealDaemon()
         connect()
@@ -1284,9 +1363,11 @@ final class DaemonQueueTests: XCTestCase {
         kill(pid, SIGSTOP)
         manager.restartQueue(useFolder: false)
         XCTAssertTrue(waitUntil(40) { !self.manager.restartingQueue })
+        XCTAssertTrue(waitUntil { self.manager.queueStatus == "Not available" }, manager.queueStatus)
         kill(pid, SIGCONT)
         XCTAssertTrue(waitUntil(30) { self.manager.queueState == .connected })
         XCTAssertEqual(daemonPid(), pid)
+        XCTAssertTrue(waitUntil { self.manager.queueError?.contains("was not restarted") == true })
         XCTAssertNotNil(manager.settingNotices[.limit])
     }
 

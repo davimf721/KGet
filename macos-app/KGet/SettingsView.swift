@@ -89,6 +89,17 @@ struct SettingsView: View {
                     SettingNoticeRow(notice: downloadManager.folderNotice, isFolder: true)
                 }
 
+                GlassSection(header: "Download Queue") {
+                    GlassRow(
+                        icon: "tray.full.fill",
+                        iconColor: .green,
+                        title: downloadManager.queueStatus,
+                        subtitle: downloadManager.queueDetails ?? "Downloads go on in it while KGet is closed"
+                    ) {
+                        QueueServiceButton().controlSize(.small)
+                    }
+                }
+
                 // Notifications section
                 GlassSection(header: "Notifications") {
                     GlassRow(
@@ -406,11 +417,7 @@ struct SettingNoticeRow: View {
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 8)
                 if notice.canRestart {
-                    Button(downloadManager.restartingQueue ? "Restarting…" : "Restart Queue") {
-                        downloadManager.restartQueue(useFolder: isFolder)
-                    }
-                    .disabled(downloadManager.restartingQueue)
-                    .help("Downloads in the queue pause and then go on.")
+                    RestartQueueButton(useFolder: isFolder)
                 }
             }
             .controlSize(.small)

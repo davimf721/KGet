@@ -204,6 +204,7 @@ extension DownloadManager {
     func restartQueue(useFolder: Bool) {
         guard !restartingQueue, let binary = kgetBinaryPath() else { return }
         restartingQueue = true
+        restartedFrom = queueDaemon?.process
         let environment = buildEnvironment()
         let restart = { [weak self] in
             guard let self else { return }

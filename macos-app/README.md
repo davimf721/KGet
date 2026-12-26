@@ -33,6 +33,10 @@ A native macOS frontend for KGet built with SwiftUI, providing deep system integ
   puts the new file in the place of the first one once it is complete. For a video, torrent or model the item is
   **Download Again**, in the same folder: a video that is still there is not downloaded again, and the download ends as
   completed with the old file. The app runs a download itself only when the daemon cannot take it, and says why
+- **Download queue service** — Settings and the menu bar panel show whether the daemon runs, its version and whether
+  another program started it, with **Restart Queue**. After an update, a daemon still on the old version restarts by
+  itself if the app started it and nothing is downloading; otherwise the app offers it, and asks first if another
+  program started it
 - **Menu bar icon** — always accessible, with the number of downloads running; its panel lists the active downloads and
   takes a URL
 - **Updates** — looks for a new version once a day and with KGet > Check for Updates...; after a click on Update,
