@@ -5,6 +5,8 @@
 //! the system temp dir (Unix sockets cannot live on every filesystem), so the
 //! tests never touch the developer's config or a running daemon.
 
+mod common;
+
 use kget::daemon::DaemonPaths;
 use kget::daemon::client::DaemonClient;
 use kget::daemon::protocol::{SubmitParams, SubscribeParams, codes};
@@ -18,8 +20,6 @@ use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
-
-const BIN: &str = env!("CARGO_BIN_EXE_kget");
 
 /// Directories of one test daemon.
 struct Dirs {
@@ -51,7 +51,7 @@ impl Dirs {
     }
 
     fn command(&self) -> Command {
-        let mut cmd = Command::new(BIN);
+        let mut cmd = Command::new(common::kget());
         cmd.env("KGET_CONFIG_DIR", &self.config)
             .env("KGET_RUNTIME_DIR", &self.runtime)
             .env("KGET_KEYCHAIN", "off")
@@ -434,6 +434,7 @@ async fn queue_survives_a_restart() {
     mount(&server, "slow.bin", &body).await;
     mount(&server, "later.bin", b"later").await;
     let uri = server.uri();
+    let runtime = tokio::runtime::Handle::current();
 
     tokio::task::spawn_blocking(move || {
         let dirs = Dirs::new();
@@ -450,6 +451,16 @@ async fn queue_survives_a_restart() {
             .as_u64()
             .unwrap();
         wait_state(&c, a, &["running"]);
+        // Only the first request hangs: stop the daemon once it is out.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while runtime
+            .block_on(server.received_requests())
+            .unwrap()
+            .is_empty()
+        {
+            assert!(Instant::now() < deadline, "no request");
+            std::thread::sleep(Duration::from_millis(20));
+        }
         c.call("pause", json!({"id": b})).unwrap();
         daemon.shutdown(&dirs);
 
@@ -1820,6 +1831,52 @@ fn config_set_says_what_the_running_daemon_did() {
     daemon.shutdown(&dirs);
 }
 
+/// KGE-137: the switch in the macOS app.
+#[tokio::test(flavor = "multi_thread")]
+async fn config_set_turns_the_automatic_referer_off_and_on() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("data"))
+        .mount(&server)
+        .await;
+    let base = server.uri();
+    tokio::task::spawn_blocking(move || {
+        let dirs = Dirs::new();
+        let daemon = Daemon::start(&dirs, &[], &[]);
+        let c = client(&dirs);
+        for (file, change) in [
+            ("default", None),
+            ("off", Some(("false", false))),
+            ("on", Some(("", true))),
+        ] {
+            if let Some((value, stored)) = change {
+                let (code, event) = config_set(&dirs, "optimization.auto_referer", value);
+                assert_eq!(code, Some(0), "{event}");
+                assert_eq!(
+                    (&event["value"], &event["daemon"]),
+                    (&json!(stored), &json!("reloaded"))
+                );
+            }
+            let job = c
+                .submit(&SubmitParams::new(format!("{base}/{file}")))
+                .unwrap();
+            wait_state(&c, job["id"].as_u64().unwrap(), &["completed"]);
+        }
+        daemon.shutdown(&dirs);
+    })
+    .await
+    .unwrap();
+    let requests = server.received_requests().await.unwrap();
+    for (file, sent) in [("/default", true), ("/off", false), ("/on", true)] {
+        let mut of_file = requests.iter().filter(|r| r.url.path() == file).peekable();
+        assert!(of_file.peek().is_some(), "{file}");
+        assert!(
+            of_file.all(|r| r.headers.contains_key("referer") == sent),
+            "{file}"
+        );
+    }
+}
+
 /// An app may save its settings all at once.
 #[test]
 fn config_set_at_the_same_time_loses_nothing() {
@@ -2027,5 +2084,54 @@ async fn a_replacement_that_fails_its_checksum_brings_the_first_file_back() {
     let again = run("repeat", json!({"id": f["id"], "replace": true}));
     assert_eq!(again["state"], "completed", "{again:#}");
     assert_eq!(files(), first, "nothing else is left in the folder");
+    daemon.shutdown(&dirs);
+}
+
+/// An error whose text has a link right after a curly quote is logged, and the
+/// queue is still saved afterwards.
+#[cfg(unix)]
+#[test]
+fn an_error_in_any_alphabet_does_not_stop_saving_the_queue() {
+    use std::os::unix::fs::PermissionsExt;
+    let dirs = Dirs::new();
+    let fake = dirs.config.join("yt-dlp");
+    let script = "#!/bin/sh\n[ \"$1\" = --version ] && echo 2026.01.01 && exit 0\n\
+                  echo 'ERROR: \u{201c}https://e.example/a\u{201d} is not available' >&2\nexit 1\n";
+    std::fs::write(&fake, script).unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let env = [("KGET_YTDLP_PATH", fake.to_str().unwrap())];
+    let daemon = Daemon::start(&dirs, &env, &[]);
+    let c = client(&dirs);
+    let video = c
+        .submit(&SubmitParams {
+            url: "https://www.youtube.com/watch?v=aaaaaaaaaaa".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    let failed = wait_state(&c, video["id"].as_u64().unwrap(), &["failed"]);
+    let error = failed["error"].to_string();
+    assert!(error.contains("\u{201c}https://e.example/a"), "{error}");
+
+    let later = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 86_400;
+    c.submit(&SubmitParams {
+        url: "https://e.example/later.bin".into(),
+        scheduled_at: Some(later),
+        ..Default::default()
+    })
+    .unwrap();
+    // Killed, so only what was saved along the way comes back.
+    std::thread::sleep(Duration::from_secs(1));
+    drop(daemon);
+
+    let daemon = Daemon::start(&dirs, &env, &[]);
+    let urls: Vec<_> = wait_jobs(&client(&dirs), 2)
+        .iter()
+        .map(|j| j["job"]["url"].as_str().unwrap_or_default().to_string())
+        .collect();
+    assert!(urls.iter().any(|u| u.ends_with("later.bin")), "{urls:?}");
     daemon.shutdown(&dirs);
 }
