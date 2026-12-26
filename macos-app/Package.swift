@@ -23,6 +23,7 @@ let package = Package(
                 "UrlPattern.swift",
                 "DownloadManager.swift",
                 "DaemonQueue.swift",
+                "UpdateManager.swift",
                 "ContentView.swift",
                 "MenuBarView.swift",
                 "SettingsView.swift"

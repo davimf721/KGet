@@ -1432,6 +1432,27 @@ mod tests {
         assert_eq!(m.get(again).unwrap().state, DownloadState::Failed);
     }
 
+    /// They are from the earlier run: a client could delete a file this run
+    /// did not create.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_resumed_job_forgets_the_earlier_path_and_kept_existing() {
+        let m = JobManager::with_concurrency(Config::default(), 1);
+        m.set_record_history(false);
+        let id = m.submit(DownloadJob::new(PANIC_URL));
+        assert!(m.wait_idle(Some(Duration::from_secs(20))));
+
+        let mut info = m.get(id).unwrap();
+        info.id = id + 1;
+        info.path = Some("/tmp/a.bin".into());
+        info.kept_existing = Some(false);
+        assert!(m.restore(info));
+        m.resume(id + 1).unwrap();
+        assert!(m.wait_idle(Some(Duration::from_secs(20))));
+        let again = m.get(id + 1).unwrap();
+        assert_eq!(again.state, DownloadState::Failed);
+        assert_eq!((again.path, again.kept_existing), (None, None));
+    }
+
     /// A manager on a fake clock starting at `t0`, and the clock's handle.
     fn fake_clock_manager(t0: u64) -> (JobManager, Arc<AtomicU64>) {
         let m = JobManager::with_concurrency(Config::default(), 2);

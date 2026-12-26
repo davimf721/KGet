@@ -414,6 +414,17 @@ struct UpdateArgs {
     /// Print JSON Lines events instead of text
     #[arg(long = "jsonl")]
     jsonl: bool,
+    /// Used by the macOS app: get the new app ready, then replace it once this process quits
+    #[arg(
+        long = "wait-pid",
+        value_name = "PID",
+        hide = true,
+        conflicts_with = "check"
+    )]
+    wait_pid: Option<u32>,
+    /// With --wait-pid: open the app again after replacing it
+    #[arg(long = "relaunch", hide = true, requires = "wait_pid")]
+    relaunch: bool,
 }
 
 #[derive(clap::Args, Debug)]
@@ -1193,6 +1204,13 @@ fn real_main() -> Result<i32, BoxError> {
         // Global flags (`--proxy`, `--jsonl`) apply to the update too.
         let mut config = Config::load()?;
         args.overrides().apply(&mut config);
+        #[cfg(target_os = "macos")]
+        if let Some(pid) = u.wait_pid {
+            return Ok(kget::app_update::run(&config, pid, u.relaunch));
+        }
+        if u.wait_pid.is_some() || u.relaunch {
+            return Err("--wait-pid works only on macOS".into());
+        }
         let jsonl = args.jsonl || u.jsonl;
         return Ok(cli::self_update_with(&config, jsonl, u.check, u.yes));
     }
