@@ -13,7 +13,7 @@ final class DaemonQueueTests: XCTestCase {
 
     /// Sends 1 MB in about 4 s, and honours Range so a paused job continues.
     private static let slowServer = """
-    import http.server, socketserver, time
+    import http.server, os, socketserver, time
     DATA = bytes(range(256)) * 4096
     class H(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -30,6 +30,8 @@ final class DaemonQueueTests: XCTestCase {
             self.end_headers(); return DATA[start:end + 1]
         def do_HEAD(self): self.head()
         def do_GET(self):
+            with open(os.environ["KGET_CONFIG_DIR"] + "/referers", "a") as f:
+                f.write("%s %s\\n" % (self.path, self.headers.get("Referer")))
             body = self.head()
             if body is None: return
             step = len(body) if "fast" in self.path else 16384
@@ -57,7 +59,9 @@ final class DaemonQueueTests: XCTestCase {
         let config = ["daemon": ["download_dir": downloads.path]]
         try JSONSerialization.data(withJSONObject: config).write(to: dir.appendingPathComponent("config.json"))
 
+        forgetSettings()
         manager = DownloadManager()
+        manager.settingDelay = 0.05
         manager.showNotifications = false // it aborts outside an app bundle
         manager.queue.retryInterval = 0.2
     }
@@ -67,10 +71,46 @@ final class DaemonQueueTests: XCTestCase {
         if let pid = daemonPid() { kill(pid, SIGCONT); kill(pid, SIGKILL) }
         server?.terminate()
         unsetenv("KGET_RUNTIME_DIR")
+        forgetSettings()
         try? FileManager.default.removeItem(at: dir)
     }
 
     // MARK: - Helpers
+
+    /// The preferences are those of the test runner, not of the app.
+    private func forgetSettings() {
+        SharedSetting.allCases.forEach { $0.sync = nil }
+        for key in ["defaultDownloadPath", "speedLimitKBPerSecond", "ytdlpPath", "autoReferer"] {
+            UserDefaults.standard.removeObject(forKey: key)
+        }
+    }
+
+    private func config() throws -> [String: Any] {
+        let data = try Data(contentsOf: dir.appendingPathComponent("config.json"))
+        return try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+    }
+
+    private func write(config: [String: Any]) throws {
+        try JSONSerialization.data(withJSONObject: config).write(to: dir.appendingPathComponent("config.json"))
+    }
+
+    private func isSaved(_ setting: SharedSetting) -> Bool {
+        waitUntil { setting.sync == .saved }
+    }
+
+    private func newFolder(_ name: String) throws -> URL {
+        let folder = dir.appendingPathComponent(name)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        return folder
+    }
+
+    /// A stand-in for kget that answers `config set` with `line`.
+    private func useFake(_ line: String) throws {
+        let file = dir.appendingPathComponent("fake")
+        try "#!/bin/sh\necho \"$@\" >> '\(dir.path)/calls'\necho '\(line)'\n".write(to: file, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: file.path)
+        manager.kgetBinaryPath = { file.path }
+    }
 
     private func useRealDaemon() throws {
         guard let path = ProcessInfo.processInfo.environment["KGET_TEST_BIN"] else {
@@ -362,5 +402,608 @@ final class DaemonQueueTests: XCTestCase {
         XCTAssertNil(later.startsAt)
         later.scheduledAt = Date().addingTimeInterval(3600)
         XCTAssertNotNil(later.startsAt)
+    }
+
+    // MARK: - New downloads
+
+    private func link(_ name: String) -> String { "http://127.0.0.1:\(port)/\(name)" }
+
+    private func start(_ name: String, in folder: URL? = nil) {
+        XCTAssertTrue(manager.startDownload(url: link(name), outputPath: (folder ?? dir.appendingPathComponent("dl")).path),
+                      manager.lastStartError ?? "")
+    }
+
+    private func daemonJobs() throws -> [[String: Any]] {
+        try XCTUnwrap(JSONSerialization.jsonObject(with: Data(try kget("queue", "list", "--json").utf8)) as? [[String: Any]])
+    }
+
+    /// kget whose `daemon` fails and whose downloads finish; notes its calls.
+    private func useFakeWithoutDaemon() throws {
+        try useFake("")
+        try """
+        #!/bin/sh
+        echo "$@" >> '\(dir.path)/calls'
+        case "$1" in
+            daemon) echo "no daemon today" >&2; exit 1;;
+            config) echo '{"v":1,"event":"config","key":"x","value":null,"daemon":"not_running"}';;
+            *) echo '{"v":1,"event":"started"}';;
+        esac
+        """.write(to: dir.appendingPathComponent("fake"), atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dir.appendingPathComponent("fake").path)
+    }
+
+    private func downloadCalls() -> [String] {
+        ((try? String(contentsOf: dir.appendingPathComponent("calls"), encoding: .utf8)) ?? "")
+            .split(separator: "\n").map(String.init).filter { $0.contains("--jsonl") }
+    }
+
+    func testTwentyLinksKeepToTheLimitAndStayWhenTheAppOpensAgain() throws {
+        try useRealDaemon()
+        try write(config: ["daemon": ["download_dir": dir.appendingPathComponent("dl").path, "max_concurrent": 2]])
+        connect()
+        (1...20).forEach { start("slow\($0).bin") }
+        XCTAssertTrue(waitUntil { self.manager.downloads.count == 20 && self.manager.downloads.allSatisfy { $0.queueJobId != nil } })
+        XCTAssertTrue(waitUntil { self.manager.runningCount == 2 })
+        for _ in 0..<5 {
+            XCTAssertLessThanOrEqual(try daemonJobs().filter { $0["state"] as? String == "running" }.count, 2)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+        }
+        XCTAssertTrue(waitUntil { self.manager.downloads.contains { $0.progress > 20 } })
+
+        // The app closes and opens again.
+        manager.queue.disconnect()
+        let before = Set(manager.downloads.compactMap(\.queueJobId))
+        manager = DownloadManager()
+        manager.showNotifications = false
+        manager.kgetBinaryPath = { [binary] in binary }
+        connect()
+        XCTAssertTrue(waitUntil { Set(self.manager.downloads.compactMap(\.queueJobId)) == before })
+        XCTAssertTrue(manager.downloads.contains { $0.progress > 20 })
+    }
+
+    func testADaemonCrashLosesNoDownload() throws {
+        try useRealDaemon()
+        connect()
+        start("slow.bin")
+        XCTAssertTrue(waitUntil { (self.row("slow.bin")?.progress ?? 0) > 5 })
+        let id = row("slow.bin")?.id
+        kill(try XCTUnwrap(daemonPid()), SIGKILL)
+        XCTAssertTrue(waitUntil { if case .unavailable = self.manager.queueState { return true } else { return false } })
+        connect()
+        XCTAssertTrue(waitUntil(20) { self.row("slow.bin")?.status == .completed }, "\(String(describing: row("slow.bin")))")
+        XCTAssertEqual(manager.downloads.map(\.id), [id])
+        XCTAssertEqual(try Data(contentsOf: dir.appendingPathComponent("dl/slow.bin")),
+                       Data((0..<4096).flatMap { _ in UInt8.min...UInt8.max }))
+    }
+
+    /// The app cannot know whether a frozen daemon got the download: it must
+    /// be neither lost nor downloaded twice.
+    func testADownloadSentToAFrozenDaemonIsThereOnce() throws {
+        try useRealDaemon()
+        connect()
+        let pid = try XCTUnwrap(daemonPid())
+        manager.queue.replyTimeout = 0.5
+        kill(pid, SIGSTOP)
+        start("slow.bin")
+        RunLoop.main.run(until: Date().addingTimeInterval(1.5))
+        XCTAssertEqual(row("slow.bin")?.status, .pending)
+        manager.queue.replyTimeout = 10
+        kill(pid, SIGCONT)
+        XCTAssertTrue(waitUntil(20) { self.row("slow.bin")?.status == .completed }, "\(manager.downloads)")
+        XCTAssertEqual(manager.downloads.count, 1)
+        XCTAssertEqual(try daemonJobs().count, 1)
+        XCTAssertTrue(manager.unconfirmed.isEmpty)
+    }
+
+    func testADownloadLostWithTheDaemonIsSentAgain() throws {
+        try useRealDaemon()
+        connect()
+        let pid = try XCTUnwrap(daemonPid())
+        kill(pid, SIGSTOP) // sent, never read
+        start("fast.bin")
+        RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+        kill(pid, SIGKILL)
+        XCTAssertTrue(waitUntil { if case .unavailable = self.manager.queueState { return true } else { return false } })
+        XCTAssertEqual(row("fast.bin")?.status, .pending)
+        connect()
+        XCTAssertTrue(waitUntil { self.row("fast.bin")?.status == .completed }, "\(manager.downloads)")
+        XCTAssertEqual(try daemonJobs().count, 1)
+    }
+
+    func testWithoutADaemonDownloadsRunInTheApp() throws {
+        try useFakeWithoutDaemon()
+        manager.startQueue()
+        manager.startDownload(url: "https://example.com/a.bin", outputPath: dir.path)
+        XCTAssertTrue(waitUntil { self.manager.downloads.first?.status == .completed })
+        guard case .unavailable(let reason) = manager.queueState else { return XCTFail("\(manager.queueState)") }
+        XCTAssertTrue(reason.contains("no daemon today"), reason)
+        XCTAssertEqual(downloadCalls().count, 1)
+    }
+
+    func testADownloadCancelledBeforeTheQueueStartsNeverRuns() throws {
+        try useFakeWithoutDaemon()
+        manager.startQueue()
+        manager.startDownload(url: "https://example.com/a.bin", outputPath: dir.path)
+        XCTAssertTrue(waitUntil { self.manager.downloads.count == 1 })
+        manager.cancelDownload(manager.downloads[0])
+        XCTAssertTrue(waitUntil { if case .unavailable = self.manager.queueState { return true } else { return false } })
+        RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+        XCTAssertEqual(manager.downloads.first?.status, .cancelled)
+        XCTAssertEqual(downloadCalls(), [])
+    }
+
+    func testAFolderTheQueueRefusesRunsInTheApp() throws {
+        try useRealDaemon()
+        connect()
+        let folder = try newFolder("other")
+        start("fast.bin", in: folder)
+        XCTAssertTrue(waitUntil { self.row("fast.bin")?.status == .completed }, "\(String(describing: row("fast.bin")))")
+        XCTAssertNil(row("fast.bin")?.queueJobId)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: folder.appendingPathComponent("fast.bin").path))
+        XCTAssertTrue(manager.queueError?.contains("saves only in") == true)
+        XCTAssertEqual(try daemonJobs().count, 0)
+    }
+
+    func testATorrentRunsInTheAppWhenTheDaemonCannotDownloadIt() throws {
+        try useRealDaemon()
+        connect()
+        // Never the real binary: without torrent support it would open the
+        // magnet link in the Mac's torrent app.
+        try useFakeWithoutDaemon()
+        try XCTSkipIf(manager.queue.hasTorrent, "this kget has torrent support")
+        manager.startDownload(url: "magnet:?xt=urn:btih:\(String(repeating: "a", count: 40))", outputPath: dir.path)
+        XCTAssertTrue(waitUntil { self.manager.downloads.first?.status == .completed })
+        XCTAssertTrue(manager.queueLacksTorrent)
+        XCTAssertEqual(downloadCalls().count, 1)
+    }
+
+    /// With a kget built with `torrent-native` (as in the app).
+    func testATorrentGoesToADaemonThatCanDownloadIt() throws {
+        try useRealDaemon()
+        connect()
+        try XCTSkipUnless(manager.queue.hasTorrent, "this kget has no torrent support")
+        try useFakeWithoutDaemon()
+        manager.startDownload(url: "magnet:?xt=urn:btih:\(String(repeating: "a", count: 40))&dn=film",
+                              outputPath: dir.appendingPathComponent("dl").path)
+        XCTAssertTrue(waitUntil { self.manager.downloads.first?.queueJobId != nil })
+        XCTAssertEqual(manager.downloads.first?.isTorrent, true)
+        XCTAssertEqual(manager.downloads.first?.filename, "film")
+        XCTAssertFalse(manager.queueLacksTorrent)
+        XCTAssertEqual(downloadCalls(), [])
+        manager.deleteDownload(manager.downloads[0])
+        XCTAssertTrue(waitUntil { self.manager.downloads.isEmpty })
+    }
+
+    func testALinkWithAPasswordStaysOneRowWithoutIt() throws {
+        try useRealDaemon()
+        connect()
+        XCTAssertTrue(manager.startDownload(url: "http://user:secret@127.0.0.1:\(port)/fast.bin", outputPath: dir.appendingPathComponent("dl").path))
+        XCTAssertTrue(waitUntil { self.row("fast.bin")?.status == .completed })
+        XCTAssertEqual(manager.downloads.map(\.url), [link("fast.bin")])
+    }
+
+    func testAnExistingFileIsKeptAndTheRowShowsTheNewName() throws {
+        try useRealDaemon()
+        connect()
+        let old = dir.appendingPathComponent("dl/fast.bin")
+        try Data("mine".utf8).write(to: old)
+        start("fast.bin")
+        XCTAssertTrue(waitUntil { self.row("fast.bin")?.status == .completed })
+        XCTAssertEqual(row("fast.bin")?.filename, "fast (1).bin")
+        XCTAssertEqual(try String(contentsOf: old, encoding: .utf8), "mine")
+    }
+
+    func testAnISOFromTheQueueIsHashed() throws {
+        try useRealDaemon()
+        connect()
+        manager.verifyISOIntegrity = true
+        start("fast.iso")
+        XCTAssertTrue(waitUntil { self.row("fast.iso")?.sha256Checksum != nil }, "\(String(describing: row("fast.iso")))")
+        XCTAssertTrue(waitUntil { self.row("fast.iso")?.status == .completed })
+    }
+
+    func testAWrongChecksumFailsInTheQueue() throws {
+        try useRealDaemon()
+        connect()
+        manager.startDownload(url: link("fast.bin"), outputPath: dir.appendingPathComponent("dl").path,
+                              expectedSHA256: String(repeating: "0", count: 64))
+        XCTAssertTrue(waitUntil { self.row("fast.bin")?.status == .failed })
+        XCTAssertNotNil(row("fast.bin")?.queueJobId)
+    }
+
+    func testTheOptionsOfADownloadReachTheDaemon() {
+        func params(_ url: String, advanced: Bool = false, sha: String? = nil) -> NSDictionary {
+            manager.submitParams(for: Download(
+                id: UUID(), url: url, outputPath: "/d", fullFilePath: "/d/" + (url as NSString).lastPathComponent,
+                status: .pending, progress: 0, speed: "", eta: "", expectedSHA256: sha, isAdvanced: advanced)) as NSDictionary
+        }
+        manager.videoQuality = "720p"
+        manager.autoExtract = true
+        XCTAssertEqual(params("https://h/a.zip", advanced: true, sha: "ab"),
+                       ["url": "https://h/a.zip", "dir": "/d", "advanced": true, "sha256": "ab", "extract": true])
+        XCTAssertEqual(params("https://youtu.be/x", advanced: true),
+                       ["url": "https://youtu.be/x", "dir": "/d", "protocol": "video", "quality": "720p"])
+        XCTAssertEqual(params("webdav://h/a.bin", advanced: true), ["url": "webdav://h/a.bin", "dir": "/d"])
+    }
+
+    func testQuittingWaitsForDownloadsTheQueueDidNotTakeYet() throws {
+        XCTAssertEqual(manager.queueAtQuit {}, .terminateNow)
+        try useRealDaemon()
+        manager.startQueue()
+        start("slow.bin")
+        XCTAssertTrue(waitUntil { self.manager.downloads.count == 1 })
+        var quit = false
+        XCTAssertEqual(manager.queueAtQuit(limit: 30) { quit = true }, .terminateLater)
+        XCTAssertTrue(waitUntil(30) { quit })
+        XCTAssertEqual(try daemonJobs().count, 1)
+    }
+
+    func testQuittingDoesNotWaitForever() throws {
+        try useRealDaemon()
+        connect()
+        kill(try XCTUnwrap(daemonPid()), SIGSTOP)
+        start("slow.bin")
+        XCTAssertTrue(waitUntil { !self.manager.unconfirmed.isEmpty })
+        var quit = false
+        XCTAssertEqual(manager.queueAtQuit(limit: 0.3) { quit = true }, .terminateLater)
+        XCTAssertTrue(waitUntil(5) { quit })
+    }
+
+    /// The person deletes the row while the daemon does not answer.
+    func testADownloadDeletedWithoutAnAnswerLeavesTheDaemonToo() throws {
+        try useRealDaemon()
+        connect()
+        let old = dir.appendingPathComponent("dl/slow.bin")
+        try Data("mine".utf8).write(to: old)
+        let pid = try XCTUnwrap(daemonPid())
+        manager.queue.replyTimeout = 0.5
+        kill(pid, SIGSTOP)
+        start("slow.bin")
+        XCTAssertTrue(waitUntil { self.manager.unconfirmed.values.first?.step == .unknown })
+        manager.deleteDownload(manager.downloads[0], deleteFile: true)
+        XCTAssertTrue(waitUntil { self.manager.downloads.isEmpty })
+        manager.queue.replyTimeout = 10
+        kill(pid, SIGCONT)
+        XCTAssertTrue(waitUntil { self.manager.unconfirmed.isEmpty })
+        XCTAssertTrue(waitUntil { (try? self.daemonJobs().isEmpty) == true })
+        XCTAssertTrue(manager.downloads.isEmpty)
+        XCTAssertEqual(try String(contentsOf: old, encoding: .utf8), "mine")
+    }
+
+    /// Not sent yet, and refused: neither has a file of its own.
+    func testDeletingADownloadThatSavedNothingKeepsTheFileOfThatName() throws {
+        try useRealDaemon()
+        let old = dir.appendingPathComponent("dl/slow.bin")
+        try Data("mine".utf8).write(to: old)
+        manager.startQueue()
+        start("slow.bin")
+        XCTAssertTrue(waitUntil { self.manager.downloads.count == 1 })
+        XCTAssertEqual(manager.unconfirmed.values.first?.step, .waiting)
+        manager.deleteDownload(manager.downloads[0], deleteFile: true)
+        XCTAssertTrue(waitUntil { self.manager.downloads.isEmpty })
+        XCTAssertEqual(try String(contentsOf: old, encoding: .utf8), "mine")
+
+        XCTAssertTrue(waitUntil(30) { self.manager.queueState == .connected })
+        manager.startDownload(url: link("slow.bin"), outputPath: dir.appendingPathComponent("dl").path, expectedSHA256: "bad")
+        XCTAssertTrue(waitUntil { self.row("slow.bin")?.status == .failed })
+        XCTAssertNil(row("slow.bin")?.queueJobId)
+        manager.deleteDownload(try XCTUnwrap(row("slow.bin")), deleteFile: true)
+        XCTAssertTrue(waitUntil { self.manager.downloads.isEmpty })
+        XCTAssertEqual(try String(contentsOf: old, encoding: .utf8), "mine")
+        XCTAssertEqual(try daemonJobs().count, 0)
+    }
+
+    func testDeletingADownloadOfTheAppDeletesOnlyWhatItSaved() throws {
+        try useRealDaemon() // never started: the app runs the downloads
+        let folder = dir.appendingPathComponent("dl")
+        start("fast.bin")
+        XCTAssertTrue(waitUntil { self.row("fast.bin")?.status == .completed })
+        XCTAssertNil(row("fast.bin")?.queueJobId)
+        manager.deleteDownload(try XCTUnwrap(row("fast.bin")), deleteFile: true)
+        XCTAssertTrue(waitUntil { self.manager.downloads.isEmpty })
+        XCTAssertFalse(FileManager.default.fileExists(atPath: folder.appendingPathComponent("fast.bin").path))
+        XCTAssertNil(manager.queueError)
+
+        let old = folder.appendingPathComponent("missing.bin")
+        try Data("mine".utf8).write(to: old)
+        start("missing.bin")
+        XCTAssertTrue(waitUntil { self.row("missing.bin")?.status == .failed })
+        manager.deleteDownload(try XCTUnwrap(row("missing.bin")), deleteFile: true)
+        XCTAssertTrue(waitUntil { self.manager.downloads.isEmpty })
+        XCTAssertEqual(try String(contentsOf: old, encoding: .utf8), "mine")
+    }
+
+    /// The Delete alert keeps a copy of the row.
+    func testDeletingWithAnOldCopyOfTheRowRemovesTheJob() throws {
+        try useRealDaemon()
+        manager.startQueue()
+        start("slow.bin")
+        XCTAssertTrue(waitUntil { self.manager.downloads.count == 1 })
+        let copy = manager.downloads[0]
+        XCTAssertNil(copy.queueJobId)
+        XCTAssertTrue(waitUntil(30) { self.manager.downloads[0].queueJobId != nil })
+        manager.deleteDownload(copy)
+        XCTAssertTrue(waitUntil { self.manager.downloads.isEmpty })
+        XCTAssertTrue(waitUntil { (try? self.daemonJobs().isEmpty) == true })
+    }
+
+    /// Another program adds the same link, without the checksum.
+    func testAJobWithoutTheChecksumIsNotTakenForTheLostOne() throws {
+        try useRealDaemon()
+        connect()
+        let pid = try XCTUnwrap(daemonPid())
+        kill(pid, SIGSTOP)
+        manager.startDownload(url: link("fast.bin"), outputPath: dir.appendingPathComponent("dl").path,
+                              expectedSHA256: String(repeating: "0", count: 64))
+        RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+        kill(pid, SIGKILL)
+        XCTAssertTrue(waitUntil { if case .unavailable = self.manager.queueState { return true } else { return false } })
+        try kget("daemon")
+        try kget("queue", "add", link("fast.bin"))
+        connect()
+        XCTAssertTrue(waitUntil { self.manager.downloads.count == 2 && !self.manager.downloads.contains { [.pending, .downloading, .verifying].contains($0.status) } })
+        XCTAssertEqual(Set(manager.downloads.map(\.status)), [.completed, .failed])
+        XCTAssertEqual(manager.downloads.first { $0.expectedSHA256 != nil }?.status, .failed)
+    }
+
+    /// The right side is what the daemon gives.
+    func testALinkIsKnownWithoutItsPassword() {
+        for (sent, job) in [
+            ("http://u:p@host.com", "http://host.com/"), ("http://u:p@host.com:80/a", "http://host.com/a"),
+            ("https://u:p@HOST.com/a b.bin", "https://host.com/a%20b.bin"), ("ftp://u@h/x", "ftp://h/x"),
+            ("http://u:p@h/\u{E1}.bin", "http://h/%C3%A1.bin"), ("http://u:p@h/f[1].bin?a=b", "http://h/f[1].bin?a=b"),
+            ("http://u:p@h?q=1", "http://h/?q=1"),
+        ] { XCTAssertTrue(DownloadManager.sameLink(sent, job), sent) }
+        XCTAssertFalse(DownloadManager.sameLink("http://u:p@h/a", "http://h/b"))
+        XCTAssertFalse(DownloadManager.sameLink("http://u:p@h:81/a", "http://h/a"))
+    }
+
+    // MARK: - Shared settings
+
+    func testTheThreeSettingsHoldInADownloadOfTheDaemon() throws {
+        try useRealDaemon()
+        // A yt-dlp that writes a file: `--version` and the download itself.
+        let tool = dir.appendingPathComponent("my yt-dlp")
+        try "#!/bin/sh\necho used >> '\(dir.path)/ytdlp-used'\necho 2026.01.01\n".write(to: tool, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: tool.path)
+        try write(config: ["daemon": ["download_dir": dir.appendingPathComponent("dl").path, "note": 1],
+                           "unknown_to_this_version": ["a": 1]])
+        connect()
+
+        let folder = try newFolder("other")
+        manager.speedLimitKBPerSecond = "200"
+        manager.sharedSettingChanged(.limit)
+        manager.ytdlpPath = tool.path
+        manager.sharedSettingChanged(.ytdlp)
+        manager.defaultDownloadPath = folder
+        manager.sharedSettingChanged(.folder)
+        for setting in [SharedSetting.folder, .ytdlp, .limit] { XCTAssertTrue(isSaved(setting), setting.rawValue) }
+        XCTAssertNil(manager.settingNotices[.limit])
+        XCTAssertNil(manager.settingNotices[.ytdlp])
+
+        // The rest of the file is still there.
+        let saved = try config()
+        XCTAssertEqual((saved["unknown_to_this_version"] as? [String: Int]), ["a": 1])
+        XCTAssertEqual((saved["daemon"] as? [String: Any])?["note"] as? Int, 1)
+        XCTAssertEqual((saved["bandwidth"] as? [String: Any])?["limit"] as? Int, 200 * 1024)
+
+        XCTAssertEqual(manager.folderNotice?.canRestart, true)
+        manager.restartQueue(useFolder: true)
+        XCTAssertTrue(waitUntil(30) { !self.manager.restartingQueue && self.manager.queueState == .connected })
+        XCTAssertNil(manager.folderNotice)
+
+        // This daemon was started while a path was set. If the app gave it in
+        // KGET_YTDLP_PATH, that one would win over every later change.
+        let second = dir.appendingPathComponent("second")
+        try FileManager.default.moveItem(at: tool, to: second)
+        manager.ytdlpPath = second.path
+        manager.sharedSettingChanged(.ytdlp)
+        XCTAssertTrue(isSaved(.ytdlp))
+        XCTAssertNil(manager.settingNotices[.ytdlp])
+
+        // 1 MB at 200 KB/s: about 5 s, at once without the limit.
+        let start = Date()
+        _ = try add("fast.bin", until: .completed)
+        XCTAssertGreaterThan(Date().timeIntervalSince(start), 2.5)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: folder.appendingPathComponent("fast.bin").path))
+
+        try kget("queue", "add", "--ytdlp", "http://127.0.0.1:\(port)/video")
+        XCTAssertTrue(waitUntil { FileManager.default.fileExists(atPath: self.dir.appendingPathComponent("ytdlp-used").path) })
+    }
+
+    func testARestartForANewFolderKeepsTheRunningDownload() throws {
+        try useRealDaemon()
+        connect()
+        let job = try XCTUnwrap(try add("slow.bin").queueJobId)
+        XCTAssertTrue(waitUntil { self.row("slow.bin")!.progress > 5 })
+        manager.defaultDownloadPath = try newFolder("other")
+        manager.sharedSettingChanged(.folder)
+        manager.restartQueue(useFolder: true) // also before the change was written
+        XCTAssertTrue(waitUntil(30) { !self.manager.restartingQueue && self.manager.queueState == .connected })
+        XCTAssertNil(manager.folderNotice)
+        XCTAssertTrue(waitUntil(20) { self.row("slow.bin")?.status == .completed }, "\(String(describing: row("slow.bin")))")
+        XCTAssertEqual(row("slow.bin")?.queueJobId, job)
+        XCTAssertEqual(try Data(contentsOf: dir.appendingPathComponent("dl/slow.bin")).count, 1 << 20)
+    }
+
+    func testARestartForAnotherSettingKeepsTheFolderInTheFile() throws {
+        try useRealDaemon()
+        manager.defaultDownloadPath = try newFolder("mine")
+        connect()
+        let before = manager.queue.process
+        manager.settingNotices[.ytdlp] = SettingNotice(message: "", canRestart: true)
+        manager.restartQueue(useFolder: false)
+        XCTAssertTrue(waitUntil(30) { !self.manager.restartingQueue && self.manager.queueState == .connected })
+        XCTAssertNotEqual(manager.queue.process, before)
+        XCTAssertNil(manager.settingNotices[.ytdlp])
+        XCTAssertEqual((try config()["daemon"] as? [String: Any])?["download_dir"] as? String,
+                       dir.appendingPathComponent("dl").path)
+        XCTAssertNotNil(manager.folderNotice)
+    }
+
+    func testTheNoticeStaysWhenAFrozenDaemonDidNotRestart() throws {
+        try useRealDaemon()
+        connect()
+        let pid = try XCTUnwrap(daemonPid())
+        manager.settingNotices[.limit] = SettingNotice(message: "", canRestart: true)
+        manager.queue.replyTimeout = 1
+        kill(pid, SIGSTOP)
+        manager.restartQueue(useFolder: false)
+        XCTAssertTrue(waitUntil(40) { !self.manager.restartingQueue })
+        kill(pid, SIGCONT)
+        XCTAssertTrue(waitUntil(30) { self.manager.queueState == .connected })
+        XCTAssertEqual(daemonPid(), pid)
+        XCTAssertNotNil(manager.settingNotices[.limit])
+    }
+
+    func testSettingsKeptOnlyInTheAppAreWrittenBeforeTheQueueStarts() throws {
+        try useRealDaemon()
+        try FileManager.default.removeItem(at: dir.appendingPathComponent("config.json"))
+        let folder = try newFolder("mine")
+        manager.defaultDownloadPath = folder
+        manager.speedLimitKBPerSecond = "300"
+        connect()
+        XCTAssertNil(manager.folderNotice)
+        let saved = try config()
+        XCTAssertEqual((saved["daemon"] as? [String: Any])?["download_dir"] as? String, folder.path)
+        XCTAssertEqual((saved["bandwidth"] as? [String: Any])?["limit"] as? Int, 300 * 1024)
+    }
+
+    func testAFolderSetElsewhereIsNotReplacedButShown() throws {
+        try useRealDaemon()
+        let mine = try newFolder("mine")
+        manager.defaultDownloadPath = mine
+        connect()
+        XCTAssertEqual(manager.defaultDownloadPath, mine)
+        XCTAssertEqual((try config()["daemon"] as? [String: Any])?["download_dir"] as? String,
+                       dir.appendingPathComponent("dl").path)
+        XCTAssertEqual(manager.folderNotice?.canRestart, true)
+    }
+
+    func testAnUnfinishedChangeIsWrittenTheNextTime() throws {
+        try useRealDaemon()
+        manager.settingDelay = 60 // the app quits before
+        manager.speedLimitKBPerSecond = "5"
+        manager.sharedSettingChanged(.limit)
+        try write(config: ["bandwidth": ["limit": 1]])
+        let next = DownloadManager()
+        next.kgetBinaryPath = manager.kgetBinaryPath
+        XCTAssertEqual(next.speedLimitKBPerSecond, "5")
+        next.syncSharedSettings()
+        XCTAssertTrue(isSaved(.limit))
+        XCTAssertEqual((try config()["bandwidth"] as? [String: Any])?["limit"] as? Int, 5 * 1024)
+    }
+
+    func testTheAutomaticRefererStaysOffInTheAppAndInTheDaemon() throws {
+        try useRealDaemon()
+        connect()
+        func referers(_ name: String) -> Set<String> {
+            let log = (try? String(contentsOf: dir.appendingPathComponent("referers"), encoding: .utf8)) ?? ""
+            return Set(log.split(separator: "\n").filter { $0.hasPrefix("/\(name) ") }.map { String($0.split(separator: " ")[1]) })
+        }
+        _ = try add("fast-on.bin", until: .completed)
+        XCTAssertEqual(referers("fast-on.bin"), ["http://127.0.0.1:\(port)/"])
+
+        manager.autoReferer = false
+        manager.sharedSettingChanged(.referer)
+        XCTAssertTrue(isSaved(.referer))
+        XCTAssertNil(manager.settingNotices[.referer])
+        XCTAssertEqual((try config()["optimization"] as? [String: Any])?["auto_referer"] as? Bool, false)
+        _ = try add("fast-queue.bin", until: .completed)
+        XCTAssertEqual(referers("fast-queue.bin"), ["None"])
+
+        // The app opens again.
+        manager.queue.disconnect()
+        manager = DownloadManager()
+        manager.showNotifications = false
+        manager.settingDelay = 0.05
+        manager.kgetBinaryPath = { [binary] in binary }
+        XCTAssertFalse(manager.autoReferer)
+        connect()
+        manager.syncSharedSettings()
+        XCTAssertFalse(manager.autoReferer)
+        XCTAssertTrue(manager.startDownload(url: "http://127.0.0.1:\(port)/fast-app.bin",
+                                            outputPath: dir.appendingPathComponent("dl").path))
+        XCTAssertTrue(waitUntil { self.row("fast-app.bin")?.status == .completed })
+        XCTAssertEqual(referers("fast-app.bin"), ["None"])
+
+        manager.autoReferer = true
+        manager.sharedSettingChanged(.referer)
+        XCTAssertTrue(isSaved(.referer))
+        _ = try add("fast-again.bin", until: .completed)
+        XCTAssertEqual(referers("fast-again.bin"), ["http://127.0.0.1:\(port)/"])
+    }
+
+    func testTheRefererSetElsewhereIsTakenOver() throws {
+        try write(config: ["optimization": ["auto_referer": false]])
+        manager.syncSharedSettings()
+        XCTAssertFalse(manager.autoReferer)
+        try write(config: [:])
+        manager.syncSharedSettings()
+        XCTAssertTrue(manager.autoReferer)
+    }
+
+    func testAChangeOfAnotherProgramIsTakenOver() throws {
+        try write(config: ["bandwidth": ["limit": 1500], "ytdlp_path": "/x/yt-dlp"])
+        manager.syncSharedSettings()
+        XCTAssertEqual(manager.speedLimitKBPerSecond, "2")
+        XCTAssertEqual(manager.ytdlpPath, "/x/yt-dlp")
+        try write(config: ["bandwidth": ["limit": NSNull()]])
+        manager.syncSharedSettings()
+        XCTAssertEqual(manager.speedLimitKBPerSecond, "")
+        XCTAssertEqual(manager.ytdlpPath, "")
+        // A half-edited file says nothing.
+        manager.speedLimitKBPerSecond = "7"
+        try Data("{".utf8).write(to: dir.appendingPathComponent("config.json"))
+        manager.syncSharedSettings()
+        XCTAssertEqual(manager.speedLimitKBPerSecond, "7")
+    }
+
+    func testOnlyTheLastOfManyChangesIsWritten() throws {
+        try useFake(#"{"v":1,"event":"config","key":"bandwidth.limit","value":1,"daemon":"not_running"}"#)
+        manager.settingDelay = 0.3
+        for text in ["1", "12", "123"] {
+            manager.speedLimitKBPerSecond = text
+            manager.sharedSettingChanged(.limit)
+        }
+        XCTAssertTrue(isSaved(.limit))
+        XCTAssertEqual(try String(contentsOf: dir.appendingPathComponent("calls"), encoding: .utf8),
+                       "config set --json -- bandwidth.limit 125952\n")
+    }
+
+    func testAnErrorIsShownAndTheChangeStaysPending() throws {
+        try useFake(#"{"v":1,"event":"error","code":"config_unreadable","message":"bad file","retryable":false}"#)
+        manager.sharedSettingChanged(.ytdlp)
+        XCTAssertTrue(waitUntil { self.manager.settingNotices[.ytdlp] != nil })
+        XCTAssertEqual(manager.settingNotices[.ytdlp],
+                       SettingNotice(message: "Not saved for the download queue: bad file", canRestart: false))
+        XCTAssertEqual(SharedSetting.ytdlp.sync, .pending)
+    }
+
+    func testNoticesFollowTheDaemonField() throws {
+        func notice(_ rest: String) throws -> SettingNotice? {
+            DownloadManager.notice(for: try XCTUnwrap(KEvent(line: #"{"v":1,"event":"config",\#(rest)}"#)))
+        }
+        XCTAssertNil(try notice(#""key":"ytdlp_path","daemon":"reloaded""#))
+        XCTAssertNil(try notice(#""key":"ytdlp_path","daemon":"not_running""#))
+        XCTAssertNil(try notice(#""key":"daemon.download_dir","daemon":"restart_required""#))
+        XCTAssertEqual(try notice(#""key":"ytdlp_path","daemon":"restart_required""#)?.canRestart, true)
+        XCTAssertEqual(try notice(#""key":"ytdlp_path","daemon":"failed","daemon_message":"why""#)?.message,
+                       "Saved, but the download queue does not use it yet (why).")
+        XCTAssertEqual(DownloadManager.notice(for: nil)?.canRestart, false)
+    }
+
+    func testInsideAFolder() throws {
+        let folder = try newFolder("a"), sub = try newFolder("a/b"), similar = try newFolder("ab")
+        try FileManager.default.createSymbolicLink(at: dir.appendingPathComponent("link"), withDestinationURL: folder)
+        XCTAssertTrue(DownloadManager.isInside(folder.path, folder.path))
+        XCTAssertTrue(DownloadManager.isInside(sub.path, dir.appendingPathComponent("link").path))
+        XCTAssertFalse(DownloadManager.isInside(similar.path, folder.path))
+        XCTAssertFalse(DownloadManager.isInside(folder.path, sub.path))
+    }
+
+    func testAnAbsurdSpeedLimitDoesNotCrash() {
+        manager.speedLimitKBPerSecond = "9223372036854775807"
+        XCTAssertNil(manager.speedLimitBytesPerSecond())
     }
 }

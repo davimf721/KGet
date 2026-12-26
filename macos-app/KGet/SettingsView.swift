@@ -18,6 +18,7 @@ struct SettingsView: View {
     @State private var useAdvancedByDefault: Bool = false
     @State private var verifyISOIntegrity: Bool = true
     @State private var autoExtract: Bool = false
+    @State private var autoReferer = true
     @State private var videoQuality: String = "best"
     @State private var ytdlpPath: String = ""
     private let videoQualities = ["best", "1080p", "720p", "480p", "360p", "audio"]
@@ -43,14 +44,33 @@ struct SettingsView: View {
             autoExtract         = downloadManager.autoExtract
             videoQuality        = downloadManager.videoQuality
             ytdlpPath           = downloadManager.ytdlpPath
+            autoReferer         = downloadManager.autoReferer
+            downloadManager.syncSharedSettings()
         }
+        // Changed by another program (`kget config set`).
+        .onChange(of: downloadManager.speedLimitKBPerSecond) { v in speedLimit = v }
+        .onChange(of: downloadManager.ytdlpPath)             { v in ytdlpPath = v }
+        .onChange(of: downloadManager.autoReferer)           { v in autoReferer = v }
         .onChange(of: verifyISOIntegrity)   { v in downloadManager.verifyISOIntegrity = v;      downloadManager.saveSettings() }
         .onChange(of: showNotifications)    { v in downloadManager.showNotifications = v;        downloadManager.saveSettings() }
         .onChange(of: useAdvancedByDefault) { v in downloadManager.useAdvancedByDefault = v;    downloadManager.saveSettings() }
-        .onChange(of: speedLimit)           { v in downloadManager.speedLimitKBPerSecond = v;   downloadManager.saveSettings() }
+        .onChange(of: speedLimit) { v in
+            guard v != downloadManager.speedLimitKBPerSecond else { return }
+            downloadManager.speedLimitKBPerSecond = v
+            downloadManager.sharedSettingChanged(.limit)
+        }
         .onChange(of: autoExtract)          { v in downloadManager.autoExtract = v;             downloadManager.saveSettings() }
         .onChange(of: videoQuality)         { v in downloadManager.videoQuality = v;            downloadManager.saveSettings() }
-        .onChange(of: ytdlpPath)            { v in downloadManager.ytdlpPath = v;               downloadManager.saveSettings() }
+        .onChange(of: ytdlpPath) { v in
+            guard v != downloadManager.ytdlpPath else { return }
+            downloadManager.ytdlpPath = v
+            downloadManager.sharedSettingChanged(.ytdlp)
+        }
+        .onChange(of: autoReferer) { v in
+            guard v != downloadManager.autoReferer else { return }
+            downloadManager.autoReferer = v
+            downloadManager.sharedSettingChanged(.referer)
+        }
     }
 
     // MARK: - General Tab
@@ -74,6 +94,7 @@ struct SettingsView: View {
                                 .controlSize(.small)
                         }
                     }
+                    SettingNoticeRow(notice: downloadManager.folderNotice, isFolder: true)
                 }
 
                 // Notifications section
@@ -124,12 +145,27 @@ struct SettingsView: View {
 
                     GlassDivider()
 
-                    GlassRow(icon: "speedometer", iconColor: .purple, title: "Speed limit (KB/s)") {
+                    GlassRow(icon: "speedometer", iconColor: .purple, title: "Speed limit (KB/s)",
+                             subtitle: "The downloads in the queue share this limit") {
                         TextField("0 = unlimited", text: $speedLimit)
                             .textFieldStyle(.roundedBorder)
                             .frame(width: 110)
                             .font(.system(size: 12, design: .monospaced))
                     }
+                    SettingNoticeRow(notice: downloadManager.settingNotices[.limit])
+                }
+
+                // Privacy section
+                GlassSection(header: "Privacy") {
+                    GlassRow(
+                        icon: "hand.raised.fill",
+                        iconColor: .blue,
+                        title: "Send Referer automatically",
+                        subtitle: "Gives servers the address of their own site; some mirrors refuse downloads without it"
+                    ) {
+                        Toggle("Send Referer automatically", isOn: $autoReferer).labelsHidden()
+                    }
+                    SettingNoticeRow(notice: downloadManager.settingNotices[.referer])
                 }
 
                 // ISO Files section
@@ -175,6 +211,7 @@ struct SettingsView: View {
                             }
                         }
                     }
+                    SettingNoticeRow(notice: downloadManager.settingNotices[.ytdlp])
                 }
 
                 // Diagnostics section
@@ -369,7 +406,36 @@ struct SettingsView: View {
         if panel.runModal() == .OK, let url = panel.url {
             downloadPath = url.path
             downloadManager.defaultDownloadPath = url
-            downloadManager.saveSettings()
+            downloadManager.sharedSettingChanged(.folder)
+        }
+    }
+}
+
+/// Under a setting the download queue does not use yet.
+struct SettingNoticeRow: View {
+    @EnvironmentObject var downloadManager: DownloadManager
+    let notice: SettingNotice?
+    var isFolder = false
+
+    var body: some View {
+        if let notice {
+            HStack(spacing: 10) {
+                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                    .accessibilityHidden(true)
+                Text(notice.message)
+                    .font(.caption)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 8)
+                if notice.canRestart {
+                    Button(downloadManager.restartingQueue ? "Restarting…" : "Restart Queue") {
+                        downloadManager.restartQueue(useFolder: isFolder)
+                    }
+                    .disabled(downloadManager.restartingQueue)
+                    .help("Downloads in the queue pause and then go on.")
+                }
+            }
+            .controlSize(.small)
+            .padding(.horizontal, 14).padding(.bottom, 11)
         }
     }
 }
