@@ -11,6 +11,7 @@ import SwiftUI
 
 struct SettingsView: View {
     @EnvironmentObject var downloadManager: DownloadManager
+    @EnvironmentObject var updates: UpdateManager
     @State private var downloadPath: String = ""
     @State private var showNotifications: Bool = true
     @State private var speedLimit: String = ""
@@ -32,7 +33,7 @@ struct SettingsView: View {
             aboutTab
                 .tabItem { Label("About", systemImage: "info.circle") }
         }
-        .frame(width: 540, height: 380)
+        .frame(width: 540, height: 500)
         .onAppear {
             downloadPath    = downloadManager.defaultDownloadPath.path
             verifyISOIntegrity  = downloadManager.verifyISOIntegrity
@@ -84,6 +85,17 @@ struct SettingsView: View {
                         subtitle: "Get a notification when each download finishes"
                     ) {
                         Toggle("", isOn: $showNotifications).labelsHidden()
+                    }
+                }
+
+                GlassSection(header: "Updates") {
+                    GlassRow(
+                        icon: "arrow.down.app.fill",
+                        iconColor: .accentColor,
+                        title: "Check for updates automatically",
+                        subtitle: "Once a day, when KGet opens. Nothing is installed without asking"
+                    ) {
+                        Toggle("Check for updates automatically", isOn: $updates.checksAutomatically).labelsHidden()
                     }
                 }
 
@@ -217,7 +229,7 @@ struct SettingsView: View {
             )
             .ignoresSafeArea()
 
-            VStack(spacing: 0) {
+            ScrollView { VStack(spacing: 0) {
                 Spacer(minLength: 18)
 
                 // Floating glass icon
@@ -264,7 +276,17 @@ struct SettingsView: View {
                         .overlay { Capsule().strokeBorder(Color.secondary.opacity(0.20), lineWidth: 0.5) }
                 }
 
-                Spacer(minLength: 10)
+                Spacer(minLength: 8)
+
+                VStack(spacing: 6) {
+                    if let text = updates.noticeText {
+                        Text(text).font(.caption).multilineTextAlignment(.center)
+                    }
+                    HStack(spacing: 8) { UpdateActions(offersLater: false) }.controlSize(.small)
+                }
+                .padding(.horizontal, 30)
+
+                Spacer(minLength: 8)
 
                 Text("A fast, modern download manager built with Rust and SwiftUI")
                     .font(.callout)
@@ -289,7 +311,7 @@ struct SettingsView: View {
                     .foregroundStyle(.tertiary)
 
                 Spacer(minLength: 10)
-            }
+            } }
         }
     }
 
@@ -593,6 +615,6 @@ struct NewDownloadSheet: View {
 
 #if DEBUG
 #Preview {
-    SettingsView().environmentObject(DownloadManager.shared)
+    SettingsView().environmentObject(DownloadManager.shared).environmentObject(UpdateManager.shared)
 }
 #endif
