@@ -493,6 +493,7 @@ Ejecuta `kget --help` para la lista completa.
 | `--hf-cache` | `hf://`: escribe en la caché del hub de Hugging Face |
 | `-t, --torrent` | Fuerza torrent |
 | `--list-files` | Torrent: lista numerada de archivos y sale (`torrent-native`) |
+| `--expand-url` | Muestra las URLs que representa un patrón de `--glob`, sin descargar (con `--jsonl`, un evento `url_list` que también trae la ruta de cada archivo) |
 | `--preview-zip` | Lista los archivos de un ZIP remoto o local sin descargarlo (requiere `Range` HTTP para archivos de más de 8 MiB; respeta `-H`, proxy y `--timeout`; con `--jsonl`, un evento `zip_preview`) |
 | `--select <lista>`, `--select-glob <patrón>` | Torrent: descarga solo algunos archivos (repetible) |
 | `--seed-ratio <r>`, `--seed-time <d>` | Torrent: sigue compartiendo hasta un ratio / durante un tiempo (`30m`, `2h`) |

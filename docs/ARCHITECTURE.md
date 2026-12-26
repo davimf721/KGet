@@ -152,6 +152,7 @@ event also has the `url` it belongs to.
 | `status` | `message` | Human text for logs only; never match on it |
 | `files` / `file_progress` | `files` | Torrent contents and per-file progress |
 | `zip_preview` | `files`, `size`, `compressed_size`, `entries` | The one line of `--preview-zip` |
+| `url_list` | `count`, `urls`, `outputs` (same order as `urls`) | The one line of `--expand-url`; a bad pattern is an `error` with code `invalid_url_pattern` or `too_many_urls`, and `-O` naming an existing file (with several URLs) one with `output_is_a_file` |
 | `torrent_stats` | peers, speeds, `ratio`, `seeding`, trackers | Swarm statistics, about once per second (one event only while the files on disk are checked) |
 | `rule` | `name`, `output`, `tags` | A smart rule matched (before `started`) |
 | `duplicate` | `kind` (`url` \| `content`), `action`, `path`, `existing_id`, `sha256` | The download duplicates an earlier one |
@@ -188,6 +189,9 @@ meaning). When a frontend needs information that is only in a `status`
 message, add a structured event or field instead of parsing the text — the
 `phase` event replaced the macOS app's `"SHA256"`/`"Calculating"` string match
 this way (the app keeps that match only as a fallback for older binaries).
+
+`tests/contract/` lists the events, daemon methods and fields that frontends rely on,
+and `tests/contract_tests.rs` fails when one is removed, renamed or changes type.
 
 ## Feature Flags
 

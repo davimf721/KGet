@@ -134,6 +134,10 @@ async fn the_cli_and_the_history_never_show_the_password_of_a_url() {
         let sidecar = at("gone.sha256");
         let args = ["--jsonl", "--checksum-url", &sidecar, &at("ok7")];
         dirs.check(&args, &format!("fetching http://{host}/gone.sha256"));
+        for bad in [&["--expand-url"][..], &["--expand-url", "--jsonl"]] {
+            let urls = format!("http://h/{{{},b}}/[1-5:0]", at("a"));
+            dirs.check(&[bad, &[urls.as_str()]].concat(), "invalid step");
+        }
         dirs.check(&["--preview-zip", &at("gone.zip")], "gone.zip");
         dirs.check(&["--preview-zip", "--jsonl", &at("gone.zip")], "gone.zip");
         // The file name comes from the URL.

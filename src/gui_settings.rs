@@ -1,5 +1,5 @@
 //! Settings tab of the desktop app: proxy, speed limit, connections, torrent
-//! port and the downloads folder.
+//! port, the automatic `Referer` and the downloads folder.
 //!
 //! Everything lives in `config.json`, the file the command line, the daemon
 //! and the other frontends read. Saving writes the settings of the tab in one
@@ -33,6 +33,7 @@ struct Saved {
     torrent_port: Option<u16>,
     folder: Option<String>,
     check_updates: bool,
+    auto_referer: bool,
 }
 
 impl Saved {
@@ -58,6 +59,7 @@ impl Saved {
             torrent_port: config.torrent.port,
             folder: config.gui.download_dir.clone(),
             check_updates: config.gui.check_updates,
+            auto_referer: config.optimization.auto_referer,
         }
     }
 }
@@ -81,6 +83,9 @@ struct SettingsForm {
     folder: String,
     /// Look for a newer KGet once a day (`gui.check_updates`)
     check_updates: bool,
+    /// Send the site's own address as `Referer`
+    /// (`optimization.auto_referer`)
+    auto_referer: bool,
 }
 
 /// A proxy URL split for the form; one that does not parse goes whole into
@@ -165,6 +170,7 @@ impl SettingsForm {
                 .unwrap_or_default(),
             folder: config.gui.download_dir.clone().unwrap_or_default(),
             check_updates: config.gui.check_updates,
+            auto_referer: config.optimization.auto_referer,
         }
     }
 
@@ -319,6 +325,9 @@ impl SettingsForm {
         }
         if self.check_updates != loaded.check_updates {
             changes.push((&["gui", "check_updates"], self.check_updates.into()));
+        }
+        if self.auto_referer != loaded.auto_referer {
+            changes.push((&["optimization", "auto_referer"], self.auto_referer.into()));
         }
         Ok(Plan {
             changes,
@@ -652,6 +661,17 @@ impl SettingsView {
             }
         });
 
+        section(ui, "Privacy");
+        ui.checkbox(&mut form.auto_referer, "Send Referer automatically");
+        ui.label(
+            egui::RichText::new(
+                "Tells a site that the download comes from its own address. Some sites refuse \
+                 downloads without it.",
+            )
+            .size(11.0)
+            .color(c.text_muted),
+        );
+
         section(ui, "Updates");
         ui.checkbox(
             &mut form.check_updates,
@@ -845,6 +865,70 @@ mod tests {
         );
         save_with(&mut view, |f| f.check_updates = true).unwrap();
         assert!(Config::load().unwrap().gui.check_updates);
+    }
+
+    /// The switch reaches the next download as in the app: saved, then sent
+    /// to the queue as `ConfigChanged`.
+    #[test]
+    fn switching_the_referer_off_reaches_the_next_download() {
+        use kget::app::{DownloadCommand, WorkerToGuiMessage};
+        let (_lock, dir) = config_dir();
+        let (addr, seen) = proxy_server(b"data");
+        let config = Config::load().unwrap();
+        assert!(SettingsForm::of(&config).auto_referer, "on by default");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (status_tx, status) = std::sync::mpsc::channel();
+        kget::app::spawn_download_worker_with_manager(
+            kget::jobs::JobManager::new(config),
+            rx,
+            status_tx,
+        );
+        let download = |id: u64| {
+            tx.send(DownloadCommand::Start {
+                id,
+                url: format!("http://{addr}/{id}.bin"),
+                output_path: dir.path().to_string_lossy().into_owned(),
+                is_advanced: false,
+                verify_iso: false,
+                expected_sha256: None,
+                scheduled_at: None,
+                options: Default::default(),
+            })
+            .unwrap();
+            loop {
+                match status.recv_timeout(std::time::Duration::from_secs(20)) {
+                    Ok(WorkerToGuiMessage::Completed { id: done, .. }) if done == id => break,
+                    Ok(WorkerToGuiMessage::Error { message, .. }) => panic!("{message}"),
+                    Ok(_) => {}
+                    Err(e) => panic!("download {id} did not finish: {e}"),
+                }
+            }
+            let heads = seen.lock().unwrap().clone();
+            let get = format!("GET /{id}.bin ");
+            let head = heads.iter().find(|h| h.starts_with(&get)).unwrap();
+            head.to_ascii_lowercase()
+                .contains(&format!("\r\nreferer: http://{addr}/\r\n"))
+        };
+
+        assert!(download(1), "sent by default");
+        let mut view = view();
+        for (id, on) in [(2, false), (3, true)] {
+            save_with(&mut view, |f| f.auto_referer = on).unwrap();
+            let config = Config::load().unwrap();
+            assert_eq!(config.optimization.auto_referer, on);
+            assert_eq!(SettingsForm::of(&config).auto_referer, on);
+            tx.send(DownloadCommand::ConfigChanged {
+                config: Box::new(config),
+            })
+            .unwrap();
+            assert_eq!(download(id), on, "download {id}");
+        }
+
+        // Changed in a terminal while the tab is open: not overwritten.
+        Config::set_value(&["optimization", "auto_referer"], false.into()).unwrap();
+        assert!(save_with(&mut view, |f| f.connections = "8".into()).is_none());
+        assert!(!Config::load().unwrap().optimization.auto_referer);
+        kget::config::set_config_dir_override(None);
     }
 
     #[test]
