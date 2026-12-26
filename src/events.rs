@@ -438,6 +438,10 @@ impl UpdateEvent {
 /// (`ollama://`). A pattern that cannot be expanded is an `error` event with
 /// code `invalid_url_pattern` or `too_many_urls`; several URLs with `-O`
 /// naming an existing file, one with code `output_is_a_file`.
+///
+/// Unlike in the other events, the URLs keep the user name and password they
+/// were typed with, because an app needs them to download: do not log this
+/// line.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum UrlListEvent {
