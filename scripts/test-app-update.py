@@ -243,6 +243,9 @@ class Extension:
         self.process = subprocess.Popen(
             [str(kget), "native-host", "manifest.json", FIREFOX_ID], env=env,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            # A hidden console of its own, as browsers do. Windows Installer
+            # closes it with a Ctrl+C, which every program of the console gets.
+            creationflags=subprocess.CREATE_NO_WINDOW if WINDOWS else 0,
         )
 
     def answers(self):
@@ -728,7 +731,7 @@ if WINDOWS:
         "standalone-browser": with_extension(Standalone),
         "msi-browser": with_extension(Msi),
         # Scoop updates no program that is running.
-        "scoop-browser": with_extension(Scoop, "update_failed"),
+        "scoop-browser": with_extension(Scoop, "update_in_use"),
     }
 else:
     ROUNDS |= {"appimage": AppImage, "deb": Deb}
