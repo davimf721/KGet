@@ -403,6 +403,10 @@ Teclas: `a` añade una URL, `p`/Espacio pausa o reanuda, `c` cancela, `r` reinte
 `1`/`2` cola o historial, `/` busca en el historial, `f` filtra por estado, `?` ayuda, `q` sale. Incluida en los
 builds por defecto (feature `tui`).
 
+Un patrón como `https://example.com/f[01-10].zip` o `{a,b}.zip` (véase `--glob`) pide confirmación antes de añadir
+todos los enlaces; `t` añade el texto como un solo enlace. `z` lista los archivos dentro del ZIP seleccionado sin
+descargarlo, y Tab hace lo mismo con el enlace que se está escribiendo.
+
 ### Extensión de navegador
 
 ```bash
@@ -494,7 +498,7 @@ Ejecuta `kget --help` para la lista completa.
 | `--hf-cache` | `hf://`: escribe en la caché del hub de Hugging Face |
 | `-t, --torrent` | Fuerza torrent |
 | `--list-files` | Torrent: lista numerada de archivos y sale (`torrent-native`) |
-| `--expand-url` | Muestra las URLs que representa un patrón de `--glob`, sin descargar (con `--jsonl`, un evento `url_list` que también trae la ruta de cada archivo) |
+| `--expand-url` | Muestra las URLs que representa un patrón de `--glob`, sin descargar (con `--jsonl`, un evento `url_list` que también trae la ruta de cada archivo). El usuario y la contraseña de la URL se muestran: no guarde la salida en registros |
 | `--preview-zip` | Lista los archivos de un ZIP remoto o local sin descargarlo (requiere `Range` HTTP para archivos de más de 8 MiB; respeta `-H`, proxy y `--timeout`; con `--jsonl`, un evento `zip_preview`) |
 | `--select <lista>`, `--select-glob <patrón>` | Torrent: descarga solo algunos archivos (repetible) |
 | `--seed-ratio <r>`, `--seed-time <d>` | Torrent: sigue compartiendo hasta un ratio / durante un tiempo (`30m`, `2h`) |

@@ -530,6 +530,10 @@ kget tui --local    # always in-process
 Keys: `a` add a URL, `p`/Space pause or resume, `c` cancel, `r` retry, `d` remove, `o` open, `1`/`2` queue or
 history, `/` search history, `f` filter by status, `?` help, `q` quit. Included in default builds (`tui` feature).
 
+A pattern such as `https://example.com/f[01-10].zip` or `{a,b}.zip` (see `--glob`) asks before it adds all its links;
+`t` adds the text as one link. `z` lists the files inside the selected ZIP without downloading it, and Tab does the same
+for the link being typed.
+
 ### Browser extension
 
 ```bash
@@ -651,7 +655,7 @@ Run `kget --help` for the full list.
 | `--hf-cache` | `hf://`: write into the Hugging Face hub cache |
 | `-t, --torrent` | Force torrent |
 | `--list-files` | Torrent: print the numbered file list and exit (`torrent-native`) |
-| `--expand-url` | Print the URLs a `--glob` pattern stands for, without downloading (with `--jsonl`, one `url_list` event that also has the path of each file) |
+| `--expand-url` | Print the URLs a `--glob` pattern stands for, without downloading (with `--jsonl`, one `url_list` event that also has the path of each file). A user name and password in the URL are shown: do not log the output |
 | `--preview-zip` | List the files of a remote or local ZIP without downloading it (needs HTTP `Range` for files over 8 MiB; honours `-H`, proxy and `--timeout`; with `--jsonl`, one `zip_preview` event) |
 | `--select <list>`, `--select-glob <pattern>` | Torrent: download only some files (repeatable) |
 | `--seed-ratio <r>`, `--seed-time <d>` | Torrent: keep seeding until a ratio / for a duration (`30m`, `2h`) |
