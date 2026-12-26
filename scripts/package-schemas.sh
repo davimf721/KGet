@@ -39,7 +39,7 @@ url() {
 }
 
 # Downloads every schema into $1. Returns 2 for a temporary problem (network,
-# 408, 429, 5xx) that outlasted the retries, 1 for anything else.
+# 408, 429, 5xx, a cut download) that outlasted the retries, 1 for anything else.
 download() {
   local file code status
   for file in "${FILES[@]}"; do
@@ -47,8 +47,13 @@ download() {
     # curl waits 1, 2, 4, 8 and 16 s between the attempts.
     code=$(curl -sSL --fail --retry 5 --retry-connrefused --retry-max-time 60 \
       --connect-timeout 10 --max-time 30 -w '%{http_code}' -o "$1/$file" "$(url "$file")") || status=$?
-    # Some versions of curl exit with 0 on a 404 when --retry is used.
-    [ "$status" -eq 0 ] && [ "$code" = 200 ] && continue
+    # With --retry, some versions of curl exit with 0 on a 404 and on a download
+    # that was cut short, so the code and the JSON are checked too.
+    if [ "$status" -eq 0 ] && [ "$code" = 200 ]; then
+      python3 -m json.tool "$1/$file" > /dev/null && continue
+      echo "$file: the download is not complete JSON" >&2
+      return 2
+    fi
     echo "$file: curl exit $status, HTTP $code" >&2
     case "$code" in
       000 | 2?? | 408 | 429 | 5??) return 2 ;;
