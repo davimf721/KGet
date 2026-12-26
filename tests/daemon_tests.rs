@@ -1668,3 +1668,172 @@ async fn when_done_shutdown_is_refused_in_tests_and_logged() {
     );
     daemon.shutdown(&dirs);
 }
+
+/// KGE-131: the client expands the pattern and submits one job per URL.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn queue_add_glob_queues_every_url_with_its_own_file() {
+    let server = MockServer::start().await;
+    for (name, body) in [("us/f.zip", "us"), ("eu/f.zip", "eu"), ("g[1-2]", "one")] {
+        mount(&server, name, body.as_bytes()).await;
+    }
+    let uri = server.uri();
+    tokio::task::spawn_blocking(move || {
+        let dirs = Dirs::new();
+        let daemon = Daemon::start(&dirs, &[], &[]);
+        std::fs::create_dir_all(&dirs.downloads).unwrap();
+        std::fs::write(dirs.downloads.join("f.zip"), b"mine").unwrap();
+        let url = format!("{uri}/{{us,eu}}/f.zip");
+        let (ok, out, err) = queue_cli(&dirs, &["add", "--glob", "--wait", &url]);
+        assert!(ok, "{out}{err}");
+        assert!(out.contains("2 of 2 downloads completed."), "{out}");
+        let read = |name: &str| std::fs::read_to_string(dirs.downloads.join(name)).unwrap();
+        assert_eq!(read("f.zip"), "mine", "never replaced");
+        assert_eq!(
+            (read("f (1).zip"), read("f (2).zip")),
+            ("us".into(), "eu".into())
+        );
+
+        // `-O` is the folder; one JSON line per job.
+        let folder = dirs.downloads.join("sub");
+        let args = [
+            "add",
+            "--glob",
+            "--json",
+            "-O",
+            folder.to_str().unwrap(),
+            &url,
+        ];
+        let (ok, out, err) = queue_cli(&dirs, &args);
+        assert!(ok, "{out}{err}");
+        let jobs: Vec<Value> = out
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let outputs: Vec<PathBuf> = jobs
+            .iter()
+            .map(|j| j["job"]["output"].as_str().unwrap().into())
+            .collect();
+        assert_eq!(outputs, [folder.join("f.zip"), folder.join("f (1).zip")]);
+
+        // Nothing is queued by a bad pattern, or without `--glob`.
+        let c = client(&dirs);
+        let count = c.list().unwrap().len();
+        let (ok, _, err) = queue_cli(&dirs, &["add", "--glob", &format!("{uri}/[1-5:0]")]);
+        assert!(!ok && err.contains("invalid step"), "{err}");
+        assert_eq!(c.list().unwrap().len(), count);
+        let (ok, out, err) = queue_cli(&dirs, &["add", &format!("{uri}/g[1-2]")]);
+        assert!(ok, "{out}{err}");
+        assert_eq!(c.list().unwrap().len(), count + 1);
+        daemon.shutdown(&dirs);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn via_daemon_glob_follows_every_job() {
+    let server = MockServer::start().await;
+    mount(&server, "f1.bin", b"one").await;
+    mount(&server, "f2.bin", b"two").await;
+    let uri = server.uri();
+    tokio::task::spawn_blocking(move || {
+        let dirs = Dirs::new();
+        let daemon = Daemon::start(&dirs, &[], &[]);
+        let run = |pattern: &str| {
+            let out = dirs
+                .command()
+                .args(["--glob", "--via-daemon", "--jsonl", "-O"])
+                .arg(dirs.downloads.join("out"))
+                .arg(format!("{uri}/{pattern}"))
+                .stdin(Stdio::null())
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+            (out.status.code(), jsonl_lines(&stdout))
+        };
+        let last_of = |events: &[Value], url: &str| {
+            let mine: Vec<&Value> = events.iter().filter(|e| e["url"] == url).collect();
+            assert_eq!(mine[0]["event"], "queued", "{events:?}");
+            assert!(mine.iter().all(|e| e["job_id"] == mine[0]["job_id"]));
+            mine.last().unwrap()["event"].as_str().unwrap().to_string()
+        };
+        let (code, events) = run("f[1-2].bin");
+        assert_eq!(code, Some(0), "{events:?}");
+        for n in 1..=2 {
+            assert_eq!(last_of(&events, &format!("{uri}/f{n}.bin")), "completed");
+        }
+        assert_eq!(
+            std::fs::read(dirs.downloads.join("out/f2.bin")).unwrap(),
+            b"two"
+        );
+
+        // One of them fails: so does the command, after the others ended.
+        let (code, events) = run("f[2-3].bin");
+        assert_eq!(code, Some(1), "{events:?}");
+        assert_eq!(last_of(&events, &format!("{uri}/f2.bin")), "completed");
+        assert_eq!(last_of(&events, &format!("{uri}/f3.bin")), "error");
+        daemon.shutdown(&dirs);
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn via_daemon_glob_ctrl_c_leaves_every_job_in_the_daemon() {
+    let dirs = Dirs::new();
+    let daemon = Daemon::start(&dirs, &[], &[]);
+    let c = client(&dirs);
+    let spec = time_spec_tomorrow();
+    let mut run = ClientRun::spawn(
+        &dirs,
+        &[
+            "--glob",
+            "--via-daemon",
+            "--jsonl",
+            "--at",
+            &spec,
+            "http://127.0.0.1:9/f[1-2].iso",
+        ],
+    );
+    let jobs = wait_jobs(&c, 2);
+    assert!(jobs.iter().all(|j| j["scheduled_at"].is_u64()), "{jobs:?}");
+    run.expect_line("\"queued\"");
+    run.expect_line("\"queued\"");
+    run.interrupt();
+    assert_eq!(run.exit_code(Duration::from_secs(5)), 130);
+    let rest: Vec<String> = run.lines.try_iter().collect();
+    let events = jsonl_lines(&rest.join("\n"));
+    assert_eq!(events.len(), 2, "{events:?}");
+    assert!(
+        events.iter().all(|e| e["event"] == "detached"),
+        "{events:?}"
+    );
+    assert_eq!(c.list().unwrap().len(), 2);
+    daemon.shutdown(&dirs);
+}
+
+/// Every submit is saved to disk, so a long list takes a while: Ctrl+C must
+/// not wait for its end.
+#[cfg(unix)]
+#[test]
+fn via_daemon_glob_ctrl_c_stops_a_long_list() {
+    let dirs = Dirs::new();
+    let daemon = Daemon::start(&dirs, &[], &[]);
+    let c = client(&dirs);
+    let spec = time_spec_tomorrow();
+    let url = "http://127.0.0.1:9/f[1-10000].iso";
+    let args = ["--glob", "--via-daemon", "--jsonl", "--at", &spec, url];
+    let mut run = ClientRun::spawn(&dirs, &args);
+    run.expect_line("\"queued\"");
+    run.interrupt();
+    assert_eq!(run.exit_code(Duration::from_secs(20)), 130);
+    let err = run.stderr();
+    let queued = c.list().unwrap().len();
+    assert!(queued < 10_000, "the whole list was queued");
+    assert!(
+        err.contains(&format!("Stopped: {queued} of 10000 URLs were queued.")),
+        "{err}"
+    );
+    daemon.shutdown(&dirs);
+}

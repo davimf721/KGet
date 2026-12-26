@@ -429,6 +429,7 @@ clear message. Metalink downloads fetch chunks from every mirror at once and dro
 kget daemon                          # start the background daemon (detaches; --foreground to stay attached)
 kget queue add -a https://example.com/big.iso --wait   # queue a download and follow it
 kget queue add https://example.com/big.iso --at "03:00"   # start at 03:00, even with the terminal closed
+kget queue add --glob "https://example.com/part[01-20].zip"   # one job per URL of the pattern
 kget queue list                      # also: status <id>, pause, resume, cancel, rm, watch [ids]
 kget https://example.com/file.zip --via-daemon         # any download through the daemon (Ctrl+C leaves it running)
 kget daemon status                   # exit code 3 if not running
@@ -654,7 +655,7 @@ Run `kget --help` for the full list.
 | `--tag <tag>` | Tag recorded in the history (repeatable); with `--history`: filter by tag |
 | `--duplicates <policy>` | Already downloaded: `skip`, `ask`, `download`, `link` |
 | `--dedupe` | Hard-link identical content already in the history |
-| `--via-daemon` | Run the download through the background daemon |
+| `--via-daemon` | Run the download through the background daemon (with `--glob`, one job per URL) |
 | `--doctor` | Print diagnostics and exit |
 | `--check-update` | Say whether a newer KGet is available (asks GitHub, 3 s at most; with `--jsonl`, one `update` event) |
 | `update [--check] [--yes]` | Update KGet the way it was installed; `--check` only shows the steps (with `--jsonl`: `update`, `status`, `completed` or `error` events); `--yes` replaces a standalone binary without asking |

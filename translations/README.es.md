@@ -353,6 +353,7 @@ descartan los que fallan.
 ```bash
 kget daemon                          # inicia el daemon en segundo plano (--foreground para quedarse en primer plano)
 kget queue add -a https://example.com/grande.iso --wait   # encola una descarga y la sigue
+kget queue add --glob "https://example.com/parte[01-20].zip"   # un job por URL del patrón
 kget queue add https://example.com/grande.iso --at "03:00"   # empieza a las 03:00, incluso con la terminal cerrada
 kget queue throttle on --limit 500K   # red medida: limita toda la cola (--pause la pausa; off vuelve a los perfiles)
 kget queue when-done shutdown        # apaga el equipo cuando termine la cola (sleep, command "<cmd>", off, cancel; --always)
@@ -502,7 +503,7 @@ Ejecuta `kget --help` para la lista completa.
 | `--tag <etiqueta>` | Etiqueta guardada en el historial (repetible); con `--history`: filtra por etiqueta |
 | `--duplicates <política>` | Ya descargado: `skip`, `ask`, `download`, `link` |
 | `--dedupe` | Enlace duro al contenido idéntico que ya está en el historial |
-| `--via-daemon` | Ejecuta la descarga a través del daemon en segundo plano |
+| `--via-daemon` | Ejecuta la descarga a través del daemon en segundo plano (con `--glob`, un job por URL) |
 | `--doctor` | Muestra diagnósticos y sale |
 | `--check-update` | Indica si hay una versión nueva de KGet (consulta GitHub, 3 s como máximo; con `--jsonl`, un evento `update`) |
 | `update [--check] [--yes]` | Actualiza KGet de la forma en que se instaló (Homebrew, Scoop, winget/.msi, cargo, .deb, AppImage, app de macOS o binario suelto), verificando el SHA256 de cada archivo; `--check` solo muestra los pasos; `--yes` reemplaza un binario suelto sin preguntar (obligatorio sin terminal o con `--jsonl`) |

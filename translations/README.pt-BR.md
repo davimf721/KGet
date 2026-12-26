@@ -352,6 +352,7 @@ mensagem clara. Downloads Metalink buscam chunks de todos os mirrors ao mesmo te
 ```bash
 kget daemon                          # inicia o daemon em segundo plano (--foreground para ficar em primeiro plano)
 kget queue add -a https://example.com/grande.iso --wait   # enfileira um download e acompanha
+kget queue add --glob "https://example.com/parte[01-20].zip"   # um job por URL do padrão
 kget queue add https://example.com/grande.iso --at "03:00"   # começa às 03:00, mesmo com o terminal fechado
 kget queue throttle on --limit 500K   # rede limitada: limita a fila inteira (--pause pausa; off volta aos perfis)
 kget queue when-done shutdown        # desliga quando a fila terminar (sleep, command "<cmd>", off, cancel; --always)
@@ -500,7 +501,7 @@ Rode `kget --help` para a lista completa.
 | `--tag <tag>` | Tag gravada no histórico (repetível); com `--history`: filtra por tag |
 | `--duplicates <política>` | Já baixado: `skip`, `ask`, `download`, `link` |
 | `--dedupe` | Cria hard link para conteúdo idêntico já presente no histórico |
-| `--via-daemon` | Roda o download pelo daemon em segundo plano |
+| `--via-daemon` | Roda o download pelo daemon em segundo plano (com `--glob`, um job por URL) |
 | `--doctor` | Imprime diagnósticos e sai |
 | `--check-update` | Diz se há uma versão nova do KGet (consulta o GitHub, no máximo 3 s; com `--jsonl`, um evento `update`) |
 | `update [--check] [--yes]` | Atualiza o KGet do jeito que ele foi instalado (Homebrew, Scoop, winget/.msi, cargo, .deb, AppImage, app do macOS ou binário solto), conferindo o SHA256 de cada arquivo; `--check` só mostra os passos; `--yes` troca um binário solto sem perguntar (obrigatório sem terminal ou com `--jsonl`) |
