@@ -1869,7 +1869,7 @@ fn via_daemon_glob_ctrl_c_stops_a_long_list() {
 /// the job's last event later, and must follow the others to their end.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn glob_follows_the_others_when_a_finished_job_is_removed() {
-    const COUNT: usize = 200;
+    const COUNT: usize = 1000;
     let server = MockServer::start().await;
     mount(&server, "f1.bin", b"one").await;
     let url = format!("{}/f[1-{COUNT}].bin", server.uri());
