@@ -174,6 +174,10 @@ struct ContentView: View {
                 downloadsView
             }
         }
+        // The window asks for the least height at almost no width, where the
+        // text of a notice takes hundreds of points; without this, that height
+        // pushes the whole window content up, under the title bar.
+        .frame(maxWidth: .infinity, minHeight: 0, maxHeight: .infinity, alignment: .top)
         .background(Color(NSColor.windowBackgroundColor))
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {

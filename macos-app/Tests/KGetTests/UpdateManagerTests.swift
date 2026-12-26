@@ -1,3 +1,4 @@
+import SwiftUI
 import XCTest
 @testable import KGet
 
@@ -67,6 +68,33 @@ final class UpdateManagerTests: XCTestCase {
     private func isFailed() -> Bool {
         if case .failed = updates.state { return true }
         return false
+    }
+
+    /// A notice must not make the content taller than the window: what is too
+    /// much goes up, under the title bar, where its buttons get no clicks.
+    func testANoticeDoesNotPushTheWindowContentUp() throws {
+        let downloads = DownloadManager()
+        let window = NSWindow(contentRect: NSRect(x: -5000, y: 0, width: 720, height: 552),
+                              styleMask: [.titled, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        window.contentView = NSHostingView(rootView: ContentView().environmentObject(downloads).environmentObject(updates!))
+        func split(_ view: NSView) -> NSView? {
+            view is NSSplitView ? view : view.subviews.lazy.compactMap(split).first
+        }
+        func check(_ notice: String) throws {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.5))
+            window.contentView!.layoutSubtreeIfNeeded()
+            let content = try XCTUnwrap(split(window.contentView!))
+            XCTAssertLessThanOrEqual(content.frame.height, window.frame.height, notice)
+        }
+        try check("none")
+        downloads.queueError = "The download queue did not stop, so it was not restarted. Try again in a moment."
+        try check("queue")
+        downloads.queueError = nil
+        updates.check() // there is no kget-bin
+        XCTAssertNotNil(updates.noticeText)
+        try check("update")
     }
 
     func testNothingIsDownloadedBeforeTheClickAndTheAppQuitsOnlyAfterRestart() throws {
