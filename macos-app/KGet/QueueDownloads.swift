@@ -24,6 +24,9 @@ struct UnconfirmedDownload {
     var after: UInt64 = 0
     /// Deleted with its file before the answer.
     var deletesFile = false
+    /// One of many: it does not run in the app, which would start a process
+    /// for each.
+    var onlyInQueue = false
 }
 
 extension DownloadManager {
@@ -67,9 +70,11 @@ extension DownloadManager {
         return params
     }
 
-    /// Main queue only; the row is already in the list.
-    func submit(_ download: Download) {
-        unconfirmed[download.id] = UnconfirmedDownload(params: submitParams(for: download))
+    /// Main queue only; the rows are already in the list.
+    func submit(_ rows: [Download], onlyInQueue: Bool = false) {
+        for row in rows {
+            unconfirmed[row.id] = UnconfirmedDownload(params: submitParams(for: row), onlyInQueue: onlyInQueue)
+        }
         sendWaiting()
     }
 
@@ -77,6 +82,9 @@ extension DownloadManager {
     /// again on every change of the queue's state.
     func sendWaiting() {
         guard !restartingQueue, queueState != .connecting else { return }
+        // A few at a time, so none waits too long for its answer.
+        var free = Self.maxSent - unconfirmed.values.filter { $0.step == .sent }.count
+        let last = downloads.compactMap(\.queueJobId).max() ?? 0
         for row in downloads.reversed() where unconfirmed[row.id]?.step == .waiting {
             guard row.status == .pending else { // cancelled meanwhile
                 unconfirmed[row.id] = nil
@@ -91,13 +99,27 @@ extension DownloadManager {
                 runHere(row.id)
                 continue
             }
+            guard free > 0 else { break }
+            free -= 1
             unconfirmed[row.id]?.step = .sent
-            unconfirmed[row.id]?.after = downloads.compactMap(\.queueJobId).max() ?? 0
+            unconfirmed[row.id]?.after = last
             queue.call("submit", unconfirmed[row.id]!.params) { [weak self] in self?.submitted(row.id, $0) }
         }
     }
 
+    private static let maxSent = 50
+
     private func submitted(_ row: UUID, _ result: Result<[String: Any], DaemonError>) {
+        defer {
+            // Not on every answer: each call goes through the whole list.
+            if !unknownJobs.isEmpty, !unconfirmed.values.contains(where: { $0.step == .sent }) {
+                let known = Set(downloads.compactMap(\.queueJobId)), others = unknownJobs.subtracting(known)
+                unknownJobs = []
+                others.sorted().forEach { refreshJob($0) }
+            }
+            if queueState == .connected, unconfirmed.values.contains(where: { $0.step == .waiting }),
+               unconfirmed.values.filter({ $0.step == .sent }).count <= Self.maxSent / 2 { sendWaiting() }
+        }
         guard unconfirmed[row]?.step == .sent else { return }
         switch result {
         case .success(let snapshot):
@@ -136,13 +158,18 @@ extension DownloadManager {
             }
             return
         }
-        downloads[index].queueJobId = job
-        // The daemon gives links without user and password.
-        if let url = (snapshot["job"] as? [String: Any])?["url"] as? String { downloads[index].url = url }
         // An event may have come first and made a row of its own.
-        downloads.removeAll { $0.queueJobId == job && $0.id != row }
+        let other = downloads.firstIndex { $0.queueJobId == job }
+        // Once: every change copies the list, which may be long.
+        var download = downloads[index]
+        download.queueJobId = job
+        // The daemon gives links without user and password.
+        if let url = (snapshot["job"] as? [String: Any])?["url"] as? String { download.url = url }
+        downloads[index] = download
+        if let other { downloads.remove(at: other) }
         showJob(snapshot)
-        if queueRevisions[job] != nil { refreshJob(job) }
+        // The first change is "queued", which the snapshot already has.
+        if queueRevisions[job, default: 0] > 1 { refreshJob(job) }
     }
 
     /// Looks for the downloads without an answer among all the daemon's
@@ -160,7 +187,8 @@ extension DownloadManager {
     /// its row was deleted meanwhile.
     @discardableResult
     func confirmUnknown(_ snapshot: [String: Any]) -> Bool {
-        guard let id = Self.jobId(snapshot), !downloads.contains(where: { $0.queueJobId == id }),
+        guard unconfirmed.values.contains(where: { $0.step == .unknown }),
+              let id = Self.jobId(snapshot), !downloads.contains(where: { $0.queueJobId == id }),
               let row = unconfirmed.first(where: { _, sent in
                   sent.step == .unknown && id > sent.after && Self.isJob(snapshot, from: sent.params)
               })?.key else { return false }
@@ -212,8 +240,14 @@ extension DownloadManager {
     // MARK: Without the queue
 
     private func runHere(_ row: UUID, because reason: String? = nil) {
-        unconfirmed[row] = nil
-        guard let download = downloads.first(where: { $0.id == row }), download.status == .pending else { return }
+        let sent = unconfirmed.removeValue(forKey: row)
+        guard let index = downloads.firstIndex(where: { $0.id == row }), downloads[index].status == .pending else { return }
+        if sent?.onlyInQueue == true {
+            downloads[index].status = .failed
+            downloads[index].error = reason ?? "The download queue could not take it."
+            return
+        }
+        let download = downloads[index]
         if let reason { queueError = reason }
         executeDownload(download, advanced: download.isAdvanced)
     }

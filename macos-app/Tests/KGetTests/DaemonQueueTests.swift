@@ -667,6 +667,99 @@ final class DaemonQueueTests: XCTestCase {
         XCTAssertFalse(DownloadManager.sameLink("http://u:p@h:81/a", "http://h/a"))
     }
 
+    // MARK: - Links with a pattern
+
+    private func expand(_ link: String) throws -> UrlPattern {
+        let done = expectation(description: "expand"), manager = manager!
+        var answer = UrlPattern.checking
+        Task { @MainActor in
+            answer = await manager.expand(link)
+            done.fulfill()
+        }
+        wait(for: [done], timeout: 30)
+        return answer
+    }
+
+    func testTheFilesOfAPatternGoThroughTheQueueInOrder() throws {
+        try useRealDaemon()
+        guard case .links(let links) = try expand(link("fast[01-60].bin")) else { return XCTFail("no list") }
+        XCTAssertEqual(links.first, link("fast01.bin"))
+        XCTAssertEqual(links.count, 60)
+        manager.startQueue()
+        // Also while the queue is still starting.
+        XCTAssertTrue(manager.startDownloads(links, outputPath: dir.appendingPathComponent("dl").path, advanced: false))
+        XCTAssertTrue(waitUntil(60) { self.manager.downloads.count == 60 && self.manager.downloads.allSatisfy { $0.status == .completed } })
+        let rows = manager.downloads.sorted { $0.queueJobId ?? 0 < $1.queueJobId ?? 0 }
+        XCTAssertEqual(rows.map(\.url), links)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: dir.appendingPathComponent("dl").path).count, 60)
+    }
+
+    /// Another program adds a download while answers are on their way.
+    func testAJobOfAnotherProgramShowsAmongManyFiles() throws {
+        try useRealDaemon()
+        connect()
+        guard case .links(let links) = try expand(link("fast[1-100].bin")) else { return XCTFail("no list") }
+        XCTAssertTrue(manager.startDownloads(links, outputPath: dir.appendingPathComponent("dl").path, advanced: false))
+        try kget("queue", "add", link("fast-other.bin"))
+        XCTAssertTrue(waitUntil(60) { self.manager.downloads.count == 101 && self.manager.downloads.allSatisfy { $0.status == .completed } })
+        XCTAssertNotNil(row("fast-other.bin"))
+    }
+
+    func testManyFilesNeverRunInTheApp() throws {
+        try useFakeWithoutDaemon()
+        let links = (1...20).map { "https://example.com/\($0)" }
+        // The queue stops working after the click.
+        manager.startQueue()
+        XCTAssertTrue(manager.startDownloads(links, outputPath: dir.path, advanced: false))
+        XCTAssertTrue(waitUntil { self.manager.downloads.count == 20 && self.manager.downloads.allSatisfy { $0.status == .failed } })
+        XCTAssertNotNil(manager.downloads[0].error)
+        XCTAssertEqual(downloadCalls(), [])
+        // And with it known to be stopped, nothing is added.
+        XCTAssertFalse(manager.startDownloads(["https://example.com/x", "https://example.com/y"], outputPath: dir.path, advanced: false))
+        XCTAssertEqual(manager.downloads.count, 20)
+    }
+
+    func testManyFilesNeedAFolderOfTheQueue() throws {
+        try useRealDaemon()
+        connect()
+        XCTAssertFalse(manager.startDownloads([link("fast1"), link("fast2")], outputPath: try newFolder("other").path, advanced: false))
+        XCTAssertTrue(manager.lastStartError?.contains("saves only in") == true)
+    }
+
+    func testAPatternKeepsTheLoginAwayFromTheProcess() throws {
+        try useFake(#"{"v":1,"event":"url_list","count":2,"urls":["https://h/1?t=a@b","https://h/2"],"outputs":[null,null]}"#)
+        XCTAssertEqual(try expand("https://user:secret@h/[1-2]"),
+                       .links(["https://user:secret@h/1?t=a@b", "https://user:secret@h/2"]))
+        XCTAssertEqual(try String(contentsOf: dir.appendingPathComponent("calls"), encoding: .utf8),
+                       "--expand-url --jsonl -- https://h/[1-2]\n")
+        XCTAssertEqual(UrlPattern.shown("https://user:secret@h/1"), "https://h/1")
+    }
+
+    func testAPatternThatIsTooBigShowsTheEnginesError() throws {
+        try useRealDaemon()
+        guard case .invalid(let message) = try expand(link("[1-99999]")) else { return XCTFail("no error") }
+        XCTAssertTrue(message.contains("10000"), message)
+        XCTAssertEqual(try expand("http://127.0.0.1:\(port)/f[1-1].bin"), .none)
+    }
+
+    func testOrdinaryLinksAreNotTakenForPatterns() {
+        for link in ["https://h/f[01-10].zip", "https://h/{a,b}.zip", "https://h/f[a-c].zip", "https://h/[0-10:5]"] {
+            XCTAssertTrue(UrlPattern.isLikely(link), link)
+        }
+        for link in ["https://h/a.zip", "http://[::1]/a", "https://h/a?x[]=1", "https://h/f[1].zip",
+                     "https://h/{id}", "magnet:?xt=urn:btih:a&dn=[1-2]"] {
+            XCTAssertFalse(UrlPattern.isLikely(link), link)
+        }
+    }
+
+    func testALinkWithAPatternGoesToTheSheet() {
+        XCTAssertTrue(manager.startOrList("https://h/f[1-3].zip"))
+        XCTAssertEqual(manager.incomingLink, "https://h/f[1-3].zip")
+        XCTAssertTrue(manager.showNewDownloadSheet)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertTrue(manager.downloads.isEmpty)
+    }
+
     // MARK: - Shared settings
 
     func testTheThreeSettingsHoldInADownloadOfTheDaemon() throws {

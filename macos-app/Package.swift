@@ -20,6 +20,7 @@ let package = Package(
                 "KGetApp.swift",
                 "SharedSettings.swift",
                 "QueueDownloads.swift",
+                "UrlPattern.swift",
                 "DownloadManager.swift",
                 "DaemonQueue.swift",
                 "ContentView.swift",

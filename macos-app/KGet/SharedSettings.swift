@@ -141,8 +141,9 @@ extension DownloadManager {
         }
     }
 
-    /// The `config` or `error` event kget answered with.
-    private static func run(_ binary: String, _ arguments: [String], _ environment: [String: String]) -> KEvent? {
+    /// The event kget answered with, one of `events`.
+    static func run(_ binary: String, _ arguments: [String], _ environment: [String: String],
+                    events: Set<String> = ["config", "error"]) -> KEvent? {
         let process = Process(), output = Pipe()
         process.executableURL = URL(fileURLWithPath: binary)
         process.arguments = arguments
@@ -155,7 +156,7 @@ extension DownloadManager {
         process.waitUntilExit()
         return String(decoding: data, as: UTF8.self).split(separator: "\n")
             .compactMap { KEvent(line: String($0)) }
-            .first { ["config", "error"].contains($0.event) }
+            .first { events.contains($0.event) }
     }
 
     static func notice(for answer: KEvent?) -> SettingNotice? {

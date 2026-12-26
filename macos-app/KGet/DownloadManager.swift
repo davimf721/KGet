@@ -264,6 +264,8 @@ class DownloadManager: ObservableObject {
     var queueRemovals: [UInt64: Bool] = [:]
     /// New downloads on their way to the daemon (QueueDownloads.swift).
     var unconfirmed: [UUID: UnconfirmedDownload] = [:]
+    /// Jobs seen while answers were on their way (QueueDownloads.swift).
+    var unknownJobs: Set<UInt64> = []
     /// A torrent runs in the app because this daemon cannot download it.
     @Published var queueLacksTorrent = false
     /// State changes seen per job, to notice an answer older than them.
@@ -337,11 +339,11 @@ class DownloadManager: ObservableObject {
         )
         
         let download = createDownload(from: config)
-        
+
         DispatchQueue.main.async {
             self.downloads.insert(download, at: 0)
             self.selectedDownloadId = download.id
-            self.submit(download)
+            self.submit([download])
         }
         return true
     }
@@ -564,7 +566,11 @@ class DownloadManager: ObservableObject {
     /// Download, as in the Linux and Windows app.
     func offerLink(_ url: URL) {
         guard let text = Self.linkText(from: url) else { return }
-        incomingLink = DownloadValidator.normalize(text)
+        offerInSheet(DownloadValidator.normalize(text))
+    }
+
+    func offerInSheet(_ link: String) {
+        incomingLink = link
         showNewDownloadSheet = true
         // NSApp is nil outside the app (unit tests).
         guard let app = NSApp else { return }
@@ -675,6 +681,12 @@ class DownloadManager: ObservableObject {
     }
 
     // MARK: - Private Helpers
+
+    func createDownload(url: String, outputPath: String, advanced: Bool) -> Download {
+        createDownload(from: DownloadConfiguration(
+            url: url, outputPath: outputPath, advanced: advanced, verifyISO: false,
+            verifyISOIntegrity: verifyISOIntegrity, expectedSHA256: nil))
+    }
 
     private func createDownload(from config: DownloadConfiguration) -> Download {
         let filename = DownloadValidator.isTorrentFile(config.url) && !config.url.contains("://")
