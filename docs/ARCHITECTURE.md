@@ -189,8 +189,8 @@ started, removed from the queue) gets a final `error`: a cancel has code
 
 `daemon` is `reloaded` (it uses the setting now), `not_running`,
 `restart_required` (saved, used after a restart: always so for a new
-`daemon.download_dir`) or `failed` (saved, but the daemon did not reread the
-file). When nothing was saved, the line is an `error` (exit 1) with the code
+`daemon.download_dir`) or `failed` (saved, but the daemon does not use it:
+it did not answer, or it was started with `KGET_YTDLP_PATH`, which wins). When nothing was saved, the line is an `error` (exit 1) with the code
 `config_unreadable`, `config_unknown_key`, `config_invalid_value` or
 `config_write_failed`.
 

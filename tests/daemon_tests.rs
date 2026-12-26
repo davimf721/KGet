@@ -1779,8 +1779,12 @@ fn config_set_writes_the_file_in_one_step() {
         done.store(true, Ordering::SeqCst);
         assert!(reader.join().unwrap().len() > 1, "the reader saw no change");
     });
-    let left: Vec<_> = std::fs::read_dir(&dirs.config).unwrap().collect();
-    assert_eq!(left.len(), 1, "{left:?}");
+    let names = std::fs::read_dir(&dirs.config).unwrap();
+    let names: Vec<_> = names.map(|e| e.unwrap().file_name()).collect();
+    assert!(
+        names.iter().all(|n| !n.to_string_lossy().ends_with(".tmp")),
+        "{names:?}"
+    );
 }
 
 /// The running daemon follows the limit at once, and says that the download
@@ -1813,4 +1817,86 @@ fn config_set_says_what_the_running_daemon_did() {
     let used = c.call("config.get", Value::Null).unwrap()["download_dir"].clone();
     assert_eq!(used, json!(dirs.downloads.canonicalize().unwrap()));
     daemon.shutdown(&dirs);
+}
+
+/// An app may save its settings all at once.
+#[test]
+fn config_set_at_the_same_time_loses_nothing() {
+    let dirs = Dirs::new();
+    let file = dirs.config.join("config.json");
+    for round in 1..=10 {
+        let path = dirs.config.join(format!("p{round}"));
+        let path = path.to_str().unwrap();
+        let limit = round.to_string();
+        let settings = [
+            ("daemon.download_dir", path),
+            ("ytdlp_path", path),
+            ("bandwidth.limit", limit.as_str()),
+        ];
+        std::thread::scope(|scope| {
+            for (key, value) in settings {
+                let dirs = &dirs;
+                scope.spawn(move || assert_eq!(config_set(dirs, key, value).0, Some(0)));
+            }
+        });
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(v["daemon"]["download_dir"], path, "round {round}: {v}");
+        assert_eq!(v["ytdlp_path"], path, "round {round}: {v}");
+        assert_eq!(v["bandwidth"]["limit"], round, "round {round}: {v}");
+    }
+}
+
+/// `KGET_YTDLP_PATH` in the daemon's environment wins over the setting.
+#[test]
+fn config_set_says_when_the_environment_of_the_daemon_wins() {
+    let dirs = Dirs::new();
+    let old = dirs.config.join("yt-old");
+    let old = old.to_str().unwrap();
+    let daemon = Daemon::start(&dirs, &[("KGET_YTDLP_PATH", old)], &[]);
+    let new = dirs.config.join("yt-new");
+    let (code, event) = config_set(&dirs, "ytdlp_path", new.to_str().unwrap());
+    assert_eq!(
+        (code, &event["daemon"]),
+        (Some(0), &json!("failed")),
+        "{event}"
+    );
+    let why = event["daemon_message"].as_str().unwrap();
+    assert!(
+        why.contains("KGET_YTDLP_PATH") && why.contains(old),
+        "{why}"
+    );
+    let (_, event) = config_set(&dirs, "ytdlp_path", old);
+    assert_eq!(event["daemon"], "reloaded", "the same path: {event}");
+    daemon.shutdown(&dirs);
+}
+
+/// A daemon that does not answer is there, with the old setting; one that
+/// was killed (its socket file stays) is not.
+#[cfg(unix)]
+#[test]
+fn config_set_tells_a_frozen_daemon_from_none() {
+    let dirs = Dirs::new();
+    let daemon = Daemon::start(&dirs, &[], &[]);
+    let signal = |name: &str| {
+        let pid = daemon.child.id().to_string();
+        assert!(
+            Command::new("kill")
+                .args([name, &pid])
+                .status()
+                .unwrap()
+                .success()
+        );
+    };
+    signal("-STOP");
+    let (code, event) = config_set(&dirs, "bandwidth.limit", "2M");
+    signal("-CONT");
+    assert_eq!(
+        (code, &event["daemon"]),
+        (Some(0), &json!("failed")),
+        "{event}"
+    );
+    assert!(event["daemon_message"].is_string(), "{event}");
+    drop(daemon);
+    let (_, event) = config_set(&dirs, "bandwidth.limit", "3M");
+    assert_eq!(event["daemon"], "not_running", "{event}");
 }

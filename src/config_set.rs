@@ -5,8 +5,10 @@ use crate::config::Config;
 use crate::daemon::DaemonPaths;
 use crate::daemon::client::DaemonClient;
 use crate::daemon::protocol::{RpcError, codes};
+use crate::daemon::transport::Endpoint;
 use crate::events::{ConfigEvent, DaemonApply};
 use serde_json::Value;
+use std::io::ErrorKind;
 use std::path::Path;
 
 /// The settings `kget config set` can save.
@@ -97,13 +99,27 @@ fn parse(key: &str, value: &str) -> Result<Value, ConfigSetError> {
 /// Make a running daemon reread `config.json`, and say whether it now uses
 /// `value`.
 fn apply_to_daemon(key: &str, value: &Value) -> (DaemonApply, Option<String>) {
-    let client = DaemonPaths::resolve()
-        .ok()
-        .and_then(|paths| DaemonClient::connect(&paths).ok());
-    let Some(client) = client else {
+    let failed = |message: String| (DaemonApply::Failed, Some(message));
+    let paths = match DaemonPaths::resolve() {
+        Ok(paths) => paths,
+        Err(e) => return failed(e.to_string()),
+    };
+    // Only "nobody listens" means that no daemon runs. One that is frozen or
+    // answers something else is there, and still has the old setting.
+    let Some(endpoint) = Endpoint::discover(&paths) else {
         return (DaemonApply::NotRunning, None);
     };
-    outcome(key, value, client.call("config.reload", Value::Null))
+    match endpoint.connect() {
+        Ok(_) => {}
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) => {
+            return (DaemonApply::NotRunning, None);
+        }
+        Err(e) => return failed(format!("cannot reach the KGet daemon: {e}")),
+    }
+    match DaemonClient::connect(&paths) {
+        Ok(client) => outcome(key, value, client.call("config.reload", Value::Null)),
+        Err(e) => outcome(key, value, Err(e)),
+    }
 }
 
 /// What the answer to `config.reload` means for the setting `key`.
@@ -114,10 +130,24 @@ fn outcome(
 ) -> (DaemonApply, Option<String>) {
     let reply = match reply {
         Ok(reply) => reply,
-        // Older than KGet 1.9: it reads the file only when it starts.
-        Err(e) if e.code == codes::METHOD_NOT_FOUND => return (DaemonApply::RestartRequired, None),
+        // Another version (`config.reload` is new in KGet 1.9): it reads the
+        // file only when it starts.
+        Err(e) if matches!(e.code, codes::METHOD_NOT_FOUND | codes::VERSION_MISMATCH) => {
+            return (DaemonApply::RestartRequired, None);
+        }
         Err(e) => return (DaemonApply::Failed, Some(e.message)),
     };
+    if key == "ytdlp_path"
+        && let Some(path) = reply["ytdlp_path_env"].as_str()
+        && value.as_str() != Some(path)
+    {
+        // A restart with the same environment would not help.
+        let message = format!(
+            "the daemon was started with {}={path}, which wins over config.json",
+            crate::ytdlp::YTDLP_PATH_ENV
+        );
+        return (DaemonApply::Failed, Some(message));
+    }
     let in_use = if key == "daemon.download_dir" {
         // `config.reload` keeps the `daemon` section: the folder is fixed
         // when the daemon starts.
@@ -166,7 +196,7 @@ pub fn command(key: &str, value: &str, json: bool) -> i32 {
                     "The running KGet daemon uses it after a restart (`kget daemon stop`, then `kget daemon`)."
                 ),
                 DaemonApply::Failed => eprintln!(
-                    "Warning: the running KGet daemon did not reload config.json ({})",
+                    "Warning: the running KGet daemon does not use it: {}",
                     daemon_message.unwrap_or_default()
                 ),
             }
@@ -244,6 +274,11 @@ mod tests {
 
         let unknown = RpcError::method_not_found("config.reload");
         assert_eq!(status(key, Value::Null, Err(unknown)), RestartRequired);
+        let other_version = RpcError::new(codes::VERSION_MISMATCH, "protocol 2");
+        assert_eq!(
+            status(key, Value::Null, Err(other_version)),
+            RestartRequired
+        );
         let refused = RpcError::new(codes::INVALID_STATE, "no");
         assert_eq!(
             outcome(key, &Value::Null, Err(refused)),

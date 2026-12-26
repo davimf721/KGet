@@ -391,7 +391,7 @@ pub enum ConfigEvent {
         /// As stored in `config.json`; `null` = the default
         value: serde_json::Value,
         daemon: DaemonApply,
-        /// Why the daemon did not reload, for people (only with `failed`)
+        /// Why the daemon does not use it, for people (only with `failed`)
         #[serde(default, skip_serializing_if = "Option::is_none")]
         daemon_message: Option<String>,
     },
@@ -407,7 +407,8 @@ pub enum DaemonApply {
     NotRunning,
     /// It uses the setting only after a restart.
     RestartRequired,
-    /// It did not reread `config.json`.
+    /// It does not use the setting: it did not reread `config.json`, or its
+    /// environment (`KGET_YTDLP_PATH`) wins.
     Failed,
 }
 
