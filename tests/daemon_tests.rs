@@ -1668,3 +1668,52 @@ async fn when_done_shutdown_is_refused_in_tests_and_logged() {
     );
     daemon.shutdown(&dirs);
 }
+
+/// An error whose text has a link right after a curly quote is logged, and the
+/// queue is still saved afterwards.
+#[cfg(unix)]
+#[test]
+fn an_error_in_any_alphabet_does_not_stop_saving_the_queue() {
+    use std::os::unix::fs::PermissionsExt;
+    let dirs = Dirs::new();
+    let fake = dirs.config.join("yt-dlp");
+    let script = "#!/bin/sh\n[ \"$1\" = --version ] && echo 2026.01.01 && exit 0\n\
+                  echo 'ERROR: \u{201c}https://e.example/a\u{201d} is not available' >&2\nexit 1\n";
+    std::fs::write(&fake, script).unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let env = [("KGET_YTDLP_PATH", fake.to_str().unwrap())];
+    let daemon = Daemon::start(&dirs, &env, &[]);
+    let c = client(&dirs);
+    let video = c
+        .submit(&SubmitParams {
+            url: "https://www.youtube.com/watch?v=aaaaaaaaaaa".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    let failed = wait_state(&c, video["id"].as_u64().unwrap(), &["failed"]);
+    let error = failed["error"].to_string();
+    assert!(error.contains("\u{201c}https://e.example/a"), "{error}");
+
+    let later = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 86_400;
+    c.submit(&SubmitParams {
+        url: "https://e.example/later.bin".into(),
+        scheduled_at: Some(later),
+        ..Default::default()
+    })
+    .unwrap();
+    // Killed, so only what was saved along the way comes back.
+    std::thread::sleep(Duration::from_secs(1));
+    drop(daemon);
+
+    let daemon = Daemon::start(&dirs, &env, &[]);
+    let urls: Vec<_> = wait_jobs(&client(&dirs), 2)
+        .iter()
+        .map(|j| j["job"]["url"].as_str().unwrap_or_default().to_string())
+        .collect();
+    assert!(urls.iter().any(|u| u.ends_with("later.bin")), "{urls:?}");
+    daemon.shutdown(&dirs);
+}
