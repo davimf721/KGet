@@ -21,7 +21,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
@@ -206,6 +206,217 @@ fn lost(wanted: &Value, got: &Value, at: &str) -> Vec<String> {
     }
 }
 
+/// Fields of `value` that `shape` does not list.
+fn unlisted(c: &Contract, shape: &Value, value: &Value, at: &str) -> Vec<String> {
+    match (c.resolve(shape), value) {
+        (Value::Object(fields), Value::Object(object)) => object
+            .iter()
+            .flat_map(|(name, v)| {
+                let at = format!("{at}.{name}");
+                match fields.get(name).or_else(|| fields.get(&format!("{name}?"))) {
+                    Some(shape) => unlisted(c, shape, v, &at),
+                    None => vec![at],
+                }
+            })
+            .collect(),
+        (Value::Array(item), Value::Array(list)) => list
+            .iter()
+            .flat_map(|v| unlisted(c, &item[0], v, &format!("{at}[]")))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Rust types that become JSON, read from a source file as rustfmt lays it
+/// out: type -> (its serde tag, variant -> fields). A struct has one variant,
+/// `""`. Unlike a sample, the source also shows a field that is left out
+/// when it is empty.
+#[derive(Debug, Default, PartialEq)]
+struct SourceType {
+    tag: Option<String>,
+    variants: BTreeMap<String, BTreeSet<String>>,
+}
+
+fn source_types(source: &str) -> BTreeMap<String, SourceType> {
+    fn field(text: &str) -> Option<String> {
+        let name = text
+            .strip_prefix("pub ")
+            .unwrap_or(text)
+            .split_once(": ")?
+            .0;
+        let ident = name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+        ident.then(|| name.to_string())
+    }
+    fn snake(name: &str) -> String {
+        let mut out = String::new();
+        for c in name.chars() {
+            if c.is_uppercase() && !out.is_empty() {
+                out.push('_');
+            }
+            out.extend(c.to_lowercase());
+        }
+        out
+    }
+    let mut types = BTreeMap::new();
+    let mut attributes = String::new();
+    let mut lines = source.lines();
+    while let Some(line) = lines.next() {
+        if line.starts_with("#[") {
+            attributes.push_str(line);
+            continue;
+        }
+        let head = ["pub struct ", "pub enum "]
+            .iter()
+            .find_map(|k| line.strip_prefix(k));
+        let attributes = if line.starts_with("//") {
+            continue;
+        } else {
+            std::mem::take(&mut attributes)
+        };
+        let Some(name) = head.and_then(|h| h.strip_suffix(" {")) else {
+            continue;
+        };
+        if !attributes.contains("Serialize") {
+            continue;
+        }
+        let mut ty = SourceType {
+            tag: attributes
+                .split_once("tag = \"")
+                .map(|(_, t)| t[..t.find('"').unwrap()].to_string()),
+            ..Default::default()
+        };
+        let is_enum = line.starts_with("pub enum");
+        let mut variant = String::new();
+        if !is_enum {
+            ty.variants.insert(String::new(), BTreeSet::new());
+        }
+        for line in lines.by_ref().take_while(|l| *l != "}") {
+            let text = line.trim_start();
+            let indent = line.len() - text.len();
+            if is_enum && indent == 4 && text.starts_with(|c: char| c.is_ascii_uppercase()) {
+                variant = snake(text.split(|c: char| !c.is_alphanumeric()).next().unwrap());
+                let inline = text
+                    .split_once("{ ")
+                    .and_then(|(_, f)| f.strip_suffix(" },"));
+                let fields = inline
+                    .into_iter()
+                    .flat_map(|f| f.split(", "))
+                    .filter_map(field);
+                ty.variants.insert(variant.clone(), fields.collect());
+            } else if indent == if is_enum { 8 } else { 4 } {
+                ty.variants.get_mut(&variant).unwrap().extend(field(text));
+            }
+        }
+        types.insert(name.to_string(), ty);
+    }
+    types
+}
+
+/// Without this, a new event or field passes every test and stays without
+/// protection.
+#[test]
+fn every_event_and_field_of_the_source_is_in_the_contract() {
+    let (c, d) = (Contract::jsonl(), Contract::daemon());
+    let mut missing = Vec::new();
+    let mut compare = |what: String, fields: &BTreeSet<String>, shape: Option<&Value>| {
+        let Some(shape) = shape else {
+            missing.push(what);
+            return;
+        };
+        let Some(listed) = shape.as_object() else {
+            // `"@type"`: a struct, compared on its own below.
+            assert!(fields.is_empty(), "{what}: {shape} hides {fields:?}");
+            return;
+        };
+        for f in fields {
+            if !listed.contains_key(f) && !listed.contains_key(&format!("{f}?")) {
+                missing.push(format!("{what}.{f}"));
+            }
+        }
+    };
+    let events: Vec<_> =
+        c.0.as_object()
+            .unwrap()
+            .iter()
+            .filter(|(k, _)| k.ends_with("events"))
+            .collect();
+    for (name, ty) in source_types(include_str!("../src/events.rs")) {
+        let shape = match name.as_str() {
+            "FileEntry" => Some("file"),
+            "FileProgressEntry" => Some("file_progress"),
+            "TrackerStatus" => Some("tracker"),
+            "TorrentStats" => Some("torrent_stats"),
+            // Text values, listed where they are used.
+            "Phase" | "DaemonApply" => continue,
+            _ => None,
+        };
+        for (variant, fields) in &ty.variants {
+            if ty.tag.as_deref() == Some("event") {
+                let shape = events.iter().find_map(|(_, list)| list.get(variant));
+                // The fields of a boxed struct are checked on the struct.
+                compare(format!("event {variant}"), fields, shape);
+            } else {
+                compare(name.clone(), fields, shape.map(|s| &c.0["types"][s]));
+            }
+        }
+    }
+    let jobs = source_types(include_str!("../src/jobs.rs"));
+    for (variant, fields) in &jobs["JobEvent"].variants {
+        compare(
+            format!("job event {variant}"),
+            fields,
+            d.map("notifications").get(variant),
+        );
+    }
+    for (ty, shape) in [("JobInfo", "job"), ("JobProgress", "progress")] {
+        compare(
+            ty.into(),
+            &jobs[ty].variants[""],
+            Some(&d.0["types"][shape]),
+        );
+    }
+    assert!(
+        missing.is_empty(),
+        "add to tests/contract/ (see its README.md): {missing:#?}"
+    );
+}
+
+/// The reader must not go blind when the source changes its looks.
+#[test]
+fn the_source_is_read_as_serde_sees_it() {
+    let types = source_types(include_str!("../src/events.rs"));
+    let read: BTreeSet<_> = types["JsonEvent"].variants.keys().cloned().collect();
+    let error = serde_json::from_value::<kget::JsonEvent>(json!({"event": "?"})).unwrap_err();
+    let error = error.to_string();
+    let known = error
+        .split_once("expected")
+        .unwrap()
+        .1
+        .split('`')
+        .skip(1)
+        .step_by(2);
+    assert_eq!(read, known.map(String::from).collect());
+    let c = Contract::jsonl();
+    for (name, shape) in c.map("events") {
+        if name == "torrent_stats" {
+            continue; // a boxed struct
+        }
+        let fields: BTreeSet<_> = shape
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(|k| k.trim_end_matches('?').to_string())
+            .collect();
+        assert!(
+            fields.is_subset(&types["JsonEvent"].variants[name]),
+            "{name}: read {:?}, the contract has {fields:?}",
+            types["JsonEvent"].variants[name]
+        );
+    }
+}
+
 /// Read `sample` as a `T` and write it back: nothing may get lost.
 fn round_trip<T: Serialize + DeserializeOwned>(what: &str, sample: &Value) -> Value {
     let read: T = serde_json::from_value(sample.clone()).unwrap_or_else(|e| {
@@ -228,6 +439,11 @@ fn whole_type<T: Serialize + DeserializeOwned>(c: &Contract, what: &str, shape: 
         let back = round_trip::<T>(what, &c.sample(shape, n, false));
         let problems = c.problems(shape, &back, true);
         assert!(problems.is_empty(), "{what}: {problems:#?}\n{back}");
+        let new = unlisted(c, shape, &back, "");
+        assert!(
+            new.is_empty(),
+            "{what}: not in tests/contract/ yet: {new:?}"
+        );
         round_trip::<T>(what, &c.sample(shape, n, true));
     }
 }
