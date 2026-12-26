@@ -1794,6 +1794,7 @@ async fn a_replacement_that_fails_its_checksum_brings_the_first_file_back() {
     let again = run("repeat", json!({"id": f["id"], "replace": true}));
     assert_eq!(again["state"], "completed", "{again:#}");
     assert_eq!(files(), first, "nothing else is left in the folder");
+    daemon.shutdown(&dirs);
 }
 
 /// An error whose text has a link right after a curly quote is logged, and the
