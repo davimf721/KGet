@@ -228,7 +228,8 @@ needed without a terminal or with `--jsonl`. Every downloaded file is checked ag
 install is left to your AUR helper, and so is anything `kget update` did not install (a build in `target/`, Nix, an
 rpm package, a global Scoop install, a `kget` inside another program's AppImage or app): it says what to run
 instead. On Windows, the installer or package manager opens in its own window and
-`kget` exits so it can be replaced.
+`kget` exits so it can be replaced. The macOS app also updates itself: it looks for a new version once a day (Settings >
+General turns that off) or with KGet > Check for Updates..., and downloads it only after you click Update.
 
 ### Protocols
 
@@ -585,7 +586,7 @@ Every line is one JSON object with `"v": 1` and an `event` field:
 {"v":1,"event":"phase","phase":"verifying","algorithm":"sha256"}         // hashing started
 {"v":1,"event":"verified","algorithm":"sha256","hash":"…","ok":true}
 {"v":1,"event":"phase","phase":"extracting"}                             // --extract
-{"v":1,"event":"saved","path":"/abs/path/file.iso","bytes":1048576}
+{"v":1,"event":"saved","path":"/abs/path/file.iso","bytes":1048576,"kept_existing":false}
 {"v":1,"event":"duplicate","kind":"content","action":"linked","path":"/abs/older/copy.iso"} // --dedupe
 {"v":1,"event":"completed"}
 {"v":1,"event":"error","code":"http_404","message":"…","retryable":false}
