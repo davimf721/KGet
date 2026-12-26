@@ -87,7 +87,7 @@ La mayoría de las herramientas de descarga son demasiado simples (clones de wge
 - **REPL interactivo** (`--interactive`) — todas las opciones de descarga de la CLI, lotes, retry, checksums, autocompletado con Tab, historial persistente, Ctrl+C para pausar
 
 ### GUIs
-- **App macOS nativa** — SwiftUI, sidebar `NavigationSplitView`, monitor de portapapeles, drag-and-drop de URLs, sparkline de velocidad, pestaña de historial, Share Extension, menú bar
+- **App macOS nativa** — SwiftUI, sidebar `NavigationSplitView`, monitor de portapapeles, drag-and-drop de URLs, sparkline de velocidad, pestaña de historial, contenido de un ZIP antes de descargar, Share Extension, menú bar
 - **GUI multiplataforma egui** (`kget-gui`, o `kget --gui`) — diseño inspirado en Apple, modo oscuro/claro adaptativo, navegación en sidebar, barra de progreso con shimmer
 - **Interfaz de terminal** (`kget tui`) — cola, detalles e historial a pantalla completa en cualquier terminal
 - **Extensión de navegador** — Chrome, Edge, Brave, Firefox: envía enlaces (o todas las descargas) a KGet
@@ -479,7 +479,7 @@ Ejecuta `kget --help` para la lista completa.
 | `--save-credentials` | Guarda en el llavero las contraseñas que usa esta descarga |
 | `--credentials <acción> [destino]` | `list`, `status`, `add <destino>`, `delete <destino>` |
 | `-H, --header "Nombre: Valor"` | Header HTTP extra (repetible) |
-| `--no-auto-referer` | No envía el origen de la URL como `Referer` en las descargas HTTP; config: `optimization.auto_referer` |
+| `--no-auto-referer` | No envía el origen de la URL como `Referer` en las descargas HTTP y en `--preview-zip`; config: `optimization.auto_referer` |
 | `--sha256 <hash>` | Verificar SHA-256 después de la descarga |
 | `--checksum <alg:hex>` | Verificar con sha256, sha512, sha1, md5 o blake3 |
 | `--checksum-url <url>` | Verificar contra un archivo de checksums (GNU, BSD o solo hash) |

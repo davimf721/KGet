@@ -478,7 +478,8 @@ enum DaemonAction {
 enum ConfigAction {
     /// Save one setting; an empty value goes back to the default
     Set {
-        /// daemon.download_dir, ytdlp_path or bandwidth.limit (whole queue, bytes per second or 500K, 2M)
+        /// daemon.download_dir, ytdlp_path, bandwidth.limit (whole queue, bytes per second or 500K, 2M)
+        /// or optimization.auto_referer (true or false)
         key: String,
         /// New value ("" = the default)
         #[arg(allow_hyphen_values = true)]
@@ -1066,16 +1067,13 @@ fn main() {
 }
 
 /// `kget --preview-zip`; returns the exit code.
-fn preview_zip(args: &Args, mut config: Config) -> i32 {
-    // A proxy password saved with `--save-config` lives in the keychain.
-    kget::credentials::fill_proxy_password(&mut config.proxy);
-    let run = || -> Result<_, BoxError> {
-        let options = kget::http::ClientOptions::with_timeout_secs(args.timeout);
-        let client = kget::http::build_download_client(&config.proxy, &options)?;
-        let headers = runner::parse_extra_headers(&args.header);
-        kget::zip_preview::inspect_zip_target(&args.url, &client, &headers)
+fn preview_zip(args: &Args, config: &Config) -> i32 {
+    let options = kget::ZipPreviewOptions {
+        headers: runner::parse_extra_headers(&args.header),
+        timeout_secs: args.timeout,
+        ..kget::ZipPreviewOptions::from_config(config)
     };
-    match run() {
+    match kget::preview_zip(&args.url, &options) {
         Ok(entries) if args.jsonl => {
             println!("{}", kget::zip_preview::zip_preview_json_line(&entries));
             0
@@ -1293,7 +1291,7 @@ fn real_main() -> Result<i32, BoxError> {
         }
         quit_quietly_on_a_closed_stdout();
         args.overrides().apply(&mut config);
-        return Ok(preview_zip(&args, config));
+        return Ok(preview_zip(&args, &config));
     }
 
     if args.expand_url {

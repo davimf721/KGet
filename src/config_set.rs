@@ -12,7 +12,12 @@ use std::io::ErrorKind;
 use std::path::Path;
 
 /// The settings `kget config set` can save.
-pub const KEYS: &[&str] = &["daemon.download_dir", "ytdlp_path", "bandwidth.limit"];
+pub const KEYS: &[&str] = &[
+    "daemon.download_dir",
+    "ytdlp_path",
+    "bandwidth.limit",
+    "optimization.auto_referer",
+];
 
 /// Why [`set`] saved nothing.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,7 +67,7 @@ pub fn set(key: &str, value: &str) -> Result<ConfigEvent, ConfigSetError> {
     })
 }
 
-/// `value` as it is stored; `null` is the default.
+/// `value` as it is stored; `null` is the default, except for on/off settings.
 fn parse(key: &str, value: &str) -> Result<Value, ConfigSetError> {
     if !KEYS.contains(&key) {
         return Err(error(
@@ -71,6 +76,17 @@ fn parse(key: &str, value: &str) -> Result<Value, ConfigSetError> {
         ));
     }
     let value = value.trim();
+    if key == "optimization.auto_referer" {
+        // Never `null`: `config.json` would not load with it.
+        return match value {
+            "true" | "" => Ok(true.into()),
+            "false" => Ok(false.into()),
+            _ => Err(error(
+                "config_invalid_value",
+                format!("{key}: '{value}' is neither true nor false"),
+            )),
+        };
+    }
     if value.is_empty() {
         return Ok(Value::Null);
     }
@@ -244,6 +260,18 @@ mod tests {
             assert_eq!(parse(key, "").unwrap(), Value::Null);
             assert_eq!(parse(key, "a/b").unwrap_err().code, "config_invalid_value");
         }
+        let referer = |v| parse("optimization.auto_referer", v);
+        assert_eq!(referer("false").unwrap(), json!(false));
+        for on in ["true", "", " "] {
+            assert_eq!(referer(on).unwrap(), json!(true), "{on:?}");
+        }
+        for bad in ["yes", "1", "null"] {
+            assert_eq!(
+                referer(bad).unwrap_err().code,
+                "config_invalid_value",
+                "{bad}"
+            );
+        }
         assert_eq!(
             parse("proxy.password", "x").unwrap_err().code,
             "config_unknown_key"
@@ -265,6 +293,13 @@ mod tests {
             RestartRequired
         );
         assert_eq!(status(key, Value::Null, reply(old)), Reloaded);
+
+        // Before 1.9.2 there was no automatic `Referer`.
+        let key = "optimization.auto_referer";
+        let old = json!({"config": {"optimization": {"max_connections": 4}}});
+        let off = json!({"config": {"optimization": {"auto_referer": false}}});
+        assert_eq!(status(key, json!(false), reply(old)), RestartRequired);
+        assert_eq!(status(key, json!(false), reply(off)), Reloaded);
 
         let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let uses = json!({"download_dir": a.path().canonicalize().unwrap()});
