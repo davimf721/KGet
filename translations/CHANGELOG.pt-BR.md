@@ -7,6 +7,56 @@ Todas as mudanças notáveis neste projeto serão documentadas neste arquivo.
 O formato é baseado em [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 e este projeto adere ao [Versionamento Semântico](https://semver.org/spec/v2.0.0.html).
 
+## [1.9.3] - 2026-12-26
+
+**Atualização de segurança: todos devem atualizar.** Ela corrige duas falhas, descritas em Segurança, abaixo:
+o KGet mostrava e gravava a senha de uma URL como `https://usuario:senha@host/arquivo` (se você usou uma assim, troque
+essa senha) e, com `--hf-cache`, um servidor malicioso podia criar ou apagar arquivos fora do cache.
+No Windows com Scoop, vindo da 1.9.1 ou da 1.9.2, rode `scoop update kget` em vez de `kget update`.
+Se você usa o `kget daemon`, reinicie-o depois de atualizar: `kget daemon stop` e então `kget daemon`.
+
+### Corrigido
+- **`kget update` com o Scoop:** a partir do PowerShell 7, ele dizia que a atualização seguia em uma janela nova, mas o
+  Scoop parava ali com "Hash check failed!" e a versão antiga ficava. Na 1.9.1 e na 1.9.2, rode `scoop update kget`.
+- **App de desktop (Linux e Windows):** um nome longo de arquivo ou pasta com acentos, ou em outro
+  alfabeto, podia derrubar a janela. Agora o corte respeita os caracteres.
+- **Modo interativo:** um comando desconhecido como `não`, ou Tab depois de um espaço inseparável,
+  não derruba mais o `kget --interactive`.
+- **Hugging Face:** um nome de revisão em outro alfabeto não derruba mais o
+  download e, na biblioteca, `HfRef::parse` devolve um erro para um texto assim em vez de um panic.
+- **Daemon:** uma mensagem de erro com um link logo depois de aspas curvas ou de uma letra acentuada
+  fazia o daemon parar de salvar a fila, e os downloads seguintes se perdiam se ele fosse encerrado
+  à força.
+
+### Segurança
+- **Senhas em URLs eram mostradas e gravadas:** o usuário e a senha de uma URL como
+  `https://usuario:senha@host/arquivo` se repetiam nas mensagens de erro (um login recusado, por exemplo), no
+  terminal, no `--jsonl`, nos erros do daemon e do histórico de downloads, no arquivo `.kget` de um download parcial e
+  no progresso que o servidor MCP envia a um agente de IA. Agora ficam fora de tudo isso. Só afeta quem escreveu uma
+  senha dentro de uma URL.
+- **O que esta versão limpa:** o histórico de downloads (`history.db`), na primeira vez que é aberto, e os downloads
+  concluídos da fila do daemon (`jobs.db`), quando o daemon inicia.
+- **O que ela não consegue limpar:** logs e saídas de terminal salvos, o histórico do seu shell, backups, um histórico
+  danificado guardado como `history.db.corrupt` e o que um agente de IA já recebeu. O arquivo `.kget` de um download
+  parcial antigo só é limpo quando o download é retomado; se você desistiu dele, apague os arquivos `.part` e `.kget`.
+  Itens na fila, pausados, com falha ou cancelados mantêm a senha em `jobs.db`, porque precisam dela para recomeçar;
+  `kget queue cancel <id>` (se ainda não terminou) e `kget queue remove <id>` a apagam. Se uma senha sua esteve numa
+  URL, troque-a.
+- **`daemon.log` e `daemon.log.1` antigos:** também podem ter senhas, e esta versão não os limpa. Se você usou senha em
+  URL com o daemon, pare-o, apague os dois arquivos e troque a senha.
+- **Downloads não terminados do app de desktop (Linux e Windows):** os nomes e os textos de erro gravados em
+  `gui-downloads.json` pela 1.9.0 à 1.9.2 podem ter uma senha. Eles são limpos quando a janela abre com o daemon
+  desligado.
+- **`--hf-cache` com um servidor malicioso:** o KGet usava o id de commit enviado pelo servidor do Hugging Face como
+  nome de pasta, sem conferir. Um servidor malicioso podia fazer o KGet criar ou apagar arquivos fora do cache e, no
+  Windows ou num sistema de arquivos sem links simbólicos, gravar um arquivo com o conteúdo que quisesse. Afeta da
+  1.8.0 à 1.9.2, só com `--hf-cache` (ou `hf_cache` no daemon e na biblioteca), e pesa mais se `HF_ENDPOINT` ou
+  `KGET_HF_ENDPOINT` aponta para um espelho que você não controla. Agora o id precisa ser um id de commit de verdade.
+
+### Desenvolvimento
+- O CI roda um `kget update` de verdade no Windows: da 1.9.1 para a última release, com um `kget.exe` solto, o `.msi` e
+  o Scoop, tanto com a 1.9.1 publicada como com o código do pull request.
+
 ## [1.9.2] - 2026-12-25
 
 ### Adicionado
