@@ -1183,6 +1183,35 @@ fn start_detached(program: &str, args: &[String]) -> Result<(), UpdateFailed> {
     started.map_err(|e| UpdateFailed(format!("cannot start {program}: {e}")))
 }
 
+/// The environment of the new window, as the block `CreateProcessW` takes
+/// (`NAME=value`, each ended by a NUL, and one more NUL): `vars` without
+/// `PSModulePath`. PowerShell 7 puts its own modules in that variable; the
+/// Windows PowerShell 5.1 of the window would load those, lose
+/// `Get-FileHash`, and Scoop would refuse the new version with "Hash check
+/// failed!". Without the variable, 5.1 uses its own modules.
+#[cfg(any(windows, test))]
+fn window_environment(
+    vars: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+    encode: impl Fn(&std::ffi::OsStr) -> Vec<u16>,
+) -> Vec<u16> {
+    let mut block = Vec::new();
+    for (name, value) in vars {
+        if name.eq_ignore_ascii_case("PSModulePath") {
+            continue;
+        }
+        block.extend(encode(&name));
+        block.push(u16::from(b'='));
+        block.extend(encode(&value));
+        block.push(0);
+    }
+    // An empty block is two NULs.
+    if block.is_empty() {
+        block.push(0);
+    }
+    block.push(0);
+    block
+}
+
 /// `CreateProcessW` with `CREATE_NEW_CONSOLE`, no inherited handles and no
 /// `STARTF_USESTDHANDLES`, so the program reads and writes its new window.
 /// `std::process::Command` always passes kget's handles instead: the
@@ -1194,7 +1223,8 @@ fn start_in_new_console(program: &str, args: &[String]) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{
-        CREATE_NEW_CONSOLE, CreateProcessW, PROCESS_INFORMATION, STARTUPINFOW,
+        CREATE_NEW_CONSOLE, CREATE_UNICODE_ENVIRONMENT, CreateProcessW, PROCESS_INFORMATION,
+        STARTUPINFOW,
     };
 
     let exe = find_program(program, std::env::var_os("PATH").as_deref()).ok_or_else(|| {
@@ -1207,12 +1237,15 @@ fn start_in_new_console(program: &str, args: &[String]) -> std::io::Result<()> {
         .encode_utf16()
         .chain(Some(0))
         .collect();
+    let environment: Vec<u16> =
+        window_environment(std::env::vars_os(), |s| s.encode_wide().collect());
     // SAFETY: both structs are plain data for which all zeros is valid.
     let mut startup: STARTUPINFOW = unsafe { std::mem::zeroed() };
     startup.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
     let mut info: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: the strings are NUL-terminated UTF-16 that outlive the call,
-    // the command line buffer is writable as CreateProcessW requires, and
+    // the command line buffer is writable as CreateProcessW requires, the
+    // environment is a UTF-16 block ended by two NULs, as its flag says, and
     // the null pointers are the documented defaults.
     let ok = unsafe {
         CreateProcessW(
@@ -1221,8 +1254,8 @@ fn start_in_new_console(program: &str, args: &[String]) -> std::io::Result<()> {
             std::ptr::null(),
             std::ptr::null(),
             0,
-            CREATE_NEW_CONSOLE,
-            std::ptr::null(),
+            CREATE_NEW_CONSOLE | CREATE_UNICODE_ENVIRONMENT,
+            environment.as_ptr().cast(),
             std::ptr::null(),
             &startup,
             &mut info,
@@ -1838,6 +1871,30 @@ mod tests {
         assert_eq!(windows_command_line(&[r"C:\no\space"]), r"C:\no\space");
         // Shell characters are plain text: no shell reads this line.
         assert_eq!(windows_command_line(&["a&b|c"]), "a&b|c");
+    }
+
+    /// Only `PSModulePath` is taken out, whatever its case (KGE-133).
+    #[test]
+    fn the_new_window_gets_the_environment_without_psmodulepath() {
+        let block = |vars: &[(&str, &str)]| {
+            let vars = vars.iter().map(|(k, v)| (k.into(), v.into()));
+            let units = window_environment(vars, |s| {
+                s.to_str().unwrap().encode_utf16().collect::<Vec<u16>>()
+            });
+            String::from_utf16(&units).unwrap()
+        };
+        assert_eq!(
+            block(&[
+                ("=C:", r"C:\Users"),
+                ("Path", r"C:\a;C:\b"),
+                ("PSModulePath", r"C:\Program Files\PowerShell\7\Modules"),
+                ("PSMODULEPATH", "x"),
+                ("PSModulePathOld", "kept"),
+                ("SCOOP", "D:\\ação"),
+            ]),
+            "=C:=C:\\Users\0Path=C:\\a;C:\\b\0PSModulePathOld=kept\0SCOOP=D:\\ação\0\0"
+        );
+        assert_eq!(block(&[("PSModulePath", "x")]), "\0\0");
     }
 
     #[test]
