@@ -376,9 +376,13 @@ fn scheduling_without_a_daemon_is_refused() {
 /// The index of a ZIP with `count` files of 5 bytes, `f0.txt`, `f1.txt`...
 /// A preview reads nothing else.
 fn zip_with(count: u16) -> Vec<u8> {
+    zip_named(count, |i| format!("f{i}.txt"))
+}
+
+fn zip_named(count: u16, name: impl Fn(u16) -> String) -> Vec<u8> {
     let mut out = Vec::new();
     for i in 0..count {
-        let name = format!("f{i}.txt");
+        let name = name(i);
         let mut entry = [0u8; 46];
         entry[..4].copy_from_slice(b"PK\x01\x02");
         entry[20..24].copy_from_slice(&5u32.to_le_bytes()); // compressed
@@ -433,6 +437,30 @@ async fn auto_referer_and_remote_zip_preview() {
     })
     .await
     .unwrap();
+}
+
+/// 1000 names of 60 KB, the longest a hostile archive can use.
+#[test]
+fn zip_preview_answers_stay_small() {
+    let env = Env::new();
+    let zip = zip_named(1000, |i| format!("{i}{}", "n".repeat(60_000)));
+    std::fs::write(env.root.join("long.zip"), zip).unwrap();
+    let mut s = Session::start(&env);
+    for (id, limit, max) in [(10, 200, 200_000), (11, 2000, 2_000_000)] {
+        let r = s.tool(
+            id,
+            "preview_zip",
+            json!({"path": "long.zip", "limit": limit}),
+        );
+        let size = r.to_string().len();
+        assert!(size < max, "limit {limit}: {size} bytes");
+        let data = &r["result"]["structuredContent"];
+        assert_eq!(data["total_entries"], 1000);
+        assert_eq!(data["truncated"], true);
+        assert_eq!(data["entries"][0]["name_truncated"], true);
+        let text = r["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("too long to show in full"), "{size}");
+    }
 }
 
 #[test]

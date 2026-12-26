@@ -18,6 +18,11 @@ const MAX_WAIT_SECS: u64 = 3600;
 /// can have hundreds of thousands, too many for an agent's context.
 const DEFAULT_ENTRIES: u64 = 200;
 const MAX_ENTRIES: u64 = 2000;
+/// Room for the names in a `preview_zip` answer, per entry of the limit
+/// (64 KB by default): the archive chooses them, up to 64 KB each.
+const NAME_BYTES_PER_ENTRY: usize = 320;
+/// Longer names are cut.
+const MAX_NAME_BYTES: usize = 1024;
 /// Connect and response timeout of `preview_zip`.
 const PREVIEW_TIMEOUT_SECS: u64 = 30;
 
@@ -217,7 +222,7 @@ pub fn definitions() -> Vec<Value> {
                     "path": { "type": "string", "description": "Archive already on disk, relative to the download directory (or absolute inside it)." },
                     "headers": { "type": "object", "additionalProperties": { "type": "string" }, "description": "With `url`: extra HTTP request headers." },
                     "auto_referer": { "type": "boolean", "description": "With `url`: send the URL's own origin as Referer, as `download` does. Default: the user's setting, normally true." },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": MAX_ENTRIES, "description": "Maximum entries to return, default 200. The totals always count the whole archive." }
+                    "limit": { "type": "integer", "minimum": 1, "maximum": MAX_ENTRIES, "description": "Maximum entries to return, default 200; fewer if the names are very long. The totals always count the whole archive." }
                 },
                 "additionalProperties": false
             },
@@ -724,7 +729,7 @@ fn preview_zip(ctx: &ToolContext, args: &Value) -> Result<ToolResult, RpcError> 
     if let Some(on) = args.get("auto_referer").and_then(Value::as_bool) {
         options.auto_referer = on;
     }
-    let mut entries =
+    let entries =
         crate::preview_zip(&target, &options).map_err(|e| RpcError::internal(e.to_string()))?;
     let (files, size, compressed_size) = crate::zip_preview::totals(&entries);
     let total = entries.len();
@@ -733,12 +738,17 @@ fn preview_zip(ctx: &ToolContext, args: &Value) -> Result<ToolResult, RpcError> 
         .and_then(Value::as_u64)
         .unwrap_or(DEFAULT_ENTRIES)
         .clamp(1, MAX_ENTRIES);
-    entries.truncate(limit as usize);
+    let (entries, cut_names) = bounded_entries(entries, limit as usize);
     let mut summary = format!("{files} file(s), {size} bytes uncompressed.");
     if entries.len() < total {
         summary.push_str(&format!(
             " Only the first {} of {total} entries are listed.",
             entries.len()
+        ));
+    }
+    if cut_names > 0 {
+        summary.push_str(&format!(
+            " {cut_names} name(s) too long to show in full (`name_truncated`)."
         ));
     }
     Ok(ToolResult::ok(
@@ -752,6 +762,35 @@ fn preview_zip(ctx: &ToolContext, args: &Value) -> Result<ToolResult, RpcError> 
             "entries": entries,
         }),
     ))
+}
+
+/// The first entries, at most `limit` and with a bounded size, and how many of
+/// their names were cut.
+fn bounded_entries(entries: Vec<crate::ZipEntryInfo>, limit: usize) -> (Vec<Value>, usize) {
+    let mut room = limit * NAME_BYTES_PER_ENTRY;
+    let mut listed = Vec::new();
+    let mut cut_names = 0;
+    for mut entry in entries.into_iter().take(limit) {
+        let mut end = entry.name.len().min(MAX_NAME_BYTES);
+        while !entry.name.is_char_boundary(end) {
+            end -= 1;
+        }
+        let cut = end < entry.name.len();
+        entry.name.truncate(end);
+        // As sent: a control character takes six bytes in JSON.
+        let size = json!(entry.name).to_string().len();
+        if size > room && !listed.is_empty() {
+            break;
+        }
+        room = room.saturating_sub(size);
+        let mut value = json!(entry);
+        if cut {
+            value["name_truncated"] = json!(true);
+            cut_names += 1;
+        }
+        listed.push(value);
+    }
+    (listed, cut_names)
 }
 
 fn parse_algorithm(name: &str) -> Result<ChecksumAlgorithm, RpcError> {
@@ -781,6 +820,43 @@ fn config(ctx: &ToolContext) -> Result<ToolResult, RpcError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The archive chooses the names: they must not fill the agent's context.
+    #[test]
+    fn long_zip_names_are_bounded() {
+        let entries = |name: &str, count| {
+            let entry = crate::ZipEntryInfo {
+                name: name.into(),
+                uncompressed_size: 5,
+                compressed_size: 5,
+                is_directory: false,
+                crc32: 0,
+                compression_method: 0,
+            };
+            vec![entry; count]
+        };
+        for name in [
+            "n".repeat(60_000),
+            "\u{1}".repeat(60_000),
+            "é".repeat(30_000),
+        ] {
+            for (limit, max) in [(200, 100_000), (2000, 1_000_000)] {
+                let (listed, cut) = bounded_entries(entries(&name, 3000), limit);
+                assert!(!listed.is_empty() && listed.len() < limit);
+                assert_eq!(cut, listed.len());
+                assert_eq!(listed[0]["name_truncated"], true);
+                assert!(json!(listed).to_string().len() < max);
+            }
+            // One entry is always listed.
+            assert_eq!(bounded_entries(entries(&name, 3), 1).0.len(), 1);
+        }
+        // Ordinary names reach the limit, whole.
+        let name = format!("folder/{}.txt", "a".repeat(200));
+        let (listed, cut) = bounded_entries(entries(&name, 3000), 2000);
+        assert_eq!((listed.len(), cut), (2000, 0));
+        assert_eq!(listed[0]["name"], name);
+        assert!(listed[0].get("name_truncated").is_none());
+    }
 
     #[test]
     fn definitions_are_valid_schemas() {
