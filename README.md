@@ -456,13 +456,14 @@ The daemon's queue shares one global speed limit. Set it per local time range in
 
 ```json
 "bandwidth": {
+  "limit": 4194304,
   "profiles": [{"name": "work", "start": "08:00", "end": "18:00", "limit": 2097152}],
   "metered": {"mode": "limit", "limit": 262144}
 }
 ```
 
 `limit` is in bytes per second (`null` or `0` = unlimited). A range can cross midnight (`"23:00"` to `"06:00"`); where
-ranges overlap the lowest limit wins, and outside every range there is no global limit. The daemon switches ranges on
+ranges overlap the lowest limit wins, and outside every range the fixed `bandwidth.limit` holds, if there is one. The daemon switches ranges on
 time and running downloads follow the new speed without restarting. Edit the file, then run `kget daemon reload`.
 
 ```bash
@@ -470,6 +471,7 @@ kget queue throttle on               # metered network: limit the queue (bandwid
 kget queue throttle on --limit 500K  # ... at another rate
 kget queue throttle on --pause       # ... or pause it
 kget queue throttle off              # back to the profiles; resumes the jobs it paused
+kget config set bandwidth.limit 2M   # fixed limit for the whole queue, while no range holds ("" removes it)
 kget queue throttle                  # show the limit in force (also in `kget queue list` and `kget --doctor`)
 ```
 
@@ -671,6 +673,7 @@ Run `kget --help` for the full list.
 | Subcommand | Description |
 |------------|-------------|
 | `kget daemon [--foreground] [status\|stop]` | Background download daemon |
+| `kget config set KEY VALUE [--json]` | Save `daemon.download_dir`, `ytdlp_path` or `bandwidth.limit` (whole queue) in `config.json` and tell the running daemon |
 | `kget queue add\|list\|status\|cancel\|pause\|resume\|rm\|watch` | Manage the daemon's queue |
 | `kget mcp [--root DIR]` | MCP server for AI agents (stdio) |
 | `kget tui [--daemon\|--local]` | Terminal UI |

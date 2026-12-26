@@ -377,6 +377,11 @@ fn parse_http_version(s: &str) -> Result<kget::http::HttpVersion, String> {
 enum Command {
     /// Run the background download daemon (`daemon status`, `daemon stop`)
     Daemon(DaemonArgs),
+    /// Save one setting in config.json and tell the running daemon
+    Config {
+        #[command(subcommand)]
+        action: ConfigAction,
+    },
     /// Manage the daemon's download queue
     Queue {
         #[command(subcommand)]
@@ -450,6 +455,21 @@ enum DaemonAction {
     Stop,
     /// Make the running daemon reread config.json (rules, tags, bandwidth); running jobs go on
     Reload,
+}
+
+#[derive(clap::Subcommand, Debug)]
+enum ConfigAction {
+    /// Save one setting; an empty value goes back to the default
+    Set {
+        /// daemon.download_dir, ytdlp_path or bandwidth.limit (whole queue, bytes per second or 500K, 2M)
+        key: String,
+        /// New value ("" = the default)
+        #[arg(allow_hyphen_values = true)]
+        value: String,
+        /// Print one JSON line
+        #[arg(long = "json")]
+        json: bool,
+    },
 }
 
 #[derive(clap::Subcommand, Debug)]
@@ -771,6 +791,9 @@ fn absolute_source(url: &str) -> String {
 /// `kget daemon|queue|mcp …`.
 fn run_command(cmd: &Command) -> Result<i32, BoxError> {
     match cmd {
+        Command::Config {
+            action: ConfigAction::Set { key, value, json },
+        } => Ok(kget::config_set::command(key, value, *json)),
         Command::Daemon(d) => match &d.action {
             Some(DaemonAction::Status { json }) => daemon_cli::status(*json),
             Some(DaemonAction::Stop) => daemon_cli::stop(),
