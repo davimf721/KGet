@@ -5,6 +5,8 @@
 //! Like `resume_tests.rs`, a tiny blocking HTTP server is used: these tests
 //! need to throttle, stall and swap the served file between requests.
 
+mod common;
+
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
@@ -831,7 +833,7 @@ fn kget_with_file_limit(dir: &Path, args: &[&str]) -> std::process::Output {
     std::process::Command::new("/bin/sh")
         .arg("-c")
         .arg(script)
-        .arg(env!("CARGO_BIN_EXE_kget"))
+        .arg(common::kget())
         .args(args)
         .current_dir(dir)
         .env("HOME", dir)
@@ -859,7 +861,7 @@ fn cli_simple_write_error_fails_keeps_part_and_resumes_byte_identical() {
     assert!(part_len > 0 && part_len < body.len() as u64, "{part_len}");
     assert_eq!(srv.log().len(), 1, "a write error is not retried");
 
-    let o = std::process::Command::new(env!("CARGO_BIN_EXE_kget"))
+    let o = std::process::Command::new(common::kget())
         .args(["-q", "-c", "-O", out.to_str().unwrap(), &url])
         .current_dir(dir.path())
         .env("HOME", dir.path())

@@ -87,7 +87,7 @@ A maioria das ferramentas de download é simples demais (clones de wget com cone
 - **REPL interativo** (`--interactive`) — todas as opções de download da CLI, lote, retry, checksums, Tab para completar, histórico persistente, Ctrl+C para pausar
 
 ### GUIs
-- **App macOS nativo** — SwiftUI, sidebar `NavigationSplitView`, monitor de clipboard, drag-and-drop de URLs, sparkline de velocidade, aba de histórico, Share Extension, menu bar
+- **App macOS nativo** — SwiftUI, sidebar `NavigationSplitView`, monitor de clipboard, drag-and-drop de URLs, sparkline de velocidade, aba de histórico, conteúdo de um ZIP antes de baixar, Share Extension, menu bar
 - **GUI multiplataforma egui** (`kget-gui`, ou `kget --gui`) — design inspirado no Apple, modo escuro/claro adaptativo, navegação em sidebar, barra de progresso com shimmer
 - **Interface de terminal** (`kget tui`) — fila, detalhes e histórico em tela cheia em qualquer terminal
 - **Extensão de navegador** — Chrome, Edge, Brave, Firefox: envie links (ou todos os downloads) para o KGet
@@ -352,6 +352,7 @@ mensagem clara. Downloads Metalink buscam chunks de todos os mirrors ao mesmo te
 ```bash
 kget daemon                          # inicia o daemon em segundo plano (--foreground para ficar em primeiro plano)
 kget queue add -a https://example.com/grande.iso --wait   # enfileira um download e acompanha
+kget queue add --glob "https://example.com/parte[01-20].zip"   # um job por URL do padrão
 kget queue add https://example.com/grande.iso --at "03:00"   # começa às 03:00, mesmo com o terminal fechado
 kget queue throttle on --limit 500K   # rede limitada: limita a fila inteira (--pause pausa; off volta aos perfis)
 kget queue when-done shutdown        # desliga quando a fila terminar (sleep, command "<cmd>", off, cancel; --always)
@@ -491,6 +492,7 @@ Rode `kget --help` para a lista completa.
 | `--hf-cache` | `hf://`: grava no cache do hub do Hugging Face |
 | `-t, --torrent` | Força torrent |
 | `--list-files` | Torrent: lista numerada de arquivos e sai (`torrent-native`) |
+| `--expand-url` | Mostra as URLs que um padrão do `--glob` representa, sem baixar (com `--jsonl`, um evento `url_list` que também traz o caminho de cada arquivo) |
 | `--preview-zip` | Lista os arquivos de um ZIP remoto ou local sem baixá-lo (exige `Range` HTTP para arquivos acima de 8 MiB; respeita `-H`, proxy e `--timeout`; com `--jsonl`, um evento `zip_preview`) |
 | `--select <lista>`, `--select-glob <padrão>` | Torrent: baixa só alguns arquivos (repetível) |
 | `--seed-ratio <r>`, `--seed-time <d>` | Torrent: continua semeando até um ratio / por um tempo (`30m`, `2h`) |
@@ -500,7 +502,7 @@ Rode `kget --help` para a lista completa.
 | `--tag <tag>` | Tag gravada no histórico (repetível); com `--history`: filtra por tag |
 | `--duplicates <política>` | Já baixado: `skip`, `ask`, `download`, `link` |
 | `--dedupe` | Cria hard link para conteúdo idêntico já presente no histórico |
-| `--via-daemon` | Roda o download pelo daemon em segundo plano |
+| `--via-daemon` | Roda o download pelo daemon em segundo plano (com `--glob`, um job por URL) |
 | `--doctor` | Imprime diagnósticos e sai |
 | `--check-update` | Diz se há uma versão nova do KGet (consulta o GitHub, no máximo 3 s; com `--jsonl`, um evento `update`) |
 | `update [--check] [--yes]` | Atualiza o KGet do jeito que ele foi instalado (Homebrew, Scoop, winget/.msi, cargo, .deb, AppImage, app do macOS ou binário solto), conferindo o SHA256 de cada arquivo; `--check` só mostra os passos; `--yes` troca um binário solto sem perguntar (obrigatório sem terminal ou com `--jsonl`) |
@@ -517,6 +519,7 @@ Rode `kget --help` para a lista completa.
 | Subcomando | Descrição |
 |------------|-----------|
 | `kget daemon [--foreground] [status\|stop]` | Daemon de downloads em segundo plano |
+| `kget config set CHAVE VALOR [--json]` | Grava `daemon.download_dir`, `ytdlp_path` ou `bandwidth.limit` (a fila toda) no `config.json` e avisa o daemon em execução |
 | `kget queue add\|list\|status\|cancel\|pause\|resume\|rm\|watch` | Gerencia a fila do daemon |
 | `kget mcp [--root DIR]` | Servidor MCP para agentes de IA (stdio) |
 | `kget tui [--daemon\|--local]` | Interface de terminal |

@@ -64,7 +64,7 @@ struct Args {
 
     /// Expand patterns in URLs: [01-10], [a-z], [1-9:2], {us,eu} (at most 10000 URLs;
     /// -O is then a directory; \[ and \{ are literal brackets)
-    #[arg(long = "glob", conflicts_with = "via_daemon")]
+    #[arg(long = "glob")]
     glob: bool,
 
     /// URL file for the download
@@ -264,6 +264,11 @@ struct Args {
     #[arg(long = "preview-zip", conflicts_with_all = ["batch", "via_daemon"])]
     preview_zip: bool,
 
+    /// Print the URLs a pattern stands for (see --glob) and exit, without downloading.
+    /// With --jsonl, one `url_list` event that also has the path of each file
+    #[arg(long = "expand-url", conflicts_with_all = ["batch", "via_daemon", "preview_zip"])]
+    expand_url: bool,
+
     /// Schedule the download to start at a specific local time (HH:MM, 24-hour).
     /// This terminal waits until then; with --via-daemon the daemon keeps the
     /// schedule, and the first Ctrl+C stops following and leaves the job
@@ -378,6 +383,11 @@ fn parse_http_version(s: &str) -> Result<kget::http::HttpVersion, String> {
 enum Command {
     /// Run the background download daemon (`daemon status`, `daemon stop`)
     Daemon(DaemonArgs),
+    /// Save one setting in config.json and tell the running daemon
+    Config {
+        #[command(subcommand)]
+        action: ConfigAction,
+    },
     /// Manage the daemon's download queue
     Queue {
         #[command(subcommand)]
@@ -462,6 +472,21 @@ enum DaemonAction {
     Stop,
     /// Make the running daemon reread config.json (rules, tags, bandwidth); running jobs go on
     Reload,
+}
+
+#[derive(clap::Subcommand, Debug)]
+enum ConfigAction {
+    /// Save one setting; an empty value goes back to the default
+    Set {
+        /// daemon.download_dir, ytdlp_path or bandwidth.limit (whole queue, bytes per second or 500K, 2M)
+        key: String,
+        /// New value ("" = the default)
+        #[arg(allow_hyphen_values = true)]
+        value: String,
+        /// Print one JSON line
+        #[arg(long = "json")]
+        json: bool,
+    },
 }
 
 #[derive(clap::Subcommand, Debug)]
@@ -550,6 +575,10 @@ enum QueueAction {
 struct QueueAddArgs {
     /// URL, magnet link or .torrent/.meta4 file
     url: String,
+    /// Expand patterns in the URL ([01-10], [a-z], [1-9:2], {us,eu}) and queue
+    /// one job per URL; -O is then a directory
+    #[arg(long = "glob")]
+    glob: bool,
     /// Output file or directory (must be inside the daemon's download directory)
     #[arg(short = 'O', long = "output")]
     output: Option<String>,
@@ -659,7 +688,7 @@ struct QueueAddArgs {
 }
 
 impl QueueAddArgs {
-    fn params(&self) -> Result<SubmitParams, BoxError> {
+    fn params(&self) -> Result<Vec<SubmitParams>, BoxError> {
         let mut job = DownloadJob::new(absolute_source(&self.url));
         job.output = self.output.clone();
         job.protocol = if self.ytdlp {
@@ -714,12 +743,20 @@ impl QueueAddArgs {
             self.seed_time.as_deref(),
         )?;
         job.auto_referer = self.no_auto_referer.then_some(false);
-        let mut params = SubmitParams::from_job(&job, &std::env::current_dir()?);
-        params.scheduled_at = match self.at.as_deref() {
+        let urls = if self.glob {
+            runner::expand_url_patterns(&job.url)?
+        } else {
+            vec![job.url.clone()]
+        };
+        let scheduled_at = match self.at.as_deref() {
             Some(at) => Some(runner::parse_start_time(at)?),
             None => None,
         };
-        Ok(params)
+        let mut all = daemon_cli::glob_submits(&job, &urls, &std::env::current_dir()?)?;
+        for params in &mut all {
+            params.scheduled_at = scheduled_at;
+        }
+        Ok(all)
     }
 }
 
@@ -783,6 +820,9 @@ fn absolute_source(url: &str) -> String {
 /// `kget daemon|queue|mcp …`.
 fn run_command(cmd: &Command) -> Result<i32, BoxError> {
     match cmd {
+        Command::Config {
+            action: ConfigAction::Set { key, value, json },
+        } => Ok(kget::config_set::command(key, value, *json)),
         Command::Daemon(d) => match &d.action {
             Some(DaemonAction::Status { json }) => daemon_cli::status(*json),
             Some(DaemonAction::Stop) => daemon_cli::stop(),
@@ -814,7 +854,7 @@ fn run_command(cmd: &Command) -> Result<i32, BoxError> {
             }
         },
         Command::Queue { action } => match action {
-            QueueAction::Add(a) => daemon_cli::add(&a.params()?, a.wait, a.json, !a.no_start),
+            QueueAction::Add(a) => daemon_cli::add_all(&a.params()?, a.wait, a.json, !a.no_start),
             QueueAction::List { json } => daemon_cli::list(*json),
             QueueAction::Status { id, json } => daemon_cli::job_status(*id, *json),
             QueueAction::Cancel { id } => daemon_cli::job_action("cancel", *id, false),
@@ -1069,6 +1109,63 @@ fn preview_zip(args: &Args, config: &Config) -> i32 {
     }
 }
 
+/// `kget --expand-url`; returns the exit code.
+fn expand_url(args: &Args, config: &Config) -> Result<i32, BoxError> {
+    let dir = utils::expand_tilde(args.output.as_deref().unwrap_or("."));
+    let dir = std::path::absolute(dir)?;
+    let list = || -> Result<Vec<DownloadJob>, (String, BoxError)> {
+        let template = args.job().map_err(|e| ("error".into(), e))?;
+        let mut jobs = kget::expand_url_jobs(&args.url, &dir, &template, config)
+            .map_err(|e| (e.code().into(), e.into()))?;
+        match jobs.as_mut_slice() {
+            [only] => single_destination(only, args.output.as_deref())
+                .map_err(|e| ("error".into(), e.into()))?,
+            _ => runner::check_output_folder(&dir).map_err(|e| ("output_is_a_file".into(), e))?,
+        }
+        Ok(jobs)
+    };
+    match list() {
+        Ok(jobs) if args.jsonl => {
+            kget::events::UrlListEvent::from_jobs(&jobs).emit();
+            Ok(0)
+        }
+        Ok(jobs) => {
+            for job in &jobs {
+                println!("{}", job.url);
+            }
+            Ok(0)
+        }
+        Err((code, e)) if args.jsonl => {
+            kget::events::JsonEvent::Error {
+                code,
+                message: redact_urls_in_text(&e.to_string()),
+                retryable: false,
+            }
+            .emit();
+            Ok(1)
+        }
+        Err((_, e)) => Err(e),
+    }
+}
+
+/// A pattern that stands for one URL is downloaded like a plain one: `-O` may
+/// be the file itself, and an existing file is not a reason for another name.
+fn single_destination(job: &mut DownloadJob, output: Option<&str>) -> std::io::Result<()> {
+    use kget::Protocol::{Ftp, Http, Sftp, WebDav};
+    if !matches!(job.protocol(), Http | WebDav | Ftp | Sftp) {
+        return Ok(());
+    }
+    let path = match (output, &job.output) {
+        (Some(o), _) => utils::resolve_output_path(Some(o.into()), &job.url, "download").into(),
+        (None, Some(o)) => std::path::Path::new(o).with_file_name(
+            utils::get_filename_from_url_or_default(&job.url, "download"),
+        ),
+        (None, None) => return Ok(()),
+    };
+    job.output = Some(std::path::absolute(path)?.to_string_lossy().into_owned());
+    Ok(())
+}
+
 /// Stack for building the clap command (see [`on_parse_stack`]).
 const PARSE_STACK: usize = 8 * 1024 * 1024;
 
@@ -1208,6 +1305,14 @@ fn real_main() -> Result<i32, BoxError> {
         return Ok(preview_zip(&args, &config));
     }
 
+    if args.expand_url {
+        if args.url.is_empty() {
+            return Err("--expand-url requires a URL".into());
+        }
+        quit_quietly_on_a_closed_stdout();
+        return expand_url(&args, &config);
+    }
+
     // History commands (don't require a URL)
     if args.history {
         quit_quietly_on_a_closed_stdout();
@@ -1281,6 +1386,9 @@ fn run_cli(args: &Args, config: Config) -> Result<i32, BoxError> {
     // Ask for missing passwords on the terminal (never in --jsonl mode).
     ctx.credential_prompts = true;
 
+    if args.glob && args.via_daemon && args.batch.is_some() {
+        return Err("--glob with --via-daemon takes one URL, not a --batch file".into());
+    }
     let mut job = args.job()?;
     // Expanded before `--at` waits, so a bad pattern is reported at once.
     let expanded = if args.glob && args.batch.is_none() {
@@ -1295,10 +1403,18 @@ fn run_cli(args: &Args, config: Config) -> Result<i32, BoxError> {
     if args.via_daemon && args.batch.is_none() {
         let mut job = job;
         job.url = absolute_source(&job.url);
-        let mut params = SubmitParams::from_job(&job, &std::env::current_dir()?);
+        let urls = if expanded.len() > 1 {
+            expanded
+        } else {
+            vec![job.url.clone()]
+        };
+        let mut all = daemon_cli::glob_submits(&job, &urls, &std::env::current_dir()?)?;
         if let Some(ref at_time) = args.at {
             // The daemon keeps the schedule, so closing the terminal does not lose it.
-            params.scheduled_at = Some(runner::next_start_time(at_time)?);
+            let at = runner::next_start_time(at_time)?;
+            for params in &mut all {
+                params.scheduled_at = Some(at);
+            }
         }
         let output = if args.jsonl {
             daemon_cli::ViaDaemonOutput::Jsonl
@@ -1307,7 +1423,7 @@ fn run_cli(args: &Args, config: Config) -> Result<i32, BoxError> {
         } else {
             daemon_cli::ViaDaemonOutput::Text
         };
-        return daemon_cli::download_via_daemon(&params, output, &ctx.cancel);
+        return daemon_cli::download_all_via_daemon(&all, output, &ctx.cancel);
     }
 
     // Scheduled start (applies to both batch and single-URL)

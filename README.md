@@ -94,7 +94,7 @@ Most download tools are either too simple (single-connection wget-clones) or too
 - **Interactive REPL** (`--interactive`) — every CLI download option, batch, retry, checksums, Tab completion, persistent history, Ctrl+C to pause
 
 ### GUIs
-- **Native macOS app** — SwiftUI, `NavigationSplitView` sidebar, clipboard monitor, drag-and-drop URLs, speed sparkline, history tab, Share Extension, menu bar
+- **Native macOS app** — SwiftUI, `NavigationSplitView` sidebar, clipboard monitor, drag-and-drop URLs, speed sparkline, history tab, ZIP contents before downloading, Share Extension, menu bar
 - **Cross-platform egui GUI** (`kget-gui`, or `kget --gui`) — Apple-inspired design, system-adaptive dark/light, sidebar navigation, shimmer progress bar
 - **Terminal UI** (`kget tui`) — full-screen queue, details and history in any terminal
 - **Browser extension** — Chrome, Edge, Brave, Firefox: send links (or every download) to KGet
@@ -430,6 +430,7 @@ clear message. Metalink downloads fetch chunks from every mirror at once and dro
 kget daemon                          # start the background daemon (detaches; --foreground to stay attached)
 kget queue add -a https://example.com/big.iso --wait   # queue a download and follow it
 kget queue add https://example.com/big.iso --at "03:00"   # start at 03:00, even with the terminal closed
+kget queue add --glob "https://example.com/part[01-20].zip"   # one job per URL of the pattern
 kget queue list                      # also: status <id>, pause, resume, cancel, rm, watch [ids]
 kget https://example.com/file.zip --via-daemon         # any download through the daemon (Ctrl+C leaves it running)
 kget daemon status                   # exit code 3 if not running
@@ -457,13 +458,14 @@ The daemon's queue shares one global speed limit. Set it per local time range in
 
 ```json
 "bandwidth": {
+  "limit": 4194304,
   "profiles": [{"name": "work", "start": "08:00", "end": "18:00", "limit": 2097152}],
   "metered": {"mode": "limit", "limit": 262144}
 }
 ```
 
 `limit` is in bytes per second (`null` or `0` = unlimited). A range can cross midnight (`"23:00"` to `"06:00"`); where
-ranges overlap the lowest limit wins, and outside every range there is no global limit. The daemon switches ranges on
+ranges overlap the lowest limit wins, and outside every range the fixed `bandwidth.limit` holds, if there is one. The daemon switches ranges on
 time and running downloads follow the new speed without restarting. Edit the file, then run `kget daemon reload`.
 
 ```bash
@@ -471,6 +473,7 @@ kget queue throttle on               # metered network: limit the queue (bandwid
 kget queue throttle on --limit 500K  # ... at another rate
 kget queue throttle on --pause       # ... or pause it
 kget queue throttle off              # back to the profiles; resumes the jobs it paused
+kget config set bandwidth.limit 2M   # fixed limit for the whole queue, while no range holds ("" removes it)
 kget queue throttle                  # show the limit in force (also in `kget queue list` and `kget --doctor`)
 ```
 
@@ -580,6 +583,7 @@ Every line is one JSON object with `"v": 1` and an `event` field:
 {"v":1,"event":"status","message":"Calculating SHA256 hash..."}           // human text, may change
 {"v":1,"event":"files","files":[{"name":"a.mkv","size":123}]}            // torrents
 {"v":1,"event":"zip_preview","files":1,"size":9,"compressed_size":7,"entries":[{"name":"a.txt",…}]} // --preview-zip
+{"v":1,"event":"url_list","count":2,"urls":["https://…/f1","https://…/f2"],"outputs":["/abs/f1","/abs/f2"]} // --expand-url
 {"v":1,"event":"file_progress","files":[{"idx":0,"downloaded":64,"size":123,"pct":52.0}]}
 {"v":1,"event":"torrent_stats","peers":12,"upload_bps":40960,"ratio":0.4,"seeding":false,…} // torrents
 {"v":1,"event":"phase","phase":"verifying","algorithm":"sha256"}         // hashing started
@@ -646,6 +650,7 @@ Run `kget --help` for the full list.
 | `--hf-cache` | `hf://`: write into the Hugging Face hub cache |
 | `-t, --torrent` | Force torrent |
 | `--list-files` | Torrent: print the numbered file list and exit (`torrent-native`) |
+| `--expand-url` | Print the URLs a `--glob` pattern stands for, without downloading (with `--jsonl`, one `url_list` event that also has the path of each file) |
 | `--preview-zip` | List the files of a remote or local ZIP without downloading it (needs HTTP `Range` for files over 8 MiB; honours `-H`, proxy and `--timeout`; with `--jsonl`, one `zip_preview` event) |
 | `--select <list>`, `--select-glob <pattern>` | Torrent: download only some files (repeatable) |
 | `--seed-ratio <r>`, `--seed-time <d>` | Torrent: keep seeding until a ratio / for a duration (`30m`, `2h`) |
@@ -655,7 +660,7 @@ Run `kget --help` for the full list.
 | `--tag <tag>` | Tag recorded in the history (repeatable); with `--history`: filter by tag |
 | `--duplicates <policy>` | Already downloaded: `skip`, `ask`, `download`, `link` |
 | `--dedupe` | Hard-link identical content already in the history |
-| `--via-daemon` | Run the download through the background daemon |
+| `--via-daemon` | Run the download through the background daemon (with `--glob`, one job per URL) |
 | `--doctor` | Print diagnostics and exit |
 | `--check-update` | Say whether a newer KGet is available (asks GitHub, 3 s at most; with `--jsonl`, one `update` event) |
 | `update [--check] [--yes]` | Update KGet the way it was installed; `--check` only shows the steps (with `--jsonl`: `update`, `status`, `completed` or `error` events); `--yes` replaces a standalone binary without asking |
@@ -672,6 +677,7 @@ Run `kget --help` for the full list.
 | Subcommand | Description |
 |------------|-------------|
 | `kget daemon [--foreground] [status\|stop]` | Background download daemon |
+| `kget config set KEY VALUE [--json]` | Save `daemon.download_dir`, `ytdlp_path` or `bandwidth.limit` (whole queue) in `config.json` and tell the running daemon |
 | `kget queue add\|list\|status\|cancel\|pause\|resume\|rm\|watch` | Manage the daemon's queue |
 | `kget mcp [--root DIR]` | MCP server for AI agents (stdio) |
 | `kget tui [--daemon\|--local]` | Terminal UI |

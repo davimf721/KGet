@@ -100,6 +100,7 @@ pub mod builder;
 pub mod checksum;
 pub mod cli;
 pub mod config;
+pub mod config_set;
 pub mod credentials;
 pub mod daemon;
 pub mod dedupe;
@@ -177,6 +178,9 @@ pub use events::{DownloadEvent, JsonEvent};
 // Re-exports: Job service shared by every frontend (v1.8.0+)
 pub use jobs::{DownloadState, JobError, JobEvent, JobId, JobInfo, JobManager, JobProgress};
 pub use runner::{DownloadJob, Reporter, RunContext};
+
+// Re-exports: URL patterns (v1.10.0+)
+pub use runner::{UrlPatternError, UrlPatternErrorKind, expand_url_jobs};
 
 /// Create a [`DownloadBuilder`] for a single URL — the recommended API entry point.
 ///

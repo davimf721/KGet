@@ -386,6 +386,58 @@ pub enum DaemonJobEvent {
     },
 }
 
+/// Result of `kget config set <key> <value> --json` (same `"v": 1`
+/// protocol); see [`crate::config_set`].
+///
+/// ```text
+/// {"v":1,"event":"config","key":"bandwidth.limit","value":2097152,"daemon":"reloaded"}
+/// ```
+///
+/// When nothing was saved, the line is an `error` event with the code
+/// `config_unreadable`, `config_unknown_key`, `config_invalid_value` or
+/// `config_write_failed`.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum ConfigEvent {
+    /// The setting was saved.
+    Config {
+        key: String,
+        /// As stored in `config.json`; `null` = the default
+        value: serde_json::Value,
+        daemon: DaemonApply,
+        /// Why the daemon does not use it, for people (only with `failed`)
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        daemon_message: Option<String>,
+    },
+}
+
+/// What the running daemon did with a saved setting ([`ConfigEvent`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DaemonApply {
+    /// It uses the setting now.
+    Reloaded,
+    /// No daemon is running.
+    NotRunning,
+    /// It uses the setting only after a restart.
+    RestartRequired,
+    /// It does not use the setting: it did not reread `config.json`, or its
+    /// environment (`KGET_YTDLP_PATH`) wins.
+    Failed,
+}
+
+impl ConfigEvent {
+    /// Serialize to a single JSON line (including `"v":1`).
+    pub fn to_line(&self) -> String {
+        versioned_line(self)
+    }
+
+    /// Print the event to stdout as one line.
+    pub fn emit(&self) {
+        print_line(&self.to_line());
+    }
+}
+
 /// Result of `kget --check-update --jsonl` (same `"v": 1` protocol); see
 /// [`crate::update`].
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -411,6 +463,51 @@ impl UpdateEvent {
             latest: info.latest.clone(),
             newer: info.newer,
             url: info.url.clone(),
+        }
+    }
+
+    /// Serialize to a single JSON line (including `"v":1`).
+    pub fn to_line(&self) -> String {
+        versioned_line(self)
+    }
+
+    /// Print the event to stdout as one line.
+    pub fn emit(&self) {
+        print_line(&self.to_line());
+    }
+}
+
+/// Result of `kget --expand-url --jsonl` (same `"v": 1` protocol): the URLs
+/// a pattern stands for. Nothing is downloaded.
+///
+/// ```text
+/// {"v":1,"event":"url_list","count":2,"urls":["https://h/f1","https://h/f2"],"outputs":["/abs/f1","/abs/f2"]}
+/// ```
+///
+/// `outputs` has one item per URL, in the same order: the path that
+/// `kget --glob` would save it to (pass it with `-O`), a folder for sources
+/// with several files, or `null` when the source chooses the place
+/// (`ollama://`). A pattern that cannot be expanded is an `error` event with
+/// code `invalid_url_pattern` or `too_many_urls`; several URLs with `-O`
+/// naming an existing file, one with code `output_is_a_file`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum UrlListEvent {
+    /// The expanded URLs.
+    UrlList {
+        count: usize,
+        urls: Vec<String>,
+        outputs: Vec<Option<String>>,
+    },
+}
+
+impl UrlListEvent {
+    /// The event for jobs from [`crate::expand_url_jobs`].
+    pub fn from_jobs(jobs: &[crate::DownloadJob]) -> Self {
+        UrlListEvent::UrlList {
+            count: jobs.len(),
+            urls: jobs.iter().map(|j| j.url.clone()).collect(),
+            outputs: jobs.iter().map(|j| j.output.clone()).collect(),
         }
     }
 
