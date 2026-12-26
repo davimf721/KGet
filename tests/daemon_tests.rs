@@ -5,6 +5,8 @@
 //! the system temp dir (Unix sockets cannot live on every filesystem), so the
 //! tests never touch the developer's config or a running daemon.
 
+mod common;
+
 use kget::daemon::DaemonPaths;
 use kget::daemon::client::DaemonClient;
 use kget::daemon::protocol::{SubmitParams, SubscribeParams, codes};
@@ -18,8 +20,6 @@ use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
-
-const BIN: &str = env!("CARGO_BIN_EXE_kget");
 
 /// Directories of one test daemon.
 struct Dirs {
@@ -51,7 +51,7 @@ impl Dirs {
     }
 
     fn command(&self) -> Command {
-        let mut cmd = Command::new(BIN);
+        let mut cmd = Command::new(common::kget());
         cmd.env("KGET_CONFIG_DIR", &self.config)
             .env("KGET_RUNTIME_DIR", &self.runtime)
             .env("KGET_KEYCHAIN", "off")
@@ -433,6 +433,7 @@ async fn queue_survives_a_restart() {
     mount(&server, "slow.bin", &body).await;
     mount(&server, "later.bin", b"later").await;
     let uri = server.uri();
+    let runtime = tokio::runtime::Handle::current();
 
     tokio::task::spawn_blocking(move || {
         let dirs = Dirs::new();
@@ -449,6 +450,16 @@ async fn queue_survives_a_restart() {
             .as_u64()
             .unwrap();
         wait_state(&c, a, &["running"]);
+        // Only the first request hangs: stop the daemon once it is out.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while runtime
+            .block_on(server.received_requests())
+            .unwrap()
+            .is_empty()
+        {
+            assert!(Instant::now() < deadline, "no request");
+            std::thread::sleep(Duration::from_millis(20));
+        }
         c.call("pause", json!({"id": b})).unwrap();
         daemon.shutdown(&dirs);
 

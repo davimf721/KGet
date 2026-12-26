@@ -166,6 +166,65 @@ pub fn unique_path(
     candidate
 }
 
+/// Free file names for a whole list of downloads: like [`unique_path`], but
+/// it remembers the last number given to each name, so thousands of URLs
+/// ending in the same name do not try every earlier number again.
+///
+/// Names that differ only in case are the same file on macOS and Windows.
+#[derive(Default)]
+pub(crate) struct UniqueNames {
+    taken: std::collections::HashSet<std::path::PathBuf>,
+    next: std::collections::HashMap<std::path::PathBuf, usize>,
+}
+
+impl UniqueNames {
+    fn key(path: &std::path::Path) -> std::path::PathBuf {
+        if cfg!(any(target_os = "macos", windows)) {
+            path.to_string_lossy().to_lowercase().into()
+        } else {
+            path.to_path_buf()
+        }
+    }
+
+    /// Reserve a name that is neither on disk nor reserved.
+    pub(crate) fn free(&mut self, dir: &std::path::Path, name: &str) -> std::path::PathBuf {
+        let p = std::path::Path::new(name);
+        let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("download");
+        let ext = p
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|e| format!(".{e}"))
+            .unwrap_or_default();
+        let plain = dir.join(name);
+        let next = self.next.entry(Self::key(&plain)).or_default();
+        loop {
+            let candidate = match *next {
+                0 => plain.clone(),
+                i => dir.join(format!("{stem} ({i}){ext}")),
+            };
+            *next += 1;
+            if !candidate.exists() && self.taken.insert(Self::key(&candidate)) {
+                return candidate;
+            }
+        }
+    }
+
+    /// Reserve `name` itself, even if it is on disk, unless it was already
+    /// reserved.
+    pub(crate) fn first_or_free(
+        &mut self,
+        dir: &std::path::Path,
+        name: &str,
+    ) -> std::path::PathBuf {
+        let plain = dir.join(name);
+        if self.taken.insert(Self::key(&plain)) {
+            plain
+        } else {
+            self.free(dir, name)
+        }
+    }
+}
+
 /// `true` if an executable named `tool` is found in `PATH`.
 pub fn which_in_path(tool: &str) -> Option<std::path::PathBuf> {
     let path = std::env::var_os("PATH")?;
@@ -455,5 +514,49 @@ mod extraction_tests {
         symlink("/tmp", staging.join("escape")).unwrap();
         assert!(publish_extraction(&staging, &out).is_err());
         assert!(!out.join("escape").exists());
+    }
+}
+
+#[cfg(test)]
+mod unique_name_tests {
+    use super::UniqueNames;
+
+    /// KGE-126: with `/[1-10000]/f.zip`, every URL tried all earlier numbers.
+    #[test]
+    fn repeats_are_numbered_without_starting_over() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("f (2).zip"), b"x").unwrap();
+        let mut names = UniqueNames::default();
+        let got: Vec<_> = (0..10_000)
+            .map(|_| names.free(dir.path(), "f.zip"))
+            .collect();
+        assert_eq!(got[0], dir.path().join("f.zip"));
+        assert_eq!(got[1], dir.path().join("f (1).zip"));
+        assert_eq!(got[2], dir.path().join("f (3).zip"), "(2) is on disk");
+        let distinct: std::collections::HashSet<_> = got.iter().collect();
+        assert_eq!(distinct.len(), got.len());
+        // One try per URL, plus the one on disk.
+        assert_eq!(names.next.into_values().collect::<Vec<_>>(), [10_001]);
+    }
+
+    #[test]
+    fn case_counts_as_it_does_on_the_system() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut names = UniqueNames::default();
+        names.free(dir.path(), "a.zip");
+        let second = names.free(dir.path(), "A.zip");
+        let same_file = cfg!(any(target_os = "macos", windows));
+        let want = if same_file { "A (1).zip" } else { "A.zip" };
+        assert_eq!(second, dir.path().join(want));
+    }
+
+    #[test]
+    fn an_existing_file_keeps_its_name_once_when_resuming() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("b.zip"), b"x").unwrap();
+        let mut names = UniqueNames::default();
+        let mut next = || names.first_or_free(dir.path(), "b.zip");
+        assert_eq!(next(), dir.path().join("b.zip"));
+        assert_eq!(next(), dir.path().join("b (1).zip"));
     }
 }

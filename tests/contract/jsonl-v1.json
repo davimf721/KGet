@@ -1,0 +1,93 @@
+{
+  "version": 1,
+  "types": {
+    "file": { "name": "string", "size": "int", "selected?": "bool" },
+    "file_progress": { "idx": "int", "downloaded": "int", "size": "int", "pct": "number" },
+    "tracker": {
+      "url": "string", "status": "string", "seeders": "int|null", "leechers": "int|null",
+      "message": "string|null"
+    },
+    "torrent_stats": {
+      "peers": "int", "peers_connecting": "int|null", "peers_known": "int|null",
+      "seeders": "int|null", "leechers": "int|null",
+      "download_bps": "int", "upload_bps": "int",
+      "downloaded": "int", "uploaded": "int", "size": "int",
+      "ratio": "number", "seeding": "bool", "seeding_secs": "int|null",
+      "seed_ratio_limit": "number|null", "seed_time_limit_secs": "int|null",
+      "files_selected": "int|null", "files_total": "int|null",
+      "trackers": ["@tracker"]
+    },
+    "zip_entry": {
+      "name": "string", "uncompressed_size": "int", "compressed_size": "int",
+      "is_directory": "bool", "crc32": "int", "compression_method": "int"
+    }
+  },
+  "events": {
+    "started": { "url": "string", "protocol": "string", "advanced": "bool", "output": "string" },
+    "meta": { "total": "int|null", "filename": "string", "resumable": "bool" },
+    "progress": {
+      "bytes": "int", "total": "int|null", "percent": "number|null", "speed_bps": "int",
+      "eta_secs": "int|null", "progress": "number|null"
+    },
+    "status": { "message": "string" },
+    "files": { "files": ["@file"] },
+    "file_progress": { "files": ["@file_progress"] },
+    "torrent_stats": "@torrent_stats",
+    "phase": { "phase": "=verifying|extracting", "algorithm?": "string" },
+    "verified": { "algorithm": "string", "hash": "string", "ok": "bool" },
+    "rule": { "name": "string", "output": "string", "tags": ["string"] },
+    "duplicate": {
+      "kind": "=url|content", "action": "=skip|download|link|linked|kept", "path": "string",
+      "existing_id?": "string", "sha256?": "string"
+    },
+    "saved": { "path": "string", "bytes": "int" },
+    "rule_command": {
+      "rule": "string", "program": "string", "ok": "bool", "exit_code?": "int",
+      "message": "string", "output?": "string"
+    },
+    "completed": {},
+    "error": { "code": "string", "message": "string", "retryable": "bool" }
+  },
+  "daemon_job_events": {
+    "queued": { "job_id": "int", "scheduled_at": "int|null" },
+    "detached": { "job_id": "int", "state": "string", "scheduled_at": "int|null" }
+  },
+  "update_events": {
+    "update": { "current": "string", "latest": "string", "newer": "bool", "url": "string" }
+  },
+  "zip_preview": {
+    "files": "int", "size": "int", "compressed_size": "int", "entries": ["@zip_entry"]
+  },
+  "doctor": {
+    "version": "string", "os": "string", "arch": "string",
+    "config_dir": "string|null", "config_error": "string|null", "path": "string",
+    "ytdlp": "string|null", "ffmpeg": "string|null",
+    "tools": [{ "name": "string", "path": "string|null" }],
+    "features": {
+      "gui": "bool", "torrent_native": "bool", "torrent_transmission": "bool", "keychain": "bool"
+    },
+    "keychain": "string", "hf_auth": "string", "hf_cache": "string", "ollama": "string",
+    "proxy": "string|null", "speed_limit": "int|null", "connections": "int",
+    "rules": {
+      "organizing": "bool", "count": "int",
+      "commands": [{
+        "rule": "string", "enabled": "bool", "program": "string", "arguments": "int",
+        "problem": "string|null"
+      }]
+    },
+    "update": {
+      "latest": "string|null", "newer": "bool|null", "url": "string|null",
+      "error": "string|null", "message": "string"
+    },
+    "bandwidth": {
+      "profiles": [{
+        "label": "string", "start": "string", "end": "string", "limit": "int|null", "active": "bool"
+      }],
+      "problems": ["string"], "metered_mode": "=limit|pause", "metered_limit": "int"
+    },
+    "daemon": {
+      "running": "bool", "throttle": "object|null", "when_done": "string|null",
+      "error": "string|null"
+    }
+  }
+}
