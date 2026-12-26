@@ -610,6 +610,27 @@ async fn hf_cache_takes_only_a_commit_id_as_folder() {
         let err = result.unwrap_err().to_string();
         assert!(err.contains("commit id"), "{err}");
         assert!(!dir.path().join("hub").exists(), "nothing is downloaded");
+
+        // Outside the cache it names no folder: the revision asked for is used.
+        let plain = dir.path().join("plain");
+        let opts = hf_opts(&server, &plain);
+        blocking(move || hf::download("hf://org/repo", &opts, &transfer()))
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(plain.join("new.txt")).unwrap(), b"x");
+        let asked = server.received_requests().await.unwrap();
+        let files: Vec<_> = asked
+            .iter()
+            .filter(|r| r.url.path().contains("/resolve/"))
+            .collect();
+        assert!(!files.is_empty());
+        assert!(
+            files
+                .iter()
+                .all(|r| r.url.path().contains("/resolve/main/")),
+            "{sha:?}"
+        );
+        std::fs::remove_dir_all(&plain).unwrap();
     }
 }
 
