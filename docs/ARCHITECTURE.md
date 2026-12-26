@@ -49,7 +49,8 @@ commands and events instead of reimplementing download behavior.
 - Batch download (`--batch`), scheduling (`--at "HH:MM"`), header injection (`-H`)
 
 **macOS native app** (`macos-app/`):
-- SwiftUI shell that spawns `kget-bin` (the Rust binary renamed)
+- SwiftUI shell around `kget-bin` (the Rust binary renamed): new downloads go to the daemon over its socket
+  (`QueueDownloads.swift`); without a daemon, the app spawns `kget-bin` for each one
 - Runs `kget-bin <url> --jsonl` and consumes the JSONL protocol; it never parses human-readable text
 - `DownloadManager.swift` drives the Rust process
 - `ContentView.swift` — `NavigationSplitView` main UI
@@ -189,7 +190,7 @@ started, removed from the queue) gets a final `error`: a cancel has code
 
 | Event | Fields | Meaning |
 |-------|--------|---------|
-| `config` | `key`, `value` (`null` = the default), `daemon`, `daemon_message` (only with `failed`) | The setting was saved (exit 0) |
+| `config` | `key`, `value` (`null` = the default; always `true` or `false` for `optimization.auto_referer`), `daemon`, `daemon_message` (only with `failed`) | The setting was saved (exit 0) |
 
 `daemon` is `reloaded` (it uses the setting now), `not_running`,
 `restart_required` (saved, used after a restart: always so for a new
@@ -237,7 +238,7 @@ the `kget-gui` executable; installers are planned for 1.9 (see the [roadmap](ROA
 ## Near-Term Refactor Order
 
 1. Keep shrinking `src/main.rs` until it only parses CLI args and launches modes.
-2. ~~Move queue state from individual UIs into an app service.~~ Done in 1.8 (`JobManager`), except the macOS app, which still keeps its own download list.
+2. ~~Move queue state from individual UIs into an app service.~~ Done in 1.8 (`JobManager`); the macOS app uses the daemon's queue since 1.10.
 3. ~~Replace ad hoc text parsing between SwiftUI and Rust with JSONL events.~~ Done (1.7.1; verification/extraction `phase` events in 1.8).
 4. Split protocol traits from concrete implementations.
 5. ~~Store queue/history in SQLite with schema migrations.~~ Done in 1.8 (`history.db`, `jobs.db`).
