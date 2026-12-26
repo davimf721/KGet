@@ -9,7 +9,7 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
 use tempfile::TempDir;
-use wiremock::matchers::{method, path};
+use wiremock::matchers::{header_exists, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const BIN: &str = env!("CARGO_BIN_EXE_kget");
@@ -105,6 +105,7 @@ fn initialize_and_list_tools() {
         "resume_download",
         "search_history",
         "verify_checksum",
+        "preview_zip",
         "get_config",
     ] {
         assert!(names.contains(&expected), "{expected} in {names:?}");
@@ -126,7 +127,8 @@ fn initialize_and_list_tools() {
 /// A live session: send messages and read answers as they come.
 struct Session {
     child: Child,
-    stdin: ChildStdin,
+    /// `None` once closed
+    stdin: Option<ChildStdin>,
     lines: Receiver<Value>,
     notifications: Vec<Value>,
 }
@@ -141,7 +143,7 @@ impl Session {
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
-        let stdin = child.stdin.take().unwrap();
+        let stdin = child.stdin.take();
         let stdout = child.stdout.take().unwrap();
         let (tx, lines) = mpsc::channel();
         std::thread::spawn(move || {
@@ -164,8 +166,9 @@ impl Session {
     }
 
     fn send(&mut self, msg: Value) {
-        writeln!(self.stdin, "{msg}").unwrap();
-        self.stdin.flush().unwrap();
+        let stdin = self.stdin.as_mut().unwrap();
+        writeln!(stdin, "{msg}").unwrap();
+        stdin.flush().unwrap();
     }
 
     /// Send a request and wait for its answer, keeping notifications.
@@ -368,4 +371,135 @@ fn scheduling_without_a_daemon_is_refused() {
     assert!(text.contains("needs the KGet daemon"), "{text}");
     let list = s.tool(22, "list_downloads", json!({}));
     assert_eq!(list["result"]["structuredContent"]["jobs"], json!([]));
+}
+
+/// The index of a ZIP with `count` files of 5 bytes, `f0.txt`, `f1.txt`...
+/// A preview reads nothing else.
+fn zip_with(count: u16) -> Vec<u8> {
+    let mut out = Vec::new();
+    for i in 0..count {
+        let name = format!("f{i}.txt");
+        let mut entry = [0u8; 46];
+        entry[..4].copy_from_slice(b"PK\x01\x02");
+        entry[20..24].copy_from_slice(&5u32.to_le_bytes()); // compressed
+        entry[24..28].copy_from_slice(&5u32.to_le_bytes()); // uncompressed
+        entry[28..30].copy_from_slice(&(name.len() as u16).to_le_bytes());
+        out.extend_from_slice(&entry);
+        out.extend_from_slice(name.as_bytes());
+    }
+    let mut end = [0u8; 22];
+    end[..4].copy_from_slice(b"PK\x05\x06");
+    end[8..10].copy_from_slice(&count.to_le_bytes());
+    end[10..12].copy_from_slice(&count.to_le_bytes());
+    end[12..16].copy_from_slice(&(out.len() as u32).to_le_bytes());
+    out.extend_from_slice(&end);
+    out
+}
+
+/// KGE-132: a server that refuses requests without a `Referer`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn auto_referer_and_remote_zip_preview() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/a.zip"))
+        .and(header_exists("referer"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(zip_with(3)))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(403))
+        .with_priority(9)
+        .mount(&server)
+        .await;
+    let url = format!("{}/a.zip", server.uri());
+    tokio::task::spawn_blocking(move || {
+        let env = Env::new();
+        let mut s = Session::start(&env);
+        for (id, tool) in [(10, "preview_zip"), (20, "download")] {
+            let r = s.tool(id, tool, json!({"url": url}));
+            assert_eq!(r["result"]["isError"], false, "{tool}: {r}");
+            let r = s.tool(id + 1, tool, json!({"url": url, "auto_referer": false}));
+            assert_eq!(r["result"]["isError"], true, "{tool}: {r}");
+            assert!(r.to_string().contains("403"), "{tool}: {r}");
+        }
+        let own = json!({"url": url, "auto_referer": false, "headers": {"Referer": "https://a.example/"}});
+        let r = s.tool(30, "preview_zip", own);
+        let data = &r["result"]["structuredContent"];
+        assert_eq!((&data["files"], &data["size"]), (&json!(3), &json!(15)), "{r}");
+        assert_eq!(data["entries"][0]["name"], "f0.txt");
+        assert_eq!(data["truncated"], false);
+        // Only the `download` wrote a file.
+        assert_eq!(std::fs::read_dir(&env.root).unwrap().count(), 1);
+    })
+    .await
+    .unwrap();
+}
+
+#[test]
+fn zip_preview_reads_only_inside_the_root() {
+    let env = Env::new();
+    std::fs::write(env.root.join("in.zip"), zip_with(5)).unwrap();
+    let outside = env.root.parent().unwrap().join("secret.zip");
+    std::fs::write(&outside, zip_with(1)).unwrap();
+    let mut s = Session::start(&env);
+
+    let r = s.tool(10, "preview_zip", json!({"path": "in.zip", "limit": 2}));
+    let data = &r["result"]["structuredContent"];
+    assert_eq!(r["result"]["isError"], false, "{r}");
+    assert_eq!(data["entries"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        (&data["files"], &data["total_entries"]),
+        (&json!(5), &json!(5))
+    );
+    assert_eq!(data["truncated"], true);
+
+    let outside = outside.to_str().unwrap();
+    let mut refused = vec![
+        json!({"path": outside}),
+        json!({"path": "../secret.zip"}),
+        json!({"path": "."}),
+        // `url` is no way around the restriction.
+        json!({"url": outside}),
+        json!({"url": "../secret.zip"}),
+        json!({"url": format!("file://{outside}")}),
+        json!({"url": "http://127.0.0.1:9/a.zip", "path": "in.zip"}),
+        json!({}),
+    ];
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(outside, env.root.join("link.zip")).unwrap();
+        refused.push(json!({"path": "link.zip"}));
+    }
+    for (id, args) in (20..).zip(&refused) {
+        let r = s.tool(id, "preview_zip", args.clone());
+        assert_eq!(r["result"]["isError"], true, "{args}: {r}");
+        assert!(!r.to_string().contains("f0.txt"), "{args}: {r}");
+    }
+}
+
+/// The spec: a cancelled request gets no answer; the session goes on.
+#[test]
+fn a_cancelled_zip_preview_stops() {
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/a.zip", silent.local_addr().unwrap());
+    let env = Env::new();
+    let mut s = Session::start(&env);
+    s.send(json!({"jsonrpc":"2.0","id":10,"method":"tools/call",
+        "params":{"name":"preview_zip","arguments":{"url":url}}}));
+    let (_held, _) = silent.accept().unwrap();
+    s.send(json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":10}}));
+    assert_eq!(
+        s.request(json!({"jsonrpc":"2.0","id":11,"method":"ping"}))["result"],
+        json!({})
+    );
+    // The session ends at once: no worker is left waiting for the server.
+    let ended = std::time::Instant::now();
+    drop(s.stdin.take());
+    assert!(s.child.wait().unwrap().success());
+    assert!(
+        ended.elapsed() < Duration::from_secs(15),
+        "{:?}",
+        ended.elapsed()
+    );
+    assert!(s.lines.try_iter().all(|m| m["id"] != 10));
 }

@@ -346,7 +346,7 @@ pub fn escape_name(name: &str) -> String {
 
 /// Files, uncompressed and compressed bytes (saturating: the sizes are
 /// whatever the archive says).
-fn totals(entries: &[ZipEntryInfo]) -> (usize, u64, u64) {
+pub(crate) fn totals(entries: &[ZipEntryInfo]) -> (usize, u64, u64) {
     entries
         .iter()
         .fold((0, 0u64, 0u64), |(files, size, packed), e| {

@@ -502,7 +502,7 @@ claude mcp add kget -- kget mcp --root ~/Downloads/agent  # restrict the agent t
 
 `kget mcp` speaks the Model Context Protocol on stdin/stdout. Tools: `download`, `download_status`,
 `list_downloads`, `cancel_download`, `pause_download`, `resume_download`, `search_history`, `verify_checksum`,
-`get_config`. Every write (and every file `verify_checksum` reads) stays inside `--root` (default: the daemon's
+`preview_zip`, `get_config`. Every write (and every file `verify_checksum` or `preview_zip` reads) stays inside `--root` (default: the daemon's
 download directory). It uses a running daemon, so downloads outlive the agent session (`--start-daemon` starts
 one; `--no-daemon` keeps everything in-process).
 
