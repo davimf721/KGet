@@ -137,7 +137,10 @@ impl HfRef {
     pub fn parse(url: &str) -> Result<HfRef, KgetError> {
         let trimmed = url.trim();
         let no_query = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
-        if no_query.len() >= 5 && no_query[..5].eq_ignore_ascii_case("hf://") {
+        if no_query
+            .get(..5)
+            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("hf://"))
+        {
             return Self::parse_hf(trimmed, &no_query[5..]);
         }
         Self::parse_web(trimmed)
@@ -847,7 +850,7 @@ pub fn download(
     let total: u64 = files.iter().filter_map(|f| f.size).sum();
     transfer.status(format!(
         "Commit {}: {} file(s), {}",
-        &listing.commit[..listing.commit.len().min(12)],
+        listing.commit.chars().take(12).collect::<String>(),
         files.len(),
         humansize::format_size(total, humansize::BINARY)
     ));
@@ -1049,6 +1052,15 @@ fn symlink(_target: &Path, _link: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_in_any_alphabet_is_not_a_hub_url() {
+        // In the first two, a character lies across byte 5.
+        for text in ["modeé/x", "下载/模型", "não", "hf:/é"] {
+            assert!(HfRef::parse(text).is_err(), "{text}");
+        }
+        assert_eq!(HfRef::parse("HF://org/repo").unwrap().repo, "org/repo");
+    }
 
     #[test]
     fn parses_hf_urls() {
