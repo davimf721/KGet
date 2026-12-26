@@ -16,7 +16,8 @@
 //! Downloads go to a running daemon (`kget daemon`) when there is one, so
 //! they survive the agent session; otherwise an in-process
 //! [`JobManager`](crate::jobs::JobManager) runs them. Every write (and every
-//! file read by `verify_checksum`) is restricted to one root directory:
+//! file read by `verify_checksum` and `preview_zip`) is restricted to one root
+//! directory:
 //! `--root`, else the configured download directory.
 //!
 //! Register it with Claude Code:
@@ -322,7 +323,7 @@ fn initialize_result(params: &Value) -> Value {
             "title": "KGet download manager",
             "version": env!("CARGO_PKG_VERSION"),
         },
-        "instructions": "KGet downloads files (HTTP/HTTPS, FTP, SFTP, WebDAV, magnet/torrent, Metalink, video pages via yt-dlp) into one allowed directory. Use `download` with wait=true for small files (the result has the saved path), or wait=false for large ones and poll `download_status`. Paths are relative to the allowed directory; `get_config` shows it. Verify integrity with a `checksum` on `download` or with `verify_checksum` afterwards.",
+        "instructions": "KGet downloads files (HTTP/HTTPS, FTP, SFTP, WebDAV, magnet/torrent, Metalink, video pages via yt-dlp) into one allowed directory. Use `download` with wait=true for small files (the result has the saved path), or wait=false for large ones and poll `download_status`. Paths are relative to the allowed directory; `get_config` shows it. Verify integrity with a `checksum` on `download` or with `verify_checksum` afterwards. `preview_zip` lists the files of a ZIP without downloading it.",
     })
 }
 

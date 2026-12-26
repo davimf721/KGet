@@ -1,6 +1,8 @@
 //! `--preview-zip`: large and ZIP64 archives, broken ones, and servers with
 //! and without `Range` support.
 
+mod common;
+
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -397,7 +399,7 @@ fn cli_escapes_names_and_prints_json() {
     .build();
     std::fs::write(&path, zip).unwrap();
     let kget = || {
-        let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("kget"));
+        let mut cmd = Command::new(common::kget());
         cmd.env("KGET_CONFIG_DIR", dir.path().join("config"))
             .env("KGET_KEYCHAIN", "off")
             .arg("--preview-zip");
@@ -430,8 +432,9 @@ fn cli_honours_the_timeout() {
         let _held: Vec<_> = listener.incoming().flatten().collect();
     });
     let dir = TempDir::new().unwrap();
+    let kget = common::kget(); // before the clock starts
     let started = std::time::Instant::now();
-    Command::new(assert_cmd::cargo::cargo_bin!("kget"))
+    Command::new(kget)
         .env("KGET_CONFIG_DIR", dir.path())
         .env("KGET_KEYCHAIN", "off")
         .args(["--preview-zip", "--timeout", "2", &url])
@@ -628,6 +631,43 @@ fn a_cancel_ends_the_preview_while_the_server_is_silent() {
         // The request alone would take 60 s to give up.
         assert!(cancelled.elapsed().as_secs() < 10);
     }
+}
+
+/// The request a cancelled preview leaves behind ends too, although a server
+/// that sends a byte now and then never lets it time out.
+#[test]
+fn a_cancel_closes_the_connection_to_a_slow_server() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/a.zip", listener.local_addr().unwrap());
+    let cancel = Arc::new(AtomicBool::new(false));
+    let options = ZipPreviewOptions {
+        cancel: Some(cancel.clone()),
+        ..Default::default()
+    };
+    let preview = std::thread::spawn(move || preview_zip(&url, &options));
+    let (mut stream, _) = listener.accept().unwrap();
+    let mut request = BufReader::new(stream.try_clone().unwrap());
+    let mut line = String::new();
+    while request.read_line(&mut line).unwrap_or(0) > 0 && line != "\r\n" {
+        line.clear();
+    }
+    let head = "HTTP/1.1 206 Partial Content\r\nContent-Length: 65577\r\n\
+                Content-Range: bytes 34423-99999/100000\r\n\r\n";
+    stream.write_all(head.as_bytes()).unwrap();
+    let mut drip = || {
+        std::thread::sleep(Duration::from_millis(50));
+        stream.write_all(b"x")
+    };
+    for _ in 0..10 {
+        drip().unwrap();
+    }
+    cancel.store(true, Ordering::Relaxed);
+    let cancelled = Instant::now();
+    while drip().is_ok() {
+        assert!(cancelled.elapsed().as_secs() < 10, "still connected");
+    }
+    let error = preview.join().unwrap().unwrap_err();
+    assert!(matches!(error, KgetError::Cancelled), "{error:?}");
 }
 
 #[test]

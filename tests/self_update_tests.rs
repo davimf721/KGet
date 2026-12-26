@@ -3,6 +3,8 @@
 //! binary; `KGET_TEST` (set by `.cargo/config.toml`) keeps every package
 //! manager and installer from running.
 
+mod common;
+
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::path::Path;
@@ -11,7 +13,6 @@ use tempfile::TempDir;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-const BIN: &str = env!("CARGO_BIN_EXE_kget");
 const NEW: &[u8] = b"#!/bin/sh\necho new kget\n";
 
 /// Release file of the `kget` executable for the machine running the test.
@@ -71,7 +72,7 @@ fn update(server: &MockServer, exe: &Path, extra: &[&str]) -> Output {
 /// starts no package manager.
 fn update_with(server: &MockServer, exe: &Path, extra: &[&str], env: &[(&str, &Path)]) -> Output {
     let config = TempDir::new().unwrap();
-    Command::new(BIN)
+    Command::new(common::kget())
         .arg("update")
         .args(extra)
         .env("KGET_TEST", "1")

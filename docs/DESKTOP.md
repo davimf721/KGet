@@ -251,6 +251,8 @@ command.
 - **Torrent**: the listening port.
 - **Downloads folder**, with **Browse…**: the app's **Save to** folder (`gui.download_dir`, which
   `--save-config` does not set).
+- **Privacy**: **Send Referer automatically** (`optimization.auto_referer`, on by default). It tells a site that the
+  download comes from its own address; some sites refuse downloads without it.
 - **Updates**: **Look for a new version of KGet once a day** (`gui.check_updates`, on by default), for the notice in
   the [status bar](#the-main-window).
 
