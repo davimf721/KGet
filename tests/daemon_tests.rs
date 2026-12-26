@@ -791,7 +791,6 @@ impl ClientRun {
     }
 
     /// Exit code, waiting at most `max`.
-    #[cfg(unix)]
     fn exit_code(&mut self, max: Duration) -> i32 {
         let deadline = Instant::now() + max;
         loop {
