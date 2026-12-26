@@ -11,6 +11,7 @@
 //!
 //! ```json
 //! "bandwidth": {
+//!   "limit": 4194304,
 //!   "profiles": [
 //!     {"name": "work", "start": "08:00", "end": "18:00", "limit": 2097152},
 //!     {"name": "night", "start": "23:00", "end": "06:00", "limit": null}
@@ -26,8 +27,10 @@
 //! - `limit` is in bytes per second; `null` or `0` means unlimited.
 //! - When ranges overlap, the most restrictive one wins (unlimited counts as
 //!   the least restrictive), whatever their order; on a tie the first wins.
-//! - Outside every range there is no global limit. The per-download
-//!   `optimization.speed_limit` still applies to each download on its own.
+//! - Outside every range the fixed `bandwidth.limit` applies (none by
+//!   default). A range replaces it, also with a higher limit. The
+//!   per-download `optimization.speed_limit` still applies to each download
+//!   on its own.
 //! - Metered mode (`kget queue throttle on`, JSON-RPC `throttle.set`)
 //!   overrides the profiles: `limit` caps the queue at `metered.limit`,
 //!   `pause` pauses running jobs and starts no new ones until it is turned
@@ -199,10 +202,24 @@ impl RateLimiter {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BandwidthConfig {
+    /// Limit of the whole queue, in bytes per second, while no profile is in
+    /// force; `None` or `0` = unlimited
+    pub limit: Option<u64>,
     /// Time ranges with a global limit
     pub profiles: Vec<BandwidthProfile>,
     /// What metered mode does when it is turned on
     pub metered: MeteredConfig,
+}
+
+impl BandwidthConfig {
+    /// The global limit at local clock time `t` with metered mode off: the
+    /// profile in force, else the fixed limit.
+    pub fn limit_at(&self, t: NaiveTime) -> Option<u64> {
+        match active_profile(&self.profiles, t) {
+            Some((_, profile)) => profile.limit_bps(),
+            None => self.limit.filter(|l| *l > 0),
+        }
+    }
 }
 
 /// One time range of a [`BandwidthConfig`].

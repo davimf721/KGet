@@ -49,7 +49,8 @@ commands and events instead of reimplementing download behavior.
 - Batch download (`--batch`), scheduling (`--at "HH:MM"`), header injection (`-H`)
 
 **macOS native app** (`macos-app/`):
-- SwiftUI shell that spawns `kget-bin` (the Rust binary renamed)
+- SwiftUI shell around `kget-bin` (the Rust binary renamed): new downloads go to the daemon over its socket
+  (`QueueDownloads.swift`); without a daemon, the app spawns `kget-bin` for each one
 - Runs `kget-bin <url> --jsonl` and consumes the JSONL protocol; it never parses human-readable text
 - `DownloadManager.swift` drives the Rust process
 - `ContentView.swift` — `NavigationSplitView` main UI
@@ -90,12 +91,12 @@ the browser extension's native host.
 - **Bandwidth:** every job of a `JobManager` shares one `RateLimiter`
   (`src/bandwidth.rs`), a token bucket whose limit can change mid-transfer.
   The same timer thread applies the time-of-day profile in force
-  (`config.bandwidth.profiles`); metered mode (`throttle.set`, saved in the
+  (`config.bandwidth.profiles`), else the fixed `bandwidth.limit`; metered mode (`throttle.set`, saved in the
   `settings` table of `jobs.db`) overrides it or pauses the queue.
 - **Config:** `config.reload` rereads `config.json` and hands it to
   `JobManager::set_config` (rules, tags, bandwidth and profiles for jobs
-  started from then on); `kget daemon reload`, `kget --rules ...` and the
-  desktop app call it after saving. The `daemon` section (download folder,
+  started from then on); `kget daemon reload`, `kget --rules ...`,
+  `kget config set` and the desktop app call it after saving. The `daemon` section (download folder,
   path policy, concurrency) stays as the daemon started, and a file that does
   not parse changes nothing (`Config::load_strict`).
 - **Limits:** outputs stay inside `daemon.download_dir` unless
@@ -107,7 +108,7 @@ the browser extension's native host.
 `kget mcp` speaks the Model Context Protocol on stdin/stdout. It uses a running
 daemon when there is one, so downloads outlive the agent session; otherwise it
 runs them on an in-process `JobManager`. Every write, and every file read by
-`verify_checksum`, is confined to `--root` (default: the daemon's download
+`verify_checksum` and `preview_zip`, is confined to `--root` (default: the daemon's download
 directory).
 
 ## Target Architecture
@@ -177,10 +178,26 @@ and adds two `DaemonJobEvent`s about the job itself:
 | `queued` | `job_id`, `scheduled_at` (Unix seconds or `null`) | First line: the daemon accepted the job |
 | `detached` | `job_id`, `state`, `scheduled_at` (while still waiting) | Last line on Ctrl+C (exit 130); the job stays in the daemon |
 
+With `--glob`, there is one job per URL: every line, these two included, also
+has the `url` and `job_id` it belongs to, and each job has its own last line.
+
 Without a detach, the stream always ends with `completed` or `error`. A job
 that ends without a download event of its own (cancelled or paused before it
 started, removed from the queue) gets a final `error`: a cancel has code
 `cancelled`, as in a local download; a pause has `paused`, a removal `removed`.
+
+`kget config set <key> <value> --json` prints one line:
+
+| Event | Fields | Meaning |
+|-------|--------|---------|
+| `config` | `key`, `value` (`null` = the default; always `true` or `false` for `optimization.auto_referer`), `daemon`, `daemon_message` (only with `failed`) | The setting was saved (exit 0) |
+
+`daemon` is `reloaded` (it uses the setting now), `not_running`,
+`restart_required` (saved, used after a restart: always so for a new
+`daemon.download_dir`) or `failed` (saved, but the daemon does not use it:
+it did not answer, or it was started with `KGET_YTDLP_PATH`, which wins). When nothing was saved, the line is an `error` (exit 1) with the code
+`config_unreadable`, `config_unknown_key`, `config_invalid_value` or
+`config_write_failed`.
 
 Versioning: new event types and new fields are additive and keep `"v": 1`;
 consumers must ignore events and fields they do not know. `"v"` is bumped only
@@ -221,7 +238,7 @@ the `kget-gui` executable; installers are planned for 1.9 (see the [roadmap](ROA
 ## Near-Term Refactor Order
 
 1. Keep shrinking `src/main.rs` until it only parses CLI args and launches modes.
-2. ~~Move queue state from individual UIs into an app service.~~ Done in 1.8 (`JobManager`), except the macOS app, which still keeps its own download list.
+2. ~~Move queue state from individual UIs into an app service.~~ Done in 1.8 (`JobManager`); the macOS app uses the daemon's queue since 1.10.
 3. ~~Replace ad hoc text parsing between SwiftUI and Rust with JSONL events.~~ Done (1.7.1; verification/extraction `phase` events in 1.8).
 4. Split protocol traits from concrete implementations.
 5. ~~Store queue/history in SQLite with schema migrations.~~ Done in 1.8 (`history.db`, `jobs.db`).
