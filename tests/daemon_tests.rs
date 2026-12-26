@@ -1668,3 +1668,20 @@ async fn when_done_shutdown_is_refused_in_tests_and_logged() {
     );
     daemon.shutdown(&dirs);
 }
+
+/// Clients open a connection per request: a long list of links must not wait
+/// for the daemon to look for each one.
+#[test]
+fn many_requests_in_a_row_are_answered_at_once() {
+    let dirs = Dirs::new();
+    let daemon = Daemon::start(&dirs, &[], &[]);
+    let c = client(&dirs);
+    let started = Instant::now();
+    for _ in 0..100 {
+        c.call("version", Value::Null).unwrap();
+    }
+    let took = started.elapsed();
+    // 5 s when each connection waits 50 ms to be accepted.
+    assert!(took < Duration::from_secs(3), "{took:?}");
+    daemon.shutdown(&dirs);
+}
