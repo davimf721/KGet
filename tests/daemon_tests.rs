@@ -1837,3 +1837,46 @@ fn via_daemon_glob_ctrl_c_stops_a_long_list() {
     );
     daemon.shutdown(&dirs);
 }
+
+/// Another client (the macOS app's "Clear Completed") removes a finished job
+/// while the rest of a long list is still being submitted: the command reads
+/// the job's last event later, and must follow the others to their end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn glob_follows_the_others_when_a_finished_job_is_removed() {
+    const COUNT: usize = 200;
+    let server = MockServer::start().await;
+    mount(&server, "f1.bin", b"one").await;
+    let url = format!("{}/f[1-{COUNT}].bin", server.uri());
+    tokio::task::spawn_blocking(move || {
+        for args in [
+            &["--glob", "--via-daemon", "--jsonl"][..],
+            &["queue", "add", "--glob", "--wait"],
+        ] {
+            let dirs = Dirs::new();
+            let daemon = Daemon::start(&dirs, &[], &[]);
+            let c = client(&dirs);
+            let mut run = ClientRun::spawn(&dirs, &[args, &[url.as_str()]].concat());
+            let first = run.lines.recv_timeout(Duration::from_secs(20)).unwrap();
+            wait_state(&c, 1, &["completed"]);
+            c.call("remove", json!({"id": 1})).unwrap();
+            assert!(c.list().unwrap().len() < COUNT - 1, "submitted too fast");
+            // The other URLs answer 404.
+            assert_eq!(run.exit_code(Duration::from_secs(120)), 1);
+            let lines: Vec<String> = std::iter::once(first).chain(run.lines.iter()).collect();
+            if args.contains(&"--jsonl") {
+                let events = jsonl_lines(&lines.join("\n"));
+                for id in 1..=COUNT {
+                    let last = events.iter().rfind(|e| e["job_id"] == id).unwrap();
+                    let expected = if id == 1 { "completed" } else { "error" };
+                    assert_eq!(last["event"], expected, "job {id}: {last}");
+                }
+            } else {
+                let last = lines.last().unwrap();
+                assert_eq!(last, &format!("1 of {COUNT} downloads completed."));
+            }
+            daemon.shutdown(&dirs);
+        }
+    })
+    .await
+    .unwrap();
+}

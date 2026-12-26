@@ -882,7 +882,6 @@ impl Service {
         Ok(())
     }
 
-    /// Output files of jobs that are not finished.
     /// A free path for an organized `job` whose file name is also the name of
     /// an unfinished one; `None` when there is no such job.
     ///
@@ -920,6 +919,7 @@ impl Service {
         Ok(Some(free_path(&folder, &name, taken)))
     }
 
+    /// Output files of jobs that are not finished.
     fn reserved_paths(&self) -> HashSet<PathBuf> {
         self.inner
             .manager

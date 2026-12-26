@@ -369,6 +369,9 @@ fn follow_all(
         .collect();
     let total = pending.len();
     let mut completed = 0;
+    // Not in the queue at the last check. Its final event may still be
+    // waiting in `rx`, so the job counts as removed at the second check.
+    let mut missing = std::collections::HashSet::new();
     let mut last_check = Instant::now();
     loop {
         if detach.is_some_and(|d| d.load(Ordering::SeqCst)) {
@@ -402,7 +405,7 @@ fn follow_all(
                 if ev["type"] == "removed" {
                     over.push((id, None));
                 } else if ev["type"] == "state" && is_finished(&ev["state"]) {
-                    over.push((id, Some(c.get(id)?)));
+                    over.push((id, Some(ended_job(c, id, &ev)?)));
                 }
             }
             Err(RecvTimeoutError::Timeout) => {}
@@ -419,7 +422,8 @@ fn follow_all(
                 match known.remove(id) {
                     Some(job) if is_finished(&job["state"]) => over.push((*id, Some(job))),
                     Some(_) => {}
-                    None => over.push((*id, None)),
+                    None if !missing.insert(*id) => over.push((*id, None)),
+                    None => {}
                 }
             }
         }
@@ -547,7 +551,7 @@ fn follow(
             if shown == Shown::Text {
                 eprintln!();
             }
-            let job = c.get(id)?;
+            let job = ended_job(c, id, &ev)?;
             if shown == Shown::Jsonl && !ended {
                 end_event(Some(&job)).emit();
             }
@@ -559,6 +563,18 @@ fn follow(
             }
             return Ok(1);
         }
+    }
+}
+
+/// The job of a final `state` event. Events are read later than they happen:
+/// another client may have removed the job meanwhile, and then the event is
+/// what is left of it.
+fn ended_job(c: &DaemonClient, id: u64, event: &Value) -> Result<Value, RpcError> {
+    match c.get(id) {
+        Err(e) if e.code == super::protocol::codes::JOB_NOT_FOUND => {
+            Ok(json!({"id": id, "state": event["state"], "error": event["error"]}))
+        }
+        answer => answer,
     }
 }
 
