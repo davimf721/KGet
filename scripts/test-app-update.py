@@ -242,6 +242,7 @@ class Round:
     wrong_checksum_early = True
     tries_open_app = False
     alone = False
+    own_folder = True  # the update must leave no other file in it
 
     def __init__(self, options, releases, work):
         self.files, self.old, self.mesa = options.files, options.old_version, options.mesa
@@ -389,6 +390,8 @@ class Round:
             check(found == version, f"the open app is {found} (expected {version})")
 
     def nothing_left(self, before):
+        if not self.own_folder:
+            return
         same = wait_until(lambda: self.listing() == before, 15)
         check(same, f"no other file in the folder of the app ({', '.join(self.listing())})")
 
@@ -501,6 +504,7 @@ class AppImage(Round):
 class Deb(Round):
     title = ".deb"
     refused_early = False
+    own_folder = False  # /usr/bin
     RULE = "/etc/polkit-1/localauthority/50-local.d/kget-test.pkla"
 
     def __init__(self, *args):
@@ -579,6 +583,7 @@ class Scoop(Round):
 
     title = "Scoop"
     wrong_checksum_early = False  # Scoop checks its files itself
+    own_folder = False  # each version has a new one
 
     def __init__(self, *args):
         super().__init__(*args)
@@ -589,10 +594,6 @@ class Scoop(Round):
         self.bucket = self.work / "bucket"
         self.env["SCOOP"] = str(self.scoop)
         self.env["PATH"] = f"{self.scoop / 'shims'};{self.env.get('PATH') or os.environ['PATH']}"
-
-    def listing(self):
-        # Each version has a folder of its own.
-        return []
 
     def release(self, version, right=True):
         sums = self.releases.sums(version)
