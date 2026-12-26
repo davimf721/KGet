@@ -432,7 +432,10 @@ class DownloadManager: ObservableObject {
             return removeJob(job, status: download.status, deleteFile: deleteFile)
         }
         cancelDownload(download)
-        if deleteFile { try? FileManager.default.removeItem(atPath: download.fullFilePath) }
+        if unconfirmed[download.id] != nil {
+            // The daemon chooses the name: the file there may be another one.
+            unconfirmed[download.id]?.deletesFile = deleteFile
+        } else if deleteFile { try? FileManager.default.removeItem(atPath: download.fullFilePath) }
         DispatchQueue.main.async { self.downloads.removeAll { $0.id == download.id } }
     }
     

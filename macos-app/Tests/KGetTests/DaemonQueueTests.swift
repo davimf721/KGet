@@ -592,8 +592,79 @@ final class DaemonQueueTests: XCTestCase {
         XCTAssertEqual(params("webdav://h/a.bin", advanced: true), ["url": "webdav://h/a.bin", "dir": "/d"])
     }
 
-    func testClosingTheAppLeavesTheQueueRunning() {
-        XCTAssertEqual(manager.queueAtQuit(), .terminateNow)
+    func testQuittingWaitsForDownloadsTheQueueDidNotTakeYet() throws {
+        XCTAssertEqual(manager.queueAtQuit {}, .terminateNow)
+        try useRealDaemon()
+        manager.startQueue()
+        start("slow.bin")
+        XCTAssertTrue(waitUntil { self.manager.downloads.count == 1 })
+        var quit = false
+        XCTAssertEqual(manager.queueAtQuit(limit: 30) { quit = true }, .terminateLater)
+        XCTAssertTrue(waitUntil(30) { quit })
+        XCTAssertEqual(try daemonJobs().count, 1)
+    }
+
+    func testQuittingDoesNotWaitForever() throws {
+        try useRealDaemon()
+        connect()
+        kill(try XCTUnwrap(daemonPid()), SIGSTOP)
+        start("slow.bin")
+        XCTAssertTrue(waitUntil { !self.manager.unconfirmed.isEmpty })
+        var quit = false
+        XCTAssertEqual(manager.queueAtQuit(limit: 0.3) { quit = true }, .terminateLater)
+        XCTAssertTrue(waitUntil(5) { quit })
+    }
+
+    /// The person deletes the row while the daemon does not answer.
+    func testADownloadDeletedWithoutAnAnswerLeavesTheDaemonToo() throws {
+        try useRealDaemon()
+        connect()
+        let old = dir.appendingPathComponent("dl/slow.bin")
+        try Data("mine".utf8).write(to: old)
+        let pid = try XCTUnwrap(daemonPid())
+        manager.queue.replyTimeout = 0.5
+        kill(pid, SIGSTOP)
+        start("slow.bin")
+        XCTAssertTrue(waitUntil { self.manager.unconfirmed.values.first?.step == .unknown })
+        manager.deleteDownload(manager.downloads[0], deleteFile: true)
+        XCTAssertTrue(waitUntil { self.manager.downloads.isEmpty })
+        manager.queue.replyTimeout = 10
+        kill(pid, SIGCONT)
+        XCTAssertTrue(waitUntil { self.manager.unconfirmed.isEmpty })
+        XCTAssertTrue(waitUntil { (try? self.daemonJobs().isEmpty) == true })
+        XCTAssertTrue(manager.downloads.isEmpty)
+        XCTAssertEqual(try String(contentsOf: old, encoding: .utf8), "mine")
+    }
+
+    /// Another program adds the same link, without the checksum.
+    func testAJobWithoutTheChecksumIsNotTakenForTheLostOne() throws {
+        try useRealDaemon()
+        connect()
+        let pid = try XCTUnwrap(daemonPid())
+        kill(pid, SIGSTOP)
+        manager.startDownload(url: link("fast.bin"), outputPath: dir.appendingPathComponent("dl").path,
+                              expectedSHA256: String(repeating: "0", count: 64))
+        RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+        kill(pid, SIGKILL)
+        XCTAssertTrue(waitUntil { if case .unavailable = self.manager.queueState { return true } else { return false } })
+        try kget("daemon")
+        try kget("queue", "add", link("fast.bin"))
+        connect()
+        XCTAssertTrue(waitUntil { self.manager.downloads.count == 2 && !self.manager.downloads.contains { [.pending, .downloading, .verifying].contains($0.status) } })
+        XCTAssertEqual(Set(manager.downloads.map(\.status)), [.completed, .failed])
+        XCTAssertEqual(manager.downloads.first { $0.expectedSHA256 != nil }?.status, .failed)
+    }
+
+    /// The right side is what the daemon gives.
+    func testALinkIsKnownWithoutItsPassword() {
+        for (sent, job) in [
+            ("http://u:p@host.com", "http://host.com/"), ("http://u:p@host.com:80/a", "http://host.com/a"),
+            ("https://u:p@HOST.com/a b.bin", "https://host.com/a%20b.bin"), ("ftp://u@h/x", "ftp://h/x"),
+            ("http://u:p@h/\u{E1}.bin", "http://h/%C3%A1.bin"), ("http://u:p@h/f[1].bin?a=b", "http://h/f[1].bin?a=b"),
+            ("http://u:p@h?q=1", "http://h/?q=1"),
+        ] { XCTAssertTrue(DownloadManager.sameLink(sent, job), sent) }
+        XCTAssertFalse(DownloadManager.sameLink("http://u:p@h/a", "http://h/b"))
+        XCTAssertFalse(DownloadManager.sameLink("http://u:p@h:81/a", "http://h/a"))
     }
 
     // MARK: - Shared settings

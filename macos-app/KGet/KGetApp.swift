@@ -82,7 +82,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
     }
     
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        DownloadManager.shared.queueAtQuit()
+        DownloadManager.shared.queueAtQuit { sender.reply(toApplicationShouldTerminate: true) }
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {

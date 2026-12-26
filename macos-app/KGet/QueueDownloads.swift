@@ -22,15 +22,33 @@ struct UnconfirmedDownload {
     let params: [String: Any]
     /// The newest job known when it was sent; this one has a higher number.
     var after: UInt64 = 0
+    /// Deleted with its file before the answer.
+    var deletesFile = false
 }
 
 extension DownloadManager {
     // MARK: Quitting
 
     /// Closing the window never touches the downloads. This is only for
-    /// quitting (Cmd+Q): the daemon goes on with the queue.
-    func queueAtQuit() -> NSApplication.TerminateReply {
-        .terminateNow
+    /// quitting (Cmd+Q): the daemon goes on with the queue. Downloads it did
+    /// not take yet, because it is starting, get up to `limit` seconds;
+    /// `reply` runs if the answer is `.terminateLater`.
+    func queueAtQuit(limit: TimeInterval = 10, reply: @escaping () -> Void) -> NSApplication.TerminateReply {
+        guard !unconfirmed.isEmpty else { return .terminateNow }
+        waitForQueue(until: Date().addingTimeInterval(limit), then: reply)
+        return .terminateLater
+    }
+
+    private func waitForQueue(until deadline: Date, then done: @escaping () -> Void) {
+        // While the app waits to quit, only this run loop mode is served.
+        let timer = Timer(timeInterval: 0.05, repeats: true) { [weak self] timer in
+            guard let self, !self.unconfirmed.isEmpty, Date() < deadline else {
+                timer.invalidate()
+                return done()
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        RunLoop.main.add(timer, forMode: .modalPanel)
     }
 
     // MARK: Sending
@@ -105,12 +123,17 @@ extension DownloadManager {
 
     /// The daemon has the download as a job: from now on its row is the job's.
     private func confirm(_ row: UUID, _ snapshot: [String: Any]) {
-        unconfirmed[row] = nil
+        let sent = unconfirmed.removeValue(forKey: row)
         guard let job = Self.jobId(snapshot) else { return }
         let index = downloads.firstIndex { $0.id == row }
         guard let index, downloads[index].status != .cancelled else {
             // Cancelled or deleted here before the answer.
-            if index == nil { removeJob(job, status: .pending, deleteFile: false) } else { queueAction("cancel", job) }
+            let isActive = ["queued", "running", "verifying"].contains(snapshot["state"] as? String)
+            if index == nil {
+                removeJob(job, status: isActive ? .pending : .cancelled, deleteFile: sent?.deletesFile ?? false)
+            } else if isActive {
+                queueAction("cancel", job)
+            }
             return
         }
         downloads[index].queueJobId = job
@@ -126,32 +149,64 @@ extension DownloadManager {
     /// jobs; the ones it does not have are sent again.
     func settleUnknown(with jobs: [[String: Any]]) {
         jobs.forEach { confirmUnknown($0) }
-        for row in unconfirmed.keys where unconfirmed[row]?.step == .unknown { unconfirmed[row]?.step = .waiting }
+        for row in unconfirmed.keys where unconfirmed[row]?.step == .unknown {
+            // A deleted one has no row, and the daemon does not have it.
+            if downloads.contains(where: { $0.id == row }) { unconfirmed[row]?.step = .waiting } else { unconfirmed[row] = nil }
+        }
         sendWaiting()
     }
 
-    /// Whether `snapshot` is one of the downloads without an answer.
+    /// Whether `snapshot` is one of the downloads without an answer, also if
+    /// its row was deleted meanwhile.
     @discardableResult
     func confirmUnknown(_ snapshot: [String: Any]) -> Bool {
-        guard let id = Self.jobId(snapshot), let url = (snapshot["job"] as? [String: Any])?["url"] as? String,
-              !downloads.contains(where: { $0.queueJobId == id }),
-              let row = downloads.last(where: { row in
-                  guard let sent = unconfirmed[row.id], sent.step == .unknown else { return false }
-                  return id > sent.after && Self.sameLink(row.url, url)
-              }) else { return false }
-        confirm(row.id, snapshot)
+        guard let id = Self.jobId(snapshot), !downloads.contains(where: { $0.queueJobId == id }),
+              let row = unconfirmed.first(where: { _, sent in
+                  sent.step == .unknown && id > sent.after && Self.isJob(snapshot, from: sent.params)
+              })?.key else { return false }
+        confirm(row, snapshot)
         return true
     }
 
-    /// The daemon's links have no user or password.
+    /// Whether the job does what `params` asked for. Another program may add
+    /// the same link without the checksum, or to another folder.
+    static func isJob(_ snapshot: [String: Any], from params: [String: Any]) -> Bool {
+        guard let job = snapshot["job"] as? [String: Any], let url = job["url"] as? String,
+              let sent = params["url"] as? String, sameLink(sent, url),
+              let output = job["output"] as? String, let dir = params["dir"] as? String else { return false }
+        func text(_ key: String) -> [String?] { [params[key] as? String, job[key] as? String].map { $0?.lowercased() } }
+        func flag(_ key: String) -> [Bool] { [params[key], job[key]].map { $0 as? Bool ?? false } }
+        let checksum = text("sha256"), kind = text("protocol"), quality = text("quality")
+        // `output` is the file, or the folder of a torrent or video.
+        let folders = [output, (output as NSString).deletingLastPathComponent]
+        return checksum[0] == checksum[1] && kind[0] == kind[1]
+            && (quality[0] == nil || quality[0] == quality[1])
+            && flag("advanced")[0] == flag("advanced")[1] && flag("extract")[0] == flag("extract")[1]
+            && folders.contains { isInside($0, dir) && isInside(dir, $0) }
+    }
+
+    /// The daemon's links have no user or password, and are then written in
+    /// the standard form: `http://HOST:80` becomes `http://host/`.
     static func sameLink(_ sent: String, _ job: String) -> Bool {
-        func bare(_ link: String) -> String {
-            guard var parts = URLComponents(string: link), parts.user != nil || parts.password != nil else { return link }
-            parts.user = nil
-            parts.password = nil
-            return parts.string ?? link
+        sent == job || bare(sent) == bare(job)
+    }
+
+    /// Only to compare. By hand, because macOS 13 does not read a link with a
+    /// space or a bracket.
+    private static func bare(_ link: String) -> String {
+        guard let scheme = link.range(of: "://") else { return link }
+        let start = link[..<scheme.lowerBound].lowercased(), rest = link[scheme.upperBound...]
+        let end = rest.firstIndex { "/?#".contains($0) } ?? rest.endIndex
+        var host = rest[..<end].split(separator: "@", omittingEmptySubsequences: false).last.map { $0.lowercased() } ?? ""
+        if let port = ["http": ":80", "https": ":443", "ftp": ":21"][start], host.hasSuffix(port) {
+            host.removeLast(port.count)
         }
-        return bare(sent) == bare(job)
+        if let name = URL(string: "http://\(host)")?.host, name.contains("xn--") || !host.allSatisfy(\.isASCII) {
+            host = host.replacingOccurrences(of: host.split(separator: ":").first.map(String.init) ?? host, with: name)
+        }
+        var path = String(rest[end...])
+        if !path.hasPrefix("/") { path = "/" + path }
+        return "\(start)://\(host)\(path.removingPercentEncoding ?? path)"
     }
 
     // MARK: Without the queue
