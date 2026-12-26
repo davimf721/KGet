@@ -226,3 +226,41 @@ fn expand_url_reports_a_bad_pattern_as_an_event() {
         assert_eq!(event["retryable"], false);
     }
 }
+
+/// One URL: the destination listed is the file `--glob` writes, with `-O` as
+/// a file, as a folder and absent, also when the file already exists.
+#[test]
+fn expand_url_with_one_url_lists_what_glob_writes() {
+    let (base, _) = serve();
+    let dir = TempDir::new().unwrap();
+    std::fs::create_dir(dir.path().join("folder")).unwrap();
+    std::fs::write(dir.path().join("f1"), b"old").unwrap();
+    for (args, expected) in [
+        (&["-O", "out"][..], "out"),
+        (&["-O", "folder"], "folder/f1"),
+        (&["-O", "new/"], "new/f1"),
+        (&[], "f1"),
+    ] {
+        let url = format!("{base}/f[1-1]");
+        let out = kget(&dir)
+            .args(["--expand-url", "--jsonl"])
+            .args(args)
+            .arg(&url)
+            .assert()
+            .success();
+        let event: serde_json::Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+        let listed = std::path::PathBuf::from(event["outputs"][0].as_str().unwrap());
+        assert!(
+            listed.is_absolute() && listed.ends_with(expected),
+            "{listed:?}"
+        );
+        let before = std::fs::read(&listed).ok();
+        kget(&dir)
+            .arg("--glob")
+            .args(args)
+            .arg(&url)
+            .assert()
+            .success();
+        assert_ne!(std::fs::read(&listed).ok(), before, "{listed:?}");
+    }
+}

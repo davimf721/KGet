@@ -1706,7 +1706,8 @@ fn expand_urls(urls: &[String]) -> Result<Vec<String>, UrlPatternError> {
 /// inside `output_dir`, also when two URLs end in the same name. Without an
 /// explicit `template.output`, the smart rules of `config` choose a folder
 /// inside `output_dir`; with one, files go straight into `output_dir`.
-/// These are the destinations `kget --glob` uses.
+/// For several URLs, these are the destinations `kget --glob` uses. (For one
+/// URL, the CLI does as without `--glob`: `-O` may name the file.)
 ///
 /// ```rust
 /// use kget::{Config, DownloadJob, expand_url_jobs};

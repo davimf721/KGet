@@ -1069,7 +1069,11 @@ fn preview_zip(args: &Args, mut config: Config) -> i32 {
 fn expand_url(args: &Args, config: &Config) -> Result<i32, BoxError> {
     let dir = utils::expand_tilde(args.output.as_deref().unwrap_or("."));
     let dir = std::path::absolute(dir)?;
-    match kget::expand_url_jobs(&args.url, &dir, &args.job()?, config) {
+    let mut jobs = kget::expand_url_jobs(&args.url, &dir, &args.job()?, config);
+    if let Ok([only]) = jobs.as_deref_mut() {
+        single_destination(only, args.output.as_deref())?;
+    }
+    match jobs {
         Ok(jobs) if args.jsonl => {
             kget::events::UrlListEvent::from_jobs(&jobs).emit();
             Ok(0)
@@ -1091,6 +1095,24 @@ fn expand_url(args: &Args, config: &Config) -> Result<i32, BoxError> {
         }
         Err(e) => Err(e.into()),
     }
+}
+
+/// A pattern that stands for one URL is downloaded like a plain one: `-O` may
+/// be the file itself, and an existing file is not a reason for another name.
+fn single_destination(job: &mut DownloadJob, output: Option<&str>) -> std::io::Result<()> {
+    use kget::Protocol::{Ftp, Http, Sftp, WebDav};
+    if !matches!(job.protocol(), Http | WebDav | Ftp | Sftp) {
+        return Ok(());
+    }
+    let path = match (output, &job.output) {
+        (Some(o), _) => utils::resolve_output_path(Some(o.into()), &job.url, "download").into(),
+        (None, Some(o)) => std::path::Path::new(o).with_file_name(
+            utils::get_filename_from_url_or_default(&job.url, "download"),
+        ),
+        (None, None) => return Ok(()),
+    };
+    job.output = Some(std::path::absolute(path)?.to_string_lossy().into_owned());
+    Ok(())
 }
 
 /// Stack for building the clap command (see [`on_parse_stack`]).
