@@ -218,6 +218,7 @@ mod tests {
             handed_off: false,
             scheduled_at: None,
             metered_pause: false,
+            kept_existing: None,
         }
     }
 
@@ -232,6 +233,7 @@ mod tests {
             conn.pragma_update(None, "user_version", 1).unwrap();
             let mut old = serde_json::to_value(info(4, DownloadState::Queued)).unwrap();
             old.as_object_mut().unwrap().remove("scheduled_at");
+            old.as_object_mut().unwrap().remove("kept_existing");
             conn.execute(
                 "INSERT INTO jobs (id, state, info, updated_at) VALUES (4, 'queued', ?1, 1)",
                 params![old.to_string()],
@@ -244,9 +246,12 @@ mod tests {
         assert_eq!(all.len(), 1);
         assert_eq!(all[0].id, 4);
         assert_eq!(all[0].scheduled_at, None);
+        // Not known, which is not "the job created the file".
+        assert_eq!(all[0].kept_existing, None);
 
         let mut job = info(5, DownloadState::Queued);
         job.scheduled_at = Some(1_900_000_000);
+        job.kept_existing = Some(false);
         s.save(&job).unwrap();
         let column = |id: i64| -> Option<i64> {
             s.conn
@@ -260,6 +265,7 @@ mod tests {
         assert_eq!(column(4), None);
         assert_eq!(column(5), Some(1_900_000_000));
         assert_eq!(s.get(5).unwrap().unwrap().scheduled_at, Some(1_900_000_000));
+        assert_eq!(s.get(5).unwrap().unwrap().kept_existing, Some(false));
         drop(s);
         // Opening again does not run the migration twice.
         let s = JobStore::open(&path).unwrap();

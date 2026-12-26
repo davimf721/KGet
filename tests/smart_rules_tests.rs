@@ -604,6 +604,8 @@ async fn duplicate_policies() {
     assert_eq!(dup["action"], "skip");
     assert_eq!(dup["v"], 1);
     assert!(dup["path"].as_str().unwrap().ends_with("data.bin"));
+    let saved = ev.iter().find(|e| e["event"] == "saved").unwrap();
+    assert_eq!(saved["kept_existing"], true, "not this job's file");
     assert!(ev.iter().any(|e| e["event"] == "completed"));
     assert_eq!(
         gets(&server.received_requests().await.unwrap(), "data.bin"),
@@ -625,6 +627,8 @@ async fn duplicate_policies() {
         ev.iter()
             .any(|e| e["event"] == "duplicate" && e["action"] == "link")
     );
+    let saved = ev.iter().find(|e| e["event"] == "saved").unwrap();
+    assert_eq!(saved["kept_existing"], false, "the job made the link");
     let linked = work.path().join("copy/data.bin");
     assert_eq!(std::fs::read(&linked).unwrap(), b"0123456789");
     assert_eq!(

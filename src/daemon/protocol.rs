@@ -63,6 +63,11 @@
 //! A job paused by metered mode in `pause` mode has `metered_pause: true` in
 //! its snapshot, and turning metered mode off resumes it.
 //!
+//! `kept_existing` in a finished job's snapshot (KGet 1.10) is true when the
+//! file at `path` was there before the job, which did not download it. A
+//! client that deletes files must do so only when it is false: null or
+//! absent (a job of an older version) means it is not known.
+//!
 //! **When the queue finishes** (KGet 1.9): `when_done.set` chooses what the
 //! daemon does once no job is left queued, scheduled, running or paused
 //! after one finished: `shutdown` or `sleep` (after a countdown that
@@ -717,6 +722,7 @@ mod tests {
             handed_off: false,
             scheduled_at: None,
             metered_pause: false,
+            kept_existing: None,
         };
         let text = redact_info(&info).to_string();
         assert!(!text.contains("secret"), "{text}");

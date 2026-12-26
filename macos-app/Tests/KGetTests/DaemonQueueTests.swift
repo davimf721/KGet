@@ -204,6 +204,14 @@ final class DaemonQueueTests: XCTestCase {
         XCTAssertTrue(waitUntil { self.manager.downloads.isEmpty })
     }
 
+    func testConnectsAgainAfterADisconnectWhileStarting() throws {
+        try useRealDaemon()
+        manager.startQueue()
+        manager.queue.disconnect()
+        connect()
+        _ = try add("fast.bin", until: .completed)
+    }
+
     func testDownloadsGoOnWithoutTheAppAndShowWhenItComesBack() throws {
         try useRealDaemon()
         connect()
@@ -270,10 +278,39 @@ final class DaemonQueueTests: XCTestCase {
         })
     }
 
-    func testDeletingTheFileOfAFolderJobKeepsTheFolder() {
-        DownloadManager.deleteSavedFile(of: ["path": dir.path, "job": ["output": dir.path]])
-        DownloadManager.deleteSavedFile(of: ["path": NSNull(), "job": ["output": dir.path]])
+    func testDeletesOnlyAFileTheJobCreated() throws {
+        let file = dir.appendingPathComponent("mine.bin")
+        try Data("mine".utf8).write(to: file)
+        func delete(_ path: Any, _ kept: Any?, state: String = "completed") -> String? {
+            var snapshot: [String: Any] = ["state": state, "path": path]
+            snapshot["kept_existing"] = kept
+            return DownloadManager.deleteSavedFile(of: snapshot)
+        }
+        // There before the job, or not known (a job of an older daemon).
+        for kept in [true, NSNull(), nil] as [Any?] {
+            XCTAssertNotNil(delete(file.path, kept), "not told: \(String(describing: kept))")
+        }
+        XCTAssertNil(delete(file.path, false, state: "failed"))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: file.path))
+
+        XCTAssertNotNil(delete(dir.path, false), "a folder")
+        XCTAssertNil(delete(NSNull(), false))
         XCTAssertTrue(FileManager.default.fileExists(atPath: dir.path))
+
+        XCTAssertNil(delete(file.path, false))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+    }
+
+    func testDeletingAJobKeepsAFileThatWasThereBeforeIt() throws {
+        try useRealDaemon()
+        connect()
+        let saved = dir.appendingPathComponent("dl/fast.bin")
+        try Data("mine".utf8).write(to: saved)
+        try kget("queue", "add", "--no-clobber", "http://127.0.0.1:\(port)/fast.bin")
+        XCTAssertTrue(waitUntil { self.row("fast.bin")?.status == .completed })
+        manager.deleteDownload(row("fast.bin")!, deleteFile: true)
+        XCTAssertTrue(waitUntil { self.row("fast.bin") == nil && self.manager.queueError != nil })
+        XCTAssertEqual(try String(contentsOf: saved, encoding: .utf8), "mine")
     }
 
     func testQueueJobsOfferOnlyWhatTheDaemonAccepts() {

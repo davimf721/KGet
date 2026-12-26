@@ -224,6 +224,8 @@ final class DaemonQueue {
     /// Events that came before the list, which may be older than them.
     private var early: [[String: Any]] = []
     private var starting = false
+    /// Changes on `disconnect`: what an earlier attempt finds is ignored.
+    private var attempt = 0
 
     /// Connects, starting the daemon if none is running.
     func start() {
@@ -239,6 +241,8 @@ final class DaemonQueue {
     /// Leaves the daemon running, with its downloads.
     func disconnect() {
         state = .off
+        starting = false
+        attempt += 1
         connection?.close()
         connection = nil
     }
@@ -263,6 +267,7 @@ final class DaemonQueue {
         }
         // The app speaks to the socket only.
         environment.removeValue(forKey: "KGET_DAEMON_TRANSPORT")
+        let attempt = attempt
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let process = Process()
             process.executableURL = URL(fileURLWithPath: binary)
@@ -285,7 +290,7 @@ final class DaemonQueue {
                 reason = error.localizedDescription
             }
             DispatchQueue.main.async {
-                guard let self else { return }
+                guard let self, self.attempt == attempt else { return }
                 self.starting = false
                 guard self.state == .connecting else { return }
                 if let reason {
@@ -302,12 +307,11 @@ final class DaemonQueue {
     /// `done` tells whether something listens on the socket; what comes of
     /// it (also a daemon that does not answer) goes to `state`.
     private func connect(_ done: @escaping (Bool) -> Void) {
-        let path = DaemonConnection.socketPath()
+        let path = DaemonConnection.socketPath(), attempt = attempt
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let connection = DaemonConnection.open(path: path)
             DispatchQueue.main.async {
-                guard let self else { return }
-                guard self.state != .off else { return }
+                guard let self, self.attempt == attempt else { connection?.close(); return }
                 if let connection { self.greet(connection) }
                 done(connection != nil)
             }
@@ -459,17 +463,26 @@ extension DownloadManager {
         queueRemovals.removeValue(forKey: job)
         queueAction("remove", job) { [weak self] snapshot in
             self?.dropJob(job)
-            if deleteFile { Self.deleteSavedFile(of: snapshot) }
+            if deleteFile { self?.queueError = Self.deleteSavedFile(of: snapshot) }
         }
     }
 
-    /// Only the file the daemon says it saved: a job's `output` may be a
-    /// folder with other things in it (torrents, models).
-    static func deleteSavedFile(of snapshot: [String: Any]) {
-        guard let path = snapshot["path"] as? String,
-              let type = try? FileManager.default.attributesOfItem(atPath: path)[.type] as? FileAttributeType,
-              type == .typeRegular else { return }
-        try? FileManager.default.removeItem(atPath: path)
+    /// Deletes only a file the daemon says this job created: a job may end
+    /// with a file that was already there, and its `path` may be a folder
+    /// with other things in it (torrents, models). Returns what to tell the
+    /// person when something was left in place.
+    static func deleteSavedFile(of snapshot: [String: Any]) -> String? {
+        guard snapshot["state"] as? String == "completed", let path = snapshot["path"] as? String,
+              let type = try? FileManager.default.attributesOfItem(atPath: path)[.type] as? FileAttributeType
+        else { return nil }
+        guard snapshot["kept_existing"] as? Bool == false, type == .typeRegular else {
+            let name = (path as NSString).lastPathComponent
+            return "“\(name)” was not deleted, because it may not come only from this download. You can delete it in Finder."
+        }
+        do {
+            try FileManager.default.removeItem(atPath: path)
+            return nil
+        } catch { return error.localizedDescription }
     }
 
     // MARK: From the daemon

@@ -721,7 +721,7 @@ fn apply_download(row: &mut JobRow, event: JsonEvent) {
                 format!("{algorithm} mismatch")
             });
         }
-        JsonEvent::Saved { path, bytes } => {
+        JsonEvent::Saved { path, bytes, .. } => {
             if let Some(name) = std::path::Path::new(&path).file_name() {
                 row.name = name.to_string_lossy().into_owned();
             }
@@ -781,6 +781,7 @@ pub(crate) mod tests {
             handed_off: false,
             scheduled_at: None,
             metered_pause: false,
+            kept_existing: None,
         }
     }
 
@@ -874,6 +875,7 @@ pub(crate) mod tests {
             JsonEvent::Saved {
                 path: "/tmp/dl/a.iso".into(),
                 bytes: 100,
+                kept_existing: Some(false),
             },
         ));
         app.apply(JobEvent::State {
