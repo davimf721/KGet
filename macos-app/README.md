@@ -28,7 +28,8 @@ A native macOS frontend for KGet built with SwiftUI, providing deep system integ
 ### System Integration
 - **Download queue** — shows and controls the queue of the background daemon (`kget daemon`), shared with the command
   line and the browser extension; the app starts the daemon when it opens, and sends it every new download. They go on with
-  the window closed or the app quit. **Download Again and Replace File**, in the menu of a completed download,
+  the window closed. When you quit with downloads in progress, the app asks: continue in the background, pause them, or
+  cancel. **Download Again and Replace File**, in the menu of a completed download,
   puts the new file in the place of the first one once it is complete. For a video, torrent or model the item is
   **Download Again**, in the same folder: a video that is still there is not downloaded again, and the download ends as
   completed with the old file. The app runs a download itself only when the daemon cannot take it, and says why

@@ -802,6 +802,100 @@ final class DaemonQueueTests: XCTestCase {
         XCTAssertTrue(waitUntil(5) { quit })
     }
 
+    // MARK: - The question when quitting
+
+    func testQuittingAsksOnlyWhenSomethingDownloads() throws {
+        try useRealDaemon()
+        connect()
+        let person = FakePerson(.cancel)
+        XCTAssertTrue(manager.quit(asking: person), "an empty list")
+        _ = try add("fast.bin", until: .completed)
+        let time = DateFormatter()
+        time.locale = Locale(identifier: "en_US_POSIX")
+        time.dateFormat = "yyyy-MM-dd HH:mm"
+        try kget("queue", "add", link("slow1.bin"), "--at", time.string(from: Date().addingTimeInterval(7200)))
+        XCTAssertTrue(waitUntil { self.row("slow1.bin")?.startsAt != nil })
+        let held = try add("slow2.bin")
+        manager.pauseDownload(held)
+        XCTAssertTrue(waitUntil { self.row("slow2.bin")?.status == .paused })
+        XCTAssertTrue(manager.quit(asking: person), "completed, scheduled and paused")
+        XCTAssertEqual(person.asked, [])
+
+        _ = try add("slow3.bin")
+        XCTAssertFalse(manager.quit(asking: person))
+        XCTAssertEqual(person.asked, ["1 0"])
+        XCTAssertEqual(row("slow3.bin")?.status, .downloading)
+    }
+
+    func testQuittingCanLeaveTheQueueRunningOrPauseIt() throws {
+        var settings = try config()
+        settings["daemon"] = ["download_dir": dir.appendingPathComponent("dl").path, "max_concurrent": 2]
+        try write(config: settings)
+        try useRealDaemon()
+        connect()
+        for i in 1...4 { start("slow\(i).bin") }
+        XCTAssertTrue(waitUntil { self.manager.runningCount == 2 && self.manager.unconfirmed.isEmpty })
+        XCTAssertTrue(manager.quit(asking: FakePerson(.goOn)))
+        XCTAssertEqual(try daemonJobs().filter { $0["state"] as? String == "running" }.count, 2)
+
+        let person = FakePerson(.pause)
+        XCTAssertTrue(manager.quit(asking: person))
+        XCTAssertEqual(person.asked, ["4 0"])
+        XCTAssertEqual(try daemonJobs().compactMap { $0["state"] as? String }, Array(repeating: "paused", count: 4))
+        // Those that waited did not start in the place of the others.
+        XCTAssertEqual(try files().filter { $0.contains("slow3") || $0.contains("slow4") }, [])
+    }
+
+    func testQuittingShowsTheLinksStillToSend() throws {
+        try useRealDaemon()
+        connect()
+        let links = (1...300).map { link("slow\($0).bin") }
+        XCTAssertTrue(manager.startDownloads(links, outputPath: dir.appendingPathComponent("dl").path, advanced: false))
+        XCTAssertTrue(waitUntil { self.manager.unconfirmed.count > 200 })
+        let changesMind = FakePerson(.goOn, waits: false)
+        XCTAssertFalse(manager.quit(asking: changesMind))
+        XCTAssertEqual(changesMind.asked, ["300 0"])
+        XCTAssertTrue(try XCTUnwrap(changesMind.texts.first).contains(" left. If you quit now, KGet does not download them."))
+
+        XCTAssertTrue(manager.quit(asking: FakePerson(.goOn)))
+        XCTAssertEqual(manager.unconfirmed.count, 0)
+        XCTAssertEqual(try daemonJobs().count, 300)
+    }
+
+    /// The daemon stops answering: the person decides, not a time limit.
+    func testAPauseWithoutAnAnswerDoesNotQuitByItself() throws {
+        try useRealDaemon()
+        connect()
+        _ = try add("slow.bin")
+        kill(try XCTUnwrap(daemonPid()), SIGSTOP)
+        let person = FakePerson(.pause, waits: true, limit: 0.5)
+        XCTAssertFalse(manager.quit(asking: person))
+        XCTAssertEqual(person.texts, ["1 left. If you quit now, it goes on in the background."])
+    }
+
+    func testAQueueThatStopsWhilePausingDoesNotCountAsPaused() throws {
+        try useRealDaemon()
+        connect()
+        _ = try add("slow.bin")
+        let pid = try XCTUnwrap(daemonPid())
+        manager.kgetBinaryPath = { nil } // it does not start again
+        kill(pid, SIGSTOP)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { kill(pid, SIGKILL) }
+        let person = FakePerson(.pause, limit: 2)
+        XCTAssertFalse(manager.quit(asking: person))
+        XCTAssertEqual(person.lastText, "The download queue stopped with 1 left. If you quit now, it goes on when it starts again.")
+    }
+
+    func testTheQuestionSaysWhatHappensToEachDownload() {
+        XCTAssertEqual(QuitAlerts.title(1), "Quit while a download is in progress?")
+        XCTAssertEqual(QuitAlerts.title(3), "Quit while 3 downloads are in progress?")
+        XCTAssertFalse(QuitAlerts.text(queued: 2, own: 0, signIn: 0).contains("in the app"))
+        XCTAssertTrue(QuitAlerts.text(queued: 2, own: 1, signIn: 0).contains("One of them runs in the app and stops"))
+        XCTAssertFalse(QuitAlerts.text(queued: 0, own: 2, signIn: 0).contains("queue"))
+        XCTAssertFalse(QuitAlerts.text(queued: 0, own: 2, signIn: 0).contains("sign-in"))
+        XCTAssertTrue(QuitAlerts.text(queued: 0, own: 1, signIn: 1).contains("one download needs its link added again"))
+    }
+
     /// The person deletes the row while the daemon does not answer.
     func testADownloadDeletedWithoutAnAnswerLeavesTheDaemonToo() throws {
         try useRealDaemon()
@@ -1347,5 +1441,39 @@ final class DaemonQueueTests: XCTestCase {
     func testAnAbsurdSpeedLimitDoesNotCrash() {
         manager.speedLimitKBPerSecond = "9223372036854775807"
         XCTAssertNil(manager.speedLimitBytesPerSecond())
+    }
+}
+
+/// Answers the questions of quitting. With `waits` false, gives up as soon as
+/// there is something to wait for.
+final class FakePerson: QuitPrompts {
+    private let choice: QuitChoice, waits: Bool, limit: TimeInterval
+    private(set) var asked: [String] = [], texts: [String] = [], lastText = ""
+
+    init(_ choice: QuitChoice, waits: Bool = true, limit: TimeInterval = 60) {
+        self.choice = choice
+        self.waits = waits
+        self.limit = limit
+        // As NSApplication does; there is none in the tests.
+        CFRunLoopAddCommonMode(CFRunLoopGetMain(), CFRunLoopMode(RunLoop.Mode.modalPanel.rawValue as CFString))
+    }
+
+    func ask(queued: Int, own: Int, signIn: Int) -> QuitChoice {
+        asked.append("\(queued) \(own)" + (signIn > 0 ? " sign-in \(signIn)" : ""))
+        return choice
+    }
+
+    func wait(_ title: String, left: @escaping () -> Int, text: @escaping (Int) -> String) -> Bool {
+        let end = Date().addingTimeInterval(limit)
+        var count = left()
+        if count > 0 { texts.append(text(count)) }
+        while count > 0 {
+            lastText = text(count)
+            if !waits || Date() > end { return false }
+            // The mode the app's own windows wait in.
+            RunLoop.main.run(mode: .modalPanel, before: Date().addingTimeInterval(0.01))
+            count = left()
+        }
+        return true
     }
 }

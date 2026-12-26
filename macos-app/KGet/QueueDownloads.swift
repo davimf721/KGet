@@ -32,8 +32,8 @@ struct UnconfirmedDownload {
 extension DownloadManager {
     // MARK: Quitting
 
-    /// Closing the window never touches the downloads. This is only for
-    /// quitting (Cmd+Q): the daemon goes on with the queue. Downloads it did
+    /// Quitting without a question (see Quitting.swift), for an update or a
+    /// logout: the daemon goes on with the queue. Downloads it did
     /// not take yet, because it is starting or they are many, get as long as
     /// it needs, unless it takes none for `limit` seconds. `reply` runs if the answer is `.terminateLater`.
     func queueAtQuit(limit: TimeInterval = 10, reply: @escaping () -> Void) -> NSApplication.TerminateReply {

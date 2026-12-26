@@ -254,9 +254,10 @@ private struct SavedDownload: Codable {
     let wasRunning: Bool
 
     static func withoutAccessData(_ url: String) -> String {
-        // FTP and SFTP keep the user name, which SSH keys need.
+        if UrlPattern.hasBrokenLogin(url) { return UrlPattern.shown(url) }
+        // FTP and SFTP keep the user name, which SSH keys need; it may have an "@".
         let named = url.range(of: "^s?ftp://", options: [.regularExpression, .caseInsensitive]) != nil
-        return url.replacingOccurrences(of: named ? "^([^:/?#]+://[^/?#:@]*):[^/?#]*(@)" : "^([^:/?#]+://)[^/?#]*@()",
+        return url.replacingOccurrences(of: named ? "^([^:/?#]+://[^/?#:]*):[^/?#]*(@)" : "^([^:/?#]+://)[^/?#]*@()",
                                         with: "$1$2", options: .regularExpression)
     }
 }
@@ -264,8 +265,13 @@ private struct SavedDownload: Codable {
 extension DownloadManager {
     private static let savedKey = "downloadsToResumeAfterUpdate"
 
-    private var ownUnfinished: [Download] {
-        downloads.filter { $0.queueJobId == nil && $0.isInFlight }
+    /// Not those on their way to the queue.
+    var ownUnfinished: [Download] {
+        downloads.filter { $0.queueJobId == nil && $0.isInFlight && unconfirmed[$0.id] == nil }
+    }
+
+    func hasAccessData(_ download: Download) -> Bool {
+        SavedDownload.withoutAccessData(download.url) != download.url
     }
 
     /// Downloads the restart interrupts; the daemon's are not among them.
@@ -274,6 +280,11 @@ extension DownloadManager {
     /// Saves the app's unfinished downloads, stops them as Pause does, and
     /// calls `done` when their processes are gone.
     func stopForUpdate(defaults: UserDefaults = .standard, done: @escaping () -> Void) {
+        stopOwn(goOnLater: true, defaults: defaults, done: done)
+    }
+
+    /// With `goOnLater` false they come back paused.
+    func stopOwn(goOnLater: Bool, defaults: UserDefaults = .standard, done: @escaping () -> Void) {
         let saved = ownUnfinished.map { download in
             let url = SavedDownload.withoutAccessData(download.url)
             return SavedDownload(
@@ -281,7 +292,7 @@ extension DownloadManager {
                 outputPath: download.outputPath, fullFilePath: download.fullFilePath,
                 progress: download.progress, isISO: download.isISO, isTorrent: download.isTorrent,
                 verifyIntegrity: download.verifyIntegrity, isAdvanced: download.isAdvanced,
-                expectedSHA256: download.expectedSHA256, wasRunning: download.status != .paused)
+                expectedSHA256: download.expectedSHA256, wasRunning: goOnLater && download.status != .paused)
         }
         if let data = try? JSONEncoder().encode(saved), !saved.isEmpty {
             defaults.set(data, forKey: Self.savedKey)
