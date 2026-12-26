@@ -511,6 +511,11 @@ struct NewDownloadSheet: View {
                         Toggle("", isOn: $useAdvancedMode).labelsHidden()
                     }
 
+                    if ZipPreview.isAvailable(for: url) {
+                        GlassDivider()
+                        ZipPreviewRow(link: url)
+                    }
+
                     if isISO {
                         GlassDivider()
                         GlassRow(icon: "checkmark.shield.fill", iconColor: .green, title: "Verify checksum") {
