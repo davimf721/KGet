@@ -1,0 +1,147 @@
+# KGE-128: builds the Tauri prototype and compares it with the published
+# egui app. Only on the prototype branch; never meant for main.
+name: Tauri prototype
+on:
+  push:
+    branches: [kge-128-tauri-prototype]
+permissions:
+  contents: read
+env:
+  EGUI: https://github.com/davimf721/KGet/releases/download/v1.9.2
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    container: mirror.gcr.io/library/ubuntu:22.04
+    env:
+      DEBIAN_FRONTEND: noninteractive
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+    steps:
+      - name: Install system packages
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends build-essential pkg-config perl curl git ca-certificates file \
+            dpkg-dev desktop-file-utils libwebkit2gtk-4.1-dev librsvg2-dev libssl-dev xdg-utils patchelf \
+            xvfb xauth x11-utils dbus dbus-x11 procps python3 imagemagick libgl1 libegl1 libgl1-mesa-dri libegl-mesa0 \
+            libx11-xcb1 libxcursor1 libxrandr2 libxi6 libxkbcommon-x11-0 libxkbcommon0 libwayland-client0
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with: { workspaces: "prototypes/tauri -> ../../target" }
+      - name: Build
+        shell: bash
+        run: |
+          START=$SECONDS
+          cargo build --release --locked --manifest-path prototypes/tauri/Cargo.toml
+          echo "RESULT linux build: $((SECONDS - START)) s"
+          curl -fsSL -o egui "$EGUI/kget-1.9.2-linux-x64-gui"
+          curl -fsSL -o kget "$EGUI/kget-1.9.2-linux-x64"
+          chmod +x egui kget
+          cp target/release/kget-tauri tauri-bin
+          ls -l egui tauri-bin | awk '{print "RESULT linux binary", $5, $9}'
+          strip --strip-unneeded -o egui.s egui; strip --strip-unneeded -o tauri.s tauri-bin
+          ls -l egui.s tauri.s | awk '{print "RESULT linux stripped", $5, $9}'
+          ldd tauri-bin | wc -l | sed 's/^/RESULT linux tauri linked libraries /'
+      - name: Layout check
+        shell: bash
+        run: KGET_PROTO_LAYOUT=1 dbus-run-session -- xvfb-run -a -s "-screen 0 2560x1440x24" timeout 120 ./tauri-bin
+      - name: Downloads through the page
+        shell: bash
+        run: dbus-run-session -- xvfb-run -a -s "-screen 0 1280x900x24" timeout 150 python3 prototypes/tauri/measure/e2e.py ./tauri-bin
+      - name: Measure
+        shell: bash
+        env: { LIBGL_ALWAYS_SOFTWARE: "1" }
+        run: |
+          mkdir -p out
+          for a in "egui|./egui|KGet Downloader" "tauri|./tauri-bin|KGet Tauri prototype"; do
+            IFS='|' read -r l b t <<< "$a"
+            dbus-run-session -- xvfb-run -a -s "-screen 0 1280x900x24" bash prototypes/tauri/measure/linux.sh "$l" "$b" "$t" "out/linux-$l.png"
+          done
+      - name: Packages with KGet's own script (.deb)
+        shell: bash
+        run: |
+          mkdir -p pkg
+          bash scripts/build-linux-packages.sh 1.9.2 kget tauri-bin pkg
+          ls -l pkg | awk 'NF > 8 {print "RESULT linux kget-script", $5, $9}'
+          dpkg-deb -f pkg/kget_1.9.2_amd64.deb Depends
+          apt-get install -s --no-install-recommends ./pkg/kget_1.9.2_amd64.deb | tail -3
+      - uses: taiki-e/install-action@v2
+        with: { tool: tauri-cli }
+      - name: Tauri bundles (.deb, AppImage)
+        shell: bash
+        env: { APPIMAGE_EXTRACT_AND_RUN: "1" }
+        run: |
+          (cd prototypes/tauri && cargo tauri build --bundles deb,appimage)
+          find target/release/bundle -maxdepth 2 -type f \( -name '*.deb' -o -name '*.AppImage' \) -printf 'RESULT linux tauri-bundle %s %f\n'
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: tauri-linux, path: out, retention-days: 14 }
+      - name: What the user has to install (clean Ubuntu 22.04)
+        run: |
+          apt-get download --print-uris libwebkit2gtk-4.1-0 | awk '{print "RESULT linux webkitgtk .deb bytes", $3}'
+  windows:
+    runs-on: windows-latest
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with: { workspaces: "prototypes/tauri -> ../../target" }
+      - name: Build
+        shell: bash
+        run: |
+          export OPENSSL_SRC_PERL="C:/Strawberry/perl/bin/perl.exe"
+          START=$SECONDS
+          cargo build --release --locked --manifest-path prototypes/tauri/Cargo.toml
+          echo "RESULT windows build: $((SECONDS - START)) s"
+          curl -fsSL -o egui.exe "$EGUI/kget-1.9.2-windows-x64-gui.exe"
+          curl -fsSL -o kget.exe "$EGUI/kget-1.9.2-windows-x64.exe"
+          cp target/release/kget-tauri.exe tauri-bin.exe
+          ls -l egui.exe tauri-bin.exe | awk '{print "RESULT windows binary", $5, $9}'
+      - name: Layout check
+        shell: pwsh
+        run: |
+          $env:KGET_PROTO_LAYOUT = '1'
+          foreach ($s in '1', '1.25', '1.5') {
+            $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = "--force-device-scale-factor=$s"
+            $p = Start-Process ./tauri-bin.exe -PassThru -NoNewWindow -RedirectStandardOutput "layout-$s.txt"
+            if (-not $p.WaitForExit(120000)) { $p.Kill(); throw "layout check at $s did not end" }
+            Write-Host "== monitor scale $s"; Get-Content "layout-$s.txt"
+            if ($p.ExitCode -ne 0) { throw "layout problems at $s" }
+          }
+      - name: Downloads through the page
+        shell: pwsh
+        run: python prototypes/tauri/measure/e2e.py ./tauri-bin.exe
+      - name: Measure
+        shell: pwsh
+        env:
+          MESA_URL: https://github.com/pal1000/mesa-dist-win/releases/download/26.3.1/mesa3d-26.3.1-release-msvc.7z
+          MESA_SHA256: 64e84cf13d67dd354640bf443ed0445e6a83afd06a5729f0750b3744d633b3f1
+        run: |
+          Invoke-WebRequest $env:MESA_URL -OutFile mesa.7z
+          if ((Get-FileHash mesa.7z).Hash.ToLower() -ne $env:MESA_SHA256) { throw 'Mesa checksum mismatch' }
+          7z x mesa.7z -omesa -y | Out-Null
+          New-Item -ItemType Directory -Force egui-run, out | Out-Null
+          Copy-Item egui.exe egui-run/
+          Copy-Item mesa/x64/opengl32.dll, mesa/x64/libgallium_wgl.dll egui-run/
+          if (Test-Path mesa/x64/libglapi.dll) { Copy-Item mesa/x64/libglapi.dll egui-run/ }
+          $env:GALLIUM_DRIVER = 'llvmpipe'
+          $here = (Get-Location).Path
+          ./prototypes/tauri/measure/windows.ps1 -Label egui -Bin "$here/egui-run/egui.exe" -Title 'KGet Downloader' -Shot "$here/out/windows-egui.png"
+          ./prototypes/tauri/measure/windows.ps1 -Label tauri -Bin "$here/tauri-bin.exe" -Title 'KGet Tauri prototype' -Shot "$here/out/windows-tauri.png"
+      - name: Installer with KGet's own script (.msi)
+        shell: pwsh
+        run: |
+          ./scripts/build-windows-installer.ps1 -Kget kget.exe -KgetGui tauri-bin.exe -Out pkg/KGet-tauri.msi
+          Write-Host "RESULT windows kget-script $((Get-Item pkg/KGet-tauri.msi).Length) KGet-tauri.msi"
+      - uses: taiki-e/install-action@v2
+        with: { tool: tauri-cli }
+      - name: Tauri bundles (.msi, NSIS)
+        shell: bash
+        run: |
+          export OPENSSL_SRC_PERL="C:/Strawberry/perl/bin/perl.exe"
+          (cd prototypes/tauri && cargo tauri build --bundles msi,nsis)
+          find target/release/bundle -type f \( -name '*.msi' -o -name '*-setup.exe' \) -printf 'RESULT windows tauri-bundle %s %f\n'
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: tauri-windows, path: out, retention-days: 14 }

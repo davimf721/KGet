@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>KGet</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <nav aria-label="Library">
+    <h1>KGet</h1>
+    <h2>Library</h2>
+    <button class="filter" data-filter="all" aria-current="true">All Downloads <span></span></button>
+    <button class="filter" data-filter="active">Active <span></span></button>
+    <button class="filter" data-filter="completed">Completed <span></span></button>
+    <button class="filter" data-filter="failed">Failed <span></span></button>
+    <p id="queue"></p>
+  </nav>
+  <main>
+    <form id="add">
+      <div class="row">
+        <input id="url" type="text" aria-label="URL" placeholder="Paste a URL" autocomplete="off" spellcheck="false">
+        <button class="primary" type="submit">Download</button>
+      </div>
+      <div class="row options">
+        <span class="folder">Save to <b id="folder"></b></span>
+        <label><input id="turbo" type="checkbox" checked> Turbo</label>
+        <label>Start <input type="text" placeholder="now" size="10" disabled title="Not in the prototype"></label>
+        <label>Tags <input type="text" placeholder="work, linux" size="12" disabled title="Not in the prototype"></label>
+      </div>
+      <label class="row">SHA256 <input id="sha256" type="text" class="mono" placeholder="Expected checksum (optional)" spellcheck="false"></label>
+      <p id="error" role="alert"></p>
+    </form>
+    <section id="empty">
+      <h3>No Downloads</h3>
+      <p>Paste a URL above to start</p>
+      <ul>
+        <li><b>HTTP</b> Web</li><li><b>FTP</b> Files</li><li><b>WebDAV</b> NAS</li>
+        <li><b>Torrent</b> Magnets</li><li><b>yt-dlp</b> Video</li>
+      </ul>
+    </section>
+    <ul id="jobs" aria-label="Downloads"></ul>
+  </main>
+  <script src="app.js"></script>
+</body>
+</html>

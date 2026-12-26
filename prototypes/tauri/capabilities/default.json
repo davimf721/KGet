@@ -1,0 +1,6 @@
+{
+  "identifier": "default",
+  "description": "The page may listen to the job list; every command is KGet's own",
+  "windows": ["main"],
+  "permissions": ["core:event:allow-listen", "core:event:allow-unlisten"]
+}

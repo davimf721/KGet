@@ -1,0 +1,72 @@
+/* Sizes are in rem, so one value scales the whole interface. The system's
+   scale (100%, 125%, 150%) is applied by the webview before this. */
+:root {
+  color-scheme: light dark;
+  /* 14 px, growing to 18 px from 1600 to 2560 px of window width. */
+  font-size: clamp(14px, calc(14px + (100vw - 1600px) * 0.00417), 18px);
+  --bg: #f2f2f7; --side: #f6f6fb; --card: #ffffff; --field: #e9e9ee;
+  --line: #c6c6cc; --text: #111114; --muted: #5c5c63; --accent: #0062cc;
+  --on-accent: #ffffff; --bad: #c4261d; --good: #1b7a36;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0c0c0e; --side: #141416; --card: #1f1f22; --field: #2f2f33;
+    --line: #48484d; --text: #f5f5f7; --muted: #b0b0b8; --accent: #0a6fdc;
+    --on-accent: #ffffff; --bad: #ff8078; --good: #5fd97f;
+  }
+}
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; }
+body {
+  display: grid; grid-template-columns: 12.5rem minmax(0, 1fr);
+  background: var(--bg); color: var(--text);
+  font: 1rem/1.4 system-ui, "Segoe UI", Ubuntu, sans-serif;
+}
+button, input { font: inherit; color: inherit; min-width: 0; }
+button {
+  border: 1px solid var(--line); border-radius: .4rem; background: var(--field);
+  padding: .3rem .8rem; cursor: pointer;
+}
+button:disabled { opacity: .5; cursor: default; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+input[type=text] {
+  background: var(--field); border: 1px solid var(--line);
+  border-radius: .4rem; padding: .3rem .5rem;
+}
+::placeholder { color: var(--muted); opacity: 1; }
+.primary { background: var(--accent); color: var(--on-accent); border-color: transparent; }
+.mono { font-family: ui-monospace, Consolas, monospace; }
+
+nav { background: var(--side); border-right: 1px solid var(--line); padding: 1rem .5rem; display: flex; flex-direction: column; gap: .2rem; }
+nav h1 { font-size: 1.15rem; margin: 0 .6rem 1rem; }
+nav h2 { font-size: .8rem; margin: 0 .6rem .2rem; color: var(--muted); font-weight: 600; }
+.filter { display: flex; justify-content: space-between; background: none; border-color: transparent; padding: .45rem .6rem; }
+.filter:hover { background: var(--field); }
+.filter[aria-current=true] { background: var(--accent); color: var(--on-accent); }
+#queue { margin: auto .6rem 0; color: var(--muted); font-size: .85rem; overflow-wrap: anywhere; }
+
+main { padding: 1.1rem; overflow-y: auto; display: flex; flex-direction: column; gap: .8rem; min-width: 0; }
+form, #jobs li { background: var(--card); border: 1px solid var(--line); border-radius: .8rem; padding: 1rem; }
+form { display: grid; grid-template-columns: minmax(0, 1fr); gap: .7rem; }
+.row { display: flex; align-items: center; gap: .6rem; }
+.row > input[type=text] { flex: 1; }
+.options { flex-wrap: wrap; gap: .5rem 1.2rem; color: var(--muted); }
+.options label { display: flex; align-items: center; gap: .4rem; }
+.folder { overflow-wrap: anywhere; } .folder b { color: var(--text); font-weight: 500; }
+#error { margin: 0; color: var(--bad); } #error:empty { display: none; }
+
+#empty { margin: auto; text-align: center; color: var(--muted); }
+#empty h3 { color: var(--text); font-size: 1.5rem; margin: 0; }
+#empty ul { display: flex; flex-wrap: wrap; justify-content: center; gap: .5rem; padding: 0; list-style: none; }
+#empty li { background: var(--card); border: 1px solid var(--line); border-radius: .6rem; padding: .4rem .8rem; }
+#empty li b { display: block; color: var(--text); }
+[hidden] { display: none !important; }
+
+#jobs { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: .6rem; }
+#jobs li { display: grid; grid-template-columns: minmax(0, 1fr); gap: .5rem; }
+.head { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; }
+.name { flex: 1 1 10rem; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.state { color: var(--muted); }
+.failed .state, .detail.bad { color: var(--bad); } .completed .state { color: var(--good); }
+.detail { color: var(--muted); font-size: .9rem; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+progress { width: 100%; height: .4rem; accent-color: var(--accent); }
