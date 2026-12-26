@@ -59,7 +59,6 @@ impl Contract {
         Self(c)
     }
 
-    /// The object at `key` (`events`, `methods`, ...).
     /// The shape of a `--jsonl` event, whichever list it is in.
     fn event(&self, name: &str) -> Option<&Value> {
         let lists = self.0.as_object().unwrap().iter();
@@ -68,6 +67,7 @@ impl Contract {
             .find_map(|(_, list)| list.get(name))
     }
 
+    /// The object at `key` (`events`, `methods`, ...).
     fn map(&self, key: &str) -> &Map<String, Value> {
         self.0[key].as_object().unwrap_or_else(|| panic!("{key}"))
     }
@@ -245,17 +245,19 @@ struct SourceType {
     variants: BTreeMap<String, BTreeSet<String>>,
 }
 
+/// Panics at a serializable type or a field written in a way it does not
+/// know: skipping it would leave it without protection.
 fn source_types(source: &str) -> BTreeMap<String, SourceType> {
+    /// `pub(crate) r#type: String,` -> `type`
     fn field(text: &str) -> Option<String> {
-        let name = text
-            .strip_prefix("pub ")
-            .unwrap_or(text)
-            .split_once(": ")?
-            .0;
-        let ident = name
-            .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
-        ident.then(|| name.to_string())
+        let name = text.split_once(':')?.0;
+        let name = match name.strip_prefix("pub") {
+            Some(rest) if rest.starts_with(['(', ' ']) => rest.rsplit(' ').next()?,
+            _ => name,
+        };
+        let name = name.strip_prefix("r#").unwrap_or(name);
+        let ident = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_';
+        (!name.is_empty() && name.chars().all(ident)).then(|| name.to_string())
     }
     fn snake(name: &str) -> String {
         let mut out = String::new();
@@ -267,28 +269,33 @@ fn source_types(source: &str) -> BTreeMap<String, SourceType> {
         }
         out
     }
+    /// The attribute that starts at `line`, up to its closing bracket.
+    fn attribute<'a>(line: &str, lines: &mut impl Iterator<Item = &'a str>) -> String {
+        let mut text = line.trim().to_string();
+        while text.matches('[').count() > text.matches(']').count() {
+            text.push_str(lines.next().expect("the end of an attribute").trim());
+        }
+        text
+    }
     let mut types = BTreeMap::new();
     let mut attributes = String::new();
     let mut lines = source.lines();
     while let Some(line) = lines.next() {
         if line.starts_with("#[") {
-            attributes.push_str(line);
+            attributes.push_str(&attribute(line, &mut lines));
             continue;
         }
-        let head = ["pub struct ", "pub enum "]
-            .iter()
-            .find_map(|k| line.strip_prefix(k));
-        let attributes = if line.starts_with("//") {
+        if line.starts_with("//") {
             continue;
-        } else {
-            std::mem::take(&mut attributes)
-        };
-        let Some(name) = head.and_then(|h| h.strip_suffix(" {")) else {
-            continue;
-        };
+        }
+        let attributes = std::mem::take(&mut attributes);
         if !attributes.contains("Serialize") {
             continue;
         }
+        let name = ["pub struct ", "pub enum "]
+            .iter()
+            .find_map(|k| line.strip_prefix(k)?.strip_suffix(" {"))
+            .unwrap_or_else(|| panic!("source_types cannot read this type: {line}"));
         let mut ty = SourceType {
             tag: attributes
                 .split_once("tag = \"")
@@ -300,26 +307,95 @@ fn source_types(source: &str) -> BTreeMap<String, SourceType> {
         if !is_enum {
             ty.variants.insert(String::new(), BTreeSet::new());
         }
-        for line in lines.by_ref().take_while(|l| *l != "}") {
+        while let Some(line) = lines.next().filter(|l| *l != "}") {
             let text = line.trim_start();
             let indent = line.len() - text.len();
-            if is_enum && indent == 4 && text.starts_with(|c: char| c.is_ascii_uppercase()) {
+            let field = |text: &str| {
+                field(text).unwrap_or_else(|| panic!("source_types cannot read {name}: {text}"))
+            };
+            if text.starts_with("#[") {
+                let text = attribute(text, &mut lines);
+                assert!(
+                    !text.contains("rename") && !text.contains("flatten"),
+                    "source_types does not know the JSON name in {name}: {text}"
+                );
+            } else if text.is_empty() || text.starts_with("//") || text == "}," {
+                // Between fields.
+            } else if is_enum && indent == 4 {
+                assert!(
+                    text.starts_with(|c: char| c.is_ascii_uppercase()),
+                    "source_types cannot read {name}: {text}"
+                );
                 variant = snake(text.split(|c: char| !c.is_alphanumeric()).next().unwrap());
                 let inline = text
                     .split_once("{ ")
                     .and_then(|(_, f)| f.strip_suffix(" },"));
-                let fields = inline
-                    .into_iter()
-                    .flat_map(|f| f.split(", "))
-                    .filter_map(field);
+                let fields = inline.into_iter().flat_map(|f| f.split(", ")).map(field);
                 ty.variants.insert(variant.clone(), fields.collect());
             } else if indent == if is_enum { 8 } else { 4 } {
-                ty.variants.get_mut(&variant).unwrap().extend(field(text));
+                ty.variants.get_mut(&variant).unwrap().insert(field(text));
             }
         }
         types.insert(name.to_string(), ty);
     }
     types
+}
+
+#[test]
+fn the_source_reader_sees_every_layout_or_stops() {
+    let types = source_types(
+        r#"
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Default, serde::Serialize,
+)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum Event {
+    One { a: u8, b: Vec<String> },
+    /// Two
+    TwoWords {
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none"
+        )]
+        long_name:
+            Option<BTreeMap<String, String>>,
+    },
+    Boxed(Box<Thing>),
+}
+
+#[derive(Serialize)]
+pub struct Thing {
+    pub r#type: String,
+    pub(crate) inner: u8,
+    pub public:
+        u8,
+}
+"#,
+    );
+    let read = |ty: &str, variant: &str| -> Vec<_> {
+        types[ty].variants[variant]
+            .iter()
+            .map(|f| f.as_str())
+            .collect()
+    };
+    assert_eq!(types["Event"].tag.as_deref(), Some("event"));
+    assert_eq!(read("Event", "one"), ["a", "b"]);
+    assert_eq!(read("Event", "two_words"), ["long_name"]);
+    assert!(read("Event", "boxed").is_empty());
+    assert_eq!(read("Thing", ""), ["inner", "public", "type"]);
+
+    for unknown in [
+        "pub struct A(u8);",
+        "struct A {\n    a: u8,\n}",
+        "pub struct A {\n    #[serde(rename = \"b\")]\n    a: u8,\n}",
+        "pub struct A {\n    #[serde(flatten)]\n    a: B,\n}",
+        "pub struct A {\n    ?\n}",
+        "pub enum A {\n    B(\n        Box<C>,\n    ),\n}",
+    ] {
+        let source = format!("#[derive(Serialize)]\n{unknown}\n");
+        let read = std::panic::catch_unwind(|| source_types(&source));
+        assert!(read.is_err(), "{unknown}: {read:?}");
+    }
 }
 
 /// Without this, a new event or field passes every test and stays without
@@ -388,6 +464,18 @@ fn every_event_and_field_of_the_source_is_in_the_contract() {
 #[test]
 fn the_source_is_read_as_serde_sees_it() {
     let types = source_types(include_str!("../src/events.rs"));
+    for name in [
+        "ConfigEvent",
+        "DaemonJobEvent",
+        "FileEntry",
+        "FileProgressEntry",
+        "TorrentStats",
+        "TrackerStatus",
+        "UpdateEvent",
+        "UrlListEvent",
+    ] {
+        assert!(types.contains_key(name), "{name} was not read");
+    }
     let read: BTreeSet<_> = types["JsonEvent"].variants.keys().cloned().collect();
     let error = serde_json::from_value::<kget::JsonEvent>(json!({"event": "?"})).unwrap_err();
     let error = error.to_string();
@@ -577,6 +665,8 @@ fn error_codes_keep_their_names() {
 
 /// The codes that are not of a `KgetError`. Some need a macOS app or a folder
 /// without write permission, so this looks for all of them in the source.
+/// `paused` and `removed` are there for other reasons too: see
+/// `via_daemon_says_that_a_job_was_paused`.
 #[test]
 fn error_codes_of_single_commands_keep_their_names() {
     fn read(dir: &Path, source: &mut String) {
@@ -1220,6 +1310,43 @@ fn via_daemon_starts_with_a_queued_event() {
     let set = ["config", "set", "bandwidth.limit", "1GB", "--json"];
     let events = dirs.lines(&c, &set, &mut seen);
     assert_eq!(events[0]["daemon"], "reloaded", "{events:#?}");
+}
+
+/// A job paused by another client ends the command with a code of its own.
+/// `removed` needs a lost connection: `end_event` has a unit test for it.
+#[test]
+fn via_daemon_says_that_a_job_was_paused() {
+    let c = Contract::jsonl();
+    let dirs = Dirs::new();
+    let url = format!("{}/later.dat", serve());
+    let (_daemon, client) = Daemon::start(&dirs);
+    // Tomorrow: it must not start before it is paused.
+    let at = chrono::Local::now() - chrono::Duration::minutes(2);
+    let at = at.format("%H:%M").to_string();
+    let child = dirs
+        .command()
+        .args(["--jsonl", "--via-daemon", "--at", &at, &url])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut child = Daemon(child); // killed on drop
+    let out = child.0.stdout.take().unwrap();
+    let (tx, lines) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(out).lines().map_while(Result::ok) {
+            let _ = tx.send(serde_json::from_str::<Value>(&line).unwrap());
+        }
+    });
+    let next = || lines.recv_timeout(Duration::from_secs(30)).unwrap();
+    let queued = next();
+    assert_eq!(queued["event"], "queued", "{queued}");
+    client
+        .call("pause", json!({"id": queued["job_id"]}))
+        .unwrap();
+    let last = next();
+    assert_shape(&c, "error", &c.0["events"]["error"], &last);
+    assert_eq!(last["code"], "paused", "{last}");
 }
 
 // ============================================================================

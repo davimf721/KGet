@@ -69,7 +69,8 @@
     "zip_preview_failed",
     "invalid_url_pattern", "too_many_urls", "output_is_a_file",
     "config_unreadable", "config_unknown_key", "config_invalid_value", "config_write_failed",
-    "update_not_app", "update_move_app", "update_check_failed", "update_failed", "update_manual"
+    "update_not_app", "update_move_app", "update_check_failed", "update_failed", "update_manual",
+    "confirmation_required", "paused", "removed"
   ],
   "zip_preview": {
     "files": "int", "size": "int", "compressed_size": "int", "entries": ["@zip_entry"]
