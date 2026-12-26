@@ -8,6 +8,7 @@ use kget::config::Config;
 use kget::runner::DownloadJob;
 use kget::{OverwritePolicy, ZipEntryInfo, ZipPreviewOptions};
 use std::collections::{HashSet, VecDeque};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -69,22 +70,22 @@ impl Work {
                 job.overwrite = OverwritePolicy::Rename;
             }
         } else {
-            let mut taken: HashSet<PathBuf> = app
-                .jobs
-                .iter()
-                .filter(|j| !j.state.is_finished())
-                .filter_map(|j| j.output.as_ref().map(PathBuf::from))
-                .chain(
-                    self.adding
-                        .iter()
-                        .filter_map(|j| Some(j.output.as_ref()?.into())),
-                )
-                .collect();
-            for job in &mut jobs {
+            let mut taken = Taken::default();
+            for j in app.jobs.iter().filter(|j| !j.state.is_finished()) {
+                taken.add(&dir, &j.url, j.output.as_deref());
+            }
+            for j in &self.adding {
+                taken.add(&dir, &j.url, j.output.as_deref());
+            }
+            // The other kinds save into a folder, which they can share.
+            for job in jobs.iter_mut().filter(|j| {
+                use kget::Protocol::{Ftp, Http, Sftp, WebDav};
+                matches!(j.protocol(), Http | WebDav | Ftp | Sftp)
+            }) {
                 if let Some(out) = job.output.take() {
-                    let free = free_path(Path::new(&out), &taken);
+                    let free = taken.free(Path::new(&out));
                     job.output = Some(free.to_string_lossy().into_owned());
-                    taken.insert(free);
+                    taken.paths.insert(free);
                 }
             }
         }
@@ -164,22 +165,50 @@ impl Work {
     }
 }
 
-/// `path`, or `name (1).ext`, `name (2).ext`... if a job in `taken` has it.
-fn free_path(path: &Path, taken: &HashSet<PathBuf>) -> PathBuf {
-    if !taken.contains(path) {
-        return path.to_path_buf();
+/// The files unfinished downloads of this process write to.
+#[derive(Default)]
+struct Taken {
+    paths: HashSet<PathBuf>,
+    /// Names of plain links: a rule may choose their folder, so the name
+    /// counts as taken in all of them.
+    names: HashSet<OsString>,
+}
+
+impl Taken {
+    fn add(&mut self, dir: &Path, url: &str, output: Option<&str>) {
+        match output.filter(|o| !o.is_empty()) {
+            Some(output) => {
+                self.paths.insert(dir.join(output));
+            }
+            None => {
+                let name = kget::utils::get_filename_from_url_or_default(url, "download");
+                self.names.insert(name.into());
+            }
+        }
     }
-    let part = |s: Option<&std::ffi::OsStr>| s.unwrap_or_default().to_string_lossy().into_owned();
-    let (stem, ext) = (part(path.file_stem()), part(path.extension()));
-    let ext = if ext.is_empty() {
-        ext
-    } else {
-        format!(".{ext}")
-    };
-    (1..)
-        .map(|i| path.with_file_name(format!("{stem} ({i}){ext}")))
-        .find(|p| !taken.contains(p) && !p.exists())
-        .unwrap_or_else(|| path.to_path_buf())
+
+    fn has(&self, path: &Path) -> bool {
+        self.paths.contains(path) || path.file_name().is_some_and(|n| self.names.contains(n))
+    }
+
+    /// `path`, or `name (1).ext`, `name (2).ext`... if it is taken.
+    fn free(&self, path: &Path) -> PathBuf {
+        if !self.has(path) {
+            return path.to_path_buf();
+        }
+        let part =
+            |s: Option<&std::ffi::OsStr>| s.unwrap_or_default().to_string_lossy().into_owned();
+        let (stem, ext) = (part(path.file_stem()), part(path.extension()));
+        let ext = if ext.is_empty() {
+            ext
+        } else {
+            format!(".{ext}")
+        };
+        (1..)
+            .map(|i| path.with_file_name(format!("{stem} ({i}){ext}")))
+            .find(|p| !self.has(p) && !p.exists())
+            .unwrap_or_else(|| path.to_path_buf())
+    }
 }
 
 /// The window's title has the link already: do not repeat it.
@@ -240,6 +269,54 @@ mod tests {
                 assert_eq!(files.len(), 8, "{files:?}");
             }
         }
+    }
+
+    #[test]
+    fn a_pattern_avoids_the_files_of_plain_links() {
+        let cwd = std::env::current_dir().unwrap();
+        for (output, taken) in [
+            (None, true),
+            (Some("kget-test-s1.bin"), true),
+            (Some("x"), false),
+        ] {
+            let src = FakeSource::default();
+            let mut plain = DownloadJob::new("https://e.example/x/kget-test-s1.bin");
+            plain.output = output.map(str::to_string);
+            src.submit(plain).unwrap();
+            let mut app = App::new("t");
+            app.sync(&src.snapshot());
+            let mut work = Work::new(Config::default());
+            work.add_pattern(&mut app, &src, "https://e.example/y/kget-test-s[1-2].bin")
+                .unwrap();
+            step_until(&mut work, &mut app, &src, |a| a.adding == 0);
+            let jobs = src.submitted.borrow();
+            let file = |i: usize| PathBuf::from(jobs[i].output.as_ref().unwrap());
+            let first = if taken {
+                "kget-test-s1 (1).bin"
+            } else {
+                "kget-test-s1.bin"
+            };
+            assert_eq!(file(1), cwd.join(first), "{output:?}");
+            assert_eq!(file(2), cwd.join("kget-test-s2.bin"));
+        }
+    }
+
+    #[test]
+    fn links_that_save_into_a_folder_share_it() {
+        let src = FakeSource::default();
+        let mut app = App::new("t");
+        let mut work = Work::new(Config::default());
+        let pattern = "https://www.youtube.com/watch?v={aaaaaaaaaaa,bbbbbbbbbbb}";
+        work.add_pattern(&mut app, &src, pattern).unwrap();
+        step_until(&mut work, &mut app, &src, |a| a.adding == 0);
+        let cwd = std::env::current_dir().unwrap();
+        let jobs = src.submitted.borrow();
+        assert_eq!(jobs.len(), 2);
+        assert!(jobs.iter().all(|j| j.protocol() == kget::Protocol::Video));
+        assert!(
+            jobs.iter()
+                .all(|j| Path::new(j.output.as_ref().unwrap()) == cwd)
+        );
     }
 
     #[test]
@@ -313,7 +390,7 @@ mod tests {
     }
 
     #[test]
-    fn closing_the_list_stops_the_request() {
+    fn closing_the_list_cancels_the_preview() {
         // Accepts the connection and never answers.
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/a.zip", listener.local_addr().unwrap());

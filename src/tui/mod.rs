@@ -40,6 +40,9 @@ type BoxError = Box<dyn std::error::Error + Send + Sync>;
 /// How often the screen is redrawn and events are drained.
 const TICK: Duration = Duration::from_millis(200);
 
+/// The same while links of a pattern are being added: no reason to wait.
+const ADDING_TICK: Duration = Duration::from_millis(5);
+
 /// Where `kget tui` runs downloads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -190,7 +193,8 @@ where
 
         terminal.draw(|f| ui::render(f, &app))?;
 
-        if !event::poll(TICK)? {
+        let tick = if app.adding > 0 { ADDING_TICK } else { TICK };
+        if !event::poll(tick)? {
             continue;
         }
         let actions = match event::read()? {

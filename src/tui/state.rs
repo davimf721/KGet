@@ -124,7 +124,16 @@ pub fn display_name(url: &str) -> String {
 pub fn shown_url(url: &str) -> String {
     match (url::Url::parse(url), url.split_once("://")) {
         (Err(_), Some((scheme, rest))) => {
-            format!("{scheme}://{}", rest.rsplit('@').next().unwrap_or(rest))
+            let host = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+            // `host:99999/a@b`: the `@` belongs to the path.
+            let port = host.rsplit_once(':').map(|(_, port)| port);
+            let in_path = port.is_some_and(|p| p.bytes().all(|b| b.is_ascii_digit()));
+            let rest = match host.rsplit_once('@') {
+                Some((user, _)) => &rest[user.len() + 1..],
+                None if in_path => rest,
+                None => rest.rsplit('@').next().unwrap_or(rest),
+            };
+            format!("{scheme}://{rest}")
         }
         _ => kget::queue::redact_url(url),
     }
@@ -1175,6 +1184,19 @@ pub(crate) mod tests {
             "magnet:?xt=urn:btih:abc&dn=[Group]+Show[1-3]",
         ] {
             assert_eq!(type_url(plain).1, vec![Action::Submit(plain.into())]);
+        }
+    }
+
+    #[test]
+    fn shown_links_keep_their_host_and_path() {
+        for (url, shown) in [
+            ("https://me:pw@e.com/a@b.zip", "https://e.com/a@b.zip"),
+            // Not valid URLs: the port is too high, or the login has a `/`.
+            ("http://h:99999/a@b.zip", "http://h:99999/a@b.zip"),
+            ("http://me:pw@h:99999/a@b.zip", "http://h:99999/a@b.zip"),
+            ("http://me:p/w@h/f.zip", "http://h/f.zip"),
+        ] {
+            assert_eq!(shown_url(url), shown);
         }
     }
 
