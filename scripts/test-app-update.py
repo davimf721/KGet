@@ -4,7 +4,8 @@
     python3 scripts/test-app-update.py --old-version 1.9.1 --files <folder> <round>...
 
 Rounds: standalone, app-alone, and appimage, deb (Linux) or msi, scoop
-(Windows). <folder> has this checkout built as --old-version: kget and
+(Windows), and on Windows the same with "-browser": the extension is on, so
+the browser keeps a `kget native-host` of the installation running. <folder> has this checkout built as --old-version: kget and
 kget-gui (.exe), and the .AppImage, .deb or .msi with them. The update goes to
 the latest GitHub release.
 
@@ -34,6 +35,7 @@ import queue
 import re
 import shutil
 import signal
+import struct
 import subprocess
 import sys
 import tempfile
@@ -46,6 +48,7 @@ REPO = "davimf721/KGet"
 WINDOWS = os.name == "nt"
 EXE = ".exe" if WINDOWS else ""
 TITLE = "KGet Downloader"
+FIREFOX_ID = "kget@davimf721.github.io"
 MESA_FILES = ("opengl32.dll", "libgallium_wgl.dll", "libglapi.dll")
 failures = 0
 
@@ -233,6 +236,36 @@ class Engine:
             self.process.wait(10)
 
 
+class Extension:
+    """`kget native-host`, as the browser keeps it while the extension is on."""
+
+    def __init__(self, kget, env):
+        self.process = subprocess.Popen(
+            [str(kget), "native-host", "manifest.json", FIREFOX_ID], env=env,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        )
+
+    def answers(self):
+        """It is not only open: it answers the extension."""
+        message = json.dumps({"id": 1, "type": "ping"}).encode()
+        try:
+            self.process.stdin.write(struct.pack("=I", len(message)) + message)
+            self.process.stdin.flush()
+            size = struct.unpack("=I", self.process.stdout.read(4))[0]
+            return json.loads(self.process.stdout.read(size))["id"] == 1
+        except (OSError, struct.error):
+            return False
+
+    def close(self):
+        with contextlib.suppress(OSError):
+            self.process.stdin.close()
+        try:
+            self.process.wait(10)
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+            self.process.wait()
+
+
 class Round:
     """One installation. Subclasses say how it is installed."""
 
@@ -243,6 +276,8 @@ class Round:
     tries_open_app = False
     alone = False
     own_folder = True  # the update must leave no other file in it
+    browser = False
+    browser_refused = None  # the code, if it cannot update with the extension on
 
     def __init__(self, options, releases, work):
         self.files, self.old, self.mesa = options.files, options.old_version, options.mesa
@@ -439,12 +474,40 @@ class Round:
         self.nothing_left(before)
         self.close_all()
 
+    def updates_with_extension(self):
+        print("-- the update, with the browser extension on", flush=True)
+        extension = Extension(self.kget, self.env)
+        try:
+            check(extension.answers(), "kget native-host answers")
+            pid = self.open_app()
+            engine = self.start_update(pid, "right")
+            if check(engine.last_event()["event"] == "update_ready", "ready to install"):
+                engine.install()
+                self.quit_app(pid)
+                updated, code = self.result(300)
+                print(f"    kget native-host still answers: {extension.answers()}", flush=True)
+                if self.browser_refused:
+                    good = updated is False and code == self.browser_refused
+                    check(good, f"updated: {updated}, {code} (expected False, {self.browser_refused})")
+                else:
+                    good = updated is True and code in (None, "update_restart")
+                    check(good, f"updated: {updated}, {code} (expected True)")
+                version = self.new if updated else self.old
+                self.reopened(version)
+                self.is_at(version)
+            engine.close()
+        finally:
+            extension.close()
+        self.close_all()
+
     def play(self):
         print(f"== {self.title}", flush=True)
         try:
             self.install_old()
             self.is_at(self.old)
-            if not self.alone:
+            if self.browser:
+                self.updates_with_extension()
+            elif not self.alone:
                 with self.wrong_checksum() as answer:
                     code = "update_bad_checksum" if self.wrong_checksum_early else "update_failed"
                     self.fails("a wrong SHA-256", answer, code, self.wrong_checksum_early)
@@ -455,7 +518,8 @@ class Round:
                         self.fails("no permission", "right", "update_no_permission", self.refused_early)
                 if self.tries_open_app:
                     self.fails("an app that does not quit", "right", "update_app_open", False, quits=False)
-            self.updates()
+            if not self.browser or self.browser_refused:
+                self.updates()
         except Exception as e:  # the other rounds still run
             check(False, f"{self.title}: {type(e).__name__}: {e}")
         finally:
@@ -651,8 +715,23 @@ class Scoop(Round):
         self.do("uninstall", "kget")
 
 
+def with_extension(base, refused=None):
+    title = f"{base.title}, with the browser extension on"
+    return type(f"{base.__name__}Browser", (base,), {"title": title, "browser": True, "browser_refused": refused})
+
+
 ROUNDS = {"standalone": Standalone, "app-alone": AppAlone}
-ROUNDS |= {"msi": Msi, "scoop": Scoop} if WINDOWS else {"appimage": AppImage, "deb": Deb}
+if WINDOWS:
+    ROUNDS |= {
+        "msi": Msi,
+        "scoop": Scoop,
+        "standalone-browser": with_extension(Standalone),
+        "msi-browser": with_extension(Msi),
+        # Scoop updates no program that is running.
+        "scoop-browser": with_extension(Scoop, "update_failed"),
+    }
+else:
+    ROUNDS |= {"appimage": AppImage, "deb": Deb}
 
 
 def main():

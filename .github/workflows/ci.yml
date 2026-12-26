@@ -266,7 +266,7 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
           GALLIUM_DRIVER: llvmpipe
           PYTHONUTF8: "1"
-        run: python -B scripts/test-app-update.py --old-version $env:OLD_VERSION --files old --mesa "$env:RUNNER_TEMP/mesa/x64" standalone app-alone msi scoop
+        run: python -B scripts/test-app-update.py --old-version $env:OLD_VERSION --files old --mesa "$env:RUNNER_TEMP/mesa/x64" standalone app-alone msi scoop standalone-browser msi-browser scoop-browser
 
   gui-linux:
     name: Desktop app (Linux, Ubuntu 22.04 container)
