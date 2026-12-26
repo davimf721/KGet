@@ -52,7 +52,29 @@ jobs:
       - name: Doctests
         run: cargo test --doc
       - name: Native torrent feature
+        if: runner.os != 'Linux'
         run: cargo check --features torrent-native
+      # .cargo/config.toml sets KGET_TEST, so kget refuses to open anything
+      # with the system. The xdg-open found first in PATH here is a second
+      # check: it writes down each call, and any call fails the step.
+      - name: Native torrent tests
+        if: runner.os == 'Linux'
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin"
+          export OPENED="$RUNNER_TEMP/opened.txt"
+          printf '#!/bin/sh\necho "$*" >> "$OPENED"\n' > "$RUNNER_TEMP/bin/xdg-open"
+          chmod +x "$RUNNER_TEMP/bin/xdg-open"
+          export PATH="$RUNNER_TEMP/bin:$PATH"
+          xdg-open self-check
+          grep -qx self-check "$OPENED"
+          rm "$OPENED"
+          cargo test --lib --features torrent-native
+          cargo test --test torrent_tests --features torrent-native
+          if [ -e "$OPENED" ]; then
+            echo "::error::the tests opened something with the system:"
+            cat "$OPENED"
+            exit 1
+          fi
       - name: Transmission feature
         if: runner.os == 'Linux'
         run: cargo check --features torrent-transmission
