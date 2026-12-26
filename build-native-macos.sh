@@ -121,6 +121,8 @@ swiftc \
     -emit-executable \
     -o "$BUILD_DIR/KGet" \
     "$SWIFT_PROJECT_DIR/KGetApp.swift" \
+    "$SWIFT_PROJECT_DIR/SharedSettings.swift" \
+    "$SWIFT_PROJECT_DIR/QueueDownloads.swift" \
     "$SWIFT_PROJECT_DIR/DownloadManager.swift" \
     "$SWIFT_PROJECT_DIR/DaemonQueue.swift" \
     "$SWIFT_PROJECT_DIR/UpdateManager.swift" \
