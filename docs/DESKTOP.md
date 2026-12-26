@@ -70,8 +70,8 @@ The sidebar on the left has:
   daemon [what happens when the queue finishes](#when-the-queue-finishes), **Suggest copied links** and the
   Light/Dark theme button.
 
-The status bar at the bottom counts the running and completed downloads. Once a download has completed, it also has
-**Clear Completed**, which takes every finished card off the list: completed, failed and cancelled (the history
+The status bar at the bottom counts the running, queued and completed downloads. Once a download has completed, it also
+has **Clear Completed**, which takes every finished card off the list: completed, failed and cancelled (the history
 keeps them).
 
 When a newer KGet is out, the status bar also says "KGet 1.9.1 is available": click it to open the release page in

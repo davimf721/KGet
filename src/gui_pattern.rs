@@ -150,9 +150,11 @@ fn list(ui: &mut egui::Ui, c: &Colors, links: &[String]) {
 /// Where the app saves each of `links` inside `folder`: every file under its
 /// own name, also when two links end in the same one.
 pub(super) fn outputs(links: &[String], folder: &str) -> Vec<String> {
-    let mut template = DownloadJob::default();
     // An explicit folder, like that of a single download in the app.
-    template.output = Some(folder.to_string());
+    let template = DownloadJob {
+        output: Some(folder.to_string()),
+        ..Default::default()
+    };
     kget::runner::batch_jobs(links, Path::new(folder), &template)
         .into_iter()
         .map(|job| match job.protocol() {
