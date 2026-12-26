@@ -376,7 +376,7 @@ claude mcp add kget -- kget mcp --root ~/Downloads/agente # restringe o agente a
 
 `kget mcp` fala o Model Context Protocol em stdin/stdout. Ferramentas: `download`, `download_status`,
 `list_downloads`, `cancel_download`, `pause_download`, `resume_download`, `search_history`, `verify_checksum`,
-`get_config`. Toda gravação (e todo arquivo lido por `verify_checksum`) fica dentro de `--root` (padrão: o diretório
+`preview_zip`, `get_config`. Toda gravação (e todo arquivo lido por `verify_checksum` ou `preview_zip`) fica dentro de `--root` (padrão: o diretório
 de downloads do daemon). Usa o daemon em execução, então os downloads sobrevivem à sessão do agente
 (`--start-daemon` inicia um; `--no-daemon` mantém tudo no próprio processo).
 
@@ -477,7 +477,7 @@ Rode `kget --help` para a lista completa.
 | `--save-credentials` | Salva no chaveiro as senhas usadas por este download |
 | `--credentials <ação> [alvo]` | `list`, `status`, `add <alvo>`, `delete <alvo>` |
 | `-H, --header "Nome: Valor"` | Header HTTP extra (repetível) |
-| `--no-auto-referer` | Não envia a origem da URL como `Referer` nos downloads HTTP; config: `optimization.auto_referer` |
+| `--no-auto-referer` | Não envia a origem da URL como `Referer` nos downloads HTTP e no `--preview-zip`; config: `optimization.auto_referer` |
 | `--sha256 <hash>` | Verificar SHA-256 após download |
 | `--checksum <alg:hex>` | Verificar com sha256, sha512, sha1, md5 ou blake3 |
 | `--checksum-url <url>` | Verificar contra um arquivo de checksums (GNU, BSD ou só hash) |

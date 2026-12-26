@@ -107,7 +107,7 @@ the browser extension's native host.
 `kget mcp` speaks the Model Context Protocol on stdin/stdout. It uses a running
 daemon when there is one, so downloads outlive the agent session; otherwise it
 runs them on an in-process `JobManager`. Every write, and every file read by
-`verify_checksum`, is confined to `--root` (default: the daemon's download
+`verify_checksum` and `preview_zip`, is confined to `--root` (default: the daemon's download
 directory).
 
 ## Target Architecture

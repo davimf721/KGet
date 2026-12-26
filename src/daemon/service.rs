@@ -1016,7 +1016,9 @@ fn validate_source(url: &str) -> Result<(), RpcError> {
     ))
 }
 
-fn validate_headers(headers: Vec<(String, String)>) -> Result<Vec<(String, String)>, RpcError> {
+pub(crate) fn validate_headers(
+    headers: Vec<(String, String)>,
+) -> Result<Vec<(String, String)>, RpcError> {
     if headers.len() > MAX_HEADERS {
         return Err(RpcError::invalid_params(format!(
             "at most {MAX_HEADERS} headers"
