@@ -1059,11 +1059,13 @@ impl DownloadItem {
                 .map(|s| urlencoding::decode(s).unwrap_or_default().to_string())
                 .unwrap_or_else(|| "Torrent Download".to_string())
         } else {
-            url.split('/')
-                .next_back()
-                .unwrap_or("download")
-                .split('?')
+            // Without a path this is the host, never the login before it.
+            let shown = kget::queue::redact_url(&url);
+            let path = shown.split('?').next().unwrap_or_default();
+            path.trim_end_matches('/')
+                .rsplit('/')
                 .next()
+                .filter(|name| !name.is_empty())
                 .unwrap_or("download")
                 .to_string()
         };
@@ -1149,6 +1151,9 @@ impl DownloadItem {
 
     /// A download kept from an earlier run. Resume (or Retry) starts it
     /// again, and it continues its partial file.
+    ///
+    /// The name comes from the link again and the error is cleaned: lists
+    /// written by older versions may hold a password in them.
     fn restored(id: u64, kept: saved::SavedDownload) -> Self {
         let mut item = Self::new(
             id,
@@ -1158,7 +1163,6 @@ impl DownloadItem {
             kept.verify_integrity,
             kept.expected_sha256,
         );
-        item.filename = kept.filename;
         item.options.tags = kept.tags;
         item.options.torrent = kept.torrent;
         item.scheduled_at = kept.scheduled_at;
@@ -1167,7 +1171,7 @@ impl DownloadItem {
             saved::SavedState::Failed => DownloadStatus::Failed,
             saved::SavedState::Cancelled => DownloadStatus::Cancelled,
         };
-        item.error = kept.error;
+        item.error = kept.error.as_deref().map(kget::queue::redact_urls_in_text);
         item.total_bytes = kept.total;
         if let Some(total) = kept.total {
             item.total_size = format_bytes(total);
@@ -1730,9 +1734,8 @@ impl KGetGui {
         for pattern in patterns {
             if let Some(idx) = s.find(pattern) {
                 let start = s[..idx]
-                    .rfind(|c: char| !c.is_numeric() && c != '.' && c != ' ')
-                    .map(|i| i + 1)
-                    .unwrap_or(0);
+                    .trim_end_matches(|c: char| c.is_numeric() || c == '.' || c == ' ')
+                    .len();
                 let speed = s[start..idx + pattern.len()].trim().to_string();
                 if !speed.is_empty() {
                     return Some(speed);
@@ -2297,7 +2300,9 @@ impl KGetGui {
                 parts.last().unwrap_or(&"")
             )
         } else {
-            format!("…{}", &path[path.len().saturating_sub(max_len - 1)..])
+            let from = path.len().saturating_sub(max_len - 1);
+            let start = (from..path.len()).find(|i| path.is_char_boundary(*i));
+            format!("…{}", &path[start.unwrap_or(path.len())..])
         }
     }
 
@@ -2642,7 +2647,7 @@ impl KGetGui {
             None => return,
         };
 
-        let truncated = ellipsize(&banner_url, 60);
+        let truncated = ellipsize(&kget::queue::redact_url(&banner_url), 60);
 
         egui::Frame::new()
             .fill(c.card)
@@ -3048,12 +3053,7 @@ impl KGetGui {
                     );
 
                     // Filename
-                    let max_chars = ((item_width - 320.0) / 7.5).max(20.0) as usize;
-                    let display_name = if download.filename.len() > max_chars {
-                        format!("{}…", &download.filename[..max_chars])
-                    } else {
-                        download.filename.clone()
-                    };
+                    let display_name = card_name(&download.filename, item_width);
                     ui.label(
                         egui::RichText::new(&display_name)
                             .size(14.0)
@@ -3137,7 +3137,7 @@ impl KGetGui {
 
                 // URL row
                 ui.add_space(2.0);
-                let url_display = ellipsize(&download.url, 80);
+                let url_display = ellipsize(&kget::queue::redact_url(&download.url), 80);
                 ui.label(
                     egui::RichText::new(&url_display)
                         .size(11.0)
@@ -3478,6 +3478,12 @@ fn ellipsize(text: &str, max: usize) -> String {
     format!("{}…", &text[..end])
 }
 
+/// The file name on a download card `card_width` points wide.
+fn card_name(filename: &str, card_width: f32) -> String {
+    let max = ((card_width - 320.0) / 7.5).max(20.0) as usize;
+    ellipsize(filename, max)
+}
+
 /// The "Tags" field: comma-separated, as `--tag` takes them; blank entries
 /// are skipped, so an empty field means no tags.
 fn parse_tags(text: &str) -> Result<Vec<String>, String> {
@@ -3814,6 +3820,14 @@ mod tests {
     }
 
     #[test]
+    fn the_speed_is_found_after_any_character() {
+        for before in ["", "a: ", "—", "é", "速度："] {
+            let speed = KGetGui::extract_speed(&format!("{before}1.5 MB/s"));
+            assert_eq!(speed.as_deref(), Some("1.5 MB/s"), "{before}");
+        }
+    }
+
+    #[test]
     fn the_update_notice_opens_only_kget_release_pages() {
         let info = |url: &str| kget::update::UpdateInfo {
             current: "1.9.0".into(),
@@ -4114,6 +4128,52 @@ mod tests {
     }
 
     #[test]
+    fn the_name_of_a_download_never_holds_its_password() {
+        let item = |url: &str| {
+            let mut item = DownloadItem::new(1, url.into(), "/d".into(), false, false, None);
+            item.local = true;
+            item
+        };
+        for (path, name) in [
+            ("", "files.example.com"),
+            ("/", "files.example.com"),
+            ("?a=/b", "files.example.com"),
+            ("/a.iso?t=x/y", "a.iso"),
+            ("/dir/", "dir"),
+        ] {
+            let url = format!("http://alice:{GUI_FIXTURE}@files.example.com{path}");
+            let mut item = item(&url);
+            assert_eq!(item.filename, name, "{path}");
+            item.status = DownloadStatus::Failed;
+
+            // As an older version wrote it: cleaned when it is read, and so
+            // in the file the next time the list is written.
+            let mut old = item.saved().unwrap();
+            old.filename = format!("alice:{GUI_FIXTURE}@files.example.com");
+            old.error = Some(format!("HTTP error 401 for {url}"));
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join(saved::FILE_NAME);
+            saved::save(&file, &[old]).unwrap();
+            let mut list = SavedList::new(Some(file.clone()));
+            let kept = list.take_kept().unwrap().remove(0);
+            let back = DownloadItem::restored(2, kept);
+            assert_eq!(back.filename, name, "{path}");
+            assert_eq!(list.update(vec![back.saved().unwrap()], false), None);
+            let text = std::fs::read_to_string(&file).unwrap();
+            assert!(!text.contains(GUI_FIXTURE), "{text}");
+            assert!(text.contains("HTTP error 401"), "{text}");
+        }
+        // Other links keep their names.
+        for (url, name) in [
+            ("https://example.com/a.iso", "a.iso"),
+            ("ollama://llama3:8b", "llama3:8b"),
+            ("/data/list.meta4", "list.meta4"),
+        ] {
+            assert_eq!(item(url).filename, name);
+        }
+    }
+
+    #[test]
     fn a_new_password_is_saved_only_after_the_server_takes_it() {
         let target = kget::credentials::Target::parse("ftp://alice@files.example.com").unwrap();
         let pending = || Some(login::PendingSave::new(target.clone(), GUI_FIXTURE.into()));
@@ -4223,6 +4283,40 @@ mod tests {
             let cut = ellipsize(&path, max);
             assert!(cut.len() <= max + '…'.len_utf8(), "{max}: {cut}");
         }
+    }
+
+    #[test]
+    fn long_file_names_fit_the_card_in_any_alphabet() {
+        for name in [
+            "relatório de manutenção e ação técnica à distância.pdf",
+            "отчёт о техническом обслуживании.pdf",
+            "年度技术维护报告最终版本下载.pdf",
+        ] {
+            // From the narrowest card to one where the whole name fits.
+            for width in (300..1200).step_by(5) {
+                let shown = card_name(name, width as f32);
+                let start = shown.trim_end_matches('…');
+                assert!(name.starts_with(start) && !start.is_empty(), "{shown}");
+            }
+            assert!(card_name(name, 300.0).ends_with('…'));
+            assert_eq!(card_name(name, 1200.0), name);
+        }
+        assert_eq!(card_name("a.iso", 300.0), "a.iso");
+    }
+
+    #[test]
+    fn long_folder_names_are_cut_between_characters() {
+        // One folder: its end is shown. "a" moves the cut by one byte.
+        for start in ["", "a", "aa"] {
+            for folder in ["ação".repeat(12), "下载".repeat(12)] {
+                let folder = format!("{start}{folder}");
+                let shown = KGetGui::truncate_path(&folder, 36);
+                let end = shown.strip_prefix('…').unwrap();
+                assert!(folder.ends_with(end) && !end.is_empty(), "{shown}");
+                assert!(end.len() < 36, "{shown}");
+            }
+        }
+        assert_eq!(KGetGui::truncate_path("下载", 36), "下载");
     }
 
     #[test]
