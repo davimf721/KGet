@@ -559,6 +559,19 @@ final class DaemonQueueTests: XCTestCase {
         XCTAssertEqual(manager.downloads.map(\.url), [link("fast.bin")])
     }
 
+    func testALinkWithAPasswordIsNotDownloadedTwiceAtOnce() throws {
+        try useRealDaemon()
+        connect()
+        let link = "http://user:secret@127.0.0.1:\(port)/slow1.bin", folder = dir.appendingPathComponent("dl").path
+        XCTAssertTrue(manager.startDownload(url: link, outputPath: folder))
+        XCTAssertTrue(waitUntil { self.manager.downloads.first?.queueJobId != nil })
+        XCTAssertFalse(manager.startDownload(url: link, outputPath: folder))
+        XCTAssertEqual(manager.lastStartError, "This download is already in the list.")
+        RunLoop.main.run(until: Date().addingTimeInterval(0.5))
+        XCTAssertEqual(manager.downloads.count, 1)
+        XCTAssertEqual(try daemonJobs().count, 1)
+    }
+
     func testAnExistingFileIsKeptAndTheRowShowsTheNewName() throws {
         try useRealDaemon()
         connect()
@@ -733,6 +746,39 @@ final class DaemonQueueTests: XCTestCase {
         ] { XCTAssertTrue(DownloadManager.sameLink(sent, job), sent) }
         XCTAssertFalse(DownloadManager.sameLink("http://u:p@h/a", "http://h/b"))
         XCTAssertFalse(DownloadManager.sameLink("http://u:p@h:81/a", "http://h/a"))
+    }
+
+    func testALinkIsShownWithoutItsPassword() {
+        for (link, shown) in [
+            ("https://u:p@h.com/a.zip", "https://h.com/a.zip"), ("ftp://u@h/x", "ftp://h/x"),
+            ("sftp://u:p%40q@h:22/x", "sftp://h:22/x"), ("https://u:a@b@h/x", "https://h/x"),
+            ("https://u:a/b@h/x", "https://h/x"), ("https://u:a#b@h/x", "https://h/x"), ("https://u:?a@h/x", "https://h/x"),
+            // Nothing to hide.
+            ("https://h.com/@me/a?m=a@b", "https://h.com/@me/a?m=a@b"), ("https://h:8080/@me", "https://h:8080/@me"),
+            ("http://[::1]:80/a@b", "http://[::1]:80/a@b"), ("/tmp/a@b.torrent", "/tmp/a@b.torrent"),
+            ("magnet:?xt=urn:btih:abc&dn=a@b", "magnet:?xt=urn:btih:abc&dn=a@b"),
+        ] { XCTAssertEqual(UrlPattern.shown(link), shown) }
+    }
+
+    func testCopyURLLeavesThePasswordOutAndIsNotOfferedBack() {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        manager.pasteboard = board
+        let link = "https://user:secret@example.com/a.zip"
+        let row = manager.createDownload(url: link, outputPath: dir.path, advanced: false)
+        manager.downloads = [row]
+        manager.copyURL(row)
+        XCTAssertEqual(board.string(forType: .string), "https://example.com/a.zip")
+        // The row keeps what a retry in the app needs.
+        XCTAssertEqual(manager.downloads.first?.url, link)
+
+        manager.checkClipboard()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+        XCTAssertNil(manager.clipboardDetectedURL)
+        board.clearContents()
+        board.setString("https://user:secret@example.com/b.zip", forType: .string)
+        manager.checkClipboard()
+        XCTAssertTrue(waitUntil { self.manager.clipboardDetectedURL == "https://user:secret@example.com/b.zip" })
     }
 
     // MARK: - Links with a pattern

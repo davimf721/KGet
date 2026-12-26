@@ -64,7 +64,7 @@ enum UrlPattern: Equatable {
         return .invalid(event.string("message") ?? "KGet could not read this pattern.")
     }
 
-    /// Without the user and password, for the screen.
+    /// Without the user and password, for the screen and for copying.
     static func shown(_ link: String) -> String {
         guard hasBrokenLogin(link), let scheme = link.range(of: "://"), let at = link.lastIndex(of: "@") else {
             return splitLogin(link).link

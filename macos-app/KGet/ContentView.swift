@@ -315,7 +315,7 @@ struct ContentView: View {
                 Text("Link detected in clipboard")
                     .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(.secondary)
-                Text(url)
+                Text(UrlPattern.shown(url))
                     .font(.system(size: 12))
                     .lineLimit(1)
                     .foregroundStyle(.primary)
@@ -621,7 +621,7 @@ struct HistoryRowView: View {
                 Text(entry.filename)
                     .font(.system(size: 13, weight: .semibold))
                     .lineLimit(1)
-                Text(entry.url)
+                Text(UrlPattern.shown(entry.url))
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -725,7 +725,7 @@ struct DownloadRowView: View {
                         if download.isISO      { TypeBadge(text: "ISO",     color: .purple) }
                         if download.isTorrent  { TypeBadge(text: "Torrent", color: .green)  }
                     }
-                    Text(download.url).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    Text(download.shownURL).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                 }
 
                 Spacer()
