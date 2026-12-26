@@ -66,6 +66,9 @@ final class DaemonQueueTests: XCTestCase {
 
     override func tearDownWithError() throws {
         manager.queue.disconnect()
+        // XCTest keeps this object until the suite ends: a change the manager
+        // still has to write would go to the folder of a later test.
+        manager = nil
         if let pid = daemonPid() { kill(pid, SIGCONT); kill(pid, SIGKILL) }
         server?.terminate()
         unsetenv("KGET_RUNTIME_DIR")
