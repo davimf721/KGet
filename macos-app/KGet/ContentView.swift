@@ -672,20 +672,27 @@ struct QueueNotice: View {
     @EnvironmentObject var downloadManager: DownloadManager
 
     var body: some View {
-        if case .unavailable(let message) = downloadManager.queueState {
+        switch downloadManager.queueProblem {
+        case .unavailable(let message):
             notice(message + " New downloads run in the app until then.") {
                 Button("Start Queue") { downloadManager.startQueue() }
             }
-        } else if downloadManager.queueLacksTorrent {
-            notice("The download queue was started by a version of KGet without torrent support, "
-                + "so torrents run in the app. Restart the queue to use it for torrents too.") {
-                Button("Restart Queue") { downloadManager.restartQueue(useFolder: false) }
-                    .disabled(downloadManager.restartingQueue)
-            }
-        } else if let error = downloadManager.queueError {
+        case .error(let error):
             notice(error) {
                 Button("Dismiss") { downloadManager.queueError = nil }
             }
+        case .old(let version):
+            notice("The download queue still runs KGet \(version). "
+                + "Restart it to use \(downloadManager.appVersion). Its downloads pause and then go on.") {
+                RestartQueueButton()
+            }
+        case .noTorrent:
+            notice("The download queue was started by a version of KGet without torrent support, "
+                + "so torrents run in the app. Restart the queue to use it for torrents too.") {
+                RestartQueueButton()
+            }
+        case nil:
+            EmptyView()
         }
     }
 

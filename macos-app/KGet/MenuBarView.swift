@@ -37,6 +37,8 @@ struct MenuBarView: View {
             Divider().opacity(0.35)
             downloadsSection
             Divider().opacity(0.35)
+            QueueServiceRow()
+            Divider().opacity(0.35)
             footerSection
         }
         .frame(width: 340)

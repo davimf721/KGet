@@ -279,6 +279,14 @@ class DownloadManager: ObservableObject {
     /// and why.
     @Published var settingNotices: [SharedSetting: SettingNotice] = [:]
     @Published var restartingQueue = false
+
+    /// The daemon that answers now (QueueService.swift).
+    @Published var queueDaemon: QueueDaemon?
+    var appVersion = DownloadManager.bundleVersion
+    var confirmQueueRestart: () -> Bool = DownloadManager.confirmRestart
+    /// The daemon a restart was to stop.
+    var restartedFrom: String?
+    var restartedOldQueue = false
     /// Counts the changes, to notice an answer older than the last one.
     var settingEdits: [SharedSetting: Int] = [:]
     var settingDelay: TimeInterval = 0.6

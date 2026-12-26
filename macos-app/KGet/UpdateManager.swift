@@ -23,6 +23,8 @@ final class UpdateManager: ObservableObject {
         case downloading(version: String, fraction: Double?)
         case ready(version: String)
         case restarting
+        /// The first time this version is open, however it was installed.
+        case updated(version: String)
         case failed(String)
     }
 
@@ -38,10 +40,14 @@ final class UpdateManager: ObservableObject {
         static let automatic = "checkForUpdatesAutomatically"
         static let lastCheck = "lastUpdateCheck"
         static let updatingTo = "updatingToVersion"
+        static let lastOpened = "lastOpenedVersion"
     }
 
     private let defaults: UserDefaults
     private let currentVersion: String
+    /// The version open before this one; "0" is one up to 1.9, which kept no
+    /// version, only where its windows were. Nil when KGet is new here.
+    private let lastVersion: String?
     /// Only the kget-bin of this very app: one from Homebrew would update
     /// Homebrew's kget. Nil outside an app bundle.
     var binary: () -> URL? = {
@@ -61,18 +67,26 @@ final class UpdateManager: ObservableObject {
          currentVersion: String = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "") {
         self.defaults = defaults
         self.currentVersion = currentVersion
+        // Now: the first window of a new KGet writes its place soon.
+        lastVersion = defaults.string(forKey: Keys.lastOpened)
+            ?? (defaults.dictionaryRepresentation().keys.contains { $0.hasPrefix("NSWindow Frame") } ? "0" : nil)
         checksAutomatically = defaults.object(forKey: Keys.automatic) as? Bool ?? true
     }
 
-    /// When the app opens: says if the last update did not finish, else looks
-    /// for a new version at most once a day.
+    /// When the app opens: says once that it was updated, or that the last
+    /// update did not finish; else looks for a new version at most once a day.
     func appOpened(now: Date = Date()) {
+        defaults.set(currentVersion, forKey: Keys.lastOpened)
         if let version = defaults.string(forKey: Keys.updatingTo) {
             defaults.removeObject(forKey: Keys.updatingTo)
             if version != currentVersion {
                 state = .failed("KGet could not be updated to \(version). This version still works.")
                 return
             }
+        }
+        if let lastVersion, lastVersion.compare(currentVersion, options: .numeric) == .orderedAscending {
+            state = .updated(version: currentVersion)
+            return
         }
         let last = defaults.object(forKey: Keys.lastCheck) as? Date ?? .distantPast
         // A date in the future means the clock changed: check.
@@ -187,7 +201,7 @@ final class UpdateManager: ObservableObject {
     func putOff() {
         isPutOff = true
         switch state {
-        case .failed, .upToDate: state = .idle
+        case .failed, .upToDate, .updated: state = .idle
         default: break
         }
     }
@@ -369,6 +383,7 @@ extension UpdateManager {
             return version.isEmpty ? "Downloading the update…" : "Downloading KGet \(version)…"
         case .ready(let version): return "KGet \(version) is ready to install."
         case .restarting: return "Pausing downloads and restarting…"
+        case .updated(let version): return "KGet was updated to \(version)."
         case .failed(let message): return message
         }
     }
@@ -409,6 +424,10 @@ struct UpdateActions: View {
             later
         case .restarting:
             ProgressView()
+        case .updated(let version):
+            Link("What's New", destination: URL(string: "https://github.com/davimf721/KGet/releases/tag/v\(version)")
+                ?? updates.releasePage)
+            if offersLater { Button("OK") { updates.putOff() } } else { check }
         case .failed:
             Button("Try Again") { updates.tryAgain() }
             Link("Open Release Page", destination: updates.releasePage)

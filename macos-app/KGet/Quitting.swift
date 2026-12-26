@@ -26,7 +26,7 @@ extension DownloadManager {
     }
 
     /// In the daemon, or on their way to it.
-    private var activeInQueue: [Download] {
+    var activeInQueue: [Download] {
         downloads.filter {
             isActive($0) && ($0.queueJobId != nil ? queueState == .connected : unconfirmed[$0.id] != nil)
         }
