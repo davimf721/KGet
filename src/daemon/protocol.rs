@@ -8,7 +8,7 @@
 //!
 //! | Method | Params | Result |
 //! |--------|--------|--------|
-//! | `version` | – | `{protocol, kget, pid, started_at, transport, download_dir, allow_outside_download_dir, methods}` |
+//! | `version` | – | `{protocol, kget, pid, started_at, transport, download_dir, allow_outside_download_dir, torrent_native, methods}` |
 //! | `auth` | `{token}` | `{ok: true}` — first request on the TCP transport |
 //! | `submit` | [`SubmitParams`] | job snapshot |
 //! | `list` | `{states?: [state], limit?}` | `{jobs: [job]}` |

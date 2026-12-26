@@ -87,7 +87,7 @@ A maioria das ferramentas de download é simples demais (clones de wget com cone
 - **REPL interativo** (`--interactive`) — todas as opções de download da CLI, lote, retry, checksums, Tab para completar, histórico persistente, Ctrl+C para pausar
 
 ### GUIs
-- **App macOS nativo** — SwiftUI, sidebar `NavigationSplitView`, monitor de clipboard, drag-and-drop de URLs, sparkline de velocidade, aba de histórico, Share Extension, menu bar
+- **App macOS nativo** — SwiftUI, sidebar `NavigationSplitView`, monitor de clipboard, drag-and-drop de URLs, sparkline de velocidade, aba de histórico, conteúdo de um ZIP antes de baixar, Share Extension, menu bar
 - **GUI multiplataforma egui** (`kget-gui`, ou `kget --gui`) — design inspirado no Apple, modo escuro/claro adaptativo, navegação em sidebar, barra de progresso com shimmer
 - **Interface de terminal** (`kget tui`) — fila, detalhes e histórico em tela cheia em qualquer terminal
 - **Extensão de navegador** — Chrome, Edge, Brave, Firefox: envie links (ou todos os downloads) para o KGet
@@ -352,6 +352,7 @@ mensagem clara. Downloads Metalink buscam chunks de todos os mirrors ao mesmo te
 ```bash
 kget daemon                          # inicia o daemon em segundo plano (--foreground para ficar em primeiro plano)
 kget queue add -a https://example.com/grande.iso --wait   # enfileira um download e acompanha
+kget queue add --glob "https://example.com/parte[01-20].zip"   # um job por URL do padrão
 kget queue add https://example.com/grande.iso --at "03:00"   # começa às 03:00, mesmo com o terminal fechado
 kget queue throttle on --limit 500K   # rede limitada: limita a fila inteira (--pause pausa; off volta aos perfis)
 kget queue when-done shutdown        # desliga quando a fila terminar (sleep, command "<cmd>", off, cancel; --always)
@@ -376,7 +377,7 @@ claude mcp add kget -- kget mcp --root ~/Downloads/agente # restringe o agente a
 
 `kget mcp` fala o Model Context Protocol em stdin/stdout. Ferramentas: `download`, `download_status`,
 `list_downloads`, `cancel_download`, `pause_download`, `resume_download`, `search_history`, `verify_checksum`,
-`get_config`. Toda gravação (e todo arquivo lido por `verify_checksum`) fica dentro de `--root` (padrão: o diretório
+`preview_zip`, `get_config`. Toda gravação (e todo arquivo lido por `verify_checksum` ou `preview_zip`) fica dentro de `--root` (padrão: o diretório
 de downloads do daemon). Usa o daemon em execução, então os downloads sobrevivem à sessão do agente
 (`--start-daemon` inicia um; `--no-daemon` mantém tudo no próprio processo).
 
@@ -399,6 +400,10 @@ kget tui --local    # sempre no próprio processo
 Teclas: `a` adiciona URL, `p`/Espaço pausa ou retoma, `c` cancela, `r` tenta de novo, `d` remove, `o` abre,
 `1`/`2` fila ou histórico, `/` busca no histórico, `f` filtra por status, `?` ajuda, `q` sai. Incluída nos builds
 padrão (feature `tui`).
+
+Um padrão como `https://example.com/f[01-10].zip` ou `{a,b}.zip` (veja `--glob`) pede confirmação antes de adicionar
+todos os links; `t` adiciona o texto como um link só. `z` lista os arquivos dentro do ZIP selecionado sem baixá-lo, e
+Tab faz o mesmo com o link que está sendo digitado.
 
 ### Extensão de navegador
 
@@ -477,7 +482,7 @@ Rode `kget --help` para a lista completa.
 | `--save-credentials` | Salva no chaveiro as senhas usadas por este download |
 | `--credentials <ação> [alvo]` | `list`, `status`, `add <alvo>`, `delete <alvo>` |
 | `-H, --header "Nome: Valor"` | Header HTTP extra (repetível) |
-| `--no-auto-referer` | Não envia a origem da URL como `Referer` nos downloads HTTP; config: `optimization.auto_referer` |
+| `--no-auto-referer` | Não envia a origem da URL como `Referer` nos downloads HTTP e no `--preview-zip`; config: `optimization.auto_referer` |
 | `--sha256 <hash>` | Verificar SHA-256 após download |
 | `--checksum <alg:hex>` | Verificar com sha256, sha512, sha1, md5 ou blake3 |
 | `--checksum-url <url>` | Verificar contra um arquivo de checksums (GNU, BSD ou só hash) |
@@ -491,7 +496,7 @@ Rode `kget --help` para a lista completa.
 | `--hf-cache` | `hf://`: grava no cache do hub do Hugging Face |
 | `-t, --torrent` | Força torrent |
 | `--list-files` | Torrent: lista numerada de arquivos e sai (`torrent-native`) |
-| `--expand-url` | Mostra as URLs que um padrão do `--glob` representa, sem baixar (com `--jsonl`, um evento `url_list` que também traz o caminho de cada arquivo) |
+| `--expand-url` | Mostra as URLs que um padrão do `--glob` representa, sem baixar (com `--jsonl`, um evento `url_list` que também traz o caminho de cada arquivo). O usuário e a senha da URL aparecem: não guarde a saída em logs |
 | `--preview-zip` | Lista os arquivos de um ZIP remoto ou local sem baixá-lo (exige `Range` HTTP para arquivos acima de 8 MiB; respeita `-H`, proxy e `--timeout`; com `--jsonl`, um evento `zip_preview`) |
 | `--select <lista>`, `--select-glob <padrão>` | Torrent: baixa só alguns arquivos (repetível) |
 | `--seed-ratio <r>`, `--seed-time <d>` | Torrent: continua semeando até um ratio / por um tempo (`30m`, `2h`) |
@@ -501,7 +506,7 @@ Rode `kget --help` para a lista completa.
 | `--tag <tag>` | Tag gravada no histórico (repetível); com `--history`: filtra por tag |
 | `--duplicates <política>` | Já baixado: `skip`, `ask`, `download`, `link` |
 | `--dedupe` | Cria hard link para conteúdo idêntico já presente no histórico |
-| `--via-daemon` | Roda o download pelo daemon em segundo plano |
+| `--via-daemon` | Roda o download pelo daemon em segundo plano (com `--glob`, um job por URL) |
 | `--doctor` | Imprime diagnósticos e sai |
 | `--check-update` | Diz se há uma versão nova do KGet (consulta o GitHub, no máximo 3 s; com `--jsonl`, um evento `update`) |
 | `update [--check] [--yes]` | Atualiza o KGet do jeito que ele foi instalado (Homebrew, Scoop, winget/.msi, cargo, .deb, AppImage, app do macOS ou binário solto), conferindo o SHA256 de cada arquivo; `--check` só mostra os passos; `--yes` troca um binário solto sem perguntar (obrigatório sem terminal ou com `--jsonl`) |
@@ -518,6 +523,7 @@ Rode `kget --help` para a lista completa.
 | Subcomando | Descrição |
 |------------|-----------|
 | `kget daemon [--foreground] [status\|stop]` | Daemon de downloads em segundo plano |
+| `kget config set CHAVE VALOR [--json]` | Grava `daemon.download_dir`, `ytdlp_path` ou `bandwidth.limit` (a fila toda) no `config.json` e avisa o daemon em execução |
 | `kget queue add\|list\|status\|cancel\|pause\|resume\|rm\|watch` | Gerencia a fila do daemon |
 | `kget mcp [--root DIR]` | Servidor MCP para agentes de IA (stdio) |
 | `kget tui [--daemon\|--local]` | Interface de terminal |
