@@ -3,6 +3,8 @@
 //! These tests use wiremock to simulate HTTP servers for download testing
 //! without making real network requests to external servers.
 
+mod common;
+
 use std::fs;
 use tempfile::TempDir;
 use wiremock::matchers::{header, method, path};
@@ -874,13 +876,13 @@ mod turbo {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn turbo_follows_a_shared_limit_that_changes_mid_download() {
         let server = MockServer::start().await;
-        let body = pattern(512 * 1024);
+        let body = pattern(2 * MIB);
         let ranges = Ranges::new(&body);
         ranges.mount(&server, "/lim.bin").await;
 
         let dir = TempDir::new().unwrap();
         let out = dir.path().join("lim.bin");
-        // 128 KiB/s for both connections together: about 4 s for the file.
+        // 128 KiB/s for both connections together: about 16 s for the file.
         let limiter = kget::bandwidth::RateLimiter::new(Some(128 * 1024));
         let dl = AdvancedDownloader::new(
             format!("{}/lim.bin", server.uri()),
@@ -907,7 +909,7 @@ mod turbo {
             "the limit was ignored: {took:?}"
         );
         assert!(
-            took < Duration::from_secs(3),
+            took < Duration::from_secs(8),
             "the new limit was not followed: {took:?}"
         );
         assert_eq!(fs::read(&out).unwrap(), body);
@@ -1273,7 +1275,7 @@ async fn no_clobber_never_claims_a_typed_sha256() {
         let config = dir.path().join("config");
         let mine = dir.path().join("kept.bin");
         fs::write(&mine, b"the user's own file").unwrap();
-        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_kget"));
+        let mut cmd = std::process::Command::new(crate::common::kget());
         cmd.env("KGET_CONFIG_DIR", &config)
             .env("KGET_KEYCHAIN", "off")
             .arg(format!("{}/kept.bin", server.uri()))
@@ -1292,7 +1294,7 @@ async fn no_clobber_never_claims_a_typed_sha256() {
             !stdout.contains("\"verified\""),
             "turbo={turbo}: a kept file was reported as verified: {stdout}"
         );
-        let hist = std::process::Command::new(env!("CARGO_BIN_EXE_kget"))
+        let hist = std::process::Command::new(crate::common::kget())
             .env("KGET_CONFIG_DIR", &config)
             .env("KGET_KEYCHAIN", "off")
             .args(["--history", "--json"])

@@ -2,6 +2,8 @@
 //!
 //! These tests verify the command-line interface behavior.
 
+mod common;
+
 use assert_cmd::Command;
 use predicates::prelude::*;
 
@@ -14,7 +16,7 @@ fn test_config_dir() -> std::path::PathBuf {
 
 /// Get the kget command for testing (never touches the real keychain)
 fn kget() -> Command {
-    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("kget"));
+    let mut cmd = Command::new(common::kget());
     cmd.env("KGET_CONFIG_DIR", test_config_dir());
     cmd.env("KGET_KEYCHAIN", "off");
     cmd
@@ -22,7 +24,7 @@ fn kget() -> Command {
 
 /// kget with its own empty config directory.
 fn kget_in(dir: &std::path::Path) -> Command {
-    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("kget"));
+    let mut cmd = Command::new(common::kget());
     cmd.env("KGET_CONFIG_DIR", dir);
     cmd.env("KGET_KEYCHAIN", "off");
     cmd
@@ -130,7 +132,7 @@ fn test_cli_torrent_flag() {
 #[cfg(unix)]
 #[test]
 fn test_cli_runs_with_a_one_mib_main_stack() {
-    let bin = assert_cmd::cargo::cargo_bin!("kget");
+    let bin = common::kget();
     for args in ["-h", "queue throttle -h", "--version"] {
         let out = std::process::Command::new("sh")
             .arg("-c")
@@ -754,7 +756,7 @@ fn a_closed_stdout_ends_doctor_and_listings_quietly() {
         &["--rules", "list"],
     ];
     for args in runs {
-        let mut cmd = std::process::Command::new(assert_cmd::cargo::cargo_bin!("kget"));
+        let mut cmd = std::process::Command::new(common::kget());
         cmd.env("KGET_CONFIG_DIR", dir.path())
             .env("KGET_KEYCHAIN", "off")
             .env("KGET_TEST", "1")
@@ -964,7 +966,7 @@ fn history_survives_concurrent_processes() {
     // Several kget processes recording at the same time (each fails fast)
     let children: Vec<_> = (0..6)
         .map(|i| {
-            std::process::Command::new(assert_cmd::cargo::cargo_bin!("kget"))
+            std::process::Command::new(common::kget())
                 .env("KGET_CONFIG_DIR", dir.path())
                 .current_dir(dir.path())
                 .args([
@@ -1447,7 +1449,7 @@ fn kget_in_a_terminal(dir: &std::path::Path, args: &[&str]) -> (bool, String) {
             std::fs::File::from_raw_fd(slave),
         )
     };
-    let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin!("kget"))
+    let mut child = std::process::Command::new(common::kget())
         .env("KGET_CONFIG_DIR", dir)
         .env("KGET_KEYCHAIN", "off")
         .current_dir(dir)

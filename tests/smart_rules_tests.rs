@@ -2,6 +2,8 @@
 //! duplicate detection / `--dedupe`, and rule suggestions (heuristic and the
 //! opt-in AI path against a fake Messages API — never the real network).
 
+mod common;
+
 use assert_cmd::Command;
 use kget::Config;
 use kget::protocol::Protocol;
@@ -13,7 +15,7 @@ use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 fn kget_in(dir: &Path) -> Command {
-    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("kget"));
+    let mut cmd = Command::new(common::kget());
     cmd.env("KGET_CONFIG_DIR", dir);
     cmd.env("KGET_KEYCHAIN", "off");
     cmd.env_remove("ANTHROPIC_API_KEY");
@@ -1325,7 +1327,7 @@ async fn ctrl_c_during_the_command_stops_it_and_its_children() {
         ],
     );
     let url = format!("{}/file.bin", server.uri());
-    let mut kget = std::process::Command::new(assert_cmd::cargo::cargo_bin!("kget"))
+    let mut kget = std::process::Command::new(common::kget())
         .env("KGET_CONFIG_DIR", cfg.path())
         .env("KGET_KEYCHAIN", "off")
         .current_dir(work.path())

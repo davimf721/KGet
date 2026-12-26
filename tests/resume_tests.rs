@@ -4,6 +4,8 @@
 //! A tiny blocking HTTP server is used instead of wiremock because these tests
 //! need to send bodies shorter than their `Content-Length`.
 
+mod common;
+
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -687,7 +689,7 @@ fn two_sigints_during_a_turbo_state_save_leave_a_valid_kget() {
     state_path.push(".kget");
     let state_path = std::path::PathBuf::from(state_path);
     let kget = |extra: &[&str]| {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_kget"));
+        let mut cmd = Command::new(common::kget());
         cmd.env("KGET_CONFIG_DIR", dir.path().join("config"))
             .env("KGET_KEYCHAIN", "off")
             .args(["-a", "-c", "-q"])

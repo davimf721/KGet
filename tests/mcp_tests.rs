@@ -1,6 +1,8 @@
 //! `kget mcp` tests: MCP sessions driven through stdin/stdout of the built
 //! binary, with an in-process job manager (no daemon) and a wiremock server.
 
+mod common;
+
 use assert_cmd::Command as AssertCommand;
 use serde_json::{Value, json};
 use sha2::Digest;
@@ -11,8 +13,6 @@ use std::time::Duration;
 use tempfile::TempDir;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
-
-const BIN: &str = env!("CARGO_BIN_EXE_kget");
 
 /// Isolated config/runtime dirs (no daemon is ever found) and a root dir.
 struct Env {
@@ -58,7 +58,7 @@ fn initialize() -> Value {
 /// output line as JSON.
 fn one_shot(env: &Env, messages: &[Value]) -> Vec<Value> {
     let input: String = messages.iter().map(|m| format!("{m}\n")).collect();
-    let mut cmd = Command::new(BIN);
+    let mut cmd = Command::new(common::kget());
     env.apply(&mut cmd);
     let out = AssertCommand::from_std(cmd)
         .write_stdin(input)
@@ -133,7 +133,7 @@ struct Session {
 
 impl Session {
     fn start(env: &Env) -> Self {
-        let mut cmd = Command::new(BIN);
+        let mut cmd = Command::new(common::kget());
         env.apply(&mut cmd);
         let mut child = cmd
             .stdin(Stdio::piped())
@@ -321,7 +321,7 @@ fn parse_errors_keep_the_session_alive() {
         json!("not an object"),
         json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
     ];
-    let mut cmd = Command::new(BIN);
+    let mut cmd = Command::new(common::kget());
     env.apply(&mut cmd);
     let text: String = format!("{}\n{{broken json\n{}\n{}\n", input[0], input[1], input[2]);
     let out = AssertCommand::from_std(cmd)
