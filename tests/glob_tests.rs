@@ -1,5 +1,7 @@
 //! `--glob` end to end: opt-in, single URL and `--batch`, and the limit.
 
+mod common;
+
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
@@ -37,7 +39,7 @@ fn serve() -> (String, Seen) {
 }
 
 fn kget(dir: &TempDir) -> Command {
-    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("kget"));
+    let mut cmd = Command::new(common::kget());
     cmd.env("KGET_CONFIG_DIR", dir.path().join("config"))
         .env("KGET_KEYCHAIN", "off")
         .current_dir(dir.path());
