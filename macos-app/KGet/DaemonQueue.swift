@@ -231,6 +231,8 @@ final class DaemonQueue {
     private(set) var folder: String?
     /// The connected daemon downloads torrents itself.
     private(set) var hasTorrent = false
+    /// The connected daemon can download a completed job again.
+    private(set) var hasRepeat = false
     /// Which daemon process answered last.
     private(set) var process: String?
     /// The connection is to another daemon process than the one before.
@@ -362,6 +364,7 @@ final class DaemonQueue {
                 self.folder = version["allow_outside_download_dir"] as? Bool == true
                     ? nil : version["download_dir"] as? String
                 self.hasTorrent = version["torrent_native"] as? Bool ?? false
+                self.hasRepeat = (version["methods"] as? [String])?.contains("repeat") ?? false
                 let process = "\(version["pid"] ?? "") \(version["started_at"] ?? "")"
                 if let last = self.process, last != process { self.onNewProcess?() }
                 self.process = process
@@ -471,16 +474,75 @@ extension DownloadManager {
         queue.call(method, ["id": job]) { [weak self] result in
             guard let self else { return }
             switch result {
+            case .success(let snapshot): done?(snapshot)
+            case .failure(let error): self.queueActionFailed(job, error)
+            }
+        }
+    }
+
+    private func queueActionFailed(_ job: UInt64, _ error: DaemonError) {
+        switch error.code {
+        case DaemonError.jobNotFound: dropJob(job)
+        // It changed state meanwhile: show the current one.
+        case DaemonError.invalidState: refreshJob(job)
+        default:
+            queueRemovals.removeValue(forKey: job)
+            queueError = error.message
+        }
+    }
+
+    /// Whether downloading again replaces the file of the first download,
+    /// once the new one is complete. False saves it beside, as "name (1)".
+    static let repeatReplacesFile = true
+
+    /// A daemon older than this app may not know how to. Not while the same
+    /// link is downloading: two running jobs do not share a file, so the
+    /// daemon would save this one as "name (1)" instead of replacing.
+    func canRepeat(_ download: Download) -> Bool {
+        download.isRepeatable && queueState == .connected && queue.hasRepeat && !downloads.contains {
+            ($0.isInFlight || $0.queueJobId.map(repeatingJobs.contains) ?? false)
+                && ($0.url == download.url || $0.fullFilePath == download.fullFilePath)
+        }
+    }
+
+    /// Only a single file is replaced: a video, torrent or model already in
+    /// the folder may be kept.
+    static func repeatTitle(_ download: Download) -> String {
+        repeatReplacesFile && download.isSingleFile ? "Download Again and Replace File" : "Download Again"
+    }
+
+    /// After a repeat, the first download and the new one have the same file.
+    func sharesFile(_ download: Download) -> Bool {
+        downloads.contains {
+            $0.id != download.id && $0.status == .completed && $0.fullFilePath == download.fullFilePath
+        }
+    }
+
+    /// Downloads a completed job again, as a new one: its row comes with the
+    /// daemon's events. The daemon does it, because only it has the user and
+    /// password of the link.
+    func repeatDownload(_ download: Download) {
+        guard let job = download.queueJobId, canRepeat(download) else { return }
+        repeatingJobs.insert(job)
+        queueError = nil
+        queue.call("repeat", ["id": job, "replace": Self.repeatReplacesFile]) { [weak self] result in
+            guard let self else { return }
+            self.repeatingJobs.remove(job)
+            let error: DaemonError
+            switch result {
             case .success(let snapshot):
-                done?(snapshot)
-            case .failure(let error) where error.code == DaemonError.jobNotFound:
-                self.dropJob(job)
-            case .failure(let error) where error.code == DaemonError.invalidState:
-                // It changed state meanwhile: show the current one.
-                self.refreshJob(job)
-            case .failure(let error):
-                self.queueRemovals.removeValue(forKey: job)
-                self.queueError = error.message
+                // Now, not with its events: the row blocks another click.
+                if let id = Self.jobId(snapshot), !self.downloads.contains(where: { $0.queueJobId == id }) {
+                    self.showJob(snapshot)
+                }
+                return
+            case .failure(let failure): error = failure
+            }
+            if error.code == DaemonError.pathNotAllowed {
+                self.queueError = "“\(download.filename)” was not downloaded again, because the download queue "
+                    + "cannot save where the first one is. (\(error.message))"
+            } else {
+                self.queueActionFailed(job, error)
             }
         }
     }
@@ -591,9 +653,11 @@ extension DownloadManager {
             isTorrent: isTorrent,
             isAdvanced: job["advanced"] as? Bool ?? false)
         row.queueJobId = id
+        row.isSingleFile = ["http", "ftp", "sftp", "webdav"].contains(snapshot["protocol"] as? String)
+        row.handedOff = snapshot["handed_off"] as? Bool ?? false
         if let saved {
             row.fullFilePath = saved
-        } else if ["http", "ftp", "sftp", "webdav"].contains(snapshot["protocol"] as? String), !output.isEmpty {
+        } else if row.isSingleFile, !output.isEmpty {
             row.fullFilePath = output // may be "file (1).zip"
         }
         row.scheduledAt = (snapshot["scheduled_at"] as? NSNumber)
