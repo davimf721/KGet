@@ -14,6 +14,9 @@ enum UrlPattern: Equatable {
     case none
     case checking
     case links([String])
+    /// A pattern of a single file, such as f[1-1].zip: an ordinary download
+    /// of this link.
+    case one(String)
     case invalid(String)
 
     /// Whether to ask kget. It alone decides what is a pattern: this only
@@ -33,29 +36,40 @@ enum UrlPattern: Equatable {
         return (String(link[..<scheme.upperBound]) + String(rest[rest.index(after: at)...]), String(rest[...at]))
     }
 
-    static func result(of event: KEvent?, login: String) -> UrlPattern {
+    /// Whether the password has a "/", "?" or "#" not encoded. The link then
+    /// ends its server there, and what follows the ":" is not a port.
+    static func hasBrokenLogin(_ link: String) -> Bool {
+        guard !link.lowercased().hasPrefix("magnet:"), splitLogin(link).login.isEmpty,
+              let scheme = link.range(of: "://") else { return false }
+        let rest = link[scheme.upperBound...]
+        let end = rest.firstIndex { "/?#".contains($0) } ?? rest.endIndex
+        guard rest[end...].contains("@"), !rest[..<end].hasSuffix(":") else { return rest[end...].contains("@") }
+        // Without IPv6 addresses and patterns, which have a ":" of their own.
+        let server = rest[..<end].replacingOccurrences(of: #"\[[^\[\]]*\]|\{[^{}]*\}"#, with: "", options: .regularExpression)
+        guard let colon = server.firstIndex(of: ":") else { return false }
+        return !server[server.index(after: colon)...].allSatisfy { ("0"..."9").contains($0) }
+    }
+
+    static func result(of event: KEvent?, for bare: String, login: String) -> UrlPattern {
         guard let event else { return .invalid("KGet could not read this pattern.") }
         if event.event == "url_list", let links = event.raw["urls"] as? [String] {
-            return links.count < 2 ? .none : .links(links.map { link in
+            // A link without a pattern comes back as it was sent.
+            if links.isEmpty || links == [bare] { return .none }
+            let whole = links.map { link in
                 guard let scheme = link.range(of: "://") else { return link }
                 return String(link[..<scheme.upperBound]) + login + String(link[scheme.upperBound...])
-            })
+            }
+            return whole.count == 1 ? .one(whole[0]) : .links(whole)
         }
         return .invalid(event.string("message") ?? "KGet could not read this pattern.")
     }
 
     /// Without the user and password, for the screen and for copying.
     static func shown(_ link: String) -> String {
-        let bare = splitLogin(link).link
-        // A password with "/", "?" or "#" not encoded: what looks like the
-        // port is not a number, and the link does not work anyway.
-        guard bare == link, let scheme = link.range(of: "://"), !link.lowercased().hasPrefix("magnet:") else { return bare }
-        let rest = link[scheme.upperBound...]
-        let end = rest.firstIndex { "/?#".contains($0) } ?? rest.endIndex
-        guard !rest.hasPrefix("["), let colon = rest[..<end].firstIndex(of: ":"),
-              !rest[rest.index(after: colon)..<end].allSatisfy(\.isNumber),
-              let at = rest.lastIndex(of: "@") else { return link }
-        return String(link[..<scheme.upperBound]) + String(rest[rest.index(after: at)...])
+        guard hasBrokenLogin(link), let scheme = link.range(of: "://"), let at = link.lastIndex(of: "@") else {
+            return splitLogin(link).link
+        }
+        return String(link[..<scheme.upperBound]) + String(link[link.index(after: at)...])
     }
 }
 
@@ -63,6 +77,10 @@ extension DownloadManager {
     /// What `link` stands for.
     func expand(_ link: String) async -> UrlPattern {
         guard UrlPattern.isLikely(link) else { return .none }
+        // It would go whole to the arguments of the process.
+        guard !UrlPattern.hasBrokenLogin(link) else {
+            return .invalid("This link is not valid. In a password, write “/” as %2F, “?” as %3F and “#” as %23.")
+        }
         guard let binary = kgetBinaryPath() else {
             return .invalid("KGet's download engine (kget-bin) was not found. Install KGet again.")
         }
@@ -71,7 +89,7 @@ extension DownloadManager {
         return await withCheckedContinuation { done in
             DispatchQueue.global(qos: .userInitiated).async {
                 let event = Self.run(binary, ["--expand-url", "--jsonl", "--", bare], environment, events: ["url_list", "error"])
-                done.resume(returning: UrlPattern.result(of: event, login: login))
+                done.resume(returning: UrlPattern.result(of: event, for: bare, login: login))
             }
         }
     }
@@ -159,6 +177,7 @@ struct UrlPatternRow: View {
     private var subtitle: String {
         if !isOn { return "Off: downloads the link exactly as written" }
         if case .links(let links) = pattern { return "Stands for \(links.count.formatted()) files" }
+        if case .one(let link) = pattern { return "Stands for one file: \(UrlPattern.shown(link))" }
         return "Such as file[01-10].zip or {a,b}.zip"
     }
 }
