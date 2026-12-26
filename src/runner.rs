@@ -36,7 +36,7 @@ use crate::metalink;
 use crate::optimization::Optimizer;
 use crate::organize::{Preempted, check_duplicate, dedupe_after, rules_for};
 use crate::protocol::{self, Protocol};
-use crate::queue::{DownloadHistory, EntryStatus, HistoryEntry};
+use crate::queue::{DownloadHistory, EntryStatus, HistoryEntry, redact_url, redact_urls_in_text};
 use crate::sftp::SftpDownloader;
 use crate::torrent::{TorrentCallbacks, TorrentJobOptions, TorrentOptions, TorrentOutcome};
 use crate::utils;
@@ -303,10 +303,15 @@ impl Reporter {
         Self::events(jsonl_stdout_sink(tag_url))
     }
 
+    /// Every event of a job goes through here (`--jsonl`, the queue, the
+    /// daemon): messages lose the credentials of the URLs in them.
     pub(crate) fn emit(&self, ev: &JsonEvent) {
-        if let Some(sink) = &self.events {
-            sink(ev);
+        let Some(sink) = &self.events else { return };
+        let mut ev = ev.clone();
+        if let JsonEvent::Error { message, .. } | JsonEvent::Status { message } = &mut ev {
+            *message = redact_urls_in_text(message);
         }
+        sink(&ev);
     }
 
     fn jsonl(&self) -> bool {
@@ -316,8 +321,10 @@ impl Reporter {
 
 /// Event sink printing each event to stdout as one JSON line (`kget --jsonl`).
 ///
-/// With `tag_url`, every line gets an extra `"url"` field (batch mode).
+/// With `tag_url`, every line gets an extra `"url"` field (batch mode),
+/// without its credentials.
 pub fn jsonl_stdout_sink(tag_url: Option<String>) -> EventSink {
+    let tag_url = tag_url.as_deref().map(redact_url);
     Arc::new(move |ev: &JsonEvent| match &tag_url {
         Some(url) => {
             let mut v: serde_json::Value = serde_json::from_str(&ev.to_line()).unwrap_or_default();
@@ -394,7 +401,7 @@ pub fn run_job(
     let job = &job;
     let ctx = &ruled_ctx;
     reporter.emit(&JsonEvent::Started {
-        url: crate::queue::redact_url(&job.url),
+        url: redact_url(&job.url),
         protocol: proto.as_str().to_string(),
         advanced: job.advanced,
         output: job.output.clone().unwrap_or_default(),
@@ -775,8 +782,9 @@ fn post_verify(
         let resp = client.get(sidecar).send()?;
         if !resp.status().is_success() {
             return Err(Box::new(KgetError::SidecarError(format!(
-                "HTTP {} fetching {sidecar}",
-                resp.status()
+                "HTTP {} fetching {}",
+                resp.status(),
+                redact_url(sidecar)
             ))));
         }
         let text = resp.text()?;
@@ -792,7 +800,8 @@ fn post_verify(
         });
         if expected.is_none() {
             return Err(Box::new(KgetError::SidecarError(format!(
-                "No entry for '{name}' found in {sidecar}"
+                "No entry for '{name}' found in {}",
+                redact_url(sidecar)
             ))));
         }
     }
@@ -984,7 +993,7 @@ fn dispatch(
                             eprintln!("Note: {l}");
                         }
                     }
-                    VideoEvent::Log(l) if !quiet => println!("{l}"),
+                    VideoEvent::Log(l) if !quiet => println!("{}", redact_urls_in_text(&l)),
                     _ => {}
                 },
             )?;
@@ -1600,8 +1609,7 @@ pub fn expand_url_patterns(url: &str) -> Result<Vec<String>, String> {
 pub fn expand_url_list(urls: &[String]) -> Result<Vec<String>, String> {
     let mut all = Vec::new();
     for url in urls {
-        let expanded = expand_url_patterns(url)
-            .map_err(|e| format!("{}: {e}", crate::queue::redact_url(url)))?;
+        let expanded = expand_url_patterns(url).map_err(|e| format!("{}: {e}", redact_url(url)))?;
         all.extend(expanded);
         if all.len() > MAX_URL_EXPANSION_LIMIT {
             return Err(too_many_urls());
@@ -1728,11 +1736,12 @@ pub fn run_urls(
                 };
                 let r = run_job(job, ctx, &reporter)
                     .map(|_| ())
-                    .map_err(|e| e.to_string());
+                    .map_err(|e| redact_urls_in_text(&e.to_string()));
                 if !jsonl {
+                    let url = redact_url(&job.url);
                     match &r {
-                        Ok(()) => println!("[OK]   {}", job.url),
-                        Err(e) => eprintln!("[FAIL] {} — {}", job.url, e),
+                        Ok(()) => println!("[OK]   {url}"),
+                        Err(e) => eprintln!("[FAIL] {url} — {e}"),
                     }
                 }
                 r
