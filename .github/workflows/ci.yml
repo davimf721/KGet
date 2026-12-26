@@ -132,6 +132,73 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw '7z could not extract Mesa' }
           ./scripts/gui-smoke-test.ps1 -Bin target/debug/kget-gui.exe -MesaDir (Join-Path $mesa 'x64')
 
+  windows-update-changes:
+    name: kget update changed?
+    runs-on: ubuntu-latest
+    outputs:
+      changed: ${{ steps.diff.outputs.changed }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: diff
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [ "$EVENT" != "pull_request" ]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # HEAD is the merge of the pull request into its base.
+          git diff --name-only "$BASE" HEAD > changed.txt
+          cat changed.txt
+          if grep -E '^(src/(self_update|update|cli|main|http|credentials)\.rs|scripts/(test-windows-update|build-windows-installer)\.ps1|Cargo\.lock|\.github/workflows/ci\.yml)$|^packaging/windows/' changed.txt > /dev/null; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  # A real `kget update` from an older version to the latest release: a
+  # standalone kget.exe, the .msi and Scoop. Each one runs with the published
+  # old version and with this checkout built under the old version number.
+  windows-update:
+    name: kget update (Windows, real update)
+    needs: windows-update-changes
+    if: needs.windows-update-changes.outputs.changed == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      # The first release with `kget update`; any later one works too.
+      OLD_VERSION: 1.9.1
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # Not in bash: its Git perl cannot configure OpenSSL.
+      - name: Build this checkout as the old version
+        shell: pwsh
+        run: |
+          $toml = Get-Content -Raw Cargo.toml
+          $version = [regex] '(?m)^version = ".*"'
+          $toml = $version.Replace($toml, "version = `"$env:OLD_VERSION`"", 1)
+          [IO.File]::WriteAllText("$PWD/Cargo.toml", $toml)
+          cargo build --bin kget
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $reported = target/debug/kget.exe --version
+          if ($reported -ne "Kget $env:OLD_VERSION") { throw "kget --version printed '$reported'" }
+      - name: Installer with it
+        shell: pwsh
+        run: |
+          $gui = Join-Path $env:RUNNER_TEMP 'kget-gui.exe'
+          Invoke-WebRequest "https://github.com/davimf721/KGet/releases/download/v$env:OLD_VERSION/kget-$env:OLD_VERSION-windows-x64-gui.exe" -OutFile $gui
+          ./scripts/build-windows-installer.ps1 -Version $env:OLD_VERSION -Kget target/debug/kget.exe -KgetGui $gui -Out installer/KGet-old.msi
+      - name: Update to the latest release
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: ./scripts/test-windows-update.ps1 -OldVersion $env:OLD_VERSION -Kget target/debug/kget.exe -Msi installer/KGet-old.msi
+
   gui-linux:
     name: Desktop app (Linux, Ubuntu 22.04 container)
     runs-on: ubuntu-latest
