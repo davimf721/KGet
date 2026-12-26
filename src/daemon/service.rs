@@ -799,6 +799,18 @@ impl Service {
             && (p.dir.is_none() || job.organize == Some(true))
             && crate::organize::organizing(&job, &self.inner.manager.config());
         if organize {
+            if overwrite == OverwritePolicy::Rename
+                && !job.resume
+                && matches!(
+                    proto,
+                    Protocol::Http | Protocol::Ftp | Protocol::Sftp | Protocol::WebDav
+                )
+                && let Some(path) = self.organized_free_path(&job, &dir)?
+            {
+                job.output = Some(path.to_string_lossy().into_owned());
+                job.overwrite = OverwritePolicy::Overwrite;
+                return Ok(job);
+            }
             job.base_dir = Some(dir_str);
             job.output = None;
             job.overwrite = overwrite;
@@ -819,10 +831,7 @@ impl Service {
                 if overwrite == OverwritePolicy::Rename && !job.resume {
                     // Pick the free name now, so the job resumes into the same
                     // file after a restart.
-                    let mut taken = self.reserved_paths();
-                    if path.exists() || taken.contains(&path) {
-                        path = utils::unique_path(&dir, &name, &mut taken);
-                    }
+                    path = free_path(&dir, &name, self.reserved_paths());
                     job.overwrite = OverwritePolicy::Overwrite;
                 } else {
                     job.overwrite = overwrite;
@@ -873,6 +882,43 @@ impl Service {
         Ok(())
     }
 
+    /// A free path for an organized `job` whose file name is also the name of
+    /// an unfinished one; `None` when there is no such job.
+    ///
+    /// The runner picks the rule's folder when the job starts and only sees
+    /// finished files, so two jobs with the same name would write to the same
+    /// one. The folder comes from the URL alone, as in `kget --batch`.
+    fn organized_free_path(
+        &self,
+        job: &DownloadJob,
+        dir: &std::path::Path,
+    ) -> Result<Option<PathBuf>, RpcError> {
+        let name_of = |url: &str| utils::get_filename_from_url_or_default(url, "download");
+        let name = name_of(&job.url);
+        let _guard = self
+            .inner
+            .submit_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let same_name = self.inner.manager.list().into_iter().any(|j| {
+            !j.state.is_finished() && name_of(&j.job.url).to_lowercase() == name.to_lowercase()
+        });
+        if !same_name {
+            return Ok(None);
+        }
+        let folder = crate::organize::batch_dir(&job.url, job, &self.inner.manager.config(), dir);
+        let path = self
+            .inner
+            .policy
+            .resolve_file(Some(&folder.to_string_lossy()), &name)?;
+        std::fs::create_dir_all(&folder)
+            .map_err(|e| RpcError::internal(format!("Cannot create {}: {e}", folder.display())))?;
+        let mut taken = self.reserved_paths();
+        // The other job may still be on its way to this name.
+        taken.insert(path);
+        Ok(Some(free_path(&folder, &name, taken)))
+    }
+
     /// Output files of jobs that are not finished.
     fn reserved_paths(&self) -> HashSet<PathBuf> {
         self.inner
@@ -882,6 +928,19 @@ impl Service {
             .filter(|j| !j.state.is_finished())
             .filter_map(|j| j.job.output.map(PathBuf::from))
             .collect()
+    }
+}
+
+/// `name` in `dir`, numbered while it exists or is in `taken`. Names that
+/// differ only in case count as the same: on macOS and Windows they are.
+fn free_path(dir: &std::path::Path, name: &str, mut taken: HashSet<PathBuf>) -> PathBuf {
+    let folded = |p: &PathBuf| p.to_string_lossy().to_lowercase();
+    let reserved: HashSet<String> = taken.iter().map(folded).collect();
+    loop {
+        let path = utils::unique_path(dir, name, &mut taken);
+        if !reserved.contains(&folded(&path)) {
+            return path;
+        }
     }
 }
 
@@ -1148,6 +1207,48 @@ mod tests {
         let m = JobManager::new(crate::Config::default());
         m.set_record_history(false);
         (Service::new(m, policy), dir)
+    }
+
+    /// KGE-131: the runner only sees finished files, so it would give both
+    /// jobs the same one.
+    #[test]
+    fn organized_jobs_with_the_same_name_get_their_own_files() {
+        let (s, dir) = service();
+        let config = crate::Config {
+            rules_enabled: true,
+            rules: vec![
+                serde_json::from_value(json!({
+                    "name": "zips",
+                    "match": { "extensions": ["zip"] },
+                    "action": { "folder": "Zips" }
+                }))
+                .unwrap(),
+            ],
+            ..Default::default()
+        };
+        s.inner.manager.set_config(config);
+        s.inner.manager.set_max_concurrent(1);
+        let later = Some(s.inner.manager.now() + 3600);
+        let submit = |url: &str| -> Option<PathBuf> {
+            let p = SubmitParams {
+                scheduled_at: later,
+                ..SubmitParams::new(url)
+            };
+            let job = s
+                .handle("submit", serde_json::to_value(p).unwrap())
+                .unwrap();
+            job["job"]["output"].as_str().map(PathBuf::from)
+        };
+        assert_eq!(
+            submit("https://h/us/f.zip"),
+            None,
+            "the runner applies the rule"
+        );
+        let zips = s.inner.policy.root().join("Zips");
+        assert_eq!(submit("https://h/eu/f.zip"), Some(zips.join("f (1).zip")));
+        assert_eq!(submit("https://h/asia/F.zip"), Some(zips.join("F (2).zip")));
+        assert_eq!(submit("https://h/other.zip"), None);
+        drop(dir);
     }
 
     #[test]

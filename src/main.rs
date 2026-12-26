@@ -63,7 +63,7 @@ struct Args {
 
     /// Expand patterns in URLs: [01-10], [a-z], [1-9:2], {us,eu} (at most 10000 URLs;
     /// -O is then a directory; \[ and \{ are literal brackets)
-    #[arg(long = "glob", conflicts_with = "via_daemon")]
+    #[arg(long = "glob")]
     glob: bool,
 
     /// URL file for the download
@@ -538,6 +538,10 @@ enum QueueAction {
 struct QueueAddArgs {
     /// URL, magnet link or .torrent/.meta4 file
     url: String,
+    /// Expand patterns in the URL ([01-10], [a-z], [1-9:2], {us,eu}) and queue
+    /// one job per URL; -O is then a directory
+    #[arg(long = "glob")]
+    glob: bool,
     /// Output file or directory (must be inside the daemon's download directory)
     #[arg(short = 'O', long = "output")]
     output: Option<String>,
@@ -647,7 +651,7 @@ struct QueueAddArgs {
 }
 
 impl QueueAddArgs {
-    fn params(&self) -> Result<SubmitParams, BoxError> {
+    fn params(&self) -> Result<Vec<SubmitParams>, BoxError> {
         let mut job = DownloadJob::new(absolute_source(&self.url));
         job.output = self.output.clone();
         job.protocol = if self.ytdlp {
@@ -702,12 +706,20 @@ impl QueueAddArgs {
             self.seed_time.as_deref(),
         )?;
         job.auto_referer = self.no_auto_referer.then_some(false);
-        let mut params = SubmitParams::from_job(&job, &std::env::current_dir()?);
-        params.scheduled_at = match self.at.as_deref() {
+        let urls = if self.glob {
+            runner::expand_url_patterns(&job.url)?
+        } else {
+            vec![job.url.clone()]
+        };
+        let scheduled_at = match self.at.as_deref() {
             Some(at) => Some(runner::parse_start_time(at)?),
             None => None,
         };
-        Ok(params)
+        let mut all = daemon_cli::glob_submits(&job, &urls, &std::env::current_dir()?)?;
+        for params in &mut all {
+            params.scheduled_at = scheduled_at;
+        }
+        Ok(all)
     }
 }
 
@@ -802,7 +814,7 @@ fn run_command(cmd: &Command) -> Result<i32, BoxError> {
             }
         },
         Command::Queue { action } => match action {
-            QueueAction::Add(a) => daemon_cli::add(&a.params()?, a.wait, a.json, !a.no_start),
+            QueueAction::Add(a) => daemon_cli::add_all(&a.params()?, a.wait, a.json, !a.no_start),
             QueueAction::List { json } => daemon_cli::list(*json),
             QueueAction::Status { id, json } => daemon_cli::job_status(*id, *json),
             QueueAction::Cancel { id } => daemon_cli::job_action("cancel", *id, false),
@@ -1256,6 +1268,9 @@ fn run_cli(args: &Args, config: Config) -> Result<i32, BoxError> {
     // Ask for missing passwords on the terminal (never in --jsonl mode).
     ctx.credential_prompts = true;
 
+    if args.glob && args.via_daemon && args.batch.is_some() {
+        return Err("--glob with --via-daemon takes one URL, not a --batch file".into());
+    }
     let mut job = args.job()?;
     // Expanded before `--at` waits, so a bad pattern is reported at once.
     let expanded = if args.glob && args.batch.is_none() {
@@ -1270,10 +1285,18 @@ fn run_cli(args: &Args, config: Config) -> Result<i32, BoxError> {
     if args.via_daemon && args.batch.is_none() {
         let mut job = job;
         job.url = absolute_source(&job.url);
-        let mut params = SubmitParams::from_job(&job, &std::env::current_dir()?);
+        let urls = if expanded.len() > 1 {
+            expanded
+        } else {
+            vec![job.url.clone()]
+        };
+        let mut all = daemon_cli::glob_submits(&job, &urls, &std::env::current_dir()?)?;
         if let Some(ref at_time) = args.at {
             // The daemon keeps the schedule, so closing the terminal does not lose it.
-            params.scheduled_at = Some(runner::next_start_time(at_time)?);
+            let at = runner::next_start_time(at_time)?;
+            for params in &mut all {
+                params.scheduled_at = Some(at);
+            }
         }
         let output = if args.jsonl {
             daemon_cli::ViaDaemonOutput::Jsonl
@@ -1282,7 +1305,7 @@ fn run_cli(args: &Args, config: Config) -> Result<i32, BoxError> {
         } else {
             daemon_cli::ViaDaemonOutput::Text
         };
-        return daemon_cli::download_via_daemon(&params, output, &ctx.cancel);
+        return daemon_cli::download_all_via_daemon(&all, output, &ctx.cancel);
     }
 
     // Scheduled start (applies to both batch and single-URL)

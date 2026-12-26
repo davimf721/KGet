@@ -176,6 +176,9 @@ and adds two `DaemonJobEvent`s about the job itself:
 | `queued` | `job_id`, `scheduled_at` (Unix seconds or `null`) | First line: the daemon accepted the job |
 | `detached` | `job_id`, `state`, `scheduled_at` (while still waiting) | Last line on Ctrl+C (exit 130); the job stays in the daemon |
 
+With `--glob`, there is one job per URL: every line, these two included, also
+has the `url` and `job_id` it belongs to, and each job has its own last line.
+
 Without a detach, the stream always ends with `completed` or `error`. A job
 that ends without a download event of its own (cancelled or paused before it
 started, removed from the queue) gets a final `error`: a cancel has code

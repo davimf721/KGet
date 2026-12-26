@@ -1677,6 +1677,18 @@ fn batch_jobs_with(
         .collect()
 }
 
+/// Error when `-O` names a file but several URLs need a folder.
+pub(crate) fn check_output_folder(output_dir: &Path) -> Result<(), BoxError> {
+    if output_dir.exists() && !output_dir.is_dir() {
+        return Err(format!(
+            "'{}' is an existing file: with several URLs, -O is the folder they are saved in",
+            output_dir.display()
+        )
+        .into());
+    }
+    Ok(())
+}
+
 /// Download `urls` into `output_dir`, `jobs` at a time, and return
 /// `(succeeded, failed)`.
 ///
@@ -1691,13 +1703,7 @@ pub fn run_urls(
     ctx: &RunContext,
     jsonl: bool,
 ) -> Result<(usize, usize), BoxError> {
-    if output_dir.exists() && !output_dir.is_dir() {
-        return Err(format!(
-            "'{}' is an existing file: with several URLs, -O is the folder they are saved in",
-            output_dir.display()
-        )
-        .into());
-    }
+    check_output_folder(output_dir)?;
     std::fs::create_dir_all(output_dir)
         .map_err(|e| format!("Cannot create the folder '{}': {e}", output_dir.display()))?;
     let jobs = jobs.clamp(1, 64);

@@ -205,6 +205,278 @@ pub fn add(
     }
 }
 
+/// One submit per URL of an expanded pattern (`--glob`), with the options of
+/// `job`. As in a local `--glob`, `-O` is then the folder and no file is
+/// replaced: with `--no-clobber` or `--continue`, only the first URL of each
+/// name keeps that option, the others get a free name.
+///
+/// # Errors
+///
+/// `-O` is an existing file.
+pub fn glob_submits(
+    job: &crate::DownloadJob,
+    urls: &[String],
+    cwd: &std::path::Path,
+) -> Result<Vec<SubmitParams>, BoxError> {
+    use crate::OverwritePolicy;
+
+    let mut job = job.clone();
+    if let [only] = urls {
+        job.url.clone_from(only);
+        return Ok(vec![SubmitParams::from_job(&job, cwd)]);
+    }
+    if let Some(out) = job.output.take().filter(|o| !o.is_empty()) {
+        let dir = cwd.join(crate::utils::expand_tilde(&out));
+        crate::runner::check_output_folder(&dir)?;
+        // The separator says that it is a folder, even before it exists.
+        job.output = Some(dir.join("").to_string_lossy().into_owned());
+    }
+    let mut names = std::collections::HashSet::new();
+    Ok(urls
+        .iter()
+        .map(|url| {
+            job.url.clone_from(url);
+            let mut params = SubmitParams::from_job(&job, cwd);
+            let name = crate::utils::get_filename_from_url_or_default(url, "download");
+            let repeated = !names.insert(name.to_lowercase());
+            if repeated || (job.overwrite == OverwritePolicy::Overwrite && !job.resume) {
+                params.overwrite = Some(OverwritePolicy::Rename);
+                params.resume = false;
+            }
+            params
+        })
+        .collect())
+}
+
+/// Submit every job and `print` each one as it enters the queue (the daemon
+/// saves the queue every time, so a long list takes a while). Setting
+/// `detach` ends the list early; an error says how many are already queued.
+fn submit_all(
+    c: &DaemonClient,
+    all: &[SubmitParams],
+    detach: Option<&AtomicBool>,
+    print: impl Fn(&Value),
+) -> Result<Vec<Value>, BoxError> {
+    let mut jobs = Vec::with_capacity(all.len());
+    for params in all {
+        if detach.is_some_and(|d| d.load(Ordering::SeqCst)) {
+            eprintln!("Stopped: {} of {} URLs were queued.", jobs.len(), all.len());
+            break;
+        }
+        match c
+            .submit(params)
+            .map_err(super::protocol::explain_old_daemon)
+        {
+            Ok(job) => {
+                print(&job);
+                jobs.push(job);
+            }
+            Err(e) if jobs.is_empty() => return Err(e.into()),
+            Err(e) => {
+                return Err(format!(
+                    "{}: {e} ({} of {} URLs were queued before it; see `kget queue list`)",
+                    crate::queue::redact_url(&params.url),
+                    jobs.len(),
+                    all.len()
+                )
+                .into());
+            }
+        }
+    }
+    Ok(jobs)
+}
+
+/// [`add`] for several downloads (`kget queue add --glob`). With `wait`, the
+/// exit code is 0 only if all of them completed. `json_out` prints one job
+/// per line.
+pub fn add_all(
+    all: &[SubmitParams],
+    wait: bool,
+    json_out: bool,
+    autostart: bool,
+) -> Result<i32, BoxError> {
+    if let [only] = all {
+        return add(only, wait, json_out, autostart);
+    }
+    let c = client(autostart)?;
+    let events = if wait {
+        Some(c.events(&SubscribeParams::default())?)
+    } else {
+        None
+    };
+    let jobs = submit_all(&c, all, None, |job| {
+        if json_out && !wait {
+            println!("{job}");
+        } else if !json_out {
+            print_submitted(job);
+        }
+    })?;
+    let shown = if json_out {
+        Shown::DaemonJson
+    } else {
+        Shown::Text
+    };
+    match events {
+        Some(rx) => follow_all(&c, &jobs, &rx, Some(shown), None),
+        None => Ok(0),
+    }
+}
+
+fn print_submitted(job: &Value) {
+    let id = job["id"].as_u64().unwrap_or(0);
+    let output = job["job"]["output"]
+        .as_str()
+        .or(job["job"]["url"].as_str())
+        .unwrap_or_default();
+    match job["scheduled_at"].as_u64() {
+        Some(at) => println!(
+            "Scheduled job {id} for {}: {output}",
+            crate::runner::format_local_time(at)
+        ),
+        None => println!("Queued job {id}: {output}"),
+    }
+}
+
+/// `--jsonl` line of one of several jobs: like `--batch`, with the `url` it
+/// belongs to, and the `job_id`, since a URL may be there twice.
+fn print_tagged(line: &str, id: u64, url: &str) {
+    if let Ok(Value::Object(mut line)) = serde_json::from_str(line) {
+        line.insert("job_id".into(), id.into());
+        line.insert("url".into(), url.into());
+        println!("{}", Value::Object(line));
+    }
+}
+
+/// Follow several jobs until all have finished (0 if all completed, else 1)
+/// or `detach` is set ([`DETACHED`]). `shown` is `None` for no output.
+fn follow_all(
+    c: &DaemonClient,
+    jobs: &[Value],
+    rx: &std::sync::mpsc::Receiver<Value>,
+    shown: Option<Shown>,
+    detach: Option<&AtomicBool>,
+) -> Result<i32, BoxError> {
+    /// How often the daemon is asked directly, in case an event was lost.
+    const CHECK: Duration = Duration::from_secs(5);
+
+    // The URL of each unfinished job, and whether its last line was printed.
+    let mut pending: std::collections::BTreeMap<u64, (String, bool)> = jobs
+        .iter()
+        .filter_map(|j| {
+            let url = j["job"]["url"].as_str().unwrap_or_default().to_string();
+            Some((j["id"].as_u64()?, (url, false)))
+        })
+        .collect();
+    let total = pending.len();
+    let mut completed = 0;
+    // Not in the queue at the last check. Its final event may still be
+    // waiting in `rx`, so the job counts as removed at the second check.
+    let mut missing = std::collections::HashSet::new();
+    let mut last_check = Instant::now();
+    loop {
+        if detach.is_some_and(|d| d.load(Ordering::SeqCst)) {
+            detached_all(c, &pending, shown)?;
+            return Ok(DETACHED);
+        }
+        if pending.is_empty() {
+            break;
+        }
+        // `(id, job)` of what ended; no job = removed from the queue.
+        let mut over: Vec<(u64, Option<Value>)> = Vec::new();
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(ev) => {
+                let Some(id) = ev["id"].as_u64() else {
+                    continue;
+                };
+                let Some((url, ended)) = pending.get_mut(&id) else {
+                    continue;
+                };
+                match shown {
+                    Some(Shown::DaemonJson) => println!("{ev}"),
+                    Some(Shown::Jsonl) if ev["type"] == "download" => {
+                        *ended |=
+                            matches!(ev["event"]["event"].as_str(), Some("completed" | "error"));
+                        if let Some(line) = jsonl_line(&ev["event"]) {
+                            print_tagged(&line, id, url);
+                        }
+                    }
+                    _ => {}
+                }
+                if ev["type"] == "removed" {
+                    over.push((id, None));
+                } else if ev["type"] == "state" && is_finished(&ev["state"]) {
+                    over.push((id, Some(ended_job(c, id, &ev)?)));
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return Err("Lost the daemon connection".into()),
+        }
+        if last_check.elapsed() >= CHECK {
+            last_check = Instant::now();
+            let mut known: std::collections::HashMap<u64, Value> = c
+                .list()?
+                .into_iter()
+                .filter_map(|j| Some((j["id"].as_u64()?, j)))
+                .collect();
+            for id in pending.keys() {
+                match known.remove(id) {
+                    Some(job) if is_finished(&job["state"]) => over.push((*id, Some(job))),
+                    Some(_) => {}
+                    None if !missing.insert(*id) => over.push((*id, None)),
+                    None => {}
+                }
+            }
+        }
+        for (id, job) in over {
+            let Some((url, ended)) = pending.remove(&id) else {
+                continue;
+            };
+            if shown == Some(Shown::Jsonl) && !ended {
+                print_tagged(&end_event(job.as_ref()).to_line(), id, &url);
+            }
+            match (&job, shown) {
+                (Some(job), Some(shown)) => completed += usize::from(finish(job, shown) == 0),
+                (Some(job), None) => completed += usize::from(job["state"] == "completed"),
+                (None, Some(Shown::Text)) => eprintln!("job {id}: removed from the queue"),
+                (None, _) => {}
+            }
+        }
+    }
+    if shown == Some(Shown::Text) {
+        println!("{completed} of {total} downloads completed.");
+    }
+    Ok(if completed == total { 0 } else { 1 })
+}
+
+/// What Ctrl+C says about the jobs that stay in the daemon.
+fn detached_all(
+    c: &DaemonClient,
+    pending: &std::collections::BTreeMap<u64, (String, bool)>,
+    shown: Option<Shown>,
+) -> Result<(), BoxError> {
+    if shown == Some(Shown::Jsonl) {
+        for job in c.list()? {
+            let Some((id, (url, _))) = job["id"].as_u64().and_then(|id| pending.get_key_value(&id))
+            else {
+                continue;
+            };
+            let event = crate::events::DaemonJobEvent::Detached {
+                job_id: *id,
+                state: job["state"].as_str().unwrap_or("unknown").to_string(),
+                scheduled_at: scheduled_start(&job),
+            };
+            print_tagged(&event.to_line(), *id, url);
+        }
+    } else {
+        eprintln!(
+            "Detached: {} job(s) stay in the daemon. \
+             See them with `kget queue list`; cancel one with `kget queue cancel <id>`.",
+            pending.len()
+        );
+    }
+    Ok(())
+}
+
 /// How [`follow`] prints a job's events.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Shown {
@@ -253,7 +525,7 @@ fn follow(
                 let job = c.get(id)?;
                 if is_finished(&job["state"]) {
                     if shown == Shown::Jsonl && !ended {
-                        jsonl_end(Some(&job));
+                        end_event(Some(&job)).emit();
                     }
                     return Ok(finish(&job, shown));
                 }
@@ -279,18 +551,30 @@ fn follow(
             if shown == Shown::Text {
                 eprintln!();
             }
-            let job = c.get(id)?;
+            let job = ended_job(c, id, &ev)?;
             if shown == Shown::Jsonl && !ended {
-                jsonl_end(Some(&job));
+                end_event(Some(&job)).emit();
             }
             return Ok(finish(&job, shown));
         }
         if ev["type"] == "removed" {
             if shown == Shown::Jsonl && !ended {
-                jsonl_end(None);
+                end_event(None).emit();
             }
             return Ok(1);
         }
+    }
+}
+
+/// The job of a final `state` event. Events are read later than they happen:
+/// another client may have removed the job meanwhile, and then the event is
+/// what is left of it.
+fn ended_job(c: &DaemonClient, id: u64, event: &Value) -> Result<Value, RpcError> {
+    match c.get(id) {
+        Err(e) if e.code == super::protocol::codes::JOB_NOT_FOUND => {
+            Ok(json!({"id": id, "state": event["state"], "error": event["error"]}))
+        }
+        answer => answer,
     }
 }
 
@@ -309,12 +593,12 @@ fn finish(job: &Value, shown: Shown) -> i32 {
     if job["state"] == "completed" { 0 } else { 1 }
 }
 
-/// Last `--jsonl` line for a job that ended without relaying `completed` or
+/// Last `--jsonl` event for a job that ended without relaying `completed` or
 /// `error` (cancelled or paused before it started, removed from the queue,
 /// or its last event lost on a reconnect), so the stream always ends with a
 /// terminal event. A cancel looks exactly as in a local download; `None` is
 /// a job removed from the queue.
-fn jsonl_end(job: Option<&Value>) {
+fn end_event(job: Option<&Value>) -> crate::events::JsonEvent {
     use crate::events::JsonEvent;
     let error = |code: &str, message: String, retryable: bool| JsonEvent::Error {
         code: code.to_string(),
@@ -326,10 +610,9 @@ fn jsonl_end(job: Option<&Value>) {
             "removed",
             "The job was removed from the daemon queue".into(),
             false,
-        )
-        .emit();
+        );
     };
-    let event = match job["state"].as_str().unwrap_or("unknown") {
+    match job["state"].as_str().unwrap_or("unknown") {
         "completed" => JsonEvent::Completed,
         "cancelled" => {
             let e = crate::KgetError::Cancelled;
@@ -348,8 +631,7 @@ fn jsonl_end(job: Option<&Value>) {
             // Same code as `runner::error_code` gives an unclassified failure.
             error("error", message, true)
         }
-    };
-    event.emit();
+    }
 }
 
 /// Print a daemon download event as a `--jsonl` line, in the same shape as a
@@ -357,16 +639,21 @@ fn jsonl_end(job: Option<&Value>) {
 /// so a field that only a newer daemon sends is dropped; an unknown event is
 /// passed on as is.
 fn print_jsonl(event: &Value) {
+    if let Some(line) = jsonl_line(event) {
+        println!("{line}");
+    }
+}
+
+fn jsonl_line(event: &Value) -> Option<String> {
     match serde_json::from_value::<crate::events::JsonEvent>(event.clone()) {
-        Ok(ev) => ev.emit(),
+        Ok(ev) => Some(ev.to_line()),
         // A newer daemon's event: pass it on; consumers ignore what they
         // do not know.
         Err(_) => {
             let mut line = event.clone();
-            if let Some(obj) = line.as_object_mut() {
-                obj.insert("v".into(), crate::events::JSONL_VERSION.into());
-                println!("{line}");
-            }
+            line.as_object_mut()?
+                .insert("v".into(), crate::events::JSONL_VERSION.into());
+            Some(line.to_string())
         }
     }
 }
@@ -845,6 +1132,40 @@ pub fn download_via_daemon(
     Ok(code)
 }
 
+/// [`download_via_daemon`] for several downloads (`kget --glob
+/// --via-daemon`); 0 if all of them completed. In `--jsonl`, every line also
+/// has the `url` and `job_id` it belongs to.
+pub fn download_all_via_daemon(
+    all: &[SubmitParams],
+    output: ViaDaemonOutput,
+    detach: &AtomicBool,
+) -> Result<i32, BoxError> {
+    if let [only] = all {
+        return download_via_daemon(only, output, detach);
+    }
+    let c = client(true)?;
+    let rx = c.events(&SubscribeParams::default())?;
+    let jobs = submit_all(&c, all, Some(detach), |job| match output {
+        ViaDaemonOutput::Text => print_submitted(job),
+        ViaDaemonOutput::Jsonl => {
+            let id = job["id"].as_u64().unwrap_or(0);
+            let event = crate::events::DaemonJobEvent::Queued {
+                job_id: id,
+                scheduled_at: job["scheduled_at"].as_u64(),
+            };
+            let url = job["job"]["url"].as_str().unwrap_or_default();
+            print_tagged(&event.to_line(), id, url);
+        }
+        ViaDaemonOutput::Quiet => {}
+    })?;
+    let shown = match output {
+        ViaDaemonOutput::Text => Some(Shown::Text),
+        ViaDaemonOutput::Jsonl => Some(Shown::Jsonl),
+        ViaDaemonOutput::Quiet => None,
+    };
+    follow_all(&c, &jobs, &rx, shown, Some(detach))
+}
+
 /// Exit code when the user stops following a daemon job (Ctrl+C).
 const DETACHED: i32 = 130;
 
@@ -875,6 +1196,52 @@ pub fn daemon_running() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn glob_submits_never_share_or_replace_a_file() {
+        use crate::OverwritePolicy::{Overwrite, Rename, Skip};
+        let cwd = tempfile::tempdir().unwrap();
+        let urls = [
+            "https://h/us/f.zip",
+            "https://h/eu/F.zip",
+            "https://h/g.zip",
+        ]
+        .map(String::from);
+        let submit = |overwrite, resume, output: Option<&str>, n: usize| {
+            let job = crate::DownloadJob {
+                overwrite,
+                resume,
+                output: output.map(String::from),
+                ..Default::default()
+            };
+            glob_submits(&job, &urls[..n], cwd.path())
+        };
+        let policies = |overwrite, resume| -> Vec<_> {
+            let all = submit(overwrite, resume, None, 3).unwrap();
+            all.iter()
+                .map(|p| (p.overwrite.unwrap(), p.resume))
+                .collect()
+        };
+        let free = (Rename, false);
+        assert_eq!(policies(Overwrite, false), [free; 3]);
+        assert_eq!(policies(Skip, false), [(Skip, false), free, (Skip, false)]);
+        assert_eq!(
+            policies(Overwrite, true),
+            [(Overwrite, true), free, (Overwrite, true)]
+        );
+        // `-O` is a folder with several URLs, and the file with one.
+        let all = submit(Overwrite, false, Some("out"), 2).unwrap();
+        for p in &all {
+            let dir = std::path::PathBuf::from(p.dir.as_deref().unwrap());
+            assert_eq!((dir, p.filename.as_deref()), (cwd.path().join("out"), None));
+        }
+        let one = submit(Overwrite, false, Some("out"), 1).unwrap();
+        assert_eq!(one[0].filename.as_deref(), Some("out"));
+        assert_eq!(one[0].overwrite, Some(Overwrite));
+        std::fs::write(cwd.path().join("out"), b"mine").unwrap();
+        let err = submit(Overwrite, false, Some("out"), 2).unwrap_err();
+        assert!(err.to_string().contains("existing file"), "{err}");
+    }
 
     #[test]
     fn queue_list_rows_line_up_with_the_header() {
