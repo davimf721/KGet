@@ -223,12 +223,15 @@ pub fn run_engine(config: &Config, args: &EngineArgs) -> i32 {
     }
     let app = Orders::listen();
     let ready = match prepare(config, args, &app) {
-        _ if app.cancelled() => return 0, // what was prepared is removed
+        // What was prepared is removed.
+        Ok(Some(_)) if app.cancelled() => return 0,
         Ok(Some(ready)) => ready,
         Ok(None) => {
             JsonEvent::Completed.emit();
             return 0;
         }
+        // The download was stopped on purpose; other reasons are still told.
+        Err(("update_failed", ..)) if app.cancelled() => return 0,
         Err(refusal) => return refuse(refusal),
     };
     UpdateEvent::UpdateReady {
