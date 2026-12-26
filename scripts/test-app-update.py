@@ -324,6 +324,12 @@ class Round:
     def wrong_checksum(self):
         yield "wrong"
 
+    def offer_new(self):
+        """Makes the new version available, where it is not from the start."""
+
+    def other_failures(self):
+        """Those of this kind of installation only."""
+
     def during_update(self):
         """Called again and again while the new version is put in place."""
 
@@ -509,8 +515,10 @@ class Round:
             self.install_old()
             self.is_at(self.old)
             if self.browser:
+                self.offer_new()
                 self.updates_with_extension()
             elif not self.alone:
+                self.other_failures()
                 with self.wrong_checksum() as answer:
                     code = "update_bad_checksum" if self.wrong_checksum_early else "update_failed"
                     self.fails("a wrong SHA-256", answer, code, self.wrong_checksum_early)
@@ -696,13 +704,20 @@ class Scoop(Round):
             shutil.copy(self.files / program.name, program)
         self.add_mesa(self.folder)
 
+    def offer_new(self):
+        self.release(self.new)
+
+    def other_failures(self):
+        # The bucket still has only the old version.
+        self.fails("a bucket without the new version", "right", "update_scoop_behind", False)
+
     @contextlib.contextmanager
     def wrong_checksum(self):
         self.release(self.new, right=False)
         try:
             yield "right"
         finally:
-            self.release(self.new)
+            self.offer_new()
 
     @contextlib.contextmanager
     def no_permission(self):
