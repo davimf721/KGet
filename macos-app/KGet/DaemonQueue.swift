@@ -416,6 +416,7 @@ final class DaemonQueue {
     private func fail(_ message: String, stuck: Bool = false) {
         guard state != .off else { return }
         isStuck = stuck
+        launchedAt = nil // the next to answer may be another program's
         let old = connection
         connection = nil
         state = .unavailable(message)

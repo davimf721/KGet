@@ -1354,6 +1354,34 @@ final class DaemonQueueTests: XCTestCase {
         XCTAssertFalse(waitUntil(1) { self.manager.restartingQueue })
         XCTAssertEqual(manager.queueDaemon, first)
         XCTAssertTrue(manager.queueIsOld)
+
+        // The old version stays until a restart, so it must not hide an error.
+        manager.queueLacksTorrent = true
+        XCTAssertEqual(manager.queueProblem, .old(version: first.version))
+        manager.queueError = "It did not stop."
+        XCTAssertEqual(manager.queueProblem, .error("It did not stop."))
+        manager.queueError = nil
+        manager.appVersion = first.version
+        XCTAssertEqual(manager.queueProblem, .noTorrent)
+        manager.queueLacksTorrent = false
+        XCTAssertNil(manager.queueProblem)
+        manager.queue.disconnect()
+        manager.queueError = "x"
+        manager.queueState = .unavailable("Stopped.")
+        XCTAssertEqual(manager.queueProblem, .unavailable("Stopped."))
+    }
+
+    /// A daemon the app started died before it answered; another program's,
+    /// started later, is not the app's.
+    func testAQueueStartedAfterTheAppsOneDiedIsNotTheApps() throws {
+        try useRealDaemon()
+        let real = manager.queue.launch
+        manager.queue.launch = { ("/usr/bin/true", real().environment) } // ends well, and nothing answers
+        manager.startQueue()
+        XCTAssertTrue(waitUntil { if case .unavailable = self.manager.queueState { return true } else { return false } })
+        try kget("daemon")
+        XCTAssertTrue(waitUntil(30) { self.manager.queueState == .connected })
+        XCTAssertFalse(manager.startedQueueDaemon)
     }
 
     func testTheNoticeStaysWhenAFrozenDaemonDidNotRestart() throws {

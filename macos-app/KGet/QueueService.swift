@@ -15,6 +15,13 @@ struct QueueDaemon: Equatable {
     let process: String
 }
 
+enum QueueProblem: Equatable {
+    case unavailable(String)
+    case error(String)
+    case old(version: String)
+    case noTorrent
+}
+
 extension DownloadManager {
     private static let startedKey = "startedQueueDaemon"
 
@@ -38,6 +45,15 @@ extension DownloadManager {
     var queueIsOld: Bool {
         guard let daemon = queueDaemon, !daemon.version.isEmpty, !appVersion.isEmpty else { return false }
         return daemon.version.compare(appVersion, options: .numeric) == .orderedAscending
+    }
+
+    /// What the notice says. An error goes first: the others last until a
+    /// restart, and would hide that it failed.
+    var queueProblem: QueueProblem? {
+        if case .unavailable(let message) = queueState { return .unavailable(message) }
+        if let queueError { return .error(queueError) }
+        if queueIsOld, !restartingQueue { return .old(version: queueDaemon?.version ?? "") }
+        return queueLacksTorrent ? .noTorrent : nil
     }
 
     var queueStatus: String {
