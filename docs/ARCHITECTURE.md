@@ -90,12 +90,12 @@ the browser extension's native host.
 - **Bandwidth:** every job of a `JobManager` shares one `RateLimiter`
   (`src/bandwidth.rs`), a token bucket whose limit can change mid-transfer.
   The same timer thread applies the time-of-day profile in force
-  (`config.bandwidth.profiles`); metered mode (`throttle.set`, saved in the
+  (`config.bandwidth.profiles`), else the fixed `bandwidth.limit`; metered mode (`throttle.set`, saved in the
   `settings` table of `jobs.db`) overrides it or pauses the queue.
 - **Config:** `config.reload` rereads `config.json` and hands it to
   `JobManager::set_config` (rules, tags, bandwidth and profiles for jobs
-  started from then on); `kget daemon reload`, `kget --rules ...` and the
-  desktop app call it after saving. The `daemon` section (download folder,
+  started from then on); `kget daemon reload`, `kget --rules ...`,
+  `kget config set` and the desktop app call it after saving. The `daemon` section (download folder,
   path policy, concurrency) stays as the daemon started, and a file that does
   not parse changes nothing (`Config::load_strict`).
 - **Limits:** outputs stay inside `daemon.download_dir` unless
@@ -180,6 +180,19 @@ Without a detach, the stream always ends with `completed` or `error`. A job
 that ends without a download event of its own (cancelled or paused before it
 started, removed from the queue) gets a final `error`: a cancel has code
 `cancelled`, as in a local download; a pause has `paused`, a removal `removed`.
+
+`kget config set <key> <value> --json` prints one line:
+
+| Event | Fields | Meaning |
+|-------|--------|---------|
+| `config` | `key`, `value` (`null` = the default), `daemon`, `daemon_message` (only with `failed`) | The setting was saved (exit 0) |
+
+`daemon` is `reloaded` (it uses the setting now), `not_running`,
+`restart_required` (saved, used after a restart: always so for a new
+`daemon.download_dir`) or `failed` (saved, but the daemon did not reread the
+file). When nothing was saved, the line is an `error` (exit 1) with the code
+`config_unreadable`, `config_unknown_key`, `config_invalid_value` or
+`config_write_failed`.
 
 Versioning: new event types and new fields are additive and keep `"v": 1`;
 consumers must ignore events and fields they do not know. `"v"` is bumped only

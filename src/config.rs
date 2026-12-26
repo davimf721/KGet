@@ -580,6 +580,11 @@ impl Config {
         if config_str.trim().is_empty() {
             return Err(format!("{} is empty", config_path.display()).into());
         }
+        // Serde would read an array as the fields in order, `[]` as the defaults.
+        if !config_str.trim_start().starts_with('{') {
+            let path = config_path.display();
+            return Err(format!("invalid config {path}: it is not a JSON object").into());
+        }
         serde_json::from_str(&config_str)
             .map_err(|e| format!("invalid config {}: {e}", config_path.display()).into())
     }

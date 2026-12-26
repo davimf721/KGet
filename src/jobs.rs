@@ -857,7 +857,7 @@ impl Inner {
     }
 
     /// Set the global limit from metered mode, else from the profile in
-    /// force at the clock's local time.
+    /// force at the clock's local time, else from `bandwidth.limit`.
     fn apply_bandwidth(&self, st: &mut State) {
         let limit = if st.metered.on {
             // Also in `pause` mode: a transfer that is still stopping (it
@@ -868,8 +868,7 @@ impl Inner {
                 .or(Some(bandwidth::DEFAULT_METERED_LIMIT))
         } else {
             let tod = bandwidth::local_time_of_day((st.clock)());
-            bandwidth::active_profile(&st.config.bandwidth.profiles, tod)
-                .and_then(|(_, p)| p.limit_bps())
+            st.config.bandwidth.limit_at(tod)
         };
         self.limiter.set_limit(limit);
     }
@@ -1519,6 +1518,40 @@ mod tests {
             m.bandwidth_status().profile.unwrap().name.as_deref(),
             Some("night")
         );
+    }
+
+    #[test]
+    fn the_fixed_limit_holds_while_no_profile_does() {
+        let night = profile("night", "23:00", "06:00", None);
+        let (m, clock) = profiled_manager(vec![night], local(12, 0, 0));
+        let limit = || m.limiter().limit();
+        let set = |value| {
+            let mut config = m.config();
+            config.bandwidth.limit = value;
+            m.set_config(config);
+        };
+        assert_eq!(limit(), None);
+        set(Some(1 << 20));
+        assert_eq!(limit(), Some(1 << 20));
+        assert_eq!(m.bandwidth_status().limit, Some(1 << 20));
+        // A profile replaces it, here with "unlimited".
+        clock.store(local(23, 0, 0), Ordering::SeqCst);
+        m.poll_schedule();
+        assert_eq!(limit(), None);
+        clock.store(local(12, 0, 0), Ordering::SeqCst);
+        m.poll_schedule();
+        assert_eq!(limit(), Some(1 << 20));
+        // So does metered mode, and turning it off brings the limit back.
+        m.set_metered(MeteredState {
+            on: true,
+            limit: 1000,
+            ..Default::default()
+        });
+        assert_eq!(limit(), Some(1000));
+        m.set_metered(MeteredState::default());
+        assert_eq!(limit(), Some(1 << 20));
+        set(Some(0));
+        assert_eq!(limit(), None);
     }
 
     #[test]
