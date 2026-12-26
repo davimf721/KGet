@@ -180,18 +180,6 @@ struct SettingsView: View {
                     SettingNoticeRow(notice: downloadManager.settingNotices[.referer])
                 }
 
-                // ISO Files section
-                GlassSection(header: "ISO Files") {
-                    GlassRow(
-                        icon: "checkmark.shield.fill",
-                        iconColor: .green,
-                        title: "Auto-verify integrity",
-                        subtitle: "Calculate SHA256 checksum after downloading .iso files"
-                    ) {
-                        Toggle("", isOn: $verifyISOIntegrity).labelsHidden()
-                    }
-                }
-
                 // Video section
                 GlassSection(header: "Video Downloads (yt-dlp)") {
                     GlassRow(icon: "play.rectangle.fill", iconColor: .red, title: "Default quality",
@@ -229,6 +217,28 @@ struct SettingsView: View {
                     SettingNoticeRow(notice: downloadManager.settingNotices[.ytdlp])
                 }
 
+                GlassSection(header: "After Download") {
+                    GlassRow(
+                        icon: "archivebox.fill",
+                        iconColor: .indigo,
+                        title: "Auto-extract archives",
+                        subtitle: "Unzip/untar .zip, .tar.gz, .7z files after download"
+                    ) {
+                        Toggle("", isOn: $autoExtract).labelsHidden()
+                    }
+
+                    GlassDivider()
+
+                    GlassRow(
+                        icon: "checkmark.shield.fill",
+                        iconColor: .green,
+                        title: "Auto-verify ISO files",
+                        subtitle: "Calculate SHA256 checksum after downloading .iso files"
+                    ) {
+                        Toggle("", isOn: $verifyISOIntegrity).labelsHidden()
+                    }
+                }
+
                 // Diagnostics section
                 GlassSection(header: "Diagnostics") {
                     GlassRow(icon: "stethoscope", iconColor: .teal, title: "Environment check",
@@ -245,18 +255,6 @@ struct SettingsView: View {
                         .frame(height: 140)
                         .padding(.horizontal, 12)
                         .padding(.bottom, 8)
-                    }
-                }
-
-                // Archives section
-                GlassSection(header: "Archives") {
-                    GlassRow(
-                        icon: "archivebox.fill",
-                        iconColor: .indigo,
-                        title: "Auto-extract archives",
-                        subtitle: "Unzip/untar .zip, .tar.gz, .7z files after download"
-                    ) {
-                        Toggle("", isOn: $autoExtract).labelsHidden()
                     }
                 }
 

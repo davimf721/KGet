@@ -161,7 +161,28 @@ final class UpdateManagerTests: XCTestCase {
         let new = makeManager(version: "2.0.0")
         new.checksAutomatically = false
         new.appOpened()
+        XCTAssertEqual(new.state, .updated(version: "2.0.0"))
+    }
+
+    func testSaysOnceThatTheAppWasUpdated() {
+        func open(_ version: String) -> UpdateManager {
+            let manager = makeManager(version: version)
+            manager.checksAutomatically = false
+            manager.appOpened()
+            return manager
+        }
+        XCTAssertEqual(open("1.9.3").state, .idle, "KGet is new here")
+        let new = open("1.10.0")
+        XCTAssertEqual(new.noticeText, "KGet was updated to 1.10.0.")
+        new.putOff()
         XCTAssertEqual(new.state, .idle)
+        XCTAssertEqual(open("1.10.0").state, .idle)
+        XCTAssertEqual(open("1.9.3").state, .idle, "an older version was installed")
+
+        // Up to 1.9 only the place of the windows tells that KGet was here.
+        defaults.removeObject(forKey: "lastOpenedVersion")
+        defaults.set("0 0 900 552", forKey: "NSWindow Frame main")
+        XCTAssertEqual(open("1.10.0").state, .updated(version: "1.10.0"))
     }
 
     func testAccessDataIsNotSaved() throws {
