@@ -116,7 +116,7 @@ pub fn display_name(url: &str) -> String {
     }
     match kget::utils::get_filename_from_url_or_default(url, "") {
         n if !n.is_empty() => n,
-        _ => url.to_string(),
+        _ => kget::queue::redact_url(url),
     }
 }
 

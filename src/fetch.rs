@@ -90,7 +90,7 @@ impl TransferOptions {
     pub(crate) fn status(&self, message: impl Into<String>) {
         let message = message.into();
         if !self.quiet {
-            println!("{message}");
+            println!("{}", crate::queue::redact_urls_in_text(&message));
         }
         self.emit(&JsonEvent::Status { message });
     }

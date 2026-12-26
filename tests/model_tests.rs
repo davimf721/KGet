@@ -564,6 +564,76 @@ async fn hf_accepts_a_revision_in_any_alphabet() {
     assert_eq!(std::fs::read(done.path.join("a.txt")).unwrap(), b"x");
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn hf_cache_takes_only_a_commit_id_as_folder() {
+    let dir = tmp();
+    let outside = dir.path().join("outside");
+    let kept = outside.join("config.json");
+    std::fs::create_dir_all(&outside).unwrap();
+    for sha in [
+        Some("../../../outside".to_string()),
+        Some(outside.to_string_lossy().into_owned()),
+        Some("..".into()),
+        Some("main".into()),
+        Some(COMMIT[1..].into()),
+        Some("g".repeat(40)),
+        None,
+    ] {
+        std::fs::write(&kept, b"mine").unwrap();
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/models/org/repo/revision/main"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "sha": sha,
+                "siblings": [
+                    {"rfilename": "config.json", "size": 1, "blobId": "d".repeat(40)},
+                    {"rfilename": "new.txt", "size": 1, "blobId": "e".repeat(40)},
+                ]
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(wiremock::matchers::path_regex("/resolve/"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"x".to_vec()))
+            .mount(&server)
+            .await;
+        let mut opts = hf_opts(&server, &dir.path().join("hub"));
+        opts.hf_cache = true;
+        let result = blocking(move || hf::download("hf://org/repo", &opts, &transfer())).await;
+        let names: Vec<_> = std::fs::read_dir(&outside)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        println!("commit {sha:?}: ok={} outside={names:?}", result.is_ok());
+        assert_eq!(names, ["config.json"], "{sha:?}");
+        assert_eq!(std::fs::read(&kept).unwrap(), b"mine", "{sha:?}");
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("commit id"), "{err}");
+        assert!(!dir.path().join("hub").exists(), "nothing is downloaded");
+
+        // Outside the cache it names no folder: the revision asked for is used.
+        let plain = dir.path().join("plain");
+        let opts = hf_opts(&server, &plain);
+        blocking(move || hf::download("hf://org/repo", &opts, &transfer()))
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(plain.join("new.txt")).unwrap(), b"x");
+        let asked = server.received_requests().await.unwrap();
+        let files: Vec<_> = asked
+            .iter()
+            .filter(|r| r.url.path().contains("/resolve/"))
+            .collect();
+        assert!(!files.is_empty());
+        assert!(
+            files
+                .iter()
+                .all(|r| r.url.path().contains("/resolve/main/")),
+            "{sha:?}"
+        );
+        std::fs::remove_dir_all(&plain).unwrap();
+    }
+}
+
 // ============================================================================
 // Ollama
 // ============================================================================

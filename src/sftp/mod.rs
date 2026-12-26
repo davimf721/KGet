@@ -64,6 +64,7 @@ use crate::config::ProxyConfig;
 use crate::credentials::{CredentialResolver, Target, ssh_key_is_encrypted};
 use crate::optimization::Optimizer;
 use crate::progress::{Throttle, create_progress_bar};
+use crate::queue::redact_url;
 use std::error::Error;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::ToSocketAddrs;
@@ -175,8 +176,8 @@ impl SftpDownloader {
         if self.cancelled() {
             return Err(Box::new(crate::KgetError::Cancelled));
         }
-        let parsed =
-            Url::parse(&self.url).map_err(|e| format!("Invalid SFTP URL '{}': {}", self.url, e))?;
+        let parsed = Url::parse(&self.url)
+            .map_err(|e| format!("Invalid SFTP URL '{}': {e}", redact_url(&self.url)))?;
 
         if parsed.scheme() != "sftp" {
             return Err(format!("Expected sftp:// URL, got scheme '{}'", parsed.scheme()).into());

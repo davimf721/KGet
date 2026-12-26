@@ -36,6 +36,7 @@ use crate::checksum::{ChecksumAlgorithm, compute_checksum};
 use crate::config::ProxyConfig;
 use crate::http::ClientOptions;
 use crate::optimization::Optimizer;
+use crate::queue::{redact_url, redact_urls_in_text};
 use std::error::Error;
 use std::path::{Path, PathBuf};
 
@@ -248,7 +249,7 @@ fn fetch_manifest(
 ) -> Result<String, Box<dyn Error + Send + Sync>> {
     if source.starts_with("http://") || source.starts_with("https://") {
         if !quiet {
-            println!("Fetching Metalink manifest: {}", source);
+            println!("Fetching Metalink manifest: {}", redact_url(source));
         }
         let client = crate::http::build_client(proxy, &ClientOptions::default())?;
         let response = client.get(source).send()?;
@@ -302,7 +303,10 @@ fn download_one_file(
             Err(e) if is_cancelled(e.as_ref()) => return Err(e),
             Err(e) => {
                 if !quiet {
-                    eprintln!("  Parallel mirror download failed: {e}");
+                    eprintln!(
+                        "  Parallel mirror download failed: {}",
+                        redact_urls_in_text(&e.to_string())
+                    );
                     println!("  Retrying one mirror at a time");
                 }
                 // A bad hash cannot be pinned on one mirror: start over per mirror.
@@ -315,7 +319,12 @@ fn download_one_file(
 
     for (idx, mirror) in file.urls.iter().enumerate() {
         if !quiet {
-            println!("  Mirror {}/{}: {}", idx + 1, file.urls.len(), mirror.url);
+            println!(
+                "  Mirror {}/{}: {}",
+                idx + 1,
+                file.urls.len(),
+                redact_url(&mirror.url)
+            );
         }
 
         match download_from_mirror(&mirror.url, &dest, quiet, proxy, optimizer) {
@@ -335,7 +344,7 @@ fn download_one_file(
             }
             Err(e) => {
                 if !quiet {
-                    eprintln!("  Mirror failed: {}", e);
+                    eprintln!("  Mirror failed: {}", redact_urls_in_text(&e.to_string()));
                 }
                 // Never let the next mirror resume another mirror's partial data.
                 discard_partial(&dest);

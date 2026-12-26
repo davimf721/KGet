@@ -490,6 +490,8 @@ fn download(ctx: &ToolContext, args: &Value) -> Result<ToolResult, RpcError> {
                     && let Some(p) = &ctx.progress
                 {
                     let e = &ev["event"];
+                    // Read by the agent, and by the service that runs it.
+                    let url = crate::queue::redact_url(url);
                     let bytes = e["bytes"].as_u64().unwrap_or(0);
                     let msg = match e["percent"].as_f64() {
                         Some(pct) => format!("{pct:.1}% of {url}"),

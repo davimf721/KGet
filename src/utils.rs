@@ -34,7 +34,7 @@
 /// ```
 pub fn print(msg: &str, quiet_mode: bool) {
     if !quiet_mode {
-        println!("{}", msg);
+        println!("{}", crate::queue::redact_urls_in_text(msg));
     }
 }
 

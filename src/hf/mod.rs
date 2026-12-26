@@ -562,9 +562,10 @@ impl HfClient {
             .get(&url, r, revision)?
             .json()
             .map_err(|e| KgetError::Protocol(format!("Unexpected Hub API answer: {e}")))?;
+        // Anything else counts as no answer: the revision asked for.
         let commit = info
             .sha
-            .filter(|s| !s.is_empty())
+            .filter(|s| is_commit_id(s))
             .unwrap_or_else(|| revision.to_string());
         let siblings = info.siblings.unwrap_or_default();
         // `blobs=true` gives sizes and LFS hashes; without them use the tree API.
@@ -859,6 +860,13 @@ pub fn download(
     let target: PathBuf;
     let mut cache: Option<(PathBuf, Vec<(PathBuf, String)>)> = None;
     if opts.hf_cache {
+        // It names a folder of the cache.
+        if !is_commit_id(&listing.commit) {
+            return Err(KgetError::Protocol(format!(
+                "The Hub gave no valid commit id for '{}', which its cache needs",
+                listing.commit
+            )));
+        }
         let root = opts
             .output
             .as_deref()
@@ -957,6 +965,11 @@ pub fn download(
         skipped: stats.skipped,
         bytes: stats.bytes,
     })
+}
+
+/// A Git commit id: 40 hex digits (SHA-1) or 64 (SHA-256).
+fn is_commit_id(s: &str) -> bool {
+    matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 fn unsafe_path(p: &str) -> KgetError {

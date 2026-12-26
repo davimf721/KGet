@@ -47,7 +47,10 @@ fn main() {
         Ok(args) => args,
         // --help and --version print to the terminal and exit 0.
         Err(e) if !e.use_stderr() => e.exit(),
-        Err(e) => fail(&e.render().to_string(), e.exit_code()),
+        Err(e) => fail(
+            &kget::queue::redact_urls_in_text(&e.render().to_string()),
+            e.exit_code(),
+        ),
     };
     if args.doctor {
         match Config::load() {

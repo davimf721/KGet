@@ -1070,7 +1070,8 @@ fn log_event(logger: &Logger, event: &JobEvent) {
 /// query or fragment (`?...`): a signed URL (`?X-Amz-Signature=`,
 /// `?token=`) carries its secret there, and the log is meant to be shared.
 fn redact_urls_in(text: &str) -> String {
-    text.split(' ')
+    crate::queue::redact_urls_in_text(text)
+        .split(' ')
         .map(|word| {
             let Some(scheme_end) = word.find("://") else {
                 return word.to_string();

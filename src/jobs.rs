@@ -1102,7 +1102,10 @@ impl Inner {
                     {
                         (DownloadState::Cancelled, None)
                     }
-                    (Err(e), None) => (DownloadState::Failed, Some(e.to_string())),
+                    (Err(e), None) => {
+                        let message = crate::queue::redact_urls_in_text(&e.to_string());
+                        (DownloadState::Failed, Some(message))
+                    }
                 };
                 entry.info.state = state;
                 entry.info.error = error.clone();

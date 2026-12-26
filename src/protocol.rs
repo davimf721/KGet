@@ -129,7 +129,10 @@ pub fn resolve_kget_link(input: &str) -> Result<String, String> {
     }
     let rest = &input[SCHEME.len()..];
     if parsed.host_str().is_none_or(str::is_empty) {
-        return Err(format!("Invalid kget:// link: {input}"));
+        return Err(format!(
+            "Invalid kget:// link: {}",
+            crate::queue::redact_url(input)
+        ));
     }
     Ok(format!("https://{rest}"))
 }

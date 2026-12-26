@@ -3,6 +3,7 @@
 //! [`KgetError`] replaces `Box<dyn Error>` at every public boundary so callers
 //! can `match` on failure cases rather than downcasting opaque trait objects.
 
+use crate::queue::{redact_url, redact_urls_in_text};
 use std::fmt;
 
 /// All errors that can arise from a KGet download operation.
@@ -54,23 +55,28 @@ pub enum KgetError {
     Other(String),
 }
 
+/// Messages end up in logs, in the history and in the output of other
+/// programs, so the credentials of a URL in them are left out.
 impl fmt::Display for KgetError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let clean = redact_urls_in_text;
         match self {
-            KgetError::Network(e) => write!(f, "Network error: {e}"),
+            KgetError::Network(e) => write!(f, "Network error: {}", clean(e)),
             KgetError::Io(e) => write!(f, "IO error: {e}"),
             KgetError::ChecksumMismatch {
                 algorithm,
                 expected,
                 got,
             } => write!(f, "{algorithm} mismatch — expected {expected}, got {got}"),
-            KgetError::Protocol(e) => write!(f, "Protocol error: {e}"),
+            KgetError::Protocol(e) => write!(f, "Protocol error: {}", clean(e)),
             KgetError::Cancelled => write!(f, "Download cancelled"),
-            KgetError::NotFound(url) => write!(f, "HTTP 404 Not Found: {url}"),
-            KgetError::Http { status, url } => write!(f, "HTTP error {status} for {url}"),
-            KgetError::SidecarError(e) => write!(f, "Checksum sidecar error: {e}"),
-            KgetError::AuthFailed(e) => write!(f, "Login refused: {e}"),
-            KgetError::Other(e) => write!(f, "{e}"),
+            KgetError::NotFound(url) => write!(f, "HTTP 404 Not Found: {}", redact_url(url)),
+            KgetError::Http { status, url } => {
+                write!(f, "HTTP error {status} for {}", redact_url(url))
+            }
+            KgetError::SidecarError(e) => write!(f, "Checksum sidecar error: {}", clean(e)),
+            KgetError::AuthFailed(e) => write!(f, "Login refused: {}", clean(e)),
+            KgetError::Other(e) => write!(f, "{}", clean(e)),
         }
     }
 }
@@ -86,8 +92,9 @@ impl std::error::Error for KgetError {
 
 impl KgetError {
     /// Build the error for an HTTP status code (404 becomes [`KgetError::NotFound`]).
+    /// The credentials in `url` are not kept.
     pub fn from_status(status: u16, url: impl Into<String>) -> Self {
-        let url = url.into();
+        let url = redact_url(&url.into());
         if status == 404 {
             KgetError::NotFound(url)
         } else {
