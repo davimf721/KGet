@@ -526,7 +526,7 @@ struct NewDownloadSheet: View {
         patternLinks == nil ? nil : downloadManager.patternProblem(folder: outputPath)
     }
 
-    var isISO: Bool { url.lowercased().hasSuffix(".iso") }
+    var isISO: Bool { patternLinks == nil && url.lowercased().hasSuffix(".iso") }
 
     var body: some View {
         VStack(spacing: 20) {
@@ -559,6 +559,11 @@ struct NewDownloadSheet: View {
                         TextField("https://…", text: $url).textFieldStyle(.plain).font(.system(size: 13))
                     }
                     .padding(.horizontal, 14).padding(.vertical, 10)
+
+                    if UrlPattern.isLikely(url) {
+                        GlassDivider()
+                        UrlPatternRow(pattern: pattern, isOn: $usesPattern)
+                    }
                 }
 
                 GlassSection(header: "Save to") {
@@ -577,12 +582,7 @@ struct NewDownloadSheet: View {
                         Toggle("", isOn: $useAdvancedMode).labelsHidden()
                     }
 
-                    if UrlPattern.isLikely(url) {
-                        GlassDivider()
-                        UrlPatternRow(pattern: pattern, isOn: $usesPattern)
-                    }
-
-                    if isISO && patternLinks == nil {
+                    if isISO {
                         GlassDivider()
                         GlassRow(icon: "checkmark.shield.fill", iconColor: .green, title: "Verify checksum") {
                             Toggle("", isOn: $verifyChecksum).labelsHidden()
