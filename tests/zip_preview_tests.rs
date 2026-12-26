@@ -582,7 +582,8 @@ fn cli_preview_follows_the_auto_referer_setting() {
         .stderr(predicate::str::contains("403"));
 }
 
-/// Accepts connections, sends `answer` and then nothing more.
+/// Reads each request, sends `answer` and then nothing more. (An answer sent
+/// before the request is a protocol error for the client.)
 fn stalls_after(answer: &'static str) -> (String, Arc<Mutex<usize>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/a.zip", listener.local_addr().unwrap());
@@ -591,6 +592,11 @@ fn stalls_after(answer: &'static str) -> (String, Arc<Mutex<usize>>) {
     std::thread::spawn(move || {
         let mut held = Vec::new();
         for mut stream in listener.incoming().flatten() {
+            let mut request = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            while request.read_line(&mut line).unwrap_or(0) > 0 && line != "\r\n" {
+                line.clear();
+            }
             let _ = stream.write_all(answer.as_bytes());
             *count.lock().unwrap() += 1;
             held.push(stream);
