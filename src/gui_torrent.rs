@@ -341,7 +341,10 @@ pub(super) fn swarm_rows(s: &TorrentStats) -> Vec<(&'static str, String)> {
         if let Some(m) = &t.message {
             line.push_str(&format!(" ({m})"));
         }
-        rows.push(("Tracker", format!("{}: {line}", short(&t.url, 48))));
+        rows.push((
+            "Tracker",
+            format!("{}: {line}", short(&kget::queue::redact_url(&t.url), 48)),
+        ));
     }
     rows
 }
