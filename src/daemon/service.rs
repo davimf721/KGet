@@ -683,6 +683,10 @@ impl Service {
             "download_dir": self.inner.policy.root(),
             "allow_outside_download_dir": self.inner.policy.allows_outside(),
             "max_concurrent": self.inner.manager.max_concurrent(),
+            // Wins over `config.ytdlp_path` for as long as this process lives.
+            "ytdlp_path_env": std::env::var(crate::ytdlp::YTDLP_PATH_ENV)
+                .ok()
+                .filter(|p| !p.is_empty()),
         })
     }
 

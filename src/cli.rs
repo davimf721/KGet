@@ -188,6 +188,8 @@ pub struct DoctorUpdate {
 /// Bandwidth profiles and metered mode from the config.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct DoctorBandwidth {
+    /// `bandwidth.limit`: the whole queue, while no profile is in force
+    pub limit: Option<u64>,
     pub profiles: Vec<DoctorProfile>,
     pub problems: Vec<String>,
     /// `limit` or `pause`
@@ -332,6 +334,7 @@ impl DoctorReport {
             },
             update,
             bandwidth: DoctorBandwidth {
+                limit: bw.limit.filter(|l| *l > 0),
                 profiles,
                 problems: bandwidth::profile_problems(bw),
                 metered_mode: match bw.metered.mode {
@@ -428,6 +431,12 @@ impl DoctorReport {
         }
         line(format!("Update:   {}", self.update.message));
         let bw = &self.bandwidth;
+        if bw.limit.is_some() {
+            line(format!(
+                "Limit:    {} for the whole queue",
+                format_rate(bw.limit)
+            ));
+        }
         if bw.profiles.is_empty() {
             line("Profiles: none (no global limit by time of day)".into());
         } else {

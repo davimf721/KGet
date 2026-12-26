@@ -580,6 +580,11 @@ impl Config {
         if config_str.trim().is_empty() {
             return Err(format!("{} is empty", config_path.display()).into());
         }
+        // Serde would read an array as the fields in order, `[]` as the defaults.
+        if !config_str.trim_start().starts_with('{') {
+            let path = config_path.display();
+            return Err(format!("invalid config {path}: it is not a JSON object").into());
+        }
         serde_json::from_str(&config_str)
             .map_err(|e| format!("invalid config {}: {e}", config_path.display()).into())
     }
@@ -665,6 +670,8 @@ fn set_values_in(
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     use serde_json::{Map, Value};
 
+    // Reading, changing and writing are one step for other processes too.
+    let _lock = lock_for_update(path, std::time::Duration::from_secs(10))?;
     let text = match fs::read_to_string(path) {
         Ok(text) => text,
         Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
@@ -704,9 +711,51 @@ fn set_values_in(
     Ok(())
 }
 
+/// Hold `config.json.lock` (released on drop, also when the process dies), so
+/// that two processes changing a setting at the same time do not lose one.
+/// `path` itself cannot be the lock: each write replaces it.
+fn lock_for_update(path: &std::path::Path, max: std::time::Duration) -> io::Result<fs::File> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+    }
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".lock");
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path.with_file_name(name))?;
+    let deadline = std::time::Instant::now() + max;
+    while let Err(e) = fs2::FileExt::try_lock_exclusive(&lock) {
+        if e.raw_os_error() != fs2::lock_contended_error().raw_os_error() {
+            return Err(e);
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "another process keeps config.json locked",
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    Ok(lock)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_lock_that_is_never_released_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let short = std::time::Duration::from_millis(100);
+        let held = lock_for_update(&path, short).unwrap();
+        let err = lock_for_update(&path, short).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        drop(held);
+        lock_for_update(&path, short).unwrap();
+    }
 
     #[test]
     fn an_exit_waits_for_the_atomic_write_in_progress() {

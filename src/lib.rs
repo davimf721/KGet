@@ -98,6 +98,7 @@ pub mod builder;
 pub mod checksum;
 pub mod cli;
 pub mod config;
+pub mod config_set;
 pub mod credentials;
 pub mod daemon;
 pub mod dedupe;

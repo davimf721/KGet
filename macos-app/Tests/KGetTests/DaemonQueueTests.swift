@@ -57,7 +57,9 @@ final class DaemonQueueTests: XCTestCase {
         let config = ["daemon": ["download_dir": downloads.path]]
         try JSONSerialization.data(withJSONObject: config).write(to: dir.appendingPathComponent("config.json"))
 
+        forgetSettings()
         manager = DownloadManager()
+        manager.settingDelay = 0.05
         manager.showNotifications = false // it aborts outside an app bundle
         manager.queue.retryInterval = 0.2
     }
@@ -67,10 +69,46 @@ final class DaemonQueueTests: XCTestCase {
         if let pid = daemonPid() { kill(pid, SIGCONT); kill(pid, SIGKILL) }
         server?.terminate()
         unsetenv("KGET_RUNTIME_DIR")
+        forgetSettings()
         try? FileManager.default.removeItem(at: dir)
     }
 
     // MARK: - Helpers
+
+    /// The preferences are those of the test runner, not of the app.
+    private func forgetSettings() {
+        SharedSetting.allCases.forEach { $0.sync = nil }
+        for key in ["defaultDownloadPath", "speedLimitKBPerSecond", "ytdlpPath"] {
+            UserDefaults.standard.removeObject(forKey: key)
+        }
+    }
+
+    private func config() throws -> [String: Any] {
+        let data = try Data(contentsOf: dir.appendingPathComponent("config.json"))
+        return try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+    }
+
+    private func write(config: [String: Any]) throws {
+        try JSONSerialization.data(withJSONObject: config).write(to: dir.appendingPathComponent("config.json"))
+    }
+
+    private func isSaved(_ setting: SharedSetting) -> Bool {
+        waitUntil { setting.sync == .saved }
+    }
+
+    private func newFolder(_ name: String) throws -> URL {
+        let folder = dir.appendingPathComponent(name)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        return folder
+    }
+
+    /// A stand-in for kget that answers `config set` with `line`.
+    private func useFake(_ line: String) throws {
+        let file = dir.appendingPathComponent("fake")
+        try "#!/bin/sh\necho \"$@\" >> '\(dir.path)/calls'\necho '\(line)'\n".write(to: file, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: file.path)
+        manager.kgetBinaryPath = { file.path }
+    }
 
     private func useRealDaemon() throws {
         guard let path = ProcessInfo.processInfo.environment["KGET_TEST_BIN"] else {
@@ -330,5 +368,205 @@ final class DaemonQueueTests: XCTestCase {
         XCTAssertNil(later.startsAt)
         later.scheduledAt = Date().addingTimeInterval(3600)
         XCTAssertNotNil(later.startsAt)
+    }
+
+    // MARK: - Shared settings
+
+    func testTheThreeSettingsHoldInADownloadOfTheDaemon() throws {
+        try useRealDaemon()
+        // A yt-dlp that writes a file: `--version` and the download itself.
+        let tool = dir.appendingPathComponent("my yt-dlp")
+        try "#!/bin/sh\necho used >> '\(dir.path)/ytdlp-used'\necho 2026.01.01\n".write(to: tool, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: tool.path)
+        try write(config: ["daemon": ["download_dir": dir.appendingPathComponent("dl").path, "note": 1],
+                           "unknown_to_this_version": ["a": 1]])
+        connect()
+
+        let folder = try newFolder("other")
+        manager.speedLimitKBPerSecond = "200"
+        manager.sharedSettingChanged(.limit)
+        manager.ytdlpPath = tool.path
+        manager.sharedSettingChanged(.ytdlp)
+        manager.defaultDownloadPath = folder
+        manager.sharedSettingChanged(.folder)
+        for setting in SharedSetting.allCases { XCTAssertTrue(isSaved(setting), setting.rawValue) }
+        XCTAssertNil(manager.settingNotices[.limit])
+        XCTAssertNil(manager.settingNotices[.ytdlp])
+
+        // The rest of the file is still there.
+        let saved = try config()
+        XCTAssertEqual((saved["unknown_to_this_version"] as? [String: Int]), ["a": 1])
+        XCTAssertEqual((saved["daemon"] as? [String: Any])?["note"] as? Int, 1)
+        XCTAssertEqual((saved["bandwidth"] as? [String: Any])?["limit"] as? Int, 200 * 1024)
+
+        XCTAssertEqual(manager.folderNotice?.canRestart, true)
+        manager.restartQueue(useFolder: true)
+        XCTAssertTrue(waitUntil(30) { !self.manager.restartingQueue && self.manager.queueState == .connected })
+        XCTAssertNil(manager.folderNotice)
+
+        // This daemon was started while a path was set. If the app gave it in
+        // KGET_YTDLP_PATH, that one would win over every later change.
+        let second = dir.appendingPathComponent("second")
+        try FileManager.default.moveItem(at: tool, to: second)
+        manager.ytdlpPath = second.path
+        manager.sharedSettingChanged(.ytdlp)
+        XCTAssertTrue(isSaved(.ytdlp))
+        XCTAssertNil(manager.settingNotices[.ytdlp])
+
+        // 1 MB at 200 KB/s: about 5 s, at once without the limit.
+        let start = Date()
+        _ = try add("fast.bin", until: .completed)
+        XCTAssertGreaterThan(Date().timeIntervalSince(start), 2.5)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: folder.appendingPathComponent("fast.bin").path))
+
+        try kget("queue", "add", "--ytdlp", "http://127.0.0.1:\(port)/video")
+        XCTAssertTrue(waitUntil { FileManager.default.fileExists(atPath: self.dir.appendingPathComponent("ytdlp-used").path) })
+    }
+
+    func testARestartForANewFolderKeepsTheRunningDownload() throws {
+        try useRealDaemon()
+        connect()
+        let job = try XCTUnwrap(try add("slow.bin").queueJobId)
+        XCTAssertTrue(waitUntil { self.row("slow.bin")!.progress > 5 })
+        manager.defaultDownloadPath = try newFolder("other")
+        manager.sharedSettingChanged(.folder)
+        manager.restartQueue(useFolder: true) // also before the change was written
+        XCTAssertTrue(waitUntil(30) { !self.manager.restartingQueue && self.manager.queueState == .connected })
+        XCTAssertNil(manager.folderNotice)
+        XCTAssertTrue(waitUntil(20) { self.row("slow.bin")?.status == .completed }, "\(String(describing: row("slow.bin")))")
+        XCTAssertEqual(row("slow.bin")?.queueJobId, job)
+        XCTAssertEqual(try Data(contentsOf: dir.appendingPathComponent("dl/slow.bin")).count, 1 << 20)
+    }
+
+    func testARestartForAnotherSettingKeepsTheFolderInTheFile() throws {
+        try useRealDaemon()
+        manager.defaultDownloadPath = try newFolder("mine")
+        connect()
+        let before = manager.queue.process
+        manager.settingNotices[.ytdlp] = SettingNotice(message: "", canRestart: true)
+        manager.restartQueue(useFolder: false)
+        XCTAssertTrue(waitUntil(30) { !self.manager.restartingQueue && self.manager.queueState == .connected })
+        XCTAssertNotEqual(manager.queue.process, before)
+        XCTAssertNil(manager.settingNotices[.ytdlp])
+        XCTAssertEqual((try config()["daemon"] as? [String: Any])?["download_dir"] as? String,
+                       dir.appendingPathComponent("dl").path)
+        XCTAssertNotNil(manager.folderNotice)
+    }
+
+    func testTheNoticeStaysWhenAFrozenDaemonDidNotRestart() throws {
+        try useRealDaemon()
+        connect()
+        let pid = try XCTUnwrap(daemonPid())
+        manager.settingNotices[.limit] = SettingNotice(message: "", canRestart: true)
+        manager.queue.replyTimeout = 1
+        kill(pid, SIGSTOP)
+        manager.restartQueue(useFolder: false)
+        XCTAssertTrue(waitUntil(40) { !self.manager.restartingQueue })
+        kill(pid, SIGCONT)
+        XCTAssertTrue(waitUntil(30) { self.manager.queueState == .connected })
+        XCTAssertEqual(daemonPid(), pid)
+        XCTAssertNotNil(manager.settingNotices[.limit])
+    }
+
+    func testSettingsKeptOnlyInTheAppAreWrittenBeforeTheQueueStarts() throws {
+        try useRealDaemon()
+        try FileManager.default.removeItem(at: dir.appendingPathComponent("config.json"))
+        let folder = try newFolder("mine")
+        manager.defaultDownloadPath = folder
+        manager.speedLimitKBPerSecond = "300"
+        connect()
+        XCTAssertNil(manager.folderNotice)
+        let saved = try config()
+        XCTAssertEqual((saved["daemon"] as? [String: Any])?["download_dir"] as? String, folder.path)
+        XCTAssertEqual((saved["bandwidth"] as? [String: Any])?["limit"] as? Int, 300 * 1024)
+    }
+
+    func testAFolderSetElsewhereIsNotReplacedButShown() throws {
+        try useRealDaemon()
+        let mine = try newFolder("mine")
+        manager.defaultDownloadPath = mine
+        connect()
+        XCTAssertEqual(manager.defaultDownloadPath, mine)
+        XCTAssertEqual((try config()["daemon"] as? [String: Any])?["download_dir"] as? String,
+                       dir.appendingPathComponent("dl").path)
+        XCTAssertEqual(manager.folderNotice?.canRestart, true)
+    }
+
+    func testAnUnfinishedChangeIsWrittenTheNextTime() throws {
+        try useRealDaemon()
+        manager.settingDelay = 60 // the app quits before
+        manager.speedLimitKBPerSecond = "5"
+        manager.sharedSettingChanged(.limit)
+        try write(config: ["bandwidth": ["limit": 1]])
+        let next = DownloadManager()
+        next.kgetBinaryPath = manager.kgetBinaryPath
+        XCTAssertEqual(next.speedLimitKBPerSecond, "5")
+        next.syncSharedSettings()
+        XCTAssertTrue(isSaved(.limit))
+        XCTAssertEqual((try config()["bandwidth"] as? [String: Any])?["limit"] as? Int, 5 * 1024)
+    }
+
+    func testAChangeOfAnotherProgramIsTakenOver() throws {
+        try write(config: ["bandwidth": ["limit": 1500], "ytdlp_path": "/x/yt-dlp"])
+        manager.syncSharedSettings()
+        XCTAssertEqual(manager.speedLimitKBPerSecond, "2")
+        XCTAssertEqual(manager.ytdlpPath, "/x/yt-dlp")
+        try write(config: ["bandwidth": ["limit": NSNull()]])
+        manager.syncSharedSettings()
+        XCTAssertEqual(manager.speedLimitKBPerSecond, "")
+        XCTAssertEqual(manager.ytdlpPath, "")
+        // A half-edited file says nothing.
+        manager.speedLimitKBPerSecond = "7"
+        try Data("{".utf8).write(to: dir.appendingPathComponent("config.json"))
+        manager.syncSharedSettings()
+        XCTAssertEqual(manager.speedLimitKBPerSecond, "7")
+    }
+
+    func testOnlyTheLastOfManyChangesIsWritten() throws {
+        try useFake(#"{"v":1,"event":"config","key":"bandwidth.limit","value":1,"daemon":"not_running"}"#)
+        manager.settingDelay = 0.3
+        for text in ["1", "12", "123"] {
+            manager.speedLimitKBPerSecond = text
+            manager.sharedSettingChanged(.limit)
+        }
+        XCTAssertTrue(isSaved(.limit))
+        XCTAssertEqual(try String(contentsOf: dir.appendingPathComponent("calls"), encoding: .utf8),
+                       "config set --json -- bandwidth.limit 125952\n")
+    }
+
+    func testAnErrorIsShownAndTheChangeStaysPending() throws {
+        try useFake(#"{"v":1,"event":"error","code":"config_unreadable","message":"bad file","retryable":false}"#)
+        manager.sharedSettingChanged(.ytdlp)
+        XCTAssertTrue(waitUntil { self.manager.settingNotices[.ytdlp] != nil })
+        XCTAssertEqual(manager.settingNotices[.ytdlp],
+                       SettingNotice(message: "Not saved for the download queue: bad file", canRestart: false))
+        XCTAssertEqual(SharedSetting.ytdlp.sync, .pending)
+    }
+
+    func testNoticesFollowTheDaemonField() throws {
+        func notice(_ rest: String) throws -> SettingNotice? {
+            DownloadManager.notice(for: try XCTUnwrap(KEvent(line: #"{"v":1,"event":"config",\#(rest)}"#)))
+        }
+        XCTAssertNil(try notice(#""key":"ytdlp_path","daemon":"reloaded""#))
+        XCTAssertNil(try notice(#""key":"ytdlp_path","daemon":"not_running""#))
+        XCTAssertNil(try notice(#""key":"daemon.download_dir","daemon":"restart_required""#))
+        XCTAssertEqual(try notice(#""key":"ytdlp_path","daemon":"restart_required""#)?.canRestart, true)
+        XCTAssertEqual(try notice(#""key":"ytdlp_path","daemon":"failed","daemon_message":"why""#)?.message,
+                       "Saved, but the download queue does not use it yet (why).")
+        XCTAssertEqual(DownloadManager.notice(for: nil)?.canRestart, false)
+    }
+
+    func testInsideAFolder() throws {
+        let folder = try newFolder("a"), sub = try newFolder("a/b"), similar = try newFolder("ab")
+        try FileManager.default.createSymbolicLink(at: dir.appendingPathComponent("link"), withDestinationURL: folder)
+        XCTAssertTrue(DownloadManager.isInside(folder.path, folder.path))
+        XCTAssertTrue(DownloadManager.isInside(sub.path, dir.appendingPathComponent("link").path))
+        XCTAssertFalse(DownloadManager.isInside(similar.path, folder.path))
+        XCTAssertFalse(DownloadManager.isInside(folder.path, sub.path))
+    }
+
+    func testAnAbsurdSpeedLimitDoesNotCrash() {
+        manager.speedLimitKBPerSecond = "9223372036854775807"
+        XCTAssertNil(manager.speedLimitBytesPerSecond())
     }
 }

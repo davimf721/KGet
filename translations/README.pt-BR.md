@@ -517,6 +517,7 @@ Rode `kget --help` para a lista completa.
 | Subcomando | Descrição |
 |------------|-----------|
 | `kget daemon [--foreground] [status\|stop]` | Daemon de downloads em segundo plano |
+| `kget config set CHAVE VALOR [--json]` | Grava `daemon.download_dir`, `ytdlp_path` ou `bandwidth.limit` (a fila toda) no `config.json` e avisa o daemon em execução |
 | `kget queue add\|list\|status\|cancel\|pause\|resume\|rm\|watch` | Gerencia a fila do daemon |
 | `kget mcp [--root DIR]` | Servidor MCP para agentes de IA (stdio) |
 | `kget tui [--daemon\|--local]` | Interface de terminal |
