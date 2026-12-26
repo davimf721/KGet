@@ -70,6 +70,7 @@ use crate::error::KgetError;
 use crate::guard;
 use crate::http::{self, ClientOptions, HttpVersion};
 use crate::optimization::Optimizer;
+use crate::queue::{redact_url, redact_urls_in_text};
 use indicatif::{ProgressBar, ProgressStyle};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -211,10 +212,11 @@ impl ResumeState {
         crate::config::write_atomic(path, &json, false)
     }
 
-    /// The state is reused only if the remote resource is the same.
+    /// The state is reused only if the remote resource is the same. The URL
+    /// is saved without its credentials (KGet 1.9.2 and older kept them).
     fn matches(&self, url: &str, remote: &RemoteInfo) -> bool {
         self.version == STATE_VERSION
-            && self.url == url
+            && redact_url(&self.url) == redact_url(url)
             && Some(self.total_size) == remote.size
             && (self.etag.is_none() || self.etag == remote.etag)
             && (self.last_modified.is_none() || self.last_modified == remote.last_modified)
@@ -659,7 +661,7 @@ impl AdvancedDownloader {
             cb(msg.to_string());
         }
         if !self.quiet_mode {
-            println!("{}", msg);
+            println!("{}", redact_urls_in_text(msg));
         }
     }
 
@@ -673,7 +675,7 @@ impl AdvancedDownloader {
     /// A message for the person at the terminal, never sent to callbacks.
     fn log(&self, msg: &str) {
         if !self.quiet_mode {
-            println!("{}", msg);
+            println!("{}", redact_urls_in_text(msg));
         }
     }
 
@@ -742,7 +744,7 @@ impl AdvancedDownloader {
 
         let part = self.part_path();
         let state_path = self.state_path();
-        let state = match ResumeState::load(&state_path) {
+        let mut state = match ResumeState::load(&state_path) {
             Some(s)
                 if self.resume_policy != ResumePolicy::AlwaysRestart
                     && part.exists()
@@ -770,7 +772,7 @@ impl AdvancedDownloader {
                 let single = self.mirrors.is_empty();
                 ResumeState {
                     version: STATE_VERSION,
-                    url: self.url.clone(),
+                    url: redact_url(&self.url),
                     total_size,
                     etag: remote.etag.clone().filter(|_| single),
                     last_modified: remote.last_modified.clone().filter(|_| single),
@@ -786,6 +788,7 @@ impl AdvancedDownloader {
                 }
             }
         };
+        state.url = redact_url(&state.url);
         state.save(&state_path)?;
 
         let file = File::options().read(true).write(true).open(&part)?;
@@ -891,9 +894,12 @@ impl AdvancedDownloader {
                         found.push((url, info, client.clone()));
                     }
                     Ok(_) => self.send_status(&format!(
-                        "Skipping mirror {url}: different size or no range support"
+                        "Skipping mirror {}: different size or no range support",
+                        redact_url(&url)
                     )),
-                    Err(e) => self.send_status(&format!("Skipping mirror {url}: {e}")),
+                    Err(e) => {
+                        self.send_status(&format!("Skipping mirror {}: {e}", redact_url(&url)))
+                    }
                 }
             }
             self.send_status(&format!(
@@ -1423,8 +1429,10 @@ impl Engine {
             return false;
         }
         src.alive.store(false, Ordering::Release);
-        self.dl
-            .send_status(&format!("Mirror dropped: {} ({reason})", src.url));
+        self.dl.send_status(&format!(
+            "Mirror dropped: {} ({reason})",
+            redact_url(&src.url)
+        ));
         true
     }
 
