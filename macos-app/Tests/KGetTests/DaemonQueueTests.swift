@@ -636,6 +636,63 @@ final class DaemonQueueTests: XCTestCase {
         XCTAssertEqual(try String(contentsOf: old, encoding: .utf8), "mine")
     }
 
+    /// Not sent yet, and refused: neither has a file of its own.
+    func testDeletingADownloadThatSavedNothingKeepsTheFileOfThatName() throws {
+        try useRealDaemon()
+        let old = dir.appendingPathComponent("dl/slow.bin")
+        try Data("mine".utf8).write(to: old)
+        manager.startQueue()
+        start("slow.bin")
+        XCTAssertTrue(waitUntil { self.manager.downloads.count == 1 })
+        XCTAssertEqual(manager.unconfirmed.values.first?.step, .waiting)
+        manager.deleteDownload(manager.downloads[0], deleteFile: true)
+        XCTAssertTrue(waitUntil { self.manager.downloads.isEmpty })
+        XCTAssertEqual(try String(contentsOf: old, encoding: .utf8), "mine")
+
+        XCTAssertTrue(waitUntil(30) { self.manager.queueState == .connected })
+        manager.startDownload(url: link("slow.bin"), outputPath: dir.appendingPathComponent("dl").path, expectedSHA256: "bad")
+        XCTAssertTrue(waitUntil { self.row("slow.bin")?.status == .failed })
+        XCTAssertNil(row("slow.bin")?.queueJobId)
+        manager.deleteDownload(try XCTUnwrap(row("slow.bin")), deleteFile: true)
+        XCTAssertTrue(waitUntil { self.manager.downloads.isEmpty })
+        XCTAssertEqual(try String(contentsOf: old, encoding: .utf8), "mine")
+        XCTAssertEqual(try daemonJobs().count, 0)
+    }
+
+    func testDeletingADownloadOfTheAppDeletesOnlyWhatItSaved() throws {
+        try useRealDaemon() // never started: the app runs the downloads
+        let folder = dir.appendingPathComponent("dl")
+        start("fast.bin")
+        XCTAssertTrue(waitUntil { self.row("fast.bin")?.status == .completed })
+        XCTAssertNil(row("fast.bin")?.queueJobId)
+        manager.deleteDownload(try XCTUnwrap(row("fast.bin")), deleteFile: true)
+        XCTAssertTrue(waitUntil { self.manager.downloads.isEmpty })
+        XCTAssertFalse(FileManager.default.fileExists(atPath: folder.appendingPathComponent("fast.bin").path))
+        XCTAssertNil(manager.queueError)
+
+        let old = folder.appendingPathComponent("missing.bin")
+        try Data("mine".utf8).write(to: old)
+        start("missing.bin")
+        XCTAssertTrue(waitUntil { self.row("missing.bin")?.status == .failed })
+        manager.deleteDownload(try XCTUnwrap(row("missing.bin")), deleteFile: true)
+        XCTAssertTrue(waitUntil { self.manager.downloads.isEmpty })
+        XCTAssertEqual(try String(contentsOf: old, encoding: .utf8), "mine")
+    }
+
+    /// The Delete alert keeps a copy of the row.
+    func testDeletingWithAnOldCopyOfTheRowRemovesTheJob() throws {
+        try useRealDaemon()
+        manager.startQueue()
+        start("slow.bin")
+        XCTAssertTrue(waitUntil { self.manager.downloads.count == 1 })
+        let copy = manager.downloads[0]
+        XCTAssertNil(copy.queueJobId)
+        XCTAssertTrue(waitUntil(30) { self.manager.downloads[0].queueJobId != nil })
+        manager.deleteDownload(copy)
+        XCTAssertTrue(waitUntil { self.manager.downloads.isEmpty })
+        XCTAssertTrue(waitUntil { (try? self.daemonJobs().isEmpty) == true })
+    }
+
     /// Another program adds the same link, without the checksum.
     func testAJobWithoutTheChecksumIsNotTakenForTheLostOne() throws {
         try useRealDaemon()
