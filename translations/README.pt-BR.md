@@ -87,7 +87,7 @@ A maioria das ferramentas de download é simples demais (clones de wget com cone
 - **REPL interativo** (`--interactive`) — todas as opções de download da CLI, lote, retry, checksums, Tab para completar, histórico persistente, Ctrl+C para pausar
 
 ### GUIs
-- **App macOS nativo** — SwiftUI, sidebar `NavigationSplitView`, monitor de clipboard, drag-and-drop de URLs, sparkline de velocidade, aba de histórico, Share Extension, menu bar
+- **App macOS nativo** — SwiftUI, sidebar `NavigationSplitView`, monitor de clipboard, drag-and-drop de URLs, sparkline de velocidade, aba de histórico, conteúdo de um ZIP antes de baixar, Share Extension, menu bar
 - **GUI multiplataforma egui** (`kget-gui`, ou `kget --gui`) — design inspirado no Apple, modo escuro/claro adaptativo, navegação em sidebar, barra de progresso com shimmer
 - **Interface de terminal** (`kget tui`) — fila, detalhes e histórico em tela cheia em qualquer terminal
 - **Extensão de navegador** — Chrome, Edge, Brave, Firefox: envie links (ou todos os downloads) para o KGet
@@ -478,7 +478,7 @@ Rode `kget --help` para a lista completa.
 | `--save-credentials` | Salva no chaveiro as senhas usadas por este download |
 | `--credentials <ação> [alvo]` | `list`, `status`, `add <alvo>`, `delete <alvo>` |
 | `-H, --header "Nome: Valor"` | Header HTTP extra (repetível) |
-| `--no-auto-referer` | Não envia a origem da URL como `Referer` nos downloads HTTP; config: `optimization.auto_referer` |
+| `--no-auto-referer` | Não envia a origem da URL como `Referer` nos downloads HTTP e no `--preview-zip`; config: `optimization.auto_referer` |
 | `--sha256 <hash>` | Verificar SHA-256 após download |
 | `--checksum <alg:hex>` | Verificar com sha256, sha512, sha1, md5 ou blake3 |
 | `--checksum-url <url>` | Verificar contra um arquivo de checksums (GNU, BSD ou só hash) |
