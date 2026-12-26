@@ -151,7 +151,11 @@ fn an_output_that_is_a_file_is_named_in_the_error() {
     std::fs::write(dir.path().join("out.zip"), b"mine").unwrap();
     std::fs::write(dir.path().join("list.txt"), format!("{base}/a\n")).unwrap();
     let url = format!("{base}/f[1-2].bin");
-    for args in [&["--glob", &url][..], &["--batch", "list.txt"][..]] {
+    for args in [
+        &["--glob", &url][..],
+        &["--batch", "list.txt"],
+        &["--expand-url", &url],
+    ] {
         kget(&dir)
             .args(["-q", "-O", "out.zip"])
             .args(args)
@@ -159,6 +163,115 @@ fn an_output_that_is_a_file_is_named_in_the_error() {
             .failure()
             .stderr(contains("out.zip' is an existing file").and(contains("-O is the folder")));
     }
+    let out = kget(&dir)
+        .args(["--expand-url", "--jsonl", "-O", "out.zip", &url])
+        .assert()
+        .failure();
+    let event: serde_json::Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+    assert_eq!(event["event"], "error");
+    assert_eq!(event["code"], "output_is_a_file");
     assert!(requests(&seen).is_empty());
     assert_eq!(std::fs::read(dir.path().join("out.zip")).unwrap(), b"mine");
+}
+
+/// KGE-126: what the macOS app reads before it starts anything.
+#[test]
+fn expand_url_lists_urls_and_destinations_without_downloading() {
+    let (base, seen) = serve();
+    let dir = TempDir::new().unwrap();
+    let out = kget(&dir)
+        .args(["--expand-url", "--jsonl", "-O", "out"])
+        .arg(format!("{base}/{{us,eu}}/f.zip"))
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let event: serde_json::Value = serde_json::from_slice(&out).expect("one JSON line");
+    assert_eq!(event["v"], 1);
+    assert_eq!(event["event"], "url_list");
+    assert_eq!(event["count"], 2);
+    assert_eq!(
+        event["urls"],
+        serde_json::json!([format!("{base}/us/f.zip"), format!("{base}/eu/f.zip")])
+    );
+    let outputs: Vec<std::path::PathBuf> = event["outputs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| o.as_str().unwrap().into())
+        .collect();
+    let names: Vec<_> = outputs.iter().map(|p| p.file_name().unwrap()).collect();
+    assert_eq!(names, ["f.zip", "f (1).zip"]);
+    assert!(outputs.iter().all(|p| p.is_absolute()), "{outputs:?}");
+    assert!(outputs[0].parent().unwrap().ends_with("out"), "{outputs:?}");
+
+    kget(&dir)
+        .arg("--expand-url")
+        .arg(format!("{base}/f[1-2]"))
+        .assert()
+        .success()
+        .stdout(format!("{base}/f1\n{base}/f2\n"));
+    assert!(requests(&seen).is_empty());
+    assert!(!dir.path().join("out").exists());
+}
+
+#[test]
+fn expand_url_reports_a_bad_pattern_as_an_event() {
+    let dir = TempDir::new().unwrap();
+    for (pattern, code) in [
+        ("[1-5:0]", "invalid_url_pattern"),
+        ("[1-10001]", "too_many_urls"),
+    ] {
+        let out = kget(&dir)
+            .args(["--expand-url", "--jsonl"])
+            .arg(format!("https://h/{pattern}"))
+            .assert()
+            .failure()
+            .get_output()
+            .stdout
+            .clone();
+        let event: serde_json::Value = serde_json::from_slice(&out).expect("one JSON line");
+        assert_eq!(event["event"], "error");
+        assert_eq!(event["code"], code);
+        assert_eq!(event["retryable"], false);
+    }
+}
+
+/// One URL: the destination listed is the file `--glob` writes, with `-O` as
+/// a file, as a folder and absent, also when the file already exists.
+#[test]
+fn expand_url_with_one_url_lists_what_glob_writes() {
+    let (base, _) = serve();
+    let dir = TempDir::new().unwrap();
+    std::fs::create_dir(dir.path().join("folder")).unwrap();
+    std::fs::write(dir.path().join("f1"), b"old").unwrap();
+    for (args, expected) in [
+        (&["-O", "out"][..], "out"),
+        (&["-O", "folder"], "folder/f1"),
+        (&["-O", "new/"], "new/f1"),
+        (&[], "f1"),
+    ] {
+        let url = format!("{base}/f[1-1]");
+        let out = kget(&dir)
+            .args(["--expand-url", "--jsonl"])
+            .args(args)
+            .arg(&url)
+            .assert()
+            .success();
+        let event: serde_json::Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+        let listed = std::path::PathBuf::from(event["outputs"][0].as_str().unwrap());
+        assert!(
+            listed.is_absolute() && listed.ends_with(expected),
+            "{listed:?}"
+        );
+        let before = std::fs::read(&listed).ok();
+        kget(&dir)
+            .arg("--glob")
+            .args(args)
+            .arg(&url)
+            .assert()
+            .success();
+        assert_ne!(std::fs::read(&listed).ok(), before, "{listed:?}");
+    }
 }

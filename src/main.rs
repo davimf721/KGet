@@ -263,6 +263,11 @@ struct Args {
     #[arg(long = "preview-zip", conflicts_with_all = ["batch", "via_daemon"])]
     preview_zip: bool,
 
+    /// Print the URLs a pattern stands for (see --glob) and exit, without downloading.
+    /// With --jsonl, one `url_list` event that also has the path of each file
+    #[arg(long = "expand-url", conflicts_with_all = ["batch", "via_daemon", "preview_zip"])]
+    expand_url: bool,
+
     /// Schedule the download to start at a specific local time (HH:MM, 24-hour).
     /// This terminal waits until then; with --via-daemon the daemon keeps the
     /// schedule, and the first Ctrl+C stops following and leaves the job
@@ -1060,6 +1065,63 @@ fn preview_zip(args: &Args, mut config: Config) -> i32 {
     }
 }
 
+/// `kget --expand-url`; returns the exit code.
+fn expand_url(args: &Args, config: &Config) -> Result<i32, BoxError> {
+    let dir = utils::expand_tilde(args.output.as_deref().unwrap_or("."));
+    let dir = std::path::absolute(dir)?;
+    let list = || -> Result<Vec<DownloadJob>, (String, BoxError)> {
+        let template = args.job().map_err(|e| ("error".into(), e))?;
+        let mut jobs = kget::expand_url_jobs(&args.url, &dir, &template, config)
+            .map_err(|e| (e.code().into(), e.into()))?;
+        match jobs.as_mut_slice() {
+            [only] => single_destination(only, args.output.as_deref())
+                .map_err(|e| ("error".into(), e.into()))?,
+            _ => runner::check_output_folder(&dir).map_err(|e| ("output_is_a_file".into(), e))?,
+        }
+        Ok(jobs)
+    };
+    match list() {
+        Ok(jobs) if args.jsonl => {
+            kget::events::UrlListEvent::from_jobs(&jobs).emit();
+            Ok(0)
+        }
+        Ok(jobs) => {
+            for job in &jobs {
+                println!("{}", job.url);
+            }
+            Ok(0)
+        }
+        Err((code, e)) if args.jsonl => {
+            kget::events::JsonEvent::Error {
+                code,
+                message: e.to_string(),
+                retryable: false,
+            }
+            .emit();
+            Ok(1)
+        }
+        Err((_, e)) => Err(e),
+    }
+}
+
+/// A pattern that stands for one URL is downloaded like a plain one: `-O` may
+/// be the file itself, and an existing file is not a reason for another name.
+fn single_destination(job: &mut DownloadJob, output: Option<&str>) -> std::io::Result<()> {
+    use kget::Protocol::{Ftp, Http, Sftp, WebDav};
+    if !matches!(job.protocol(), Http | WebDav | Ftp | Sftp) {
+        return Ok(());
+    }
+    let path = match (output, &job.output) {
+        (Some(o), _) => utils::resolve_output_path(Some(o.into()), &job.url, "download").into(),
+        (None, Some(o)) => std::path::Path::new(o).with_file_name(
+            utils::get_filename_from_url_or_default(&job.url, "download"),
+        ),
+        (None, None) => return Ok(()),
+    };
+    job.output = Some(std::path::absolute(path)?.to_string_lossy().into_owned());
+    Ok(())
+}
+
 /// Stack for building the clap command (see [`on_parse_stack`]).
 const PARSE_STACK: usize = 8 * 1024 * 1024;
 
@@ -1181,6 +1243,14 @@ fn real_main() -> Result<i32, BoxError> {
         quit_quietly_on_a_closed_stdout();
         args.overrides().apply(&mut config);
         return Ok(preview_zip(&args, config));
+    }
+
+    if args.expand_url {
+        if args.url.is_empty() {
+            return Err("--expand-url requires a URL".into());
+        }
+        quit_quietly_on_a_closed_stdout();
+        return expand_url(&args, &config);
     }
 
     // History commands (don't require a URL)

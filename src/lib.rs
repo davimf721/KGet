@@ -176,6 +176,9 @@ pub use events::{DownloadEvent, JsonEvent};
 pub use jobs::{DownloadState, JobError, JobEvent, JobId, JobInfo, JobManager, JobProgress};
 pub use runner::{DownloadJob, Reporter, RunContext};
 
+// Re-exports: URL patterns (v1.10.0+)
+pub use runner::{UrlPatternError, UrlPatternErrorKind, expand_url_jobs};
+
 /// Create a [`DownloadBuilder`] for a single URL — the recommended API entry point.
 ///
 /// # Example
