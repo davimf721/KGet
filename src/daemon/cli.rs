@@ -553,6 +553,10 @@ pub fn bandwidth_line(s: &Value) -> String {
             };
             format!("Bandwidth: profile {label}, {}{until}", rate(&s["limit"]))
         }
+        None if s["limit"].as_u64().is_some_and(|l| l > 0) => format!(
+            "Bandwidth: {} for the whole queue{until}",
+            rate(&s["limit"])
+        ),
         None => format!("Bandwidth: no global limit{until}"),
     }
 }
