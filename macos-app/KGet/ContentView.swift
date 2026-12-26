@@ -173,6 +173,10 @@ struct ContentView: View {
                 downloadsView
             }
         }
+        // The window asks for the least height at almost no width, where the
+        // text of a notice takes hundreds of points; without this, that height
+        // pushes the whole window content up, under the title bar.
+        .frame(maxWidth: .infinity, minHeight: 0, maxHeight: .infinity, alignment: .top)
         .background(Color(NSColor.windowBackgroundColor))
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
@@ -316,7 +320,7 @@ struct ContentView: View {
                 Text("Link detected in clipboard")
                     .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(.secondary)
-                Text(url)
+                Text(UrlPattern.shown(url))
                     .font(.system(size: 12))
                     .lineLimit(1)
                     .foregroundStyle(.primary)
@@ -561,7 +565,7 @@ struct ContentView: View {
 
     private func startDownload() {
         guard !urlInput.isEmpty else { return }
-        if downloadManager.startDownload(url: urlInput, advanced: useAdvancedMode) { urlInput = "" }
+        if downloadManager.startOrList(urlInput, advanced: useAdvancedMode) { urlInput = "" }
     }
 
     private func pasteAndDownload() {
@@ -622,7 +626,7 @@ struct HistoryRowView: View {
                 Text(entry.filename)
                     .font(.system(size: 13, weight: .semibold))
                     .lineLimit(1)
-                Text(entry.url)
+                Text(UrlPattern.shown(entry.url))
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -726,7 +730,7 @@ struct DownloadRowView: View {
                         if download.isISO      { TypeBadge(text: "ISO",     color: .purple) }
                         if download.isTorrent  { TypeBadge(text: "Torrent", color: .green)  }
                     }
-                    Text(download.url).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    Text(download.shownURL).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                 }
 
                 Spacer()

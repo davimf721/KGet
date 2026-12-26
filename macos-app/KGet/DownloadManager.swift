@@ -266,6 +266,8 @@ class DownloadManager: ObservableObject {
     var queueRemovals: [UInt64: Bool] = [:]
     /// New downloads on their way to the daemon (QueueDownloads.swift).
     var unconfirmed: [UUID: UnconfirmedDownload] = [:]
+    /// Jobs seen while answers were on their way (QueueDownloads.swift).
+    var unknownJobs: Set<UInt64> = []
     /// A torrent runs in the app because this daemon cannot download it.
     @Published var queueLacksTorrent = false
     /// State changes seen per job, to notice an answer older than them.
@@ -286,6 +288,8 @@ class DownloadManager: ObservableObject {
     private var stderrBuffers: [UUID: Data] = [:]
     private var lastStderrError: [UUID: String] = [:]
     private var cancellables = Set<AnyCancellable>()
+    /// Tests use one of their own.
+    var pasteboard = NSPasteboard.general
     private var clipboardChangeCount = NSPasteboard.general.changeCount
     private var clipboardTimer: Timer?
     /// Downloads whose resume or retry waits for the interrupted process to exit,
@@ -312,9 +316,10 @@ class DownloadManager: ObservableObject {
         }
 
         // Only an active download blocks a new one; finished items can be downloaded again.
+        // The queue gives links back without the user and password.
         if let existing = downloads.first(where: {
-            DownloadValidator.normalize($0.url) == normalizedURL
-                && [.pending, .downloading, .verifying, .extracting, .paused].contains($0.status)
+            [.pending, .downloading, .verifying, .extracting, .paused].contains($0.status)
+                && Self.sameLink(normalizedURL, $0.url)
         }) {
             selectedDownloadId = existing.id
             lastStartError = "This download is already in the list."
@@ -339,11 +344,11 @@ class DownloadManager: ObservableObject {
         )
         
         let download = createDownload(from: config)
-        
+
         DispatchQueue.main.async {
             self.downloads.insert(download, at: 0)
             self.selectedDownloadId = download.id
-            self.submit(download)
+            self.submit([download])
         }
         return true
     }
@@ -467,9 +472,10 @@ class DownloadManager: ObservableObject {
         deleteDownload(download, deleteFile: false)
     }
 
+    /// Without the user and password: a copied link is often sent to others.
     func copyURL(_ download: Download) {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(download.url, forType: .string)
+        pasteboard.clearContents()
+        pasteboard.setString(download.shownURL, forType: .string)
     }
 
     func copySHA256(_ download: Download) {
@@ -572,7 +578,11 @@ class DownloadManager: ObservableObject {
     /// Download, as in the Linux and Windows app.
     func offerLink(_ url: URL) {
         guard let text = Self.linkText(from: url) else { return }
-        incomingLink = DownloadValidator.normalize(text)
+        offerInSheet(DownloadValidator.normalize(text))
+    }
+
+    func offerInSheet(_ link: String) {
+        incomingLink = link
         showNewDownloadSheet = true
         // NSApp is nil outside the app (unit tests).
         guard let app = NSApp else { return }
@@ -671,19 +681,25 @@ class DownloadManager: ObservableObject {
         }
     }
 
-    private func checkClipboard() {
-        let currentCount = NSPasteboard.general.changeCount
+    func checkClipboard() {
+        let currentCount = pasteboard.changeCount
         guard currentCount != clipboardChangeCount else { return }
         clipboardChangeCount = currentCount
-        guard let string = NSPasteboard.general.string(forType: .string) else { return }
+        guard let string = pasteboard.string(forType: .string) else { return }
         let trimmed = string.trimmingCharacters(in: .whitespacesAndNewlines)
         guard isDownloadableURL(trimmed) else { return }
-        guard !downloads.contains(where: { $0.url == trimmed }) else { return }
+        guard !downloads.contains(where: { Self.sameLink(trimmed, $0.url) }) else { return }
         guard clipboardDetectedURL != trimmed else { return }
         DispatchQueue.main.async { self.clipboardDetectedURL = trimmed }
     }
 
     // MARK: - Private Helpers
+
+    func createDownload(url: String, outputPath: String, advanced: Bool) -> Download {
+        createDownload(from: DownloadConfiguration(
+            url: url, outputPath: outputPath, advanced: advanced, verifyISO: false,
+            verifyISOIntegrity: verifyISOIntegrity, expectedSHA256: nil))
+    }
 
     private func createDownload(from config: DownloadConfiguration) -> Download {
         let filename = DownloadValidator.isTorrentFile(config.url) && !config.url.contains("://")
@@ -1220,6 +1236,9 @@ struct Download: Identifiable {
     var queueJobId: UInt64?          // set when the daemon runs it, not the app
     var savedFile: [String: Any]?    // the app's own `saved` event: `path`, `kept_existing`
     var scheduledAt: Date?           // the daemon starts it no earlier than this
+
+    /// For the screen and for copying; `url` may have a user and password.
+    var shownURL: String { UrlPattern.shown(url) }
 
     init(id: UUID, url: String, outputPath: String, fullFilePath: String, status: DownloadStatus,
          progress: Double, speed: String, eta: String, totalSize: String = "", downloadedSize: String = "",
