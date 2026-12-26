@@ -366,11 +366,140 @@ final class DaemonQueueTests: XCTestCase {
         XCTAssertFalse(job(.paused).canCancel)
         XCTAssertTrue(job(.failed).canRestart)
         XCTAssertFalse(job(.completed).canRestart)
+        XCTAssertTrue(job(.completed).isRepeatable)
+        XCTAssertFalse(job(.failed).isRepeatable)
 
         var later = job(.pending)
         XCTAssertNil(later.startsAt)
         later.scheduledAt = Date().addingTimeInterval(3600)
         XCTAssertNotNil(later.startsAt)
+    }
+
+    // MARK: - Download again
+
+    private func names() -> [String] { manager.downloads.map(\.filename).sorted() }
+
+    private func files() throws -> [String] {
+        try FileManager.default.contentsOfDirectory(atPath: dir.appendingPathComponent("dl").path).sorted()
+    }
+
+    func testDownloadAgainReplacesTheFileAndAddsARow() throws {
+        try useRealDaemon()
+        connect()
+        let first = try add("fast.bin", until: .completed)
+        let saved = dir.appendingPathComponent("dl/fast.bin")
+        XCTAssertEqual(DownloadManager.repeatTitle(first), "Download Again and Replace File")
+        XCTAssertFalse(manager.sharesFile(first))
+        try Data("mine".utf8).write(to: saved)
+        XCTAssertTrue(manager.canRepeat(first))
+        // The second click comes before the answer to the first.
+        manager.repeatDownload(first)
+        manager.repeatDownload(first)
+        XCTAssertTrue(waitUntil {
+            self.manager.downloads.count == 2 && self.manager.downloads.allSatisfy { $0.status == .completed }
+        }, daemonReport())
+        XCTAssertEqual(names(), ["fast.bin", "fast.bin"])
+        XCTAssertEqual(manager.downloads.last?.queueJobId, first.queueJobId, "the new one is on top")
+        XCTAssertEqual(try files(), ["fast.bin"])
+        XCTAssertEqual(try Data(contentsOf: saved).count, 1 << 20)
+        XCTAssertEqual(try daemonJobs().count, 2)
+        XCTAssertNil(manager.queueError)
+        XCTAssertTrue(manager.downloads.allSatisfy(manager.sharesFile))
+
+        // Removing one from the list only leaves the file to the other.
+        manager.deleteDownload(first)
+        XCTAssertTrue(waitUntil { self.manager.downloads.count == 1 })
+        XCTAssertEqual(try files(), ["fast.bin"])
+        XCTAssertFalse(manager.sharesFile(manager.downloads[0]))
+        XCTAssertTrue(manager.canRepeat(manager.downloads[0]))
+    }
+
+    func testDownloadAgainIsNotOfferedWhileTheLinkDownloads() throws {
+        try useRealDaemon()
+        connect()
+        let first = try add("slow.bin", until: .completed)
+        manager.repeatDownload(first)
+        XCTAssertFalse(manager.canRepeat(first), "before the answer")
+        XCTAssertTrue(waitUntil { self.manager.repeatingJobs.isEmpty })
+        XCTAssertEqual(manager.downloads.count, 2, "the row comes with the answer")
+        XCTAssertFalse(manager.canRepeat(first), "while it runs")
+        // The first file stays until the new one is complete.
+        XCTAssertEqual(try Data(contentsOf: dir.appendingPathComponent("dl/slow.bin")).count, 1 << 20)
+        manager.cancelDownload(manager.downloads[0])
+        XCTAssertTrue(waitUntil { self.manager.downloads[0].status == .cancelled }, daemonReport())
+        XCTAssertEqual(try Data(contentsOf: dir.appendingPathComponent("dl/slow.bin")).count, 1 << 20)
+        XCTAssertTrue(manager.canRepeat(first))
+    }
+
+    func testDownloadAgainSaysWhyTheFolderIsRefused() throws {
+        try useRealDaemon()
+        connect()
+        _ = try add("fast.bin", until: .completed)
+        manager.queue.disconnect()
+        try kget("daemon", "stop")
+        try write(config: ["daemon": ["download_dir": try newFolder("other").path]])
+        manager.defaultDownloadPath = dir.appendingPathComponent("other")
+        connect()
+        XCTAssertTrue(waitUntil { self.row("fast.bin")?.status == .completed })
+        manager.repeatDownload(try XCTUnwrap(row("fast.bin")))
+        XCTAssertTrue(waitUntil { self.manager.queueError != nil })
+        let message = try XCTUnwrap(manager.queueError)
+        XCTAssertTrue(message.hasPrefix("“fast.bin” was not downloaded again"), message)
+        XCTAssertEqual(manager.downloads.count, 1)
+        XCTAssertTrue(manager.repeatingJobs.isEmpty)
+    }
+
+    func testDownloadAgainOfAJobThatIsGoneRemovesTheRow() throws {
+        try useRealDaemon()
+        connect()
+        let old = try add("fast.bin", until: .completed)
+        manager.deleteDownload(old)
+        XCTAssertTrue(waitUntil { self.manager.downloads.isEmpty })
+        manager.repeatDownload(old)
+        XCTAssertTrue(waitUntil { self.manager.repeatingJobs.isEmpty })
+        XCTAssertNil(manager.queueError)
+        XCTAssertTrue(manager.downloads.isEmpty)
+    }
+
+    /// Answers as a daemon with these `methods` and one completed job.
+    private func useFakeDaemon(methods: String, handedOff: Bool) throws {
+        let script = """
+        import json, socket, sys
+        s = socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(5); print("ready", flush=True)
+        job = {"id": 1, "state": "completed", "protocol": "torrent", "handed_off": sys.argv[3] == "true",
+               "job": {"url": "magnet:?xt=urn:btih:abc", "output": "/tmp"}}
+        answers = {"version": {"protocol": 1, "methods": sys.argv[2].split()}, "list": {"jobs": [job]}}
+        while True:
+            c = s.accept()[0]
+            for line in c.makefile():
+                r = json.loads(line)
+                c.sendall((json.dumps({"id": r["id"], "result": answers.get(r["method"], {})}) + "\\n").encode())
+        """
+        server?.terminate()
+        server?.waitUntilExit()
+        let socket = dir.appendingPathComponent("daemon.sock").path
+        try? FileManager.default.removeItem(atPath: socket)
+        let python = Process(), output = Pipe()
+        python.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+        python.arguments = ["python3", "-c", script, socket, methods, "\(handedOff)"]
+        python.standardOutput = output
+        try python.run()
+        server = python
+        XCTAssertFalse(output.fileHandleForReading.availableData.isEmpty)
+    }
+
+    func testDownloadAgainIsOfferedOnlyWhenTheDaemonCanDoIt() throws {
+        try useFake(#"{"v":1,"event":"config","key":"x","value":null,"daemon":"reloaded"}"#)
+        for (methods, handedOff, expected) in [("list repeat", false, true), ("list resume", false, false),
+                                               ("list repeat", true, false)] {
+            try useFakeDaemon(methods: methods, handedOff: handedOff)
+            connect()
+            XCTAssertTrue(waitUntil { self.manager.downloads.count == 1 })
+            XCTAssertEqual(DownloadManager.repeatTitle(manager.downloads[0]), "Download Again", "a torrent")
+            XCTAssertEqual(manager.canRepeat(manager.downloads[0]), expected, "\(methods) \(handedOff)")
+            manager.queue.disconnect()
+            XCTAssertFalse(manager.canRepeat(manager.downloads[0]), "without a queue")
+        }
     }
 
     // MARK: - New downloads

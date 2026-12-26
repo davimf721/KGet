@@ -262,6 +262,8 @@ class DownloadManager: ObservableObject {
     let queue = DaemonQueue()
     /// Jobs to remove once they stop, and whether to delete their file too.
     var queueRemovals: [UInt64: Bool] = [:]
+    /// Jobs whose `repeat` has no answer yet.
+    var repeatingJobs: Set<UInt64> = []
     /// New downloads on their way to the daemon (QueueDownloads.swift).
     var unconfirmed: [UUID: UnconfirmedDownload] = [:]
     /// Jobs seen while answers were on their way (QueueDownloads.swift).
@@ -1210,6 +1212,8 @@ struct Download: Identifiable {
     var reportsPhases: Bool          // the binary sends structured `phase` events
     var torrentStats: String?        // from `torrent_stats` events
     var queueJobId: UInt64?          // set when the daemon runs it, not the app
+    var isSingleFile = false         // in the queue: not a torrent, video, model or Metalink
+    var handedOff = false            // the daemon gave it to the system's torrent app
     var savedFile: [String: Any]?    // the app's own `saved` event: `path`, `kept_existing`
     var scheduledAt: Date?           // the daemon starts it no earlier than this
 
@@ -1269,10 +1273,13 @@ struct Download: Identifiable {
     var canCancel: Bool {
         [.pending, .downloading].contains(status) || (status == .paused && queueJobId == nil)
     }
-    /// The daemon continues a job that stopped; it does not repeat one that finished.
+    /// The daemon continues a job that stopped; one that finished runs again as
+    /// a new job (`isRepeatable`).
     var canRestart: Bool {
         [.failed, .cancelled].contains(status) || (status == .completed && queueJobId == nil)
     }
+    /// See `DownloadManager.canRepeat`.
+    var isRepeatable: Bool { status == .completed && queueJobId != nil && !handedOff }
     /// "Starts at 14:30", for a job waiting for its time.
     var startsAt: String? {
         guard status == .pending, let scheduledAt, scheduledAt > Date() else { return nil }

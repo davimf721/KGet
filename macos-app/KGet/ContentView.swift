@@ -122,7 +122,8 @@ struct ContentView: View {
             Button("Delete File Also", role: .destructive) { downloadManager.deleteDownload(dl, deleteFile: true) }
             Button("Cancel", role: .cancel) {}
         } message: { dl in
-            Text("Delete '\(dl.filename)' from list, or also delete the downloaded file?")
+            Text("Delete '\(dl.filename)' from list, or also delete the downloaded file?"
+                 + (downloadManager.sharesFile(dl) ? " Another download in the list has this same file." : ""))
         }
         .background(hiddenShortcuts)
     }
@@ -952,6 +953,9 @@ struct DownloadRowView: View {
         if download.sha256Checksum != nil { Button("Copy SHA256") { downloadManager.copySHA256(download) } }
         if download.canRestart {
             Button("Restart") { downloadManager.retryDownload(download) }
+        }
+        if downloadManager.canRepeat(download) {
+            Button(DownloadManager.repeatTitle(download)) { downloadManager.repeatDownload(download) }
         }
         Divider()
         Button("Remove", role: .destructive) { onDelete(download) }
