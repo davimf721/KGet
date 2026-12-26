@@ -15,6 +15,9 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # Where the real updates start: the first release with `kget update`. Any
+  # later one works too, if it is older than the latest.
+  OLD_VERSION: 1.9.1
 
 jobs:
   rust:
@@ -176,7 +179,7 @@ jobs:
           # HEAD is the merge of the pull request into its base.
           git diff --name-only "$BASE" HEAD > changed.txt
           cat changed.txt
-          if grep -E '^(src/(self_update|update|cli|main|http|credentials)\.rs|scripts/(test-windows-update|build-windows-installer)\.ps1|Cargo\.lock|\.github/workflows/ci\.yml)$|^packaging/windows/' changed.txt > /dev/null; then
+          if grep -E '^(src/(app_update|self_update|update|cli|main|http|credentials|system_open|single_instance|bin/kget-gui)\.rs|scripts/(test-windows-update|build-windows-installer)\.ps1|scripts/(test-app-update\.py|build-linux-packages\.sh)|Cargo\.lock|\.github/workflows/ci\.yml)$|^packaging/(windows|linux|scoop)/' changed.txt > /dev/null; then
             echo "changed=true" >> "$GITHUB_OUTPUT"
           else
             echo "changed=false" >> "$GITHUB_OUTPUT"
@@ -191,9 +194,6 @@ jobs:
     if: needs.windows-update-changes.outputs.changed == 'true'
     runs-on: windows-latest
     timeout-minutes: 45
-    env:
-      # The first release with `kget update`; any later one works too.
-      OLD_VERSION: 1.9.1
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -222,8 +222,55 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         run: ./scripts/test-windows-update.ps1 -OldVersion $env:OLD_VERSION -Kget target/debug/kget.exe -Msi installer/KGet-old.msi
 
+  # The open desktop app updates itself to the latest release and opens again;
+  # see scripts/test-app-update.py. The Linux one is app-update-linux.
+  app-update-windows:
+    name: App update (Windows, real update)
+    needs: windows-update-changes
+    if: needs.windows-update-changes.outputs.changed == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # Not in bash: its Git perl cannot configure OpenSSL.
+      - name: Build this checkout as the old version
+        shell: pwsh
+        run: |
+          $toml = Get-Content -Raw Cargo.toml
+          $version = [regex] '(?m)^version = ".*"'
+          $toml = $version.Replace($toml, "version = `"$env:OLD_VERSION`"", 1)
+          [IO.File]::WriteAllText("$PWD/Cargo.toml", $toml)
+          cargo build --features gui --bin kget --bin kget-gui
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          New-Item -ItemType Directory old | Out-Null
+          Copy-Item target/debug/kget.exe, target/debug/kget-gui.exe old
+          ./scripts/build-windows-installer.ps1 -Version $env:OLD_VERSION -Kget old/kget.exe -KgetGui old/kget-gui.exe -Out old/KGet-old.msi
+      # As in "Desktop app opens (Windows)" above.
+      - name: Software OpenGL
+        shell: pwsh
+        env:
+          MESA_URL: https://github.com/pal1000/mesa-dist-win/releases/download/26.3.1/mesa3d-26.3.1-release-msvc.7z
+          MESA_SHA256: 64e84cf13d67dd354640bf443ed0445e6a83afd06a5729f0750b3744d633b3f1
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP 'mesa.7z'
+          Invoke-WebRequest $env:MESA_URL -OutFile $archive -MaximumRetryCount 3 -RetryIntervalSec 5
+          $hash = (Get-FileHash $archive -Algorithm SHA256).Hash.ToLower()
+          if ($hash -ne $env:MESA_SHA256) { throw "Mesa checksum mismatch: $hash" }
+          7z x $archive "-o$(Join-Path $env:RUNNER_TEMP 'mesa')" -y | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw '7z could not extract Mesa' }
+      - name: Update the open app
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GALLIUM_DRIVER: llvmpipe
+          PYTHONUTF8: "1"
+        run: python -B scripts/test-app-update.py --old-version $env:OLD_VERSION --files old --mesa "$env:RUNNER_TEMP/mesa/x64" standalone app-alone msi scoop
+
   gui-linux:
     name: Desktop app (Linux, Ubuntu 22.04 container)
+    needs: windows-update-changes
     runs-on: ubuntu-latest
     # Same container and packages as the linux-x64-gui release job.
     # ubuntu:22.04 from Google's cache of Docker Hub (same image, same digest).
@@ -291,6 +338,63 @@ jobs:
           path: packages/*
           if-no-files-found: error
           retention-days: 3
+      # Last, because it changes the version in Cargo.toml.
+      - name: Build this checkout as the old version
+        if: needs.windows-update-changes.outputs.changed == 'true'
+        shell: bash
+        run: |
+          sed -i "0,/^version = \".*\"/s//version = \"$OLD_VERSION\"/" Cargo.toml
+          cargo build --features gui --bin kget-gui
+          cargo build --bin kget
+          bash scripts/build-linux-packages.sh "$OLD_VERSION" target/debug/kget target/debug/kget-gui old
+          cp target/debug/kget target/debug/kget-gui old/
+          strip --strip-unneeded old/kget old/kget-gui
+      - uses: actions/upload-artifact@v4
+        if: needs.windows-update-changes.outputs.changed == 'true'
+        with:
+          name: linux-old-ci
+          path: old/*
+          if-no-files-found: error
+          retention-days: 3
+
+  # A real update of the open app: a binary copied by hand, the AppImage and
+  # the .deb, as a normal user on a clean Ubuntu.
+  app-update-linux:
+    name: App update (Linux, clean Ubuntu 22.04)
+    needs: [windows-update-changes, gui-linux]
+    if: needs.windows-update-changes.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    container:
+      image: mirror.gcr.io/library/ubuntu:22.04
+      # To mount the AppImage (FUSE), as on a desktop.
+      options: --privileged
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-old-ci
+          path: old
+      - name: A desktop and a user
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends python3 ca-certificates sudo fuse3 policykit-1 dbus \
+            xvfb xauth x11-utils libgl1 libegl1 libgl1-mesa-dri libegl-mesa0 libx11-xcb1 libxcursor1 \
+            libxrandr2 libxi6 libxkbcommon-x11-0 libwayland-client0 libwayland-cursor0 libwayland-egl1
+          useradd --create-home --shell /bin/bash ana
+          echo 'ana ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/ana
+          mkdir -p /run/dbus
+          dbus-daemon --system --fork
+      - name: Update the open app
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          LIBGL_ALWAYS_SOFTWARE: "1"
+          HOME: /home/ana
+        run: |
+          runuser -u ana -- dbus-run-session -- xvfb-run -a -s "-screen 0 1280x1024x24" \
+            python3 -B scripts/test-app-update.py --old-version "$OLD_VERSION" --files old standalone app-alone appimage deb
 
   linux-packages-test:
     name: Linux packages (install test, clean Ubuntu 22.04)
