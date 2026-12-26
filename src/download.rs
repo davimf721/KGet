@@ -35,6 +35,7 @@ use crate::error::KgetError;
 use crate::http::{self, ClientOptions};
 use crate::optimization::Optimizer;
 use crate::progress::{Throttle, create_progress_bar};
+use crate::queue::redact_url;
 use crate::utils::{self, print};
 use crate::{DownloadOptions, OverwritePolicy};
 use humansize::{DECIMAL, format_size};
@@ -219,7 +220,7 @@ pub fn download_to_path(
         match state {
             // No state: a `.part` from an older version, resumed as is.
             Ok(None) => {}
-            Ok(Some(s)) if s.url == target => {
+            Ok(Some(s)) if redact_url(&s.url) == redact_url(target) => {
                 if let Some(prefix) = s.trusted_prefix() {
                     // Interrupted turbo download: the preallocated `.part`
                     // has holes, only its completed prefix is usable.
@@ -683,7 +684,7 @@ impl SingleStreamState {
             .and_then(parse_content_range_total)
             .or_else(|| resp.content_length().map(|l| l + offset));
         Self {
-            url: url.to_string(),
+            url: redact_url(url),
             total_size,
             etag: header(reqwest::header::ETAG),
             last_modified: header(reqwest::header::LAST_MODIFIED),
