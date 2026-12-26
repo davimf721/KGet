@@ -90,12 +90,12 @@ the browser extension's native host.
 - **Bandwidth:** every job of a `JobManager` shares one `RateLimiter`
   (`src/bandwidth.rs`), a token bucket whose limit can change mid-transfer.
   The same timer thread applies the time-of-day profile in force
-  (`config.bandwidth.profiles`); metered mode (`throttle.set`, saved in the
+  (`config.bandwidth.profiles`), else the fixed `bandwidth.limit`; metered mode (`throttle.set`, saved in the
   `settings` table of `jobs.db`) overrides it or pauses the queue.
 - **Config:** `config.reload` rereads `config.json` and hands it to
   `JobManager::set_config` (rules, tags, bandwidth and profiles for jobs
-  started from then on); `kget daemon reload`, `kget --rules ...` and the
-  desktop app call it after saving. The `daemon` section (download folder,
+  started from then on); `kget daemon reload`, `kget --rules ...`,
+  `kget config set` and the desktop app call it after saving. The `daemon` section (download folder,
   path policy, concurrency) stays as the daemon started, and a file that does
   not parse changes nothing (`Config::load_strict`).
 - **Limits:** outputs stay inside `daemon.download_dir` unless
@@ -107,7 +107,7 @@ the browser extension's native host.
 `kget mcp` speaks the Model Context Protocol on stdin/stdout. It uses a running
 daemon when there is one, so downloads outlive the agent session; otherwise it
 runs them on an in-process `JobManager`. Every write, and every file read by
-`verify_checksum`, is confined to `--root` (default: the daemon's download
+`verify_checksum` and `preview_zip`, is confined to `--root` (default: the daemon's download
 directory).
 
 ## Target Architecture
@@ -177,10 +177,26 @@ and adds two `DaemonJobEvent`s about the job itself:
 | `queued` | `job_id`, `scheduled_at` (Unix seconds or `null`) | First line: the daemon accepted the job |
 | `detached` | `job_id`, `state`, `scheduled_at` (while still waiting) | Last line on Ctrl+C (exit 130); the job stays in the daemon |
 
+With `--glob`, there is one job per URL: every line, these two included, also
+has the `url` and `job_id` it belongs to, and each job has its own last line.
+
 Without a detach, the stream always ends with `completed` or `error`. A job
 that ends without a download event of its own (cancelled or paused before it
 started, removed from the queue) gets a final `error`: a cancel has code
 `cancelled`, as in a local download; a pause has `paused`, a removal `removed`.
+
+`kget config set <key> <value> --json` prints one line:
+
+| Event | Fields | Meaning |
+|-------|--------|---------|
+| `config` | `key`, `value` (`null` = the default), `daemon`, `daemon_message` (only with `failed`) | The setting was saved (exit 0) |
+
+`daemon` is `reloaded` (it uses the setting now), `not_running`,
+`restart_required` (saved, used after a restart: always so for a new
+`daemon.download_dir`) or `failed` (saved, but the daemon does not use it:
+it did not answer, or it was started with `KGET_YTDLP_PATH`, which wins). When nothing was saved, the line is an `error` (exit 1) with the code
+`config_unreadable`, `config_unknown_key`, `config_invalid_value` or
+`config_write_failed`.
 
 Versioning: new event types and new fields are additive and keep `"v": 1`;
 consumers must ignore events and fields they do not know. `"v"` is bumped only
@@ -189,6 +205,9 @@ meaning). When a frontend needs information that is only in a `status`
 message, add a structured event or field instead of parsing the text — the
 `phase` event replaced the macOS app's `"SHA256"`/`"Calculating"` string match
 this way (the app keeps that match only as a fallback for older binaries).
+
+`tests/contract/` lists the events, daemon methods and fields that frontends rely on,
+and `tests/contract_tests.rs` fails when one is removed, renamed or changes type.
 
 ## Feature Flags
 
