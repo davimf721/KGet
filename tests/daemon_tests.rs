@@ -1819,6 +1819,52 @@ fn config_set_says_what_the_running_daemon_did() {
     daemon.shutdown(&dirs);
 }
 
+/// KGE-137: the switch in the macOS app.
+#[tokio::test(flavor = "multi_thread")]
+async fn config_set_turns_the_automatic_referer_off_and_on() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("data"))
+        .mount(&server)
+        .await;
+    let base = server.uri();
+    tokio::task::spawn_blocking(move || {
+        let dirs = Dirs::new();
+        let daemon = Daemon::start(&dirs, &[], &[]);
+        let c = client(&dirs);
+        for (file, change) in [
+            ("default", None),
+            ("off", Some(("false", false))),
+            ("on", Some(("", true))),
+        ] {
+            if let Some((value, stored)) = change {
+                let (code, event) = config_set(&dirs, "optimization.auto_referer", value);
+                assert_eq!(code, Some(0), "{event}");
+                assert_eq!(
+                    (&event["value"], &event["daemon"]),
+                    (&json!(stored), &json!("reloaded"))
+                );
+            }
+            let job = c
+                .submit(&SubmitParams::new(format!("{base}/{file}")))
+                .unwrap();
+            wait_state(&c, job["id"].as_u64().unwrap(), &["completed"]);
+        }
+        daemon.shutdown(&dirs);
+    })
+    .await
+    .unwrap();
+    let requests = server.received_requests().await.unwrap();
+    for (file, sent) in [("/default", true), ("/off", false), ("/on", true)] {
+        let mut of_file = requests.iter().filter(|r| r.url.path() == file).peekable();
+        assert!(of_file.peek().is_some(), "{file}");
+        assert!(
+            of_file.all(|r| r.headers.contains_key("referer") == sent),
+            "{file}"
+        );
+    }
+}
+
 /// An app may save its settings all at once.
 #[test]
 fn config_set_at_the_same_time_loses_nothing() {

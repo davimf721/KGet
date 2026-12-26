@@ -13,7 +13,7 @@ final class DaemonQueueTests: XCTestCase {
 
     /// Sends 1 MB in about 4 s, and honours Range so a paused job continues.
     private static let slowServer = """
-    import http.server, socketserver, time
+    import http.server, os, socketserver, time
     DATA = bytes(range(256)) * 4096
     class H(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -30,6 +30,8 @@ final class DaemonQueueTests: XCTestCase {
             self.end_headers(); return DATA[start:end + 1]
         def do_HEAD(self): self.head()
         def do_GET(self):
+            with open(os.environ["KGET_CONFIG_DIR"] + "/referers", "a") as f:
+                f.write("%s %s\\n" % (self.path, self.headers.get("Referer")))
             body = self.head()
             if body is None: return
             step = len(body) if "fast" in self.path else 16384
@@ -78,7 +80,7 @@ final class DaemonQueueTests: XCTestCase {
     /// The preferences are those of the test runner, not of the app.
     private func forgetSettings() {
         SharedSetting.allCases.forEach { $0.sync = nil }
-        for key in ["defaultDownloadPath", "speedLimitKBPerSecond", "ytdlpPath"] {
+        for key in ["defaultDownloadPath", "speedLimitKBPerSecond", "ytdlpPath", "autoReferer"] {
             UserDefaults.standard.removeObject(forKey: key)
         }
     }
@@ -389,7 +391,7 @@ final class DaemonQueueTests: XCTestCase {
         manager.sharedSettingChanged(.ytdlp)
         manager.defaultDownloadPath = folder
         manager.sharedSettingChanged(.folder)
-        for setting in SharedSetting.allCases { XCTAssertTrue(isSaved(setting), setting.rawValue) }
+        for setting in [SharedSetting.folder, .ytdlp, .limit] { XCTAssertTrue(isSaved(setting), setting.rawValue) }
         XCTAssertNil(manager.settingNotices[.limit])
         XCTAssertNil(manager.settingNotices[.ytdlp])
 
@@ -504,6 +506,55 @@ final class DaemonQueueTests: XCTestCase {
         next.syncSharedSettings()
         XCTAssertTrue(isSaved(.limit))
         XCTAssertEqual((try config()["bandwidth"] as? [String: Any])?["limit"] as? Int, 5 * 1024)
+    }
+
+    func testTheAutomaticRefererStaysOffInTheAppAndInTheDaemon() throws {
+        try useRealDaemon()
+        connect()
+        func referers(_ name: String) -> Set<String> {
+            let log = (try? String(contentsOf: dir.appendingPathComponent("referers"), encoding: .utf8)) ?? ""
+            return Set(log.split(separator: "\n").filter { $0.hasPrefix("/\(name) ") }.map { String($0.split(separator: " ")[1]) })
+        }
+        _ = try add("fast-on.bin", until: .completed)
+        XCTAssertEqual(referers("fast-on.bin"), ["http://127.0.0.1:\(port)/"])
+
+        manager.autoReferer = false
+        manager.sharedSettingChanged(.referer)
+        XCTAssertTrue(isSaved(.referer))
+        XCTAssertNil(manager.settingNotices[.referer])
+        XCTAssertEqual((try config()["optimization"] as? [String: Any])?["auto_referer"] as? Bool, false)
+        _ = try add("fast-queue.bin", until: .completed)
+        XCTAssertEqual(referers("fast-queue.bin"), ["None"])
+
+        // The app opens again.
+        manager.queue.disconnect()
+        manager = DownloadManager()
+        manager.showNotifications = false
+        manager.settingDelay = 0.05
+        manager.kgetBinaryPath = { [binary] in binary }
+        XCTAssertFalse(manager.autoReferer)
+        connect()
+        manager.syncSharedSettings()
+        XCTAssertFalse(manager.autoReferer)
+        XCTAssertTrue(manager.startDownload(url: "http://127.0.0.1:\(port)/fast-app.bin",
+                                            outputPath: dir.appendingPathComponent("dl").path))
+        XCTAssertTrue(waitUntil { self.row("fast-app.bin")?.status == .completed })
+        XCTAssertEqual(referers("fast-app.bin"), ["None"])
+
+        manager.autoReferer = true
+        manager.sharedSettingChanged(.referer)
+        XCTAssertTrue(isSaved(.referer))
+        _ = try add("fast-again.bin", until: .completed)
+        XCTAssertEqual(referers("fast-again.bin"), ["http://127.0.0.1:\(port)/"])
+    }
+
+    func testTheRefererSetElsewhereIsTakenOver() throws {
+        try write(config: ["optimization": ["auto_referer": false]])
+        manager.syncSharedSettings()
+        XCTAssertFalse(manager.autoReferer)
+        try write(config: [:])
+        manager.syncSharedSettings()
+        XCTAssertTrue(manager.autoReferer)
     }
 
     func testAChangeOfAnotherProgramIsTakenOver() throws {

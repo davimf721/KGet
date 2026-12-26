@@ -461,7 +461,8 @@ enum DaemonAction {
 enum ConfigAction {
     /// Save one setting; an empty value goes back to the default
     Set {
-        /// daemon.download_dir, ytdlp_path or bandwidth.limit (whole queue, bytes per second or 500K, 2M)
+        /// daemon.download_dir, ytdlp_path, bandwidth.limit (whole queue, bytes per second or 500K, 2M)
+        /// or optimization.auto_referer (true or false)
         key: String,
         /// New value ("" = the default)
         #[arg(allow_hyphen_values = true)]

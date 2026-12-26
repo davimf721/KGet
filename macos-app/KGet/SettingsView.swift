@@ -17,6 +17,7 @@ struct SettingsView: View {
     @State private var useAdvancedByDefault: Bool = false
     @State private var verifyISOIntegrity: Bool = true
     @State private var autoExtract: Bool = false
+    @State private var autoReferer = true
     @State private var videoQuality: String = "best"
     @State private var ytdlpPath: String = ""
     private let videoQualities = ["best", "1080p", "720p", "480p", "360p", "audio"]
@@ -42,11 +43,13 @@ struct SettingsView: View {
             autoExtract         = downloadManager.autoExtract
             videoQuality        = downloadManager.videoQuality
             ytdlpPath           = downloadManager.ytdlpPath
+            autoReferer         = downloadManager.autoReferer
             downloadManager.syncSharedSettings()
         }
         // Changed by another program (`kget config set`).
         .onChange(of: downloadManager.speedLimitKBPerSecond) { v in speedLimit = v }
         .onChange(of: downloadManager.ytdlpPath)             { v in ytdlpPath = v }
+        .onChange(of: downloadManager.autoReferer)           { v in autoReferer = v }
         .onChange(of: verifyISOIntegrity)   { v in downloadManager.verifyISOIntegrity = v;      downloadManager.saveSettings() }
         .onChange(of: showNotifications)    { v in downloadManager.showNotifications = v;        downloadManager.saveSettings() }
         .onChange(of: useAdvancedByDefault) { v in downloadManager.useAdvancedByDefault = v;    downloadManager.saveSettings() }
@@ -61,6 +64,11 @@ struct SettingsView: View {
             guard v != downloadManager.ytdlpPath else { return }
             downloadManager.ytdlpPath = v
             downloadManager.sharedSettingChanged(.ytdlp)
+        }
+        .onChange(of: autoReferer) { v in
+            guard v != downloadManager.autoReferer else { return }
+            downloadManager.autoReferer = v
+            downloadManager.sharedSettingChanged(.referer)
         }
     }
 
@@ -133,6 +141,19 @@ struct SettingsView: View {
                             .font(.system(size: 12, design: .monospaced))
                     }
                     SettingNoticeRow(notice: downloadManager.settingNotices[.limit])
+                }
+
+                // Privacy section
+                GlassSection(header: "Privacy") {
+                    GlassRow(
+                        icon: "hand.raised.fill",
+                        iconColor: .blue,
+                        title: "Send Referer automatically",
+                        subtitle: "Gives servers the address of their own site; some mirrors refuse downloads without it"
+                    ) {
+                        Toggle("Send Referer automatically", isOn: $autoReferer).labelsHidden()
+                    }
+                    SettingNoticeRow(notice: downloadManager.settingNotices[.referer])
                 }
 
                 // ISO Files section
