@@ -7,6 +7,56 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0.html),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.9.3] - 2026-12-26
+
+**Security update: everyone should update.** It fixes two flaws, described under Security below:
+KGet showed and saved the password of a URL such as `https://user:password@host/file` (if you used one, change that
+password), and with `--hf-cache` a malicious server could create or delete files outside the cache.
+On Windows with Scoop, coming from 1.9.1 or 1.9.2, run `scoop update kget` instead of `kget update`.
+If you use `kget daemon`, restart it after updating: `kget daemon stop`, then `kget daemon`.
+
+### Fixed
+- **`kget update` with Scoop:** started from PowerShell 7, it said that the update went on in a new window, but Scoop
+  stopped there with "Hash check failed!" and the old version stayed. In 1.9.1 and 1.9.2, run `scoop update kget`
+  instead.
+- **Desktop app (Linux and Windows):** a long file or folder name with accents, or in another
+  alphabet, could crash the window. Names are now cut between characters.
+- **Interactive mode:** an unknown command such as `não`, or Tab after a no-break space, no longer
+  ends `kget --interactive` with a crash.
+- **Hugging Face:** a revision name in another alphabet no longer crashes a download,
+  and in the library `HfRef::parse` returns an error for such text instead of a panic.
+- **Daemon:** an error message with a link right after a curly quote or an accented letter stopped
+  the daemon from saving its queue, and later downloads were lost if it was killed.
+
+### Security
+- **Passwords in URLs were shown and saved:** the user name and password of a URL such as
+  `https://user:password@host/file` were repeated in error messages (a refused login, for example), on the terminal,
+  in `--jsonl`, in the errors of the daemon and of the download history, in the `.kget` file of a partial download,
+  and in the progress the MCP server sends to an AI agent. They are now left out of all of these. This affects you
+  only if you typed a password inside a URL.
+- **What this version cleans:** the download history (`history.db`) the first time it is opened, and the completed
+  downloads of the daemon's queue (`jobs.db`) when the daemon starts.
+- **What it cannot clean:** saved logs and terminal output, the history of your shell, backups, a damaged history kept
+  as `history.db.corrupt`, and what an AI agent already received. The `.kget` file of an old partial download is
+  cleaned only when the download is resumed; if you gave up on it, delete the `.part` and `.kget` files. Queued,
+  paused, failed and cancelled jobs keep the password in `jobs.db`, because they need it to start again;
+  `kget queue cancel <id>` (if it has not ended) and `kget queue remove <id>` delete it. If a password of yours was in
+  a URL, change it.
+- **Old `daemon.log` and `daemon.log.1`:** they can hold passwords too, and this version does not clean them. If you
+  used a password in a URL with the daemon, stop it, delete both files and change the password.
+- **Unfinished downloads of the desktop app (Linux and Windows):** the names and error texts saved in
+  `gui-downloads.json` by 1.9.0 to 1.9.2 can hold a password. They are cleaned when the window opens while the daemon
+  is not running.
+- **`--hf-cache` with a malicious server:** KGet used the commit id sent by the Hugging Face server as a folder name
+  without checking it. A malicious server could make KGet create or delete files outside the cache and, on Windows or
+  on a file system without symbolic links, write a file with content of its choice. This affects 1.8.0 to 1.9.2, only
+  with `--hf-cache` (or `hf_cache` in the daemon and the library), and matters most if `HF_ENDPOINT` or
+  `KGET_HF_ENDPOINT` points to a mirror you do not control. The id must now be a real commit id.
+
+### Developer
+- CI runs a real `kget update` on Windows: from 1.9.1 to the latest release, for a standalone `kget.exe`, the `.msi`
+  and Scoop, both with the published 1.9.1 and with the code of the pull request.
+
 ## [1.9.2] - 2026-12-25
 
 ### Added

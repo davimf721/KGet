@@ -141,7 +141,9 @@ pub fn without_password(url: &str) -> String {
             let _ = u.set_password(None);
             u.to_string()
         }
-        _ => url.to_string(),
+        Ok(_) => url.to_string(),
+        // Not a valid URL (a port too high), but it can hold a password.
+        Err(_) => kget::queue::redact_url(url),
     }
 }
 
@@ -224,5 +226,10 @@ mod tests {
             without_password("magnet:?xt=urn:btih:abc"),
             "magnet:?xt=urn:btih:abc"
         );
+        assert_eq!(
+            without_password(&format!("http://me:{URL_FIXTURE}@host:99999/f")),
+            "http://host:99999/f"
+        );
+        assert_eq!(without_password("/data/a@b.meta4"), "/data/a@b.meta4");
     }
 }
