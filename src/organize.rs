@@ -143,36 +143,6 @@ pub(crate) fn rules_for(
     Ok((tags, run))
 }
 
-/// The file `job` will write to, as far as its URL and the rules tell before
-/// any request. `None` for the kinds that save into a folder.
-pub(crate) fn planned_file(job: &DownloadJob, config: &crate::Config) -> Option<PathBuf> {
-    let default_name = match job.protocol() {
-        Protocol::Http => "download",
-        Protocol::WebDav => "webdav_output",
-        Protocol::Ftp => "ftp_output",
-        Protocol::Sftp => "sftp_output",
-        _ => return None,
-    };
-    let output = job.output.clone().or_else(|| {
-        let base = job.base_dir.as_deref().map(utils::expand_tilde);
-        let folder = organizing(job, config)
-            .then(|| {
-                let rules = crate::rules::active_rules(config);
-                crate::rules::plan(&rules, &job.url, job.protocol(), &mut || None).ok()
-            })
-            .flatten()
-            .and_then(|plan| plan.folder);
-        match (base, folder) {
-            (Some(base), Some(folder)) => Some(as_dir(&Path::new(&base).join(folder))),
-            (Some(base), None) => Some(as_dir(Path::new(&base))),
-            (None, Some(folder)) => Some(as_dir(&crate::rules::organize_root(config).join(folder))),
-            (None, None) => None,
-        }
-    });
-    let path = utils::resolve_output_path(output, &job.url, default_name);
-    Some(crate::runner::absolute(&path))
-}
-
 /// Per-URL folder for batch downloads without `-O` when organizing (URL
 /// facts only, no network): `output_dir/<rule folder>`.
 pub(crate) fn batch_dir(

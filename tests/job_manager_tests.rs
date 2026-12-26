@@ -384,89 +384,162 @@ async fn downloads_with_the_same_name_do_not_share_a_file() {
                     assert_eq!(info.state, DownloadState::Completed, "{what} {info:?}");
                 }
                 let read = |name: &str| std::fs::read(dir.path().join(name)).unwrap_or_default();
-                assert_eq!(read("f.bin"), b"first", "{what}");
-                assert_eq!(read("f (1).bin"), b"second one", "{what}");
-                assert!(m.get(ids[1]).unwrap().path.unwrap().ends_with("f (1).bin"));
+                // At the same time, the first to start has the plain name.
+                let mut bodies = [read("f.bin"), read("f (1).bin")];
+                if at_a_time == 2 {
+                    bodies.sort();
+                }
+                assert_eq!(
+                    bodies,
+                    [b"first".to_vec(), b"second one".to_vec()],
+                    "{what}"
+                );
             }
         }
     }
 }
 
-#[test]
-fn a_free_name_is_given_only_when_another_job_has_the_file() {
-    let m = manager(1);
-    // Scheduled far ahead, so nothing starts.
-    let later = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs()
-        + 86_400;
-    let submit = |url: &str, output: Option<&str>| {
-        let mut job = DownloadJob::new(url);
-        job.output = output.map(str::to_string);
-        m.submit_scheduled(job, Some(later))
-    };
-    let output = |id| m.get(id).unwrap().job.output;
-    let cwd = std::env::current_dir().unwrap();
-    let numbered = |n: u32| {
-        let path = cwd.join(format!("kget-test-160 ({n}).bin"));
-        Some(path.to_string_lossy().into_owned())
-    };
-
-    // As the terminal UI submits them, without an output.
-    let first = submit("https://a.example/kget-test-160.bin", None);
-    assert_eq!(output(first), None);
-    let second = submit("ftp://b.example/x/kget-test-160.bin", None);
-    assert_eq!(output(second), numbered(1));
-    let third = submit("https://c.example/f", Some("kget-test-160.bin"));
-    assert_eq!(output(third), numbered(2));
-
-    // Videos and torrents save into a folder they can share.
-    for _ in 0..2 {
-        let video = submit("https://www.youtube.com/watch?v=aaaaaaaaaaa", Some("v"));
-        assert_eq!(output(video).as_deref(), Some("v"));
-    }
-
-    // A paused job keeps its file, but its own link continues it.
-    m.pause(first).unwrap();
-    let other = submit("https://d.example/kget-test-160.bin", None);
-    assert_eq!(output(other), numbered(3));
-    let same = submit("https://a.example/kget-test-160.bin", None);
-    assert_eq!(output(same), None);
-    // Both cannot run at once.
-    m.resume(first).unwrap();
-    assert_eq!(output(first), numbered(4));
-
-    // Cancelled: the name is free again.
-    m.cancel(same).unwrap();
-    let again = submit("https://e.example/kget-test-160.bin", None);
-    assert_eq!(output(again), None);
+/// Two jobs of the same name, the second with another URL, body and result.
+async fn two_files(delay_ms: u64) -> (MockServer, TempDir) {
+    let server = MockServer::start().await;
+    mount(&server, "a/f.bin", b"first", delay_ms).await;
+    mount(&server, "b/f.bin", b"second one", 0).await;
+    (server, TempDir::new().unwrap())
 }
 
-/// Rules put the two files in different folders, or in the same one.
-#[test]
-fn free_names_follow_the_folder_of_the_rules() {
-    let dir = TempDir::new().unwrap();
-    let config: kget::Config = serde_json::from_value(serde_json::json!({
-        "rules_enabled": true,
-        "organize_dir": dir.path(),
-        "rules": [
-            {"name": "a", "match": {"domains": ["a.example"]}, "action": {"folder": "A"}},
-            {"name": "b", "match": {"domains": ["b.example"]}, "action": {"folder": "B"}},
-        ],
-    }))
-    .unwrap();
-    let m = JobManager::with_concurrency(config, 1);
-    m.set_record_history(false);
-    let outputs: Vec<_> = ["a.example", "b.example", "a.example/x"]
-        .iter()
-        .map(|host| {
-            let job = DownloadJob::new(format!("https://{host}/kget-test-160.bin"));
-            let id = m.submit_scheduled(job, Some(4_000_000_000));
-            m.get(id).unwrap().job.output
+fn submit(m: &JobManager, server: &MockServer, name: &str, output: &std::path::Path) -> u64 {
+    let mut job = DownloadJob::new(format!("{}/{name}", server.uri()));
+    job.output = Some(output.to_string_lossy().into_owned());
+    job.retries = 1;
+    m.submit(job)
+}
+
+fn files(dir: &std::path::Path) -> Vec<(String, String)> {
+    let mut all: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.is_file())
+        .map(|p| {
+            let name = p.file_name().unwrap().to_string_lossy().into_owned();
+            (name, std::fs::read_to_string(p).unwrap())
         })
         .collect();
-    let numbered = dir.path().join("A").join("kget-test-160 (1).bin");
-    let numbered = numbered.to_string_lossy().into_owned();
-    assert_eq!(outputs, [None, None, Some(numbered)]);
+    all.sort();
+    all
+}
+
+fn both() -> Vec<(String, String)> {
+    [("f (1).bin", "second one"), ("f.bin", "first")]
+        .map(|(n, b)| (n.to_string(), b.to_string()))
+        .to_vec()
+}
+
+/// A paused or cancelled job that comes back never replaces, or is replaced
+/// by, the file of another one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopped_job_and_a_new_one_of_the_same_name_keep_both_files() {
+    let (server, dir) = two_files(1500).await;
+    let file = dir.path().join("f.bin");
+    let m = manager(1);
+    let running = |id| {
+        let end = std::time::Instant::now() + Duration::from_secs(10);
+        while m.get(id).unwrap().state != DownloadState::Running {
+            assert!(std::time::Instant::now() < end);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    };
+    // Paused: it keeps its file.
+    let first = submit(&m, &server, "a/f.bin", &file);
+    running(first);
+    m.pause(first).unwrap();
+    assert_eq!(m.wait(first, WAIT).unwrap().state, DownloadState::Paused);
+    let second = submit(&m, &server, "b/f.bin", &file);
+    assert_eq!(
+        m.wait(second, WAIT).unwrap().state,
+        DownloadState::Completed
+    );
+    m.resume(first).unwrap();
+    assert_eq!(m.wait(first, WAIT).unwrap().state, DownloadState::Completed);
+    assert_eq!(files(dir.path()), both());
+
+    // Cancelled: the name is free, and then it belongs to the other one.
+    let dir = TempDir::new().unwrap();
+    let file = dir.path().join("f.bin");
+    let first = submit(&m, &server, "a/f.bin", &file);
+    running(first);
+    m.cancel(first).unwrap();
+    assert_eq!(m.wait(first, WAIT).unwrap().state, DownloadState::Cancelled);
+    let second = submit(&m, &server, "b/f.bin", &file);
+    assert_eq!(
+        m.wait(second, WAIT).unwrap().state,
+        DownloadState::Completed
+    );
+    m.resume(first).unwrap();
+    assert_eq!(m.wait(first, WAIT).unwrap().state, DownloadState::Completed);
+    let read = |name: &str| std::fs::read(dir.path().join(name)).unwrap_or_default();
+    assert_eq!(read("f.bin"), b"second one");
+    assert_eq!(read("f (1).bin"), b"first");
+}
+
+/// The file that was there before is not another job's: as before, the job's
+/// overwrite policy decides.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_finished_job_does_not_hold_its_file() {
+    let (server, dir) = two_files(0).await;
+    let file = dir.path().join("f.bin");
+    let m = manager(1);
+    for name in ["a/f.bin", "b/f.bin"] {
+        let id = submit(&m, &server, name, &file);
+        assert_eq!(m.wait(id, WAIT).unwrap().state, DownloadState::Completed);
+    }
+    assert_eq!(files(dir.path()), [("f.bin".into(), "second one".into())]);
+}
+
+/// A rule that only the server's answer decides sends both files to one
+/// folder, where a job with that folder as output writes too.
+#[tokio::test(flavor = "multi_thread")]
+async fn files_of_a_rule_stay_in_its_folder() {
+    for at_a_time in [3, 1] {
+        let server = MockServer::start().await;
+        for (name, body, delay) in [("a", "first", 300), ("b", "second", 0), ("c", "third", 0)] {
+            let answer = ResponseTemplate::new(200)
+                .set_body_raw(body, "application/pdf")
+                .set_delay(Duration::from_millis(delay));
+            Mock::given(path(format!("/{name}/f.bin")))
+                .respond_with(answer)
+                .mount(&server)
+                .await;
+        }
+        let dir = TempDir::new().unwrap();
+        let docs = dir.path().join("Docs");
+        let config: kget::Config = serde_json::from_value(serde_json::json!({
+            "rules_enabled": true,
+            "organize_dir": dir.path(),
+            "rules": [{
+                "name": "pdf",
+                "match": {"mime": ["application/pdf"]},
+                "action": {"folder": "Docs"},
+            }],
+        }))
+        .unwrap();
+        let m = JobManager::with_concurrency(config, at_a_time);
+        m.set_record_history(false);
+        let mut ids: Vec<_> = ["a", "b"]
+            .iter()
+            .map(|n| m.submit(DownloadJob::new(format!("{}/{n}/f.bin", server.uri()))))
+            .collect();
+        ids.push(submit(&m, &server, "c/f.bin", &docs.join("f.bin")));
+        for id in ids {
+            let info = m.wait(id, WAIT).unwrap();
+            assert_eq!(info.state, DownloadState::Completed, "{info:?}");
+        }
+        assert_eq!(files(dir.path()), [], "{at_a_time}");
+        let saved = files(&docs);
+        let names: Vec<_> = saved.iter().map(|f| f.0.as_str()).collect();
+        assert_eq!(names, ["f (1).bin", "f (2).bin", "f.bin"], "{at_a_time}");
+        let mut bodies: Vec<_> = saved.iter().map(|f| f.1.as_str()).collect();
+        bodies.sort();
+        assert_eq!(bodies, ["first", "second", "third"], "{at_a_time}");
+    }
 }
