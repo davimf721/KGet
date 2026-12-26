@@ -17,7 +17,8 @@
 //! (schema v2, KGet 1.9) mirror it so other tools can query the queue, e.g.
 //! the upcoming scheduled jobs, without parsing JSON.
 
-use crate::jobs::{JobId, JobInfo};
+use crate::jobs::{DownloadState, JobId, JobInfo};
+use crate::queue::redact_url;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -79,8 +80,21 @@ impl JobStore {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         super::restrict_to_owner(&path)?;
+        // Overwrite what an update or a delete removes from the file.
+        conn.pragma_update(None, "secure_delete", "ON")?;
         let mut store = Self { conn, path };
         store.migrate()?;
+        // Completed jobs saved by KGet 1.9.2 or older, and what is left in the
+        // file of jobs it deleted. Only a starting daemon opens the queue.
+        for info in store.load_all()? {
+            if without_credentials(&info).is_some() {
+                store.save(&info)?;
+            }
+        }
+        if let Err(e) = store.conn.execute_batch("VACUUM") {
+            eprintln!("Warning: could not compact {}: {e}", store.path.display());
+        }
+        store.empty_log();
         Ok(store)
     }
 
@@ -103,8 +117,11 @@ impl JobStore {
         &self.path
     }
 
-    /// Insert or replace the snapshot of a job.
+    /// Insert or replace the snapshot of a job. The credentials in the URLs
+    /// of a completed one are not saved.
     pub fn save(&self, info: &JobInfo) -> Result<(), BoxError> {
+        let clean = without_credentials(info);
+        let info = clean.as_ref().unwrap_or(info);
         self.conn.execute(
             "INSERT INTO jobs (id, state, info, updated_at, scheduled_at)
              VALUES (?1, ?2, ?3, ?4, ?5)
@@ -118,14 +135,31 @@ impl JobStore {
                 info.scheduled_at.map(|t| t as i64)
             ],
         )?;
+        if clean.is_some() {
+            self.empty_log();
+        }
         Ok(())
     }
 
     /// Forget a job.
     pub fn delete(&self, id: JobId) -> Result<(), BoxError> {
+        let had_credentials = self.get(id)?.is_some_and(|mut info| {
+            info.state = DownloadState::Completed;
+            without_credentials(&info).is_some()
+        });
         self.conn
             .execute("DELETE FROM jobs WHERE id = ?1", params![id as i64])?;
+        if had_credentials {
+            self.empty_log();
+        }
         Ok(())
+    }
+
+    /// The write-ahead log still has the job as it was before.
+    fn empty_log(&self) {
+        let _ = self
+            .conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
     }
 
     /// The snapshot of one job.
@@ -196,10 +230,22 @@ impl JobStore {
     }
 }
 
+/// `info` without the credentials in its URLs, if it is completed and has
+/// any. The other jobs may start again and need them.
+fn without_credentials(info: &JobInfo) -> Option<JobInfo> {
+    if info.state != DownloadState::Completed {
+        return None;
+    }
+    let mut clean = info.clone();
+    clean.job.url = redact_url(&info.job.url);
+    clean.job.checksum_url = info.job.checksum_url.as_deref().map(redact_url);
+    (clean.job.url != info.job.url || clean.job.checksum_url != info.job.checksum_url)
+        .then_some(clean)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::jobs::DownloadState;
     use crate::runner::DownloadJob;
 
     fn info(id: JobId, state: DownloadState) -> JobInfo {
@@ -274,6 +320,79 @@ mod tests {
             s.setting(METERED_SETTING).unwrap().as_deref(),
             Some(r#"{"on":false}"#)
         );
+    }
+
+    #[test]
+    fn a_completed_job_keeps_no_password() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("jobs.db");
+        let with_password = |id, state| {
+            let mut info = info(id, state);
+            info.job.url = "http://me:marked-pw@h/f".into();
+            info.job.checksum_url = Some("http://me:marked-pw@h/f.sha256".into());
+            info
+        };
+        let on_disk = || {
+            std::fs::read_dir(dir.path()).unwrap().any(|file| {
+                let bytes = std::fs::read(file.unwrap().path()).unwrap();
+                String::from_utf8_lossy(&bytes).contains("marked-pw")
+            })
+        };
+        {
+            let s = JobStore::open(&path).unwrap();
+            s.save(&with_password(1, DownloadState::Queued)).unwrap();
+            // As KGet 1.9.2 left it.
+            let old = serde_json::to_string(&with_password(2, DownloadState::Completed)).unwrap();
+            s.conn
+                .execute(
+                    "INSERT INTO jobs (id, state, info, updated_at) VALUES (2, 'completed', ?1, 0)",
+                    params![old],
+                )
+                .unwrap();
+        }
+        {
+            let s = JobStore::open(&path).unwrap();
+            let jobs = s.load_all().unwrap();
+            assert_eq!(
+                jobs[0].job.url, "http://me:marked-pw@h/f",
+                "not started yet"
+            );
+            assert_eq!(jobs[1].job.url, "http://h/f");
+            assert_eq!(
+                jobs[1].job.checksum_url.as_deref(),
+                Some("http://h/f.sha256")
+            );
+            // While the daemon runs, not only once it stopped.
+            s.save(&with_password(1, DownloadState::Completed)).unwrap();
+            assert!(!on_disk(), "after a job completed");
+            s.save(&with_password(3, DownloadState::Paused)).unwrap();
+            assert!(on_disk());
+            s.delete(3).unwrap();
+            assert!(!on_disk(), "after a job was removed");
+        }
+        assert!(!on_disk());
+        {
+            // A long queue of an older version, some of it removed.
+            let conn = Connection::open(&path).unwrap();
+            conn.pragma_update(None, "secure_delete", "OFF").unwrap();
+            for id in 10..60 {
+                for state in [DownloadState::Queued, DownloadState::Completed] {
+                    let info = serde_json::to_string(&with_password(id, state)).unwrap();
+                    conn.execute(
+                        "INSERT OR REPLACE INTO jobs (id, state, info, updated_at)
+                         VALUES (?1, ?2, ?3, 0)",
+                        params![id as i64, state.as_str(), info],
+                    )
+                    .unwrap();
+                }
+            }
+            conn.execute("DELETE FROM jobs WHERE id % 3 = 0", [])
+                .unwrap();
+        }
+        assert!(on_disk());
+        let s = JobStore::open(&path).unwrap();
+        assert!(!on_disk(), "an old queue");
+        assert!(s.load_all().unwrap().len() > 30);
     }
 
     #[test]
