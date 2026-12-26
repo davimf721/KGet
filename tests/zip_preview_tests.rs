@@ -428,8 +428,9 @@ fn cli_honours_the_timeout() {
         let _held: Vec<_> = listener.incoming().flatten().collect();
     });
     let dir = TempDir::new().unwrap();
+    let kget = common::kget(); // before the clock starts
     let started = std::time::Instant::now();
-    Command::new(common::kget())
+    Command::new(kget)
         .env("KGET_CONFIG_DIR", dir.path())
         .env("KGET_KEYCHAIN", "off")
         .args(["--preview-zip", "--timeout", "2", &url])
