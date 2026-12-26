@@ -1,7 +1,8 @@
-//! Contract of `kget --jsonl` and of the daemon (KGE-135).
+//! Contract of `kget --jsonl`, the daemon (KGE-135) and the native-messaging
+//! host of the browser extension (KGE-154).
 //!
-//! `tests/contract/jsonl-v1.json` and `tests/contract/daemon-v1.json` list,
-//! field by field, what the apps rely on. Something removed, renamed or with
+//! The JSON files in `tests/contract/` list, field by field, what the apps
+//! and the extension rely on. Something removed, renamed or with
 //! another type fails here; something added passes. See
 //! `tests/contract/README.md` for the rules and the notation.
 //!
@@ -11,8 +12,11 @@
 
 use kget::daemon::DaemonPaths;
 use kget::daemon::client::DaemonClient;
-use kget::daemon::protocol::{self, SubscribeParams, codes};
+use kget::daemon::protocol::{self, RpcError, SubscribeParams, codes};
+use kget::daemon::service::Backend;
 use kget::daemon::transport::Endpoint;
+use kget::native_host::install::DEFAULT_CHROME_EXTENSION_ID;
+use kget::native_host::{NATIVE_PROTOCOL_VERSION, NativeHost, framing};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
@@ -22,7 +26,8 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
@@ -42,6 +47,16 @@ impl Contract {
 
     fn daemon() -> Self {
         Self(serde_json::from_str(include_str!("contract/daemon-v1.json")).unwrap())
+    }
+
+    /// With the types of the daemon, whose jobs and events the host passes on.
+    fn native_host() -> Self {
+        let mut c: Value =
+            serde_json::from_str(include_str!("contract/native-host-v1.json")).unwrap();
+        let daemon = Self::daemon().0;
+        c["types"] = daemon["types"].clone();
+        c["types"]["daemon_version"] = daemon["methods"]["version"].clone();
+        Self(c)
     }
 
     /// The object at `key` (`events`, `methods`, ...).
@@ -889,4 +904,285 @@ fn via_daemon_starts_with_a_queued_event() {
     let events = dirs.jsonl(&c, &["--via-daemon", &url], &mut seen);
     assert_eq!(events[0]["event"], "queued", "{events:#?}");
     assert_eq!(events.last().unwrap()["event"], "completed", "{events:#?}");
+}
+
+// ============================================================================
+// The native-messaging host
+// ============================================================================
+
+/// Notes down what the host asks the daemon and answers `null`.
+struct Recorder(Mutex<Vec<Value>>);
+
+impl Backend for Recorder {
+    fn call(&self, method: &str, params: Value) -> Result<Value, RpcError> {
+        self.0.lock().unwrap().push(json!([method, params]));
+        Ok(Value::Null)
+    }
+
+    fn subscribe(&self, params: SubscribeParams) -> Result<Receiver<Value>, RpcError> {
+        self.0.lock().unwrap().push(json!(["subscribe", params]));
+        Ok(mpsc::channel().1)
+    }
+
+    fn mode(&self) -> &'static str {
+        "recorder"
+    }
+}
+
+/// The reply of a new host to `msg` and what it asked the daemon.
+fn ask_host(msg: &Value) -> (Value, Vec<Value>) {
+    let recorder = Arc::new(Recorder(Mutex::new(Vec::new())));
+    let backend = recorder.clone();
+    let host = NativeHost::new(
+        Box::new(move || Ok(backend.clone() as Arc<dyn Backend>)),
+        Box::new(std::io::sink()),
+    );
+    let reply = host.handle(msg);
+    let calls = recorder.0.lock().unwrap().clone();
+    (reply, calls)
+}
+
+/// The host ignores a field it does not know, so a renamed one would go
+/// unnoticed: each field of the examples must make a difference.
+#[test]
+fn the_native_host_reads_every_field_of_the_contract() {
+    let c = Contract::native_host();
+    assert_eq!(c.0["version"], NATIVE_PROTOCOL_VERSION);
+    for (ty, request) in c.map("requests") {
+        let example = &request["example"];
+        assert_eq!(example["type"], *ty);
+        assert_shape(&c, ty, &request["fields"], example);
+        let with_all = ask_host(example);
+        assert_eq!(with_all.0["id"], example["id"], "{ty}");
+        assert_eq!(with_all.0["type"], *ty);
+        assert_ne!(with_all.0["error"]["code"], codes::METHOD_NOT_FOUND, "{ty}");
+        for field in request["fields"].as_object().unwrap().keys() {
+            let name = field.trim_end_matches('?');
+            let mut without = example.clone();
+            without.as_object_mut().unwrap().remove(name).unwrap();
+            let without = ask_host(&without);
+            assert_ne!(without, with_all, "{ty}: the host does not read {name}");
+            let refused = without.0["error"]["code"] == codes::INVALID_PARAMS;
+            assert_eq!(
+                refused,
+                !field.ends_with('?'),
+                "{ty} without {name}: {without:?}"
+            );
+        }
+        let mut more = example.clone();
+        more["not_in_the_contract"] = json!(true);
+        assert_eq!(
+            ask_host(&more),
+            with_all,
+            "{ty}: unknown fields are ignored"
+        );
+    }
+}
+
+#[test]
+fn the_examples_for_the_extension_are_real_messages() {
+    let c = Contract::native_host();
+    let (daemon, jsonl) = (Contract::daemon(), Contract::jsonl());
+    let job = &c.0["examples"]["job"];
+    assert_shape(&c, "job", &json!("@job"), job);
+    round_trip::<kget::JobInfo>("job", job);
+    for push in c.0["examples"]["events"].as_array().unwrap() {
+        assert_shape(&c, "event", &c.0["messages"]["event"], push);
+        let event = &push["event"];
+        let kind = event["type"].as_str().unwrap();
+        assert_shape(&daemon, kind, &daemon.0["notifications"][kind], event);
+        if kind == "download" {
+            let name = event["event"]["event"].as_str().unwrap();
+            assert_shape(&jsonl, name, &jsonl.0["events"][name], &event["event"]);
+        }
+        round_trip::<kget::JobEvent>(kind, event);
+    }
+}
+
+/// `kget native-host` as the browser starts it, killed on drop.
+struct Host {
+    child: Child,
+    messages: Receiver<Value>,
+}
+
+impl Host {
+    fn start(dirs: &Dirs) -> Self {
+        let mut child = dirs
+            .command()
+            .env("KGET_NATIVE_HOST_DIR", dirs.config.join("nm"))
+            .env("KGET_NATIVE_HOST_NO_LAUNCH", "1")
+            .arg("native-host")
+            .arg(format!("chrome-extension://{DEFAULT_CHROME_EXTENSION_ID}/"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut stdout = child.stdout.take().unwrap();
+        let (tx, messages) = mpsc::channel();
+        std::thread::spawn(move || {
+            while let Ok(Some(msg)) = framing::read_message(&mut stdout, framing::MAX_OUTGOING) {
+                if tx.send(msg).is_err() {
+                    break;
+                }
+            }
+        });
+        Self { child, messages }
+    }
+
+    fn write(&mut self, frame: &[u8]) {
+        let stdin = self.child.stdin.as_mut().unwrap();
+        stdin.write_all(frame).unwrap();
+        stdin.flush().unwrap();
+    }
+
+    /// Messages up to the first one that `last` accepts, included.
+    fn read_until(&self, last: impl Fn(&Value) -> bool) -> Vec<Value> {
+        let mut all = Vec::new();
+        loop {
+            let msg = self
+                .messages
+                .recv_timeout(Duration::from_secs(30))
+                .unwrap_or_else(|e| panic!("{e}: {all:#?}"));
+            let end = last(&msg);
+            all.push(msg);
+            if end {
+                return all;
+            }
+        }
+    }
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn the_native_host_answers_as_in_the_contract() {
+    let c = Contract::native_host();
+    let daemon_contract = Contract::daemon();
+    let dirs = Dirs::new();
+    let url = format!("{}/file.bin", serve());
+    let (_daemon, client) = Daemon::start(&dirs);
+    let mut host = Host::start(&dirs);
+    let mut next_id = 0;
+    let mut pushed = Vec::new();
+    let mut asked = BTreeSet::new();
+    // Send `msg`; the reply is checked against `messages`.
+    let mut ask = |host: &mut Host, pushed: &mut Vec<Value>, mut msg: Value| -> Value {
+        next_id += 1;
+        let id = json!(format!("request {next_id}"));
+        msg["id"] = id.clone();
+        host.write(&framing::encode_message(&msg, framing::MAX_INCOMING).unwrap());
+        let mut all = host.read_until(|m| m["id"] == id);
+        let reply = all.pop().unwrap();
+        pushed.extend(all);
+        let ty = msg["type"].as_str().unwrap();
+        assert_eq!(reply["type"], ty, "{reply}");
+        if reply["ok"] == true {
+            assert_shape(&c, ty, &c.0["messages"]["reply"], &reply);
+            assert_shape(&c, ty, &c.0["results"][ty], &reply["result"]);
+            asked.insert(ty.to_string());
+            reply["result"].clone()
+        } else {
+            assert_shape(&c, ty, &c.0["messages"]["error"], &reply);
+            reply["error"].clone()
+        }
+    };
+
+    let ping = ask(&mut host, &mut pushed, json!({"type": "ping"}));
+    assert_eq!(ping["pong"], true);
+    assert_eq!(ping["protocol"], NATIVE_PROTOCOL_VERSION);
+    ask(&mut host, &mut pushed, json!({"type": "version"}));
+    ask(&mut host, &mut pushed, json!({"type": "subscribe"}));
+
+    let job = ask(
+        &mut host,
+        &mut pushed,
+        json!({"type": "download", "url": url}),
+    );
+    let id = job["id"].clone();
+    let done = |m: &Value| m["event"]["id"] == id && m["event"]["state"] == "completed";
+    if !pushed.iter().any(done) {
+        pushed.extend(host.read_until(done));
+    }
+    ask(&mut host, &mut pushed, json!({"type": "get", "job": id}));
+    let list = ask(&mut host, &mut pushed, json!({"type": "list"}));
+    assert_eq!(list["jobs"].as_array().unwrap().len(), 1, "{list:#}");
+    for ty in ["open", "reveal"] {
+        let shown = ask(&mut host, &mut pushed, json!({"type": ty, "job": id}));
+        assert_eq!(shown["launched"], false, "a test must not open anything");
+        assert!(Path::new(shown["path"].as_str().unwrap()).is_file());
+    }
+    ask(&mut host, &mut pushed, json!({"type": "remove", "job": id}));
+
+    // A job that waits for its time; the extension cannot ask for one.
+    let at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 3600;
+    let later = client
+        .call("submit", json!({"url": url, "scheduled_at": at}))
+        .unwrap();
+    for (ty, state) in [
+        ("pause", "paused"),
+        ("resume", "queued"),
+        ("cancel", "cancelled"),
+    ] {
+        let job = ask(
+            &mut host,
+            &mut pushed,
+            json!({"type": ty, "job": later["id"]}),
+        );
+        assert_eq!(job["state"], state);
+    }
+
+    for (msg, code) in [
+        (json!({"type": "get", "job": 999}), -32001),
+        (json!({"type": "get"}), -32602),
+        (json!({"type": "download", "url": "file:///x"}), -32602),
+        (json!({"type": "no_such_type"}), -32601),
+    ] {
+        let error = ask(&mut host, &mut pushed, msg);
+        assert_eq!(error["code"], code, "{error}");
+    }
+    let listed: BTreeSet<_> = c.map("requests").keys().cloned().collect();
+    assert_eq!(asked, listed, "every message of the contract is sent");
+    assert_eq!(c.map("results").len(), listed.len());
+
+    // Not JSON: an error without an id, and the session goes on.
+    let mut frame = 3u32.to_ne_bytes().to_vec();
+    frame.extend(b"abc");
+    host.write(&frame);
+    let mut all = host.read_until(|m| m["ok"] == false);
+    let error = all.pop().unwrap();
+    pushed.extend(all);
+    assert_shape(&c, "error", &c.0["messages"]["error"], &error);
+    assert!(error["id"].is_null(), "{error}");
+    assert_eq!(error["error"]["code"], -32700);
+
+    client.shutdown().unwrap();
+    pushed.extend(host.read_until(|m| m["type"] == "event_stream_closed"));
+    let mut kinds = BTreeSet::new();
+    for push in &pushed {
+        let ty = push["type"].as_str().unwrap();
+        // A message with another type is an addition.
+        if let Some(shape) = c.map("messages").get(ty) {
+            assert_shape(&c, ty, shape, push);
+        }
+        if ty == "event" {
+            let kind = push["event"]["type"].as_str().unwrap();
+            if let Some(shape) = daemon_contract.map("notifications").get(kind) {
+                assert_shape(&daemon_contract, kind, shape, &push["event"]);
+            }
+            kinds.insert(kind.to_string());
+        }
+    }
+    for kind in daemon_contract.map("notifications").keys() {
+        assert!(kinds.contains(kind), "no {kind} event; got {kinds:?}");
+    }
 }

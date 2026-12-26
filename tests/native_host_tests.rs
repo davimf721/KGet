@@ -640,7 +640,7 @@ fn extension_manifest_is_valid() {
 #[test]
 fn extension_js_unit_tests() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("browser-extension/tests");
-    let tests = ["lib.test.js", "media.test.js"].map(|f| dir.join(f));
+    let tests = ["contract.test.js", "lib.test.js", "media.test.js"].map(|f| dir.join(f));
     let Ok(out) = Command::new("node").arg("--test").args(&tests).output() else {
         eprintln!("node not found; skipping the extension's JS tests");
         return;
