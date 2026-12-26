@@ -1668,3 +1668,64 @@ async fn when_done_shutdown_is_refused_in_tests_and_logged() {
     );
     daemon.shutdown(&dirs);
 }
+
+/// A completed job runs again as a new one, with what the daemon alone
+/// knows: the password and the headers, which clients see redacted.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_completed_job_can_be_repeated() {
+    let server = MockServer::start().await;
+    let answer = |body: &'static str, times| {
+        Mock::given(method("GET"))
+            .and(path("/f.bin"))
+            .and(wiremock::matchers::basic_auth("me", "pw"))
+            .and(wiremock::matchers::header("X-Token", "t"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(body))
+            .up_to_n_times(times)
+            .mount(&server)
+    };
+    answer("one", 1).await;
+    answer("two", 2).await;
+    answer("three", 1).await;
+    let url = server.uri().replace("http://", "http://me:pw@") + "/f.bin";
+
+    let dirs = Dirs::new();
+    let daemon = Daemon::start(&dirs, &[], &[]);
+    let c = client(&dirs);
+    let read = |name: &str| std::fs::read_to_string(dirs.downloads.join(name)).unwrap();
+    let ended = |job: Value| wait_state(&c, job["id"].as_u64().unwrap(), &["completed", "failed"]);
+    let repeat = |params: Value| ended(c.call("repeat", params).unwrap());
+
+    let first = ended(
+        c.call(
+            "submit",
+            json!({"url": url, "headers": {"X-Token": "t"}, "retries": 1}),
+        )
+        .unwrap(),
+    );
+    assert_eq!(first["state"], "completed", "{first:#}");
+    let id = first["id"].clone();
+
+    let second = repeat(json!({ "id": id }));
+    assert_eq!(second["state"], "completed", "{second:#}");
+    assert_ne!(second["id"], id);
+    assert_eq!(
+        (read("f.bin").as_str(), read("f (1).bin").as_str()),
+        ("one", "two")
+    );
+    let third = repeat(json!({"id": second["id"]}));
+    assert!(third["path"].as_str().unwrap().ends_with("f (2).bin"));
+
+    let replaced = repeat(json!({"id": id, "replace": true}));
+    assert_eq!(replaced["state"], "completed", "{replaced:#}");
+    assert_eq!(read("f.bin"), "three");
+    // The server has no more answers: the file stays.
+    let failed = repeat(json!({"id": id, "replace": true}));
+    assert_eq!(failed["state"], "failed", "{failed:#}");
+    assert_eq!(read("f.bin"), "three");
+
+    assert_eq!(c.get(id.as_u64().unwrap()).unwrap()["state"], "completed");
+    let code = |params: Value| c.call("repeat", params).unwrap_err().code;
+    assert_eq!(code(json!({"id": failed["id"]})), codes::INVALID_STATE);
+    assert_eq!(code(json!({"id": 999})), codes::JOB_NOT_FOUND);
+    daemon.shutdown(&dirs);
+}

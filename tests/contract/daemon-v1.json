@@ -81,6 +81,7 @@
     "pause": "@job",
     "resume": "@job",
     "remove": "@job",
+    "repeat": "@job",
     "subscribe": { "subscribed": "bool" },
     "unsubscribe": { "subscribed": "bool" },
     "history.query": { "entries": ["@history_entry"], "total": "int" },
@@ -112,6 +113,10 @@
       "defaults": { "states": [], "limit": null }
     },
     "get": { "accepts": { "id": 7 } },
+    "repeat": {
+      "accepts": { "id": 7, "replace": true },
+      "defaults": { "replace": false }
+    },
     "wait": {
       "accepts": { "id": 7, "timeout_secs": 5 },
       "defaults": { "timeout_secs": null }

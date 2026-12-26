@@ -391,9 +391,9 @@ fn every_daemon_method_keeps_its_parameters() {
     fn params<T: Serialize + DeserializeOwned>(method: &str, spec: &Value) {
         round_trip::<T>(method, &spec["accepts"]);
         if let Some(defaults) = spec.get("defaults") {
-            // `id` has no default in `wait`.
+            // `id` has no default.
             let mut least = json!({});
-            if method == "wait" {
+            if matches!(method, "wait" | "repeat") {
                 least["id"] = json!(7);
             }
             let read: T = serde_json::from_value(least).unwrap();
@@ -407,6 +407,7 @@ fn every_daemon_method_keeps_its_parameters() {
             "list" => params::<ListParams>(method, spec),
             "get" => params::<IdParams>(method, spec),
             "wait" => params::<WaitParams>(method, spec),
+            "repeat" => params::<RepeatParams>(method, spec),
             "subscribe" => params::<SubscribeParams>(method, spec),
             "history.query" => params::<HistoryParams>(method, spec),
             "throttle.set" => params::<ThrottleParams>(method, spec),
@@ -730,10 +731,13 @@ fn the_daemon_answers_as_in_the_contract() {
     call("get", json!({ "id": id }));
     let list = call("list", json!({"states": ["completed"]}));
     assert_eq!(list["jobs"].as_array().unwrap().len(), 1, "{list:#}");
+    let again = call("repeat", json!({ "id": id }))["id"].clone();
+    let done = call("wait", json!({"id": again, "timeout_secs": 30}));
+    assert_eq!(done["job"]["state"], "completed", "{done:#}");
     call("remove", json!({ "id": id }));
     let history = call("history.query", json!({"limit": 5}));
-    assert_eq!(history["total"], 1, "{history:#}");
-    assert_eq!(history["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(history["total"], 2, "{history:#}");
+    assert_eq!(history["entries"].as_array().unwrap().len(), 2);
 
     // The notifications of that job, and the events inside them.
     let mut kinds = BTreeSet::new();
