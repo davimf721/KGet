@@ -54,9 +54,11 @@ use crate::config::Config;
 use crate::events::{JsonEvent, Phase};
 use crate::protocol::Protocol;
 use crate::runner::{self, DownloadJob, Outcome, Reporter, RunContext};
+use crate::utils;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::fmt;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
@@ -366,6 +368,46 @@ impl State {
         }
     }
 
+    /// Before job `id` is queued: when an unfinished job writes to the same
+    /// file, give this one `name (1).ext`, as the daemon does. A paused job
+    /// keeps its file too, except for the same URL, which continues it.
+    fn settle_file(&mut self, id: JobId) {
+        let Some(entry) = self.jobs.get(&id) else {
+            return;
+        };
+        let file = crate::organize::planned_file(&entry.info.job, &self.config);
+        let mut key = file.as_deref().map(utils::name_key);
+        let url = &entry.info.job.url;
+        let others = || {
+            self.jobs
+                .values()
+                .filter(|e| {
+                    e.info.id != id
+                        && match e.info.state {
+                            DownloadState::Paused => e.info.job.url != *url,
+                            state => !state.is_finished(),
+                        }
+                })
+                .filter_map(|e| e.file.as_ref())
+        };
+        let mut free = None;
+        if let Some(file) = &file
+            && others().any(|f| Some(f) == key.as_ref())
+        {
+            let taken: HashSet<_> = others().collect();
+            let path =
+                utils::numbered_path(file, |p| p.exists() || taken.contains(&utils::name_key(p)));
+            key = Some(utils::name_key(&path));
+            free = Some(path.to_string_lossy().into_owned());
+        }
+        if let Some(entry) = self.jobs.get_mut(&id) {
+            if free.is_some() {
+                entry.info.job.output = free;
+            }
+            entry.file = key;
+        }
+    }
+
     /// Take `id` out of the run queue and the schedule.
     fn dequeue(&mut self, id: JobId) {
         self.queue.retain(|q| *q != id);
@@ -375,6 +417,8 @@ impl State {
 
 struct Entry {
     info: JobInfo,
+    /// [`utils::name_key`] of the file it writes to, as known before it starts
+    file: Option<PathBuf>,
     cancel: Arc<AtomicBool>,
     /// Why the running job was asked to stop
     stop: Option<DownloadState>,
@@ -543,6 +587,10 @@ impl JobManager {
     }
 
     /// Queue a job and return its id. It starts as soon as a slot is free.
+    ///
+    /// A job that would write to the file of another unfinished one gets a
+    /// free name, `name (1).ext`, in [`DownloadJob::output`]
+    /// ([`get`](Self::get) returns it).
     pub fn submit(&self, job: DownloadJob) -> JobId {
         self.submit_scheduled(job, None)
     }
@@ -576,10 +624,12 @@ impl JobManager {
                 id,
                 Entry {
                     info,
+                    file: None,
                     cancel: Arc::new(AtomicBool::new(false)),
                     stop: None,
                 },
             );
+            st.settle_file(id);
             if st.enqueue(id, at) {
                 self.inner.wake_timer(&mut st);
             }
@@ -615,11 +665,15 @@ impl JobManager {
             if st.jobs.contains_key(&id) {
                 return false;
             }
+            // Its file was chosen when it was submitted: only remember it.
+            let file =
+                crate::organize::planned_file(&info.job, &st.config).map(|f| utils::name_key(&f));
             self.inner.next_id.fetch_max(id + 1, Ordering::Relaxed);
             st.jobs.insert(
                 id,
                 Entry {
                     info,
+                    file,
                     cancel: Arc::new(AtomicBool::new(false)),
                     stop: None,
                 },
@@ -674,6 +728,7 @@ impl JobManager {
             entry.cancel = Arc::new(AtomicBool::new(false));
             entry.stop = None;
             let at = entry.info.scheduled_at;
+            st.settle_file(id);
             if st.enqueue(id, at) {
                 self.inner.wake_timer(&mut st);
             }

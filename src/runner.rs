@@ -1324,7 +1324,7 @@ fn history_url(job: &DownloadJob, proto: Protocol) -> String {
     }
 }
 
-fn absolute(p: &str) -> PathBuf {
+pub(crate) fn absolute(p: &str) -> PathBuf {
     let p = PathBuf::from(p);
     if p.is_absolute() {
         p

@@ -358,3 +358,115 @@ async fn checksum_phase_drives_verifying_state() {
         assert!(phase_at.is_some() && phase_at < state_at, "{events:?}");
     }
 }
+
+/// Two links that end in the same name, at the same time or one after the
+/// other: each keeps its own file.
+#[tokio::test(flavor = "multi_thread")]
+async fn downloads_with_the_same_name_do_not_share_a_file() {
+    let server = MockServer::start().await;
+    mount(&server, "a/f.bin", b"first", 300).await;
+    mount(&server, "b/f.bin", b"second one", 0).await;
+    for at_a_time in [2, 1] {
+        // The desktop app names the file; other frontends may give a folder.
+        for file in ["f.bin", ""] {
+            for turbo in [false, true] {
+                let what = format!("{at_a_time} {file:?} turbo={turbo}");
+                let dir = TempDir::new().unwrap();
+                let m = manager(at_a_time);
+                let ids = ["a/f.bin", "b/f.bin"].map(|name| {
+                    let mut job = job(&server, name, &dir);
+                    job.output = Some(dir.path().join(file).to_string_lossy().into_owned());
+                    job.advanced = turbo;
+                    m.submit(job)
+                });
+                for id in ids {
+                    let info = m.wait(id, WAIT).unwrap();
+                    assert_eq!(info.state, DownloadState::Completed, "{what} {info:?}");
+                }
+                let read = |name: &str| std::fs::read(dir.path().join(name)).unwrap_or_default();
+                assert_eq!(read("f.bin"), b"first", "{what}");
+                assert_eq!(read("f (1).bin"), b"second one", "{what}");
+                assert!(m.get(ids[1]).unwrap().path.unwrap().ends_with("f (1).bin"));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_free_name_is_given_only_when_another_job_has_the_file() {
+    let m = manager(1);
+    // Scheduled far ahead, so nothing starts.
+    let later = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 86_400;
+    let submit = |url: &str, output: Option<&str>| {
+        let mut job = DownloadJob::new(url);
+        job.output = output.map(str::to_string);
+        m.submit_scheduled(job, Some(later))
+    };
+    let output = |id| m.get(id).unwrap().job.output;
+    let cwd = std::env::current_dir().unwrap();
+    let numbered = |n: u32| {
+        let path = cwd.join(format!("kget-test-160 ({n}).bin"));
+        Some(path.to_string_lossy().into_owned())
+    };
+
+    // As the terminal UI submits them, without an output.
+    let first = submit("https://a.example/kget-test-160.bin", None);
+    assert_eq!(output(first), None);
+    let second = submit("ftp://b.example/x/kget-test-160.bin", None);
+    assert_eq!(output(second), numbered(1));
+    let third = submit("https://c.example/f", Some("kget-test-160.bin"));
+    assert_eq!(output(third), numbered(2));
+
+    // Videos and torrents save into a folder they can share.
+    for _ in 0..2 {
+        let video = submit("https://www.youtube.com/watch?v=aaaaaaaaaaa", Some("v"));
+        assert_eq!(output(video).as_deref(), Some("v"));
+    }
+
+    // A paused job keeps its file, but its own link continues it.
+    m.pause(first).unwrap();
+    let other = submit("https://d.example/kget-test-160.bin", None);
+    assert_eq!(output(other), numbered(3));
+    let same = submit("https://a.example/kget-test-160.bin", None);
+    assert_eq!(output(same), None);
+    // Both cannot run at once.
+    m.resume(first).unwrap();
+    assert_eq!(output(first), numbered(4));
+
+    // Cancelled: the name is free again.
+    m.cancel(same).unwrap();
+    let again = submit("https://e.example/kget-test-160.bin", None);
+    assert_eq!(output(again), None);
+}
+
+/// Rules put the two files in different folders, or in the same one.
+#[test]
+fn free_names_follow_the_folder_of_the_rules() {
+    let dir = TempDir::new().unwrap();
+    let config: kget::Config = serde_json::from_value(serde_json::json!({
+        "rules_enabled": true,
+        "organize_dir": dir.path(),
+        "rules": [
+            {"name": "a", "match": {"domains": ["a.example"]}, "action": {"folder": "A"}},
+            {"name": "b", "match": {"domains": ["b.example"]}, "action": {"folder": "B"}},
+        ],
+    }))
+    .unwrap();
+    let m = JobManager::with_concurrency(config, 1);
+    m.set_record_history(false);
+    let outputs: Vec<_> = ["a.example", "b.example", "a.example/x"]
+        .iter()
+        .map(|host| {
+            let job = DownloadJob::new(format!("https://{host}/kget-test-160.bin"));
+            let id = m.submit_scheduled(job, Some(4_000_000_000));
+            m.get(id).unwrap().job.output
+        })
+        .collect();
+    let numbered = dir.path().join("A").join("kget-test-160 (1).bin");
+    let numbered = numbered.to_string_lossy().into_owned();
+    assert_eq!(outputs, [None, None, Some(numbered)]);
+}

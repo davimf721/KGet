@@ -719,7 +719,7 @@ impl Worker {
                     }
                     return;
                 };
-                if let Err(message) = self.source.resume(job_id) {
+                if let Err(message) = self.resume(job_id) {
                     if self.source.get(job_id).is_some() {
                         // It is there but cannot resume (e.g. it already runs).
                         self.send(WorkerToGuiMessage::Error { id, message });
@@ -849,6 +849,17 @@ impl Worker {
         self.refresh_bandwidth(true);
     }
 
+    fn resume(&mut self, job_id: JobId) -> Result<(), String> {
+        self.source.resume(job_id)?;
+        // It gets a new file name when another job took its own meanwhile.
+        if let Some(info) = self.source.get(job_id)
+            && let Some(tracked) = self.jobs.get_mut(&job_id)
+        {
+            tracked.identity = identity(&info.job);
+        }
+        Ok(())
+    }
+
     /// Resume or Retry of a job from a daemon that stopped answering. Asks
     /// that daemon again; never starts the job in this process while the
     /// daemon may still be writing its file.
@@ -902,7 +913,7 @@ impl Worker {
                 info.state,
                 DownloadState::Paused | DownloadState::Failed | DownloadState::Cancelled
             )
-            && let Err(message) = self.source.resume(job_id)
+            && let Err(message) = self.resume(job_id)
         {
             self.send(WorkerToGuiMessage::Error { id, message });
         }
@@ -1361,6 +1372,27 @@ mod tests {
         wait_for(&rx, |m| {
             matches!(m, WorkerToGuiMessage::Forgotten { id: 99 })
         });
+    }
+
+    #[test]
+    fn a_resumed_job_is_known_by_its_new_file_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config::default();
+        let manager = JobManager::with_concurrency(config.clone(), 1);
+        manager.set_record_history(false);
+        let source = LocalSource::new(manager.clone());
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut worker = Worker::new(Box::new(source), config, tx);
+        let later = Some(manager.now() + 3600);
+        worker.command(start(1, dir.path(), later));
+        let first = manager.list()[0].id;
+        manager.pause(first).unwrap();
+        worker.command(start(2, dir.path(), later));
+
+        worker.command(DownloadCommand::Resume { id: 1 });
+        let job = manager.get(first).unwrap().job;
+        assert!(job.output.as_ref().unwrap().ends_with("never (1).iso"));
+        assert_eq!(worker.jobs[&first].identity, identity(&job));
     }
 
     /// A daemon that can stop answering and come back: a local queue that

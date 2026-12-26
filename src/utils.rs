@@ -166,6 +166,34 @@ pub fn unique_path(
     candidate
 }
 
+/// `path` for comparing file names: names that differ only in case are one
+/// file on macOS and Windows.
+pub(crate) fn name_key(path: &std::path::Path) -> std::path::PathBuf {
+    if cfg!(any(target_os = "macos", windows)) {
+        path.to_string_lossy().to_lowercase().into()
+    } else {
+        path.to_path_buf()
+    }
+}
+
+/// The first of `name (1).ext`, `name (2).ext`... next to `path` that is not
+/// `taken`.
+pub(crate) fn numbered_path(
+    path: &std::path::Path,
+    taken: impl Fn(&std::path::Path) -> bool,
+) -> std::path::PathBuf {
+    let part = |s: Option<&std::ffi::OsStr>| s.unwrap_or_default().to_string_lossy().into_owned();
+    let stem = part(path.file_stem());
+    let ext = path
+        .extension()
+        .map(|e| format!(".{}", e.to_string_lossy()))
+        .unwrap_or_default();
+    (1u32..)
+        .map(|i| path.with_file_name(format!("{stem} ({i}){ext}")))
+        .find(|p| !taken(p))
+        .unwrap_or_else(|| path.to_path_buf())
+}
+
 /// `true` if an executable named `tool` is found in `PATH`.
 pub fn which_in_path(tool: &str) -> Option<std::path::PathBuf> {
     let path = std::env::var_os("PATH")?;
