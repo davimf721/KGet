@@ -1,6 +1,8 @@
 //! The synthesized origin `Referer`: across redirects, with a user header,
 //! and turned off, for the simple and the turbo downloader.
 
+mod common;
+
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
@@ -225,7 +227,7 @@ fn turned_off_sends_no_referer() {
 }
 
 fn kget(config_dir: &std::path::Path) -> Command {
-    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("kget"));
+    let mut cmd = Command::new(common::kget());
     cmd.env("KGET_CONFIG_DIR", config_dir);
     cmd.env("KGET_KEYCHAIN", "off");
     cmd

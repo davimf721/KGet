@@ -1,6 +1,8 @@
 //! `--preview-zip`: large and ZIP64 archives, broken ones, and servers with
 //! and without `Range` support.
 
+mod common;
+
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
@@ -393,7 +395,7 @@ fn cli_escapes_names_and_prints_json() {
     .build();
     std::fs::write(&path, zip).unwrap();
     let kget = || {
-        let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("kget"));
+        let mut cmd = Command::new(common::kget());
         cmd.env("KGET_CONFIG_DIR", dir.path().join("config"))
             .env("KGET_KEYCHAIN", "off")
             .arg("--preview-zip");
@@ -427,7 +429,7 @@ fn cli_honours_the_timeout() {
     });
     let dir = TempDir::new().unwrap();
     let started = std::time::Instant::now();
-    Command::new(assert_cmd::cargo::cargo_bin!("kget"))
+    Command::new(common::kget())
         .env("KGET_CONFIG_DIR", dir.path())
         .env("KGET_KEYCHAIN", "off")
         .args(["--preview-zip", "--timeout", "2", &url])

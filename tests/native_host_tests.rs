@@ -6,6 +6,8 @@
 //! Every test uses its own config, runtime and download directories under
 //! the system temp dir (Unix sockets cannot live on every filesystem).
 
+mod common;
+
 use kget::daemon::DaemonPaths;
 use kget::daemon::client::DaemonClient;
 use kget::native_host::framing;
@@ -20,8 +22,6 @@ use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
-
-const BIN: &str = env!("CARGO_BIN_EXE_kget");
 
 /// Directories of one test.
 struct Dirs {
@@ -56,7 +56,7 @@ impl Dirs {
     }
 
     fn command(&self) -> Command {
-        let mut cmd = Command::new(BIN);
+        let mut cmd = Command::new(common::kget());
         cmd.env("KGET_CONFIG_DIR", &self.config)
             .env("KGET_RUNTIME_DIR", &self.runtime)
             .env("KGET_NATIVE_HOST_DIR", &self.host_dir)
@@ -449,7 +449,15 @@ fn install_writes_manifests_per_browser() {
     assert!(report.contains(&launcher.display().to_string()), "{report}");
     let script = std::fs::read_to_string(&launcher).unwrap();
     assert!(script.contains("native-host"));
-    assert!(script.contains(Path::new(BIN).file_name().unwrap().to_str().unwrap()));
+    assert!(
+        script.contains(
+            Path::new(common::kget())
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+        )
+    );
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

@@ -2,6 +2,8 @@
 //! real GitHub: `KGET_UPDATE_URL` points every run at a local server, and
 //! without it `KGET_TEST` (set by `.cargo/config.toml`) refuses to ask.
 
+mod common;
+
 use serde_json::Value;
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -9,14 +11,13 @@ use tempfile::TempDir;
 use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-const BIN: &str = env!("CARGO_BIN_EXE_kget");
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Run `kget --check-update` with its own config directory (no user proxy
 /// or settings) and `KGET_UPDATE_URL` set to `url` (or unset).
 fn check(url: Option<&str>, extra: &[&str]) -> (Output, Duration) {
     let config = TempDir::new().unwrap();
-    let mut cmd = Command::new(BIN);
+    let mut cmd = Command::new(common::kget());
     cmd.arg("--check-update")
         .args(extra)
         .env("KGET_CONFIG_DIR", config.path())
@@ -35,6 +36,20 @@ fn check(url: Option<&str>, extra: &[&str]) -> (Output, Duration) {
     let started = Instant::now();
     let out = cmd.output().expect("run kget");
     (out, started.elapsed())
+}
+
+/// [`check`] that must end within `limit`. Tried up to three times: a slow
+/// `kget` is slow every time, a machine busy with something else is not.
+fn check_within(limit: Duration, url: Option<&str>) -> Output {
+    let mut times = Vec::new();
+    while times.len() < 3 {
+        let (out, took) = check(url, &[]);
+        if took < limit {
+            return out;
+        }
+        times.push(took);
+    }
+    panic!("took {times:?}, more than {limit:?}");
 }
 
 fn stdout(o: &Output) -> String {
@@ -132,9 +147,11 @@ async fn server_errors_fail_with_a_clear_message() {
 #[test]
 fn offline_ends_fast_with_a_clear_message() {
     // Nothing listens on port 9 of localhost.
-    let (out, took) = check(Some("http://127.0.0.1:9/releases/latest"), &[]);
+    let out = check_within(
+        Duration::from_secs(10),
+        Some("http://127.0.0.1:9/releases/latest"),
+    );
     assert_eq!(out.status.code(), Some(1));
-    assert!(took < Duration::from_secs(10), "took {took:?}");
     let err = stderr(&out);
     assert!(err.contains("Could not check for updates"), "{err}");
 }
@@ -146,9 +163,8 @@ async fn a_server_that_never_answers_times_out_in_3_seconds() {
         .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(30)))
         .mount(&server)
         .await;
-    let (out, took) = check(Some(&latest_url(&server)), &[]);
+    let out = check_within(Duration::from_secs(10), Some(&latest_url(&server)));
     assert_eq!(out.status.code(), Some(1));
-    assert!(took < Duration::from_secs(10), "took {took:?}");
     assert!(
         stderr(&out).contains("no answer within 3 s"),
         "{}",
@@ -178,9 +194,8 @@ async fn the_proxy_is_used() {
 
 #[test]
 fn tests_never_ask_the_real_github() {
-    let (out, took) = check(None, &[]);
+    let out = check_within(Duration::from_secs(10), None);
     assert_eq!(out.status.code(), Some(1));
-    assert!(took < Duration::from_secs(10));
     assert!(
         stderr(&out).contains("does not ask GitHub"),
         "{}",

@@ -4,6 +4,8 @@
 //! Output goes to `std::env::temp_dir()` so symlinks work even when the
 //! repository lives on a filesystem without them.
 
+mod common;
+
 use assert_cmd::Command;
 use kget::KgetError;
 use kget::fetch::TransferOptions;
@@ -675,7 +677,7 @@ async fn ollama_plain_output_and_digest_mismatch() {
 // ============================================================================
 
 fn kget(cfg: &Path) -> Command {
-    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("kget"));
+    let mut cmd = Command::new(common::kget());
     cmd.env("KGET_CONFIG_DIR", cfg)
         .env("KGET_KEYCHAIN", "off")
         .env_remove("HF_TOKEN")
