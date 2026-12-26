@@ -807,7 +807,70 @@ final class DaemonQueueTests: XCTestCase {
         try useRealDaemon()
         guard case .invalid(let message) = try expand(link("[1-99999]")) else { return XCTFail("no error") }
         XCTAssertTrue(message.contains("10000"), message)
-        XCTAssertEqual(try expand("http://127.0.0.1:\(port)/f[1-1].bin"), .none)
+    }
+
+    /// The limit is for a queue that stopped answering, not for a long list.
+    func testQuittingSendsTheWholePattern() throws {
+        try useRealDaemon()
+        connect()
+        let links = (1...1000).map { link("slow\($0).bin") }
+        XCTAssertTrue(manager.startDownloads(links, outputPath: dir.appendingPathComponent("dl").path, advanced: false))
+        XCTAssertTrue(waitUntil { self.manager.unconfirmed.count > 900 })
+        var quit = false
+        XCTAssertEqual(manager.queueAtQuit(limit: 0.4) { quit = true }, .terminateLater)
+        XCTAssertTrue(waitUntil(60) { quit })
+        XCTAssertEqual(manager.unconfirmed.count, 0)
+        XCTAssertEqual(try daemonJobs().count, 1000)
+    }
+
+    /// One change of the list for all of them, or the window freezes.
+    func testAQueueThatStopsFailsThePatternAtOnce() throws {
+        try useFakeWithoutDaemon()
+        manager.queueState = .connecting
+        XCTAssertTrue(manager.startDownloads((1...4000).map { "https://example.com/\($0)" }, outputPath: dir.path, advanced: false))
+        XCTAssertTrue(waitUntil { self.manager.downloads.count == 4000 })
+        manager.queueState = .unavailable("stopped")
+        var changes = 0
+        let watch = manager.$downloads.dropFirst().sink { _ in changes += 1 }
+        manager.sendWaiting()
+        watch.cancel()
+        XCTAssertEqual(changes, 1)
+        XCTAssertTrue(manager.downloads.allSatisfy { $0.status == .failed && $0.error != nil })
+        XCTAssertTrue(manager.unconfirmed.isEmpty)
+    }
+
+    func testAFolderRefusedLaterDoesNotSayTheAppDownloads() throws {
+        try useRealDaemon()
+        manager.startQueue() // the folder is not known yet
+        XCTAssertTrue(manager.startDownloads([link("fast1"), link("fast2")], outputPath: try newFolder("other").path, advanced: false))
+        XCTAssertTrue(waitUntil(30) { self.manager.downloads.count == 2 && self.manager.downloads.allSatisfy { $0.status == .failed } })
+        let error = try XCTUnwrap(manager.downloads[0].error)
+        XCTAssertTrue(error.contains("saves only in"), error)
+        XCTAssertFalse(error.contains("in the app"), error)
+        XCTAssertNil(manager.queueError)
+    }
+
+    func testAPasswordThatBreaksTheLinkStaysOutOfTheProcessAndTheScreen() throws {
+        try useFake(#"{"v":1,"event":"url_list","count":1,"urls":["x"],"outputs":[null]}"#)
+        for link in ["https://user:p/w@h/[1-2]", "https://user:p#w@h/[1-2]", "https://user:p?w@h/[1-2]", "https://user:/w@h/[1-2]"] {
+            guard case .invalid(let message) = try expand(link) else { return XCTFail(link) }
+            XCTAssertFalse(message.contains("w@"), message)
+            XCTAssertEqual(UrlPattern.shown(link), "https://h/[1-2]")
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: dir.appendingPathComponent("calls").path))
+        // Not a password: an "@" in the path, with a port, a pattern in it, or IPv6.
+        for link in ["https://h/@me/[1-2]", "https://h:80/@me/[1-2]", "https://h:80[1-2]/@me", "https://h:{80,81}/@me",
+                     "http://[::1]:80/a@b[1-2]", "http://[fe80::a]/a@b[1-2]", "https://s[1-9:2].h/a@b"] {
+            XCTAssertEqual(UrlPattern.shown(link), link)
+        }
+    }
+
+    func testAPatternOfOneFileGivesItsLink() throws {
+        try useRealDaemon()
+        XCTAssertEqual(try expand("http://u:p@127.0.0.1:\(port)/f[1-1].bin"), .one("http://u:p@127.0.0.1:\(port)/f1.bin"))
+        XCTAssertEqual(try expand(link(#"f\[1-2\].bin"#)), .one(link("f[1-2].bin")))
+        // Looks like one, but kget gives it back as it is.
+        XCTAssertEqual(try expand(link("f[x-].bin")), .none)
     }
 
     func testOrdinaryLinksAreNotTakenForPatterns() {

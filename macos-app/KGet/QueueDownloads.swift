@@ -34,17 +34,22 @@ extension DownloadManager {
 
     /// Closing the window never touches the downloads. This is only for
     /// quitting (Cmd+Q): the daemon goes on with the queue. Downloads it did
-    /// not take yet, because it is starting, get up to `limit` seconds;
-    /// `reply` runs if the answer is `.terminateLater`.
+    /// not take yet, because it is starting or they are many, get as long as
+    /// it needs, unless it takes none for `limit` seconds. `reply` runs if the answer is `.terminateLater`.
     func queueAtQuit(limit: TimeInterval = 10, reply: @escaping () -> Void) -> NSApplication.TerminateReply {
         guard !unconfirmed.isEmpty else { return .terminateNow }
-        waitForQueue(until: Date().addingTimeInterval(limit), then: reply)
+        waitForQueue(limit: limit, then: reply)
         return .terminateLater
     }
 
-    private func waitForQueue(until deadline: Date, then done: @escaping () -> Void) {
+    private func waitForQueue(limit: TimeInterval, then done: @escaping () -> Void) {
+        var left = unconfirmed.count, deadline = Date().addingTimeInterval(limit)
         // While the app waits to quit, only this run loop mode is served.
         let timer = Timer(timeInterval: 0.05, repeats: true) { [weak self] timer in
+            if let now = self?.unconfirmed.count, now < left {
+                left = now
+                deadline = Date().addingTimeInterval(limit)
+            }
             guard let self, !self.unconfirmed.isEmpty, Date() < deadline else {
                 timer.invalidate()
                 return done()
@@ -85,16 +90,24 @@ extension DownloadManager {
         // A few at a time, so none waits too long for its answer.
         var free = Self.maxSent - unconfirmed.values.filter { $0.step == .sent }.count
         let last = downloads.compactMap(\.queueJobId).max() ?? 0
+        var refused = Set<UUID>()
+        defer { failUnqueued(refused, "The download queue could not take it.") }
         for row in downloads.reversed() where unconfirmed[row.id]?.step == .waiting {
             guard row.status == .pending else { // cancelled meanwhile
                 unconfirmed[row.id] = nil
+                continue
+            }
+            let needsTorrent = row.isTorrent && !queue.hasTorrent
+            if unconfirmed[row.id]?.onlyInQueue == true, queueState != .connected || needsTorrent {
+                refused.insert(row.id)
+                if queueState == .connected { queueLacksTorrent = true }
                 continue
             }
             guard queueState == .connected else {
                 runHere(row.id) // the notice of the queue's state says why
                 continue
             }
-            if row.isTorrent && !queue.hasTorrent {
+            if needsTorrent {
                 queueLacksTorrent = true
                 runHere(row.id)
                 continue
@@ -125,9 +138,13 @@ extension DownloadManager {
         case .success(let snapshot):
             confirm(row, snapshot)
         case .failure(let error) where error.code == DaemonError.pathNotAllowed:
+            let place = "“\(queue.folder ?? "another folder")”"
+            if unconfirmed[row]?.onlyInQueue == true {
+                return failUnqueued([row], "The download queue saves only in \(place).")
+            }
             let name = downloads.first { $0.id == row }?.filename ?? ""
             runHere(row, because: "“\(name)” runs in the app, because the download queue saves only in "
-                + "“\(queue.folder ?? "another folder")”.")
+                + "\(place).")
         case .failure(let error) where [DaemonError.timeout, DaemonError.disconnected, DaemonError.shuttingDown]
             .contains(error.code):
             unconfirmed[row]?.step = .unknown
@@ -239,14 +256,22 @@ extension DownloadManager {
 
     // MARK: Without the queue
 
-    private func runHere(_ row: UUID, because reason: String? = nil) {
-        let sent = unconfirmed.removeValue(forKey: row)
-        guard let index = downloads.firstIndex(where: { $0.id == row }), downloads[index].status == .pending else { return }
-        if sent?.onlyInQueue == true {
-            downloads[index].status = .failed
-            downloads[index].error = reason ?? "The download queue could not take it."
-            return
+    /// For downloads that do not run in the app. The list changes once:
+    /// every change copies it and draws it again.
+    private func failUnqueued(_ rows: Set<UUID>, _ reason: String) {
+        guard !rows.isEmpty else { return }
+        rows.forEach { unconfirmed[$0] = nil }
+        var list = downloads
+        for index in list.indices where rows.contains(list[index].id) && list[index].status == .pending {
+            list[index].status = .failed
+            list[index].error = reason
         }
+        downloads = list
+    }
+
+    private func runHere(_ row: UUID, because reason: String? = nil) {
+        unconfirmed[row] = nil
+        guard let index = downloads.firstIndex(where: { $0.id == row }), downloads[index].status == .pending else { return }
         let download = downloads[index]
         if let reason { queueError = reason }
         executeDownload(download, advanced: download.isAdvanced)

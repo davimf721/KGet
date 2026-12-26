@@ -526,7 +526,12 @@ struct NewDownloadSheet: View {
         patternLinks == nil ? nil : downloadManager.patternProblem(folder: outputPath)
     }
 
-    var isISO: Bool { patternLinks == nil && url.lowercased().hasSuffix(".iso") }
+    /// The one file to download, if the link does not stand for several.
+    private var singleLink: String {
+        if case .one(let link) = pattern { return link }
+        return url
+    }
+    var isISO: Bool { patternLinks == nil && singleLink.lowercased().hasSuffix(".iso") }
 
     var body: some View {
         VStack(spacing: 20) {
@@ -676,7 +681,7 @@ struct NewDownloadSheet: View {
             return
         }
         let ok = downloadManager.startDownload(
-            url: url, outputPath: outputPath,
+            url: singleLink, outputPath: outputPath,
             advanced: useAdvancedMode, verifyISO: verifyChecksum,
             expectedSHA256: expectedSHA256
         )
