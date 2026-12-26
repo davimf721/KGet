@@ -266,39 +266,31 @@ jobs:
   package-manifests:
     name: Package manifests (winget and Scoop schemas)
     runs-on: ubuntu-latest
-    env:
-      # Official schemas at pinned commits, checked by SHA-256.
-      WINGET_SCHEMAS: https://raw.githubusercontent.com/microsoft/winget-cli/dafe5e7795c6b36e2a8cea86aa9fddec898df795/schemas/JSON/manifests/v1.28.0
-      SCOOP_SCHEMA: https://raw.githubusercontent.com/ScoopInstaller/Scoop/79669717fe3e53ba642ec073a45bbe53acb77b8e/schema.json
     steps:
       - uses: actions/checkout@v4
       - name: Test the Scoop bucket update
         run: python3 -B scripts/scoop_bucket_test.py
       - name: Fill the manifests from fake release files
         run: bash scripts/fake-release-manifests.sh fake out
-      - name: Check them against the winget and Scoop schemas
+      # The schemas are in the repository (packaging/schemas/), so a 503 from
+      # GitHub does not fail this job.
+      - name: Check the copy of the schemas
+        run: bash scripts/package-schemas.sh check
+      - name: Check the manifests against the schemas
         run: |
-          mkdir schemas
-          for kind in version installer defaultLocale; do
-            curl -fsSL --retry 3 -o "schemas/manifest.${kind}.1.28.0.json" "${WINGET_SCHEMAS}/manifest.${kind}.1.28.0.json"
-          done
-          curl -fsSL --retry 3 -o schemas/scoop.schema.json "$SCOOP_SCHEMA"
-          (cd schemas && sha256sum -c - <<'SUMS'
-          734c069c82470e3436d274fb381bfbe03e22f8fbfae2d2dd50df7dc055a3e061  manifest.defaultLocale.1.28.0.json
-          2caa4cd3a630c284b5ef750522e2e5861f751f376180b89cd29873eb30504ef4  manifest.installer.1.28.0.json
-          5c9fa37ebe70dd410114157d31e4d9e84451b2bb8890e1c4345b4c690406ee1a  manifest.version.1.28.0.json
-          64ec829c70758d3fba2c8c168a5901a64408a6493efda25f172b0fe4505caac0  scoop.schema.json
-          SUMS
-          )
           python3 -m venv venv
           venv/bin/pip install --quiet jsonschema==4.26.0 pyyaml==6.0.5
-          venv/bin/python -B scripts/check-package-manifests.py --out out --schemas schemas
+          venv/bin/python -B scripts/check-package-manifests.py --out out
       - uses: actions/upload-artifact@v4
         with:
           name: package-manifests-ci
           path: out
           include-hidden-files: true
           retention-days: 3
+      # Last, because it needs the network: only a real difference fails, an
+      # outage is a warning.
+      - name: Compare the copy of the schemas with its source
+        run: bash scripts/package-schemas.sh compare
 
   winget-validate:
     name: Package manifests (winget validate)
