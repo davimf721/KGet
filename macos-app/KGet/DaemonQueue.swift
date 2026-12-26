@@ -231,6 +231,8 @@ final class DaemonQueue {
     private(set) var folder: String?
     /// The connected daemon downloads torrents itself.
     private(set) var hasTorrent = false
+    /// The connected daemon can download a completed job again.
+    private(set) var hasRepeat = false
     /// Which daemon process answered last.
     private(set) var process: String?
     /// The connection is to another daemon process than the one before.
@@ -362,6 +364,7 @@ final class DaemonQueue {
                 self.folder = version["allow_outside_download_dir"] as? Bool == true
                     ? nil : version["download_dir"] as? String
                 self.hasTorrent = version["torrent_native"] as? Bool ?? false
+                self.hasRepeat = (version["methods"] as? [String])?.contains("repeat") ?? false
                 let process = "\(version["pid"] ?? "") \(version["started_at"] ?? "")"
                 if let last = self.process, last != process { self.onNewProcess?() }
                 self.process = process
@@ -471,16 +474,48 @@ extension DownloadManager {
         queue.call(method, ["id": job]) { [weak self] result in
             guard let self else { return }
             switch result {
-            case .success(let snapshot):
-                done?(snapshot)
-            case .failure(let error) where error.code == DaemonError.jobNotFound:
-                self.dropJob(job)
-            case .failure(let error) where error.code == DaemonError.invalidState:
-                // It changed state meanwhile: show the current one.
-                self.refreshJob(job)
-            case .failure(let error):
-                self.queueRemovals.removeValue(forKey: job)
-                self.queueError = error.message
+            case .success(let snapshot): done?(snapshot)
+            case .failure(let error): self.queueActionFailed(job, error)
+            }
+        }
+    }
+
+    private func queueActionFailed(_ job: UInt64, _ error: DaemonError) {
+        switch error.code {
+        case DaemonError.jobNotFound: dropJob(job)
+        // It changed state meanwhile: show the current one.
+        case DaemonError.invalidState: refreshJob(job)
+        default:
+            queueRemovals.removeValue(forKey: job)
+            queueError = error.message
+        }
+    }
+
+    /// Whether downloading again replaces the file of the first download.
+    /// False saves the new one beside it, as "name (1)".
+    static let repeatReplacesFile = false
+
+    /// A daemon older than this app may not know how to.
+    func canRepeat(_ download: Download) -> Bool {
+        download.isRepeatable && queueState == .connected && queue.hasRepeat
+    }
+
+    /// Downloads a completed job again, as a new one: its row comes with the
+    /// daemon's events. The daemon does it, because only it has the user and
+    /// password of the link.
+    func repeatDownload(_ download: Download) {
+        // A second click before the answer would make a third file.
+        guard let job = download.queueJobId, canRepeat(download), repeatingJobs.insert(job).inserted else { return }
+        queueError = nil
+        queue.call("repeat", ["id": job, "replace": Self.repeatReplacesFile]) { [weak self] result in
+            guard let self else { return }
+            self.repeatingJobs.remove(job)
+            guard case .failure(let error) = result else { return }
+            if error.code == DaemonError.pathNotAllowed {
+                self.queueError = "“\(download.filename)” was not downloaded again, because the download queue "
+                    + "cannot save where the first one is. (\(error.message))"
+            } else {
+                self.queueActionFailed(job, error)
             }
         }
     }
@@ -591,6 +626,7 @@ extension DownloadManager {
             isTorrent: isTorrent,
             isAdvanced: job["advanced"] as? Bool ?? false)
         row.queueJobId = id
+        row.handedOff = snapshot["handed_off"] as? Bool ?? false
         if let saved {
             row.fullFilePath = saved
         } else if ["http", "ftp", "sftp", "webdav"].contains(snapshot["protocol"] as? String), !output.isEmpty {

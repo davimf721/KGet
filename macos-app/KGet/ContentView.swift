@@ -953,6 +953,9 @@ struct DownloadRowView: View {
         if download.canRestart {
             Button("Restart") { downloadManager.retryDownload(download) }
         }
+        if downloadManager.canRepeat(download) {
+            Button("Download Again") { downloadManager.repeatDownload(download) }
+        }
         Divider()
         Button("Remove", role: .destructive) { onDelete(download) }
     }

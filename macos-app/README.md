@@ -28,7 +28,8 @@ A native macOS frontend for KGet built with SwiftUI, providing deep system integ
 ### System Integration
 - **Download queue** — shows and controls the queue of the background daemon (`kget daemon`), shared with the command
   line and the browser extension; the app starts the daemon when it opens, and sends it every new download. They go on with
-  the window closed or the app quit. The app runs a download itself only when the daemon cannot take it, and says why
+  the window closed or the app quit. **Download Again**, in the menu of a completed download, keeps the first file and
+  saves the new one as `name (1)`. The app runs a download itself only when the daemon cannot take it, and says why
 - **Menu bar icon** — always accessible, with the number of downloads running; its panel lists the active downloads and
   takes a URL
 - **Share Extension** — share URLs from Safari (or any app) to KGet's New Download sheet
