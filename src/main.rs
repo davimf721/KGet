@@ -38,6 +38,7 @@ use kget::config::Config;
 use kget::daemon::cli as daemon_cli;
 use kget::daemon::protocol::SubmitParams;
 use kget::protocol::Protocol;
+use kget::queue::redact_urls_in_text;
 use kget::runner::{self, DownloadJob, Reporter, RunContext};
 use kget::utils;
 use kget::ytdlp::VideoQuality;
@@ -477,7 +478,8 @@ enum DaemonAction {
 enum ConfigAction {
     /// Save one setting; an empty value goes back to the default
     Set {
-        /// daemon.download_dir, ytdlp_path or bandwidth.limit (whole queue, bytes per second or 500K, 2M)
+        /// daemon.download_dir, ytdlp_path, bandwidth.limit (whole queue, bytes per second or 500K, 2M)
+        /// or optimization.auto_referer (true or false)
         key: String,
         /// New value ("" = the default)
         #[arg(allow_hyphen_values = true)]
@@ -1056,7 +1058,7 @@ fn main() {
                 eprintln!("Download cancelled; run the same command again to resume.");
                 130
             } else {
-                eprintln!("Error: {e}");
+                eprintln!("Error: {}", redact_urls_in_text(&e.to_string()));
                 1
             }
         }
@@ -1065,16 +1067,13 @@ fn main() {
 }
 
 /// `kget --preview-zip`; returns the exit code.
-fn preview_zip(args: &Args, mut config: Config) -> i32 {
-    // A proxy password saved with `--save-config` lives in the keychain.
-    kget::credentials::fill_proxy_password(&mut config.proxy);
-    let run = || -> Result<_, BoxError> {
-        let options = kget::http::ClientOptions::with_timeout_secs(args.timeout);
-        let client = kget::http::build_download_client(&config.proxy, &options)?;
-        let headers = runner::parse_extra_headers(&args.header);
-        kget::zip_preview::inspect_zip_target(&args.url, &client, &headers)
+fn preview_zip(args: &Args, config: &Config) -> i32 {
+    let options = kget::ZipPreviewOptions {
+        headers: runner::parse_extra_headers(&args.header),
+        timeout_secs: args.timeout,
+        ..kget::ZipPreviewOptions::from_config(config)
     };
-    match run() {
+    match kget::preview_zip(&args.url, &options) {
         Ok(entries) if args.jsonl => {
             println!("{}", kget::zip_preview::zip_preview_json_line(&entries));
             0
@@ -1086,14 +1085,14 @@ fn preview_zip(args: &Args, mut config: Config) -> i32 {
         Err(e) if args.jsonl => {
             kget::events::JsonEvent::Error {
                 code: "zip_preview_failed".into(),
-                message: e.to_string(),
+                message: redact_urls_in_text(&e.to_string()),
                 retryable: false,
             }
             .emit();
             1
         }
         Err(e) => {
-            eprintln!("Error: {e}");
+            eprintln!("Error: {}", redact_urls_in_text(&e.to_string()));
             1
         }
     }
@@ -1128,7 +1127,7 @@ fn expand_url(args: &Args, config: &Config) -> Result<i32, BoxError> {
         Err((code, e)) if args.jsonl => {
             kget::events::JsonEvent::Error {
                 code,
-                message: e.to_string(),
+                message: redact_urls_in_text(&e.to_string()),
                 retryable: false,
             }
             .emit();
@@ -1193,7 +1192,16 @@ fn quit_quietly_on_a_closed_stdout() {
 }
 
 fn real_main() -> Result<i32, BoxError> {
-    let args = on_parse_stack(Args::parse)?;
+    let args = on_parse_stack(Args::try_parse)?.unwrap_or_else(|e| {
+        // It repeats what was typed, a URL with its password included.
+        let text = e.render().to_string();
+        let clean = redact_urls_in_text(&text);
+        if clean == text {
+            e.exit();
+        }
+        eprint!("{clean}");
+        std::process::exit(e.exit_code())
+    });
     if let Some(Command::Tui(t)) = &args.command {
         // Global flags (`--proxy`, `--limit`…) apply to in-process downloads.
         let mut config = Config::load()?;
@@ -1283,7 +1291,7 @@ fn real_main() -> Result<i32, BoxError> {
         }
         quit_quietly_on_a_closed_stdout();
         args.overrides().apply(&mut config);
-        return Ok(preview_zip(&args, config));
+        return Ok(preview_zip(&args, &config));
     }
 
     if args.expand_url {

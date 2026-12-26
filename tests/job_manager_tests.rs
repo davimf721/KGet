@@ -543,3 +543,39 @@ async fn files_of_a_rule_stay_in_its_folder() {
         assert_eq!(bodies, ["first", "second", "third"], "{at_a_time}");
     }
 }
+
+/// One folder under two names (`/var` and `/private/var` on macOS, a link to
+/// a folder anywhere) is still one folder.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_with_two_names_does_not_share_a_file() {
+    for new_folder in [false, true] {
+        let (server, dir) = two_files(1500).await;
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        // A folder that the first download creates.
+        let sub = if new_folder { "new/f.bin" } else { "f.bin" };
+        for (one, other) in [(&real, &link), (&link, &real)] {
+            let m = manager(2);
+            let first = submit(&m, &server, "a/f.bin", &one.join(sub));
+            let end = std::time::Instant::now() + Duration::from_secs(10);
+            while m.get(first).unwrap().started_at.is_none() {
+                assert!(std::time::Instant::now() < end);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            std::thread::sleep(Duration::from_millis(300));
+            let second = submit(&m, &server, "b/f.bin", &other.join(sub));
+            for id in [first, second] {
+                let info = m.wait(id, WAIT).unwrap();
+                assert_eq!(info.state, DownloadState::Completed, "{info:?}");
+            }
+            let folder = real.join(sub).parent().unwrap().to_path_buf();
+            assert_eq!(files(&folder), both());
+            for (name, _) in both() {
+                std::fs::remove_file(folder.join(name)).unwrap();
+            }
+        }
+    }
+}

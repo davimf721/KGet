@@ -1,6 +1,6 @@
 <img width="1000" height="500" alt="KGet Banner" src="https://github.com/user-attachments/assets/d0888e3f-90a2-42d6-a9aa-b216dc36f1f4" />
 
-# KGet v1.9.2
+# KGet v1.9.3
 
 **A fast, modern download manager written in Rust.**  
 HTTP/HTTPS · FTP/SFTP · WebDAV · BitTorrent · Metalink · yt-dlp · Hugging Face · Ollama · CLI · TUI · GUI · MCP · Library
@@ -94,7 +94,7 @@ Most download tools are either too simple (single-connection wget-clones) or too
 - **Interactive REPL** (`--interactive`) — every CLI download option, batch, retry, checksums, Tab completion, persistent history, Ctrl+C to pause
 
 ### GUIs
-- **Native macOS app** — SwiftUI, `NavigationSplitView` sidebar, clipboard monitor, drag-and-drop URLs, speed sparkline, history tab, Share Extension, menu bar
+- **Native macOS app** — SwiftUI, `NavigationSplitView` sidebar, clipboard monitor, drag-and-drop URLs, speed sparkline, history tab, ZIP contents before downloading, Share Extension, menu bar
 - **Cross-platform egui GUI** (`kget-gui`, or `kget --gui`) — Apple-inspired design, system-adaptive dark/light, sidebar navigation, shimmer progress bar
 - **Terminal UI** (`kget tui`) — full-screen queue, details and history in any terminal
 - **Browser extension** — Chrome, Edge, Brave, Firefox: send links (or every download) to KGet
@@ -151,14 +151,14 @@ brew trust davimf721/kget
 ### Pre-built binaries
 
 Download the latest release from [Releases](https://github.com/davimf721/KGet/releases):
-- **macOS app** — `KGet-1.9.2-macOS-Native.dmg` (native SwiftUI app for Apple Silicon, no Rust needed)
-- **Windows installer** — `KGet-1.9.2-windows-x64.msi` (desktop app, Start menu shortcut, optional `kget` in PATH)
-- **Linux packages** — `KGet-1.9.2-x86_64.AppImage` (any distro) and `kget_1.9.2_amd64.deb` (Debian, Ubuntu); both need glibc 2.35 or newer
-- **Desktop app without installing** — `kget-1.9.2-linux-x64-gui` / `.tar.gz` (Linux x86_64), `kget-1.9.2-windows-x64-gui.exe` / `.zip` (Windows x64)
-- **macOS CLI** — `kget-1.9.2-macos-arm64` (Apple Silicon) / `kget-1.9.2-macos-x64` (Intel)
-- **Linux CLI** — `kget-1.9.2-linux-x64`, `kget-1.9.2-linux-x64-static` (musl), `kget-1.9.2-linux-arm64`
-- **Windows CLI** — `kget-1.9.2-windows-x64.exe` / `.zip`
-- Verify with `SHA256SUMS-1.9.2.txt`
+- **macOS app** — `KGet-1.9.3-macOS-Native.dmg` (native SwiftUI app for Apple Silicon, no Rust needed)
+- **Windows installer** — `KGet-1.9.3-windows-x64.msi` (desktop app, Start menu shortcut, optional `kget` in PATH)
+- **Linux packages** — `KGet-1.9.3-x86_64.AppImage` (any distro) and `kget_1.9.3_amd64.deb` (Debian, Ubuntu); both need glibc 2.35 or newer
+- **Desktop app without installing** — `kget-1.9.3-linux-x64-gui` / `.tar.gz` (Linux x86_64), `kget-1.9.3-windows-x64-gui.exe` / `.zip` (Windows x64)
+- **macOS CLI** — `kget-1.9.3-macos-arm64` (Apple Silicon) / `kget-1.9.3-macos-x64` (Intel)
+- **Linux CLI** — `kget-1.9.3-linux-x64`, `kget-1.9.3-linux-x64-static` (musl), `kget-1.9.3-linux-arm64`
+- **Windows CLI** — `kget-1.9.3-windows-x64.exe` / `.zip`
+- Verify with `SHA256SUMS-1.9.3.txt`
 
 ### From crates.io
 
@@ -636,7 +636,7 @@ Run `kget --help` for the full list.
 | `--save-credentials` | Save the passwords this download uses in the system keychain |
 | `--credentials <action> [target]` | `list`, `status`, `add <target>`, `delete <target>` |
 | `-H, --header "Name: Value"` | Extra HTTP header (repeatable) |
-| `--no-auto-referer` | Do not send the URL's origin as `Referer` with HTTP downloads; config: `optimization.auto_referer` |
+| `--no-auto-referer` | Do not send the URL's origin as `Referer` with HTTP downloads and `--preview-zip`; config: `optimization.auto_referer` |
 | `--sha256 <hash>` | Verify SHA-256 after download |
 | `--checksum <alg:hex>` | Verify with sha256, sha512, sha1, md5 or blake3 |
 | `--checksum-url <url>` | Verify against a checksum file (GNU, BSD or hash-only) |
@@ -677,7 +677,7 @@ Run `kget --help` for the full list.
 | Subcommand | Description |
 |------------|-------------|
 | `kget daemon [--foreground] [status\|stop]` | Background download daemon |
-| `kget config set KEY VALUE [--json]` | Save `daemon.download_dir`, `ytdlp_path` or `bandwidth.limit` (whole queue) in `config.json` and tell the running daemon |
+| `kget config set KEY VALUE [--json]` | Save `daemon.download_dir`, `ytdlp_path`, `bandwidth.limit` (whole queue) or `optimization.auto_referer` (`true` or `false`) in `config.json` and tell the running daemon |
 | `kget queue add\|list\|status\|cancel\|pause\|resume\|rm\|watch` | Manage the daemon's queue |
 | `kget mcp [--root DIR]` | MCP server for AI agents (stdio) |
 | `kget tui [--daemon\|--local]` | Terminal UI |
@@ -691,13 +691,13 @@ KGet is also a reusable Rust library. Add it to your project:
 
 ```toml
 [dependencies]
-Kget = "1.9.2"
+Kget = "1.9.3"
 
 # Optional: torrent client
-Kget = { version = "1.9.2", features = ["torrent-native"] }
+Kget = { version = "1.9.3", features = ["torrent-native"] }
 
 # Optional: async API
-Kget = { version = "1.9.2", features = ["async"] }
+Kget = { version = "1.9.3", features = ["async"] }
 ```
 
 ### Builder API (recommended)

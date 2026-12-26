@@ -4,6 +4,8 @@
 //! History recording is disabled so the tests never touch the user's
 //! config directory.
 
+mod common;
+
 use kget::jobs::{DownloadState, JobManager};
 use kget::runner::DownloadJob;
 use std::io::{BufRead, BufReader, Write};
@@ -300,7 +302,7 @@ fn cli_ctrl_c_cancels_ftp_cleanly_and_the_next_run_resumes() {
     // stderr goes to a file: an unread pipe fills up and blocks kget.
     let stderr_path = dir.path().join("stderr.txt");
     let run = |jsonl: bool| {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_kget"));
+        let mut cmd = Command::new(common::kget());
         cmd.env("KGET_CONFIG_DIR", dir.path().join("config"))
             .env("KGET_KEYCHAIN", "off")
             .arg(server.url("file.bin"))
@@ -315,14 +317,6 @@ fn cli_ctrl_c_cancels_ftp_cleanly_and_the_next_run_resumes() {
         }
         cmd.spawn().unwrap()
     };
-
-    // The first launch of a freshly built binary can take seconds (macOS
-    // checks new executables); keep it out of the timed waits.
-    let warm = Command::new(env!("CARGO_BIN_EXE_kget"))
-        .arg("--version")
-        .output()
-        .unwrap();
-    assert!(warm.status.success());
 
     let mut resumed_at = Vec::new();
     for jsonl in [false, true] {
@@ -381,7 +375,7 @@ fn cli_ctrl_c_without_c_says_to_add_c() {
     let out = dir.path().join("plain.bin");
     let stderr_path = dir.path().join("stderr.txt");
     let run = |resume: bool| {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_kget"));
+        let mut cmd = Command::new(common::kget());
         cmd.env("KGET_CONFIG_DIR", dir.path().join("config"))
             .env("KGET_KEYCHAIN", "off")
             .arg(server.url("file.bin"))
@@ -395,12 +389,6 @@ fn cli_ctrl_c_without_c_says_to_add_c() {
         }
         cmd.spawn().unwrap()
     };
-    let warm = Command::new(env!("CARGO_BIN_EXE_kget"))
-        .arg("--version")
-        .output()
-        .unwrap();
-    assert!(warm.status.success());
-
     let mut child = run(false);
     wait_for("256 KiB", Duration::from_secs(20), || {
         if let Ok(Some(status)) = child.try_wait() {
@@ -612,7 +600,7 @@ fn sha256_of(bytes: &[u8]) -> String {
 /// Run the `kget` binary with its own config directory (and so its own
 /// history); returns success and the JSONL events.
 fn kget_cli(config: &Path, args: &[&str]) -> (bool, Vec<serde_json::Value>) {
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_kget"))
+    let out = std::process::Command::new(common::kget())
         .env("KGET_CONFIG_DIR", config)
         .env("KGET_KEYCHAIN", "off")
         .args(args)
@@ -628,7 +616,7 @@ fn kget_cli(config: &Path, args: &[&str]) -> (bool, Vec<serde_json::Value>) {
 }
 
 fn history(config: &Path) -> Vec<serde_json::Value> {
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_kget"))
+    let out = std::process::Command::new(common::kget())
         .env("KGET_CONFIG_DIR", config)
         .env("KGET_KEYCHAIN", "off")
         .args(["--history", "--json"])

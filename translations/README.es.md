@@ -1,6 +1,6 @@
 <img width="1000" height="500" alt="KGet Banner" src="https://github.com/user-attachments/assets/d0888e3f-90a2-42d6-a9aa-b216dc36f1f4" />
 
-# KGet v1.9.2
+# KGet v1.9.3
 
 **Un gestor de descargas rápido y moderno escrito en Rust.**  
 HTTP/HTTPS · FTP/SFTP · WebDAV · BitTorrent · Metalink · yt-dlp · Hugging Face · Ollama · CLI · TUI · GUI · MCP · Biblioteca
@@ -87,7 +87,7 @@ La mayoría de las herramientas de descarga son demasiado simples (clones de wge
 - **REPL interactivo** (`--interactive`) — todas las opciones de descarga de la CLI, lotes, retry, checksums, autocompletado con Tab, historial persistente, Ctrl+C para pausar
 
 ### GUIs
-- **App macOS nativa** — SwiftUI, sidebar `NavigationSplitView`, monitor de portapapeles, drag-and-drop de URLs, sparkline de velocidad, pestaña de historial, Share Extension, menú bar
+- **App macOS nativa** — SwiftUI, sidebar `NavigationSplitView`, monitor de portapapeles, drag-and-drop de URLs, sparkline de velocidad, pestaña de historial, contenido de un ZIP antes de descargar, Share Extension, menú bar
 - **GUI multiplataforma egui** (`kget-gui`, o `kget --gui`) — diseño inspirado en Apple, modo oscuro/claro adaptativo, navegación en sidebar, barra de progreso con shimmer
 - **Interfaz de terminal** (`kget tui`) — cola, detalles e historial a pantalla completa en cualquier terminal
 - **Extensión de navegador** — Chrome, Edge, Brave, Firefox: envía enlaces (o todas las descargas) a KGet
@@ -116,14 +116,14 @@ brew install davimf721/kget/kget --with-gui --with-torrent # todas las caracter�
 ### Binarios precompilados
 
 Descarga la última versión desde [Releases](https://github.com/davimf721/KGet/releases):
-- **App para macOS** — `KGet-1.9.2-macOS-Native.dmg` (app SwiftUI nativa para Apple Silicon, sin necesidad de Rust)
-- **Instalador para Windows** — `KGet-1.9.2-windows-x64.msi` (app de escritorio, acceso directo en el menú Inicio, `kget` en el PATH opcional)
-- **Paquetes de Linux** — `KGet-1.9.2-x86_64.AppImage` (cualquier distro) y `kget_1.9.2_amd64.deb` (Debian, Ubuntu); los dos necesitan glibc 2.35 o posterior
-- **App de escritorio sin instalar** — `kget-1.9.2-linux-x64-gui` / `.tar.gz` (Linux x86_64), `kget-1.9.2-windows-x64-gui.exe` / `.zip` (Windows x64)
-- **CLI para macOS** — `kget-1.9.2-macos-arm64` (Apple Silicon) / `kget-1.9.2-macos-x64` (Intel)
-- **CLI para Linux** — `kget-1.9.2-linux-x64`, `kget-1.9.2-linux-x64-static` (musl), `kget-1.9.2-linux-arm64`
-- **CLI para Windows** — `kget-1.9.2-windows-x64.exe` / `.zip`
-- Verifica con `SHA256SUMS-1.9.2.txt`
+- **App para macOS** — `KGet-1.9.3-macOS-Native.dmg` (app SwiftUI nativa para Apple Silicon, sin necesidad de Rust)
+- **Instalador para Windows** — `KGet-1.9.3-windows-x64.msi` (app de escritorio, acceso directo en el menú Inicio, `kget` en el PATH opcional)
+- **Paquetes de Linux** — `KGet-1.9.3-x86_64.AppImage` (cualquier distro) y `kget_1.9.3_amd64.deb` (Debian, Ubuntu); los dos necesitan glibc 2.35 o posterior
+- **App de escritorio sin instalar** — `kget-1.9.3-linux-x64-gui` / `.tar.gz` (Linux x86_64), `kget-1.9.3-windows-x64-gui.exe` / `.zip` (Windows x64)
+- **CLI para macOS** — `kget-1.9.3-macos-arm64` (Apple Silicon) / `kget-1.9.3-macos-x64` (Intel)
+- **CLI para Linux** — `kget-1.9.3-linux-x64`, `kget-1.9.3-linux-x64-static` (musl), `kget-1.9.3-linux-arm64`
+- **CLI para Windows** — `kget-1.9.3-windows-x64.exe` / `.zip`
+- Verifica con `SHA256SUMS-1.9.3.txt`
 
 ### Desde crates.io
 
@@ -479,7 +479,7 @@ Ejecuta `kget --help` para la lista completa.
 | `--save-credentials` | Guarda en el llavero las contraseñas que usa esta descarga |
 | `--credentials <acción> [destino]` | `list`, `status`, `add <destino>`, `delete <destino>` |
 | `-H, --header "Nombre: Valor"` | Header HTTP extra (repetible) |
-| `--no-auto-referer` | No envía el origen de la URL como `Referer` en las descargas HTTP; config: `optimization.auto_referer` |
+| `--no-auto-referer` | No envía el origen de la URL como `Referer` en las descargas HTTP y en `--preview-zip`; config: `optimization.auto_referer` |
 | `--sha256 <hash>` | Verificar SHA-256 después de la descarga |
 | `--checksum <alg:hex>` | Verificar con sha256, sha512, sha1, md5 o blake3 |
 | `--checksum-url <url>` | Verificar contra un archivo de checksums (GNU, BSD o solo hash) |
@@ -534,7 +534,7 @@ KGet también es una biblioteca Rust reutilizable. Agrégala a tu proyecto:
 
 ```toml
 [dependencies]
-Kget = "1.9.2"
+Kget = "1.9.3"
 ```
 
 ### API Builder (recomendada)

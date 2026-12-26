@@ -212,7 +212,9 @@ fails. The test DMG of pull requests (`ci.yml`) never gets these secrets and is 
 | `../scripts/package-manifests.py` | fills the templates |
 | `../scripts/update-scoop-bucket.py` | puts the filled Scoop manifest into the bucket (tests: `scoop_bucket_test.py`) |
 | `../scripts/msi-product-code.ps1` | reads the MSI ProductCode (Windows) |
+| `schemas/` | copies of the winget and Scoop schemas |
 | `../scripts/check-package-manifests.py` | schema check (CI) |
+| `../scripts/package-schemas.sh` | checks, compares and updates `schemas/` (CI) |
 | `../scripts/fake-release-manifests.sh` | fills the templates from stand-in files (CI) |
 | `../.github/actions/macos-dmg/action.yml` | builds, and with the `APPLE_*` secrets signs and notarizes, the macOS DMG |
 | `../scripts/notarize.sh` | notarizes and staples the app and the DMG with the API key |
