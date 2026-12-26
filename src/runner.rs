@@ -766,20 +766,38 @@ impl FirstFile {
         let name = file.file_name().unwrap_or_default().to_string_lossy();
         let id = hex::encode(&<sha2::Sha256 as sha2::Digest>::digest(name.as_bytes())[..6]);
         let kept = file.with_file_name(format!(".kget-{id}.old"));
-        // Left by a KGet that was killed: it is the first file, and the one
-        // in its place was not checked.
-        if !kept.exists() {
-            if !file.is_file() {
-                return Ok(None);
+        // Left by a KGet that was killed. The file may have changed since, and
+        // nothing tells which one is good: keep both.
+        if kept.is_file() {
+            if !file.exists() {
+                std::fs::rename(&kept, &file)?;
+            } else if same_content(&kept, &file)? {
+                std::fs::remove_file(&kept)?;
+            } else {
+                std::fs::rename(&kept, utils::numbered_path(&file, Path::exists))?;
             }
-            crate::dedupe::link_or_copy(&file, &kept)?;
         }
+        if !file.is_file() {
+            return Ok(None);
+        }
+        crate::dedupe::link_or_copy(&file, &kept)?;
         Ok(Some(Self { file, kept }))
     }
 
     /// The new file is good.
     fn discard(self) {
         let _ = std::fs::remove_file(&self.kept);
+    }
+}
+
+fn same_content(a: &Path, b: &Path) -> std::io::Result<bool> {
+    if std::fs::metadata(a)?.len() != std::fs::metadata(b)?.len() {
+        return Ok(false);
+    }
+    let hash = |p| compute_checksum(p, &ChecksumAlgorithm::Sha256);
+    match (hash(a), hash(b)) {
+        (Ok(a), Ok(b)) => Ok(a == b),
+        (Err(e), _) | (_, Err(e)) => Err(std::io::Error::other(e.to_string())),
     }
 }
 
@@ -2028,6 +2046,50 @@ mod tests {
     use super::*;
 
     /// KGE-120: the event behind the JSONL output and the frontends.
+    /// A KGet that was killed left its copy; the file may have changed since.
+    #[test]
+    fn a_copy_left_behind_never_costs_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("f.bin");
+        let mut job = DownloadJob::new("http://127.0.0.1:9/f.bin");
+        job.output = Some(file.to_string_lossy().into_owned());
+        job.checksum = Some((ChecksumAlgorithm::Md5, "00".into()));
+        let keep = || FirstFile::keep(&job, Protocol::Http).unwrap().unwrap();
+        let read = |name: &str| std::fs::read_to_string(dir.path().join(name)).ok();
+        let count = || std::fs::read_dir(dir.path()).unwrap().count();
+        // Killed: neither dropped nor discarded.
+        let killed = || std::mem::forget(keep());
+        // Files are replaced by a rename, never written in place.
+        let replace = |text: &str| {
+            let part = dir.path().join("f.bin.part");
+            std::fs::write(&part, text).unwrap();
+            std::fs::rename(&part, &file).unwrap();
+        };
+
+        // Killed before the new file came: the copy is the same file.
+        replace("v1");
+        killed();
+        drop(keep());
+        assert_eq!((read("f.bin").as_deref(), count()), (Some("v1"), 1));
+
+        // Replaced since: both are kept, and the current one comes back.
+        killed();
+        replace("v2");
+        let first = keep();
+        replace("bad");
+        drop(first);
+        assert_eq!(read("f.bin").as_deref(), Some("v2"));
+        assert_eq!(read("f (1).bin").as_deref(), Some("v1"));
+        assert_eq!(count(), 2);
+
+        // Killed after the bad file was removed.
+        killed();
+        std::fs::remove_file(&file).unwrap();
+        drop(keep());
+        assert_eq!(read("f.bin").as_deref(), Some("v2"));
+        assert_eq!(count(), 2);
+    }
+
     #[test]
     fn only_a_complete_torrent_is_100_percent() {
         let percent = |downloaded, size| {
