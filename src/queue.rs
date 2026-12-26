@@ -61,7 +61,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 pub const MAX_ENTRIES: usize = 10_000;
 
 /// Current database schema version (`PRAGMA user_version`).
-pub const SCHEMA_VERSION: i32 = 2;
+pub const SCHEMA_VERSION: i32 = 3;
 
 /// How long a writer waits for another process holding the database lock.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(15);
@@ -764,6 +764,8 @@ const MIGRATIONS: &[&str] = &[
     // v2: tags (stored as ",a,b,") and duplicate lookups by content hash
     "ALTER TABLE history ADD COLUMN tags TEXT NOT NULL DEFAULT '';
     CREATE INDEX IF NOT EXISTS history_sha256 ON history(sha256);",
+    // v3: no credentials in stored errors and URLs, see `remove_credentials`
+    "",
 ];
 
 const COLUMNS: &str = "id, url, filename, output_dir, status, bytes_total, sha256, \
@@ -863,10 +865,29 @@ impl HistoryStore {
         for sql in MIGRATIONS.iter().skip(version.max(0) as usize) {
             tx.execute_batch(sql)?;
         }
-        if version < SCHEMA_VERSION {
-            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        let old_rows = (1..3).contains(&version);
+        if old_rows {
+            remove_credentials(&tx)?;
+            clean_old_json(&self.path.with_file_name("history.json"));
         }
-        tx.commit()
+        if !old_rows && version < SCHEMA_VERSION {
+            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        } else if version < 2 {
+            tx.pragma_update(None, "user_version", 2)?;
+        }
+        tx.commit()?;
+        // Version 3 only once the old text is out of the file too. If another
+        // process is using it, the next start tries again.
+        if old_rows {
+            self.conn.busy_timeout(Duration::from_secs(1))?;
+            let done = rewrite_file(&self.conn).unwrap_or(false);
+            self.conn.busy_timeout(BUSY_TIMEOUT)?;
+            if done {
+                self.conn
+                    .pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            }
+        }
+        Ok(())
     }
 
     /// Import `history.json` from KGet ≤ 1.7 (also covers an old binary
@@ -891,6 +912,7 @@ impl HistoryStore {
                 Ok(v) => v,
                 Err(_) => {
                     let _ = std::fs::rename(&json, json.with_extension("json.corrupt"));
+                    clean_old_json(&json);
                     return Ok(());
                 }
             }
@@ -904,6 +926,7 @@ impl HistoryStore {
         prune(&tx)?;
         tx.commit()?;
         let _ = std::fs::rename(&json, json.with_extension("json.bak"));
+        clean_old_json(&json);
         let _ = std::fs::remove_file(json.with_extension("lock"));
         Ok(())
     }
@@ -1055,6 +1078,48 @@ fn finalise(entry: &mut HistoryEntry, status: EntryStatus, error: Option<String>
         && ms > 0
     {
         entry.avg_speed = Some((bytes as u128 * 1000 / ms as u128).min(u64::MAX as u128) as u64);
+    }
+}
+
+/// Rebuild the database file from its rows: what was updated or deleted
+/// stays readable in the free space of the pages, and in the write-ahead
+/// log, until something overwrites it. `false` if another connection kept the
+/// log from being emptied.
+fn rewrite_file(conn: &Connection) -> rusqlite::Result<bool> {
+    conn.execute_batch("VACUUM")?;
+    let busy: i64 = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
+    Ok(busy == 0)
+}
+
+/// KGet 1.9.2 and older kept the user name and password of a URL in the
+/// `error` of a failed download, and in the `url` when it was not valid.
+fn remove_credentials(conn: &Connection) -> rusqlite::Result<()> {
+    let mut rows = conn.prepare("SELECT seq, url, error FROM history")?;
+    let mut update = conn.prepare("UPDATE history SET url = ?2, error = ?3 WHERE seq = ?1")?;
+    let mut rows = rows.query([])?;
+    while let Some(row) = rows.next()? {
+        let (seq, url, error): (i64, String, Option<String>) =
+            (row.get(0)?, row.get(1)?, row.get(2)?);
+        let clean = (redact_url(&url), error.as_deref().map(redact_urls_in_text));
+        if (&clean.0, &clean.1) != (&url, &error) {
+            update.execute(params![seq, clean.0, clean.1])?;
+        }
+    }
+    Ok(())
+}
+
+/// Remove the credentials of URLs from the files that the import of `json`
+/// (KGet 1.7) leaves next to it.
+fn clean_old_json(json: &Path) {
+    for left in ["json.bak", "json.corrupt"] {
+        let path = json.with_extension(left);
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let clean = redact_urls_in_text(&text);
+        if clean != text {
+            let _ = crate::config::write_atomic(&path, clean.as_bytes(), true);
+        }
     }
 }
 
@@ -1317,4 +1382,130 @@ fn civil_date(days: u64) -> (u64, u64, u64) {
     let m = if mp < 10 { mp + 3 } else { mp - 9 }; // month [1, 12]
     let y = if m <= 2 { y + 1 } else { y };
     (y as u64, m, d)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_password_of_an_old_row_is_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.db");
+        // As KGet 1.9.2 wrote them: enough rows for free space in the pages,
+        // with some updated and some deleted.
+        {
+            let mut store = HistoryStore::open(&path).unwrap();
+            store
+                .conn
+                .pragma_update(None, "secure_delete", "OFF")
+                .unwrap();
+            for n in 0..60 {
+                let mut e = HistoryEntry::new("http://h/f", ".", None);
+                e.id = format!("id{n}");
+                store.insert(&e).unwrap();
+                let error = format!("HTTP error 401 for http://me:marked-pw@h/{n}");
+                store
+                    .conn
+                    .execute(
+                        "UPDATE history SET error = ?1, url = 'http://me:marked-pw@h:99999/f'
+                         WHERE id = ?2",
+                        params![error, e.id],
+                    )
+                    .unwrap();
+            }
+            store
+                .conn
+                .execute_batch(
+                    "UPDATE history SET error = error || ' again and again' WHERE seq % 3 = 0;
+                     DELETE FROM history WHERE seq % 5 = 0;
+                     PRAGMA user_version = 2;",
+                )
+                .unwrap();
+        }
+        assert!(files_with_password(dir.path()) > 0);
+        // Left by the import in an older version.
+        let bak = dir.path().join("history.json.bak");
+        let old = r#"[{"url":"http://me:marked-pw@h/f","error":"no"}]"#;
+        std::fs::write(&bak, old).unwrap();
+        let store = HistoryStore::open(&path).unwrap();
+        let old = std::fs::read_to_string(&bak).unwrap();
+        assert_eq!(old, r#"[{"url":"http://h/f","error":"no"}]"#);
+        let rows = store.all().unwrap();
+        assert_eq!(rows.len(), 48);
+        for row in rows {
+            assert_eq!(row.url, "http://h:99999/f");
+            assert!(row.error.unwrap().contains("401 for http://h/"));
+        }
+        // In the bytes, also while the database is open.
+        assert_eq!(files_with_password(dir.path()), 0);
+        drop(store);
+        assert_eq!(files_with_password(dir.path()), 0);
+        let version = HistoryStore::open(&path).unwrap().conn;
+        let version: i32 = version
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+    }
+
+    /// While another process reads the old rows they cannot be removed from
+    /// the log; the next start does it.
+    #[test]
+    fn cleaning_an_old_history_is_tried_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.db");
+        {
+            let mut store = HistoryStore::open(&path).unwrap();
+            let mut e = HistoryEntry::new("http://h/f", ".", None);
+            e.error = Some("x".into());
+            store.insert(&e).unwrap();
+            let old = "UPDATE history SET error = 'at http://me:marked-pw@h/f';
+                       PRAGMA user_version = 2;";
+            store.conn.execute_batch(old).unwrap();
+        }
+        let reader = Connection::open(&path).unwrap();
+        reader
+            .execute_batch("BEGIN; SELECT count(*) FROM history;")
+            .unwrap();
+        let store = HistoryStore::open(&path).unwrap();
+        assert_eq!(
+            store.all().unwrap()[0].error.as_deref(),
+            Some("at http://h/f")
+        );
+        drop(store);
+        reader.execute_batch("COMMIT").unwrap();
+        drop(reader);
+        drop(HistoryStore::open(&path).unwrap());
+        assert_eq!(files_with_password(dir.path()), 0);
+    }
+
+    fn files_with_password(dir: &Path) -> usize {
+        let files = std::fs::read_dir(dir).unwrap();
+        files
+            .filter(|file| {
+                let bytes = std::fs::read(file.as_ref().unwrap().path()).unwrap();
+                String::from_utf8_lossy(&bytes).contains("marked-pw")
+            })
+            .count()
+    }
+
+    #[test]
+    fn the_import_leaves_no_password_behind() {
+        let url = "http://me:marked-pw@h/f";
+        let good = serde_json::to_string(&[HistoryEntry {
+            url: url.into(),
+            ..HistoryEntry::new(url, ".", None)
+        }])
+        .unwrap();
+        for (text, left) in [
+            (good, "history.json.bak"),
+            (format!("[{{\"url\":\"{url}\""), "history.json.corrupt"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("history.json"), text).unwrap();
+            drop(HistoryStore::open(dir.path().join("history.db")).unwrap());
+            let left = std::fs::read_to_string(dir.path().join(left)).unwrap();
+            assert!(left.contains("http://h/f"), "{left}");
+        }
+    }
 }
