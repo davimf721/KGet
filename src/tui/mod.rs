@@ -43,6 +43,10 @@ const TICK: Duration = Duration::from_millis(200);
 /// The same while links of a pattern are being added: no reason to wait.
 const ADDING_TICK: Duration = Duration::from_millis(5);
 
+/// The whole list is read again at most this often meanwhile: with the daemon
+/// it is a request that grows with the queue.
+const ADDING_SYNC: Duration = Duration::from_millis(500);
+
 /// Where `kget tui` runs downloads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -164,6 +168,7 @@ where
     app.sync(&source.snapshot());
     let mut work = Work::new(config);
     let mut last_sample = Instant::now();
+    let mut last_sync = Instant::now();
 
     loop {
         for ev in source.poll_events() {
@@ -177,8 +182,9 @@ where
             }
         }
         work.step(&mut app, source);
-        if app.needs_sync {
+        if app.needs_sync && (app.adding == 0 || last_sync.elapsed() >= ADDING_SYNC) {
             app.sync(&source.snapshot());
+            last_sync = Instant::now();
         }
         if last_sample.elapsed() >= Duration::from_secs(1) {
             app.sample_speed();

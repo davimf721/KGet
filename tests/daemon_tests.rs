@@ -1680,6 +1680,23 @@ async fn when_done_shutdown_is_refused_in_tests_and_logged() {
     daemon.shutdown(&dirs);
 }
 
+/// Clients open a connection per request: a long list of links must not wait
+/// for the daemon to look for each one.
+#[test]
+fn many_requests_in_a_row_are_answered_at_once() {
+    let dirs = Dirs::new();
+    let daemon = Daemon::start(&dirs, &[], &[]);
+    let c = client(&dirs);
+    let started = Instant::now();
+    for _ in 0..100 {
+        c.call("version", Value::Null).unwrap();
+    }
+    let took = started.elapsed();
+    // 5 s when each connection waits 50 ms to be accepted.
+    assert!(took < Duration::from_secs(3), "{took:?}");
+    daemon.shutdown(&dirs);
+}
+
 /// KGE-131: the client expands the pattern and submits one job per URL.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn queue_add_glob_queues_every_url_with_its_own_file() {
@@ -1854,7 +1871,7 @@ fn via_daemon_glob_ctrl_c_stops_a_long_list() {
 /// the job's last event later, and must follow the others to their end.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn glob_follows_the_others_when_a_finished_job_is_removed() {
-    const COUNT: usize = 200;
+    const COUNT: usize = 1000;
     let server = MockServer::start().await;
     mount(&server, "f1.bin", b"one").await;
     let url = format!("{}/f[1-{COUNT}].bin", server.uri());
