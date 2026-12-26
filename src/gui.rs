@@ -1419,7 +1419,25 @@ impl KGetGui {
         clipboard_monitor: bool,
         output_path: String,
     ) -> Self {
-        let ctx = &cc.egui_ctx;
+        let mut app = Self::with_context(&cc.egui_ctx, download_tx, status_rx, output_path);
+        app.clipboard_monitor = clipboard_monitor;
+        if clipboard_monitor {
+            // Only links copied from now on are suggested.
+            app.last_clipboard_text = Self::clipboard_text().unwrap_or_default();
+        }
+        app.update_rx = Some(spawn_update_check(cc.egui_ctx.clone()));
+        app.saved = SavedList::new(saved::default_path());
+        app
+    }
+
+    /// The app without its links to the outside: no clipboard, no update
+    /// check and no saved list. The layout tests draw this one.
+    fn with_context(
+        ctx: &egui::Context,
+        download_tx: mpsc::Sender<DownloadCommand>,
+        status_rx: mpsc::Receiver<WorkerToGuiMessage>,
+        output_path: String,
+    ) -> Self {
         let dark_mode = ctx.style().visuals.dark_mode;
         let logo_texture = Self::configure_context(ctx);
 
@@ -1445,13 +1463,8 @@ impl KGetGui {
             animation_phase: 0.0,
             dark_mode,
             drag_over: false,
-            clipboard_monitor,
-            // Only links copied from now on are suggested.
-            last_clipboard_text: if clipboard_monitor {
-                Self::clipboard_text().unwrap_or_default()
-            } else {
-                String::new()
-            },
+            clipboard_monitor: false,
+            last_clipboard_text: String::new(),
             last_clipboard_check: Instant::now(),
             clipboard_banner: None,
             sidebar_tab: SidebarTab::Downloads,
@@ -1462,9 +1475,9 @@ impl KGetGui {
             when_done: None,
             when_done_dialog: None,
             when_done_alerted: false,
-            update_rx: Some(spawn_update_check(ctx.clone())),
+            update_rx: None,
             update: None,
-            saved: SavedList::new(saved::default_path()),
+            saved: SavedList::new(None),
             logo_texture,
             download_tx,
             status_rx,
@@ -2728,7 +2741,13 @@ impl KGetGui {
                     ui.label(egui::RichText::new("↓").size(16.0).color(c.accent));
                     ui.add_space(4.0);
 
-                    let url_width = (ui.available_width() - 130.0).max(200.0);
+                    // What the two buttons and the field's own margins take.
+                    let gap = ui.spacing().item_spacing.x;
+                    let paste = text_width(ui, "Paste", 13.0) + 2.0 * ui.spacing().button_padding.x;
+                    let download =
+                        text_width(ui, "Download", 13.0) + 2.0 * ui.spacing().button_padding.x;
+                    let buttons = paste + download.max(90.0) + 2.0 * gap + 8.0;
+                    let url_width = (ui.available_width() - buttons).max(80.0);
                     let response = ui.add(
                         egui::TextEdit::singleline(&mut self.url)
                             .hint_text("Paste or drop a URL…")
@@ -2765,8 +2784,8 @@ impl KGetGui {
 
                 ui.add_space(10.0);
 
-                // Options row
-                ui.horizontal(|ui| {
+                // Options row: groups that do not fit go to the next line.
+                ui.horizontal_wrapped(|ui| {
                     ui.label(
                         egui::RichText::new("Save to")
                             .size(12.0)
@@ -2788,9 +2807,10 @@ impl KGetGui {
                         self.select_output_directory();
                     }
 
-                    ui.add_space(6.0);
-                    ui.separator();
-                    ui.add_space(6.0);
+                    let check = ui.spacing().icon_width + ui.spacing().item_spacing.x;
+                    let turbo = check + text_width(ui, "Turbo", 12.0);
+                    let verify = check + text_width(ui, "Verify", 12.0);
+                    next_group(ui, turbo + verify + 6.0 + 2.0 * ui.spacing().item_spacing.x);
 
                     let turbo_color = if self.is_advanced {
                         c.warning
@@ -2812,9 +2832,9 @@ impl KGetGui {
                     ui.label(egui::RichText::new("Verify").size(12.0).color(verify_color))
                         .on_hover_text("Calculate SHA256 checksum");
 
-                    ui.add_space(6.0);
-                    ui.separator();
-                    ui.add_space(6.0);
+                    let field = 110.0 + 8.0 + ui.spacing().item_spacing.x;
+                    let width = text_width(ui, "Start", 12.0) + field;
+                    next_group(ui, width);
                     ui.label(egui::RichText::new("Start").size(12.0).color(c.text_muted));
                     ui.add(
                         egui::TextEdit::singleline(&mut self.start_at)
@@ -2826,9 +2846,8 @@ impl KGetGui {
                          2026-12-20 03:00 on that day.",
                     );
 
-                    ui.add_space(6.0);
-                    ui.separator();
-                    ui.add_space(6.0);
+                    let width = text_width(ui, "Tags", 12.0) + field;
+                    next_group(ui, width);
                     ui.label(egui::RichText::new("Tags").size(12.0).color(c.text_muted));
                     ui.add(
                         egui::TextEdit::singleline(&mut self.tags)
@@ -3009,6 +3028,57 @@ impl KGetGui {
             });
     }
 
+    /// Status dot, file name (cut to the space there is) and type badges.
+    fn render_card_name(
+        ui: &mut egui::Ui,
+        download: &DownloadItem,
+        status_color: egui::Color32,
+        c: &Colors,
+    ) {
+        let dot_size = 8.0;
+        let (dot_rect, _) =
+            ui.allocate_exact_size(egui::vec2(dot_size + 6.0, dot_size), egui::Sense::hover());
+        ui.painter_at(dot_rect)
+            .circle_filled(dot_rect.center(), dot_size / 2.0, status_color);
+
+        let mut badges = Vec::new();
+        if download.is_torrent {
+            badges.push(("TORRENT", c.success));
+        } else if download.is_iso {
+            badges.push(("ISO", c.purple));
+        }
+        if download.is_advanced && !download.is_torrent {
+            badges.push(("TURBO", c.warning));
+        }
+        let around = 2.0 + 10.0 + 2.0 * ui.spacing().item_spacing.x;
+        let taken: f32 = badges
+            .iter()
+            .map(|(label, _)| text_width(ui, label, 9.0) + around)
+            .sum();
+        let mut name_width = ui.available_width() - taken;
+        if name_width < 60.0 {
+            // The name matters more.
+            name_width += taken;
+            badges.clear();
+        }
+        ui.scope(|ui| {
+            ui.set_max_width(name_width.max(0.0));
+            let name = egui::RichText::new(&download.filename)
+                .size(14.0)
+                .strong()
+                .color(c.text_primary);
+            // The pointer over a cut name shows all of it. With no room at
+            // all, the link in the next line has it.
+            if name_width > 20.0 {
+                ui.add(egui::Label::new(name).truncate());
+            }
+        });
+        for (label, color) in badges {
+            ui.add_space(2.0);
+            Self::render_type_badge(ui, label, color);
+        }
+    }
+
     fn render_download_card(
         &mut self,
         ui: &mut egui::Ui,
@@ -3035,46 +3105,8 @@ impl KGetGui {
 
                 // Header row: status dot + filename + badges + actions
                 ui.horizontal(|ui| {
-                    // Status dot
-                    let dot_size = 8.0;
-                    let (dot_rect, _) = ui.allocate_exact_size(
-                        egui::vec2(dot_size + 6.0, dot_size),
-                        egui::Sense::hover(),
-                    );
-                    ui.painter_at(dot_rect).circle_filled(
-                        dot_rect.center(),
-                        dot_size / 2.0,
-                        status_color,
-                    );
-
-                    // Filename
-                    let max_chars = ((item_width - 320.0) / 7.5).max(20.0) as usize;
-                    let display_name = if download.filename.len() > max_chars {
-                        format!("{}…", &download.filename[..max_chars])
-                    } else {
-                        download.filename.clone()
-                    };
-                    ui.label(
-                        egui::RichText::new(&display_name)
-                            .size(14.0)
-                            .strong()
-                            .color(c.text_primary),
-                    );
-
-                    // Type badges
-                    if download.is_torrent {
-                        ui.add_space(2.0);
-                        Self::render_type_badge(ui, "TORRENT", c.success);
-                    } else if download.is_iso {
-                        ui.add_space(2.0);
-                        Self::render_type_badge(ui, "ISO", c.purple);
-                    }
-                    if download.is_advanced && !download.is_torrent {
-                        ui.add_space(2.0);
-                        Self::render_type_badge(ui, "TURBO", c.warning);
-                    }
-
-                    // Right side: status label + action buttons
+                    // Right side: status label + action buttons. They come first,
+                    // and the name takes what is left.
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let now = unix_now();
                         let label = match download.waits_until(now) {
@@ -3132,6 +3164,10 @@ impl KGetGui {
                         if ui.small_button("Copy URL").clicked() {
                             action = Some((download.id, "copy_url"));
                         }
+                        ui.add_space(8.0);
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            Self::render_card_name(ui, download, status_color, c);
+                        });
                     });
                 });
 
@@ -3357,33 +3393,46 @@ impl KGetGui {
                 ("Torrent", "Magnets"),
                 ("yt-dlp", "Video"),
             ];
-            ui.horizontal(|ui| {
-                let chips_w = 390.0;
-                ui.add_space(((ui.available_width() - chips_w) / 2.0).max(0.0));
-                for (proto, label) in protocols {
-                    egui::Frame::new()
-                        .fill(egui::Color32::from_rgba_unmultiplied(
-                            c.text_muted.r(),
-                            c.text_muted.g(),
-                            c.text_muted.b(),
-                            18,
-                        ))
-                        .corner_radius(8.0)
-                        .inner_margin(egui::Margin::symmetric(10, 6))
-                        .show(ui, |ui| {
-                            ui.vertical_centered(|ui| {
-                                ui.label(
-                                    egui::RichText::new(proto)
-                                        .size(11.0)
-                                        .color(c.text_muted)
-                                        .strong(),
-                                );
-                                ui.label(egui::RichText::new(label).size(9.0).color(c.text_muted));
+            // As many in a row as fit, each row in the middle.
+            let (chip_w, gap) = (76.0, 8.0);
+            let full = ui.available_width();
+            let columns = (((full + gap) / (chip_w + gap)) as usize).max(1);
+            for row in protocols.chunks(columns) {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    let row_w = row.len() as f32 * (chip_w + gap) - gap;
+                    // The space itself is followed by a gap.
+                    ui.add_space(((full - row_w) / 2.0).max(0.0));
+                    for (proto, label) in row {
+                        egui::Frame::new()
+                            .fill(egui::Color32::from_rgba_unmultiplied(
+                                c.text_muted.r(),
+                                c.text_muted.g(),
+                                c.text_muted.b(),
+                                18,
+                            ))
+                            .corner_radius(8.0)
+                            .inner_margin(egui::Margin::symmetric(10, 6))
+                            .show(ui, |ui| {
+                                // Its own width: the centered column inside
+                                // takes all there is.
+                                ui.set_width(chip_w - 20.0);
+                                ui.vertical_centered(|ui| {
+                                    ui.label(
+                                        egui::RichText::new(*proto)
+                                            .size(11.0)
+                                            .color(c.text_muted)
+                                            .strong(),
+                                    );
+                                    ui.label(
+                                        egui::RichText::new(*label).size(9.0).color(c.text_muted),
+                                    );
+                                });
                             });
-                        });
-                    ui.add_space(6.0);
-                }
-            });
+                    }
+                });
+                ui.add_space(6.0);
+            }
         });
     }
 
@@ -3476,6 +3525,29 @@ fn ellipsize(text: &str, max: usize) -> String {
         .last()
         .unwrap_or(0);
     format!("{}…", &text[..end])
+}
+
+/// The width of one line of `text`.
+fn text_width(ui: &egui::Ui, text: &str, size: f32) -> f32 {
+    let font = egui::FontId::proportional(size);
+    let color = egui::Color32::PLACEHOLDER;
+    ui.painter()
+        .layout_no_wrap(text.to_string(), font, color)
+        .size()
+        .x
+}
+
+/// In a wrapped row: a separator before a group of widgets `width` wide, or a
+/// new line when the group does not fit in this one.
+fn next_group(ui: &mut egui::Ui, width: f32) {
+    let between = 2.0 * 6.0 + 6.0 + 2.0 * ui.spacing().item_spacing.x;
+    if ui.available_size_before_wrap().x < between + width {
+        ui.end_row();
+    } else {
+        ui.add_space(6.0);
+        ui.separator();
+        ui.add_space(6.0);
+    }
 }
 
 /// The "Tags" field: comma-separated, as `--tag` takes them; blank entries
@@ -4634,5 +4706,220 @@ mod tests {
             check_input("hf://org/model", gone.to_str().unwrap()),
             Err("Destination folder does not exist".into())
         );
+    }
+
+    /// The whole window drawn at a size and a monitor scale, without a
+    /// window: what each frame draws, in points.
+    struct AppScreen {
+        ctx: egui::Context,
+        gui: KGetGui,
+        /// Window size in points: pixels divided by the monitor scale.
+        size: egui::Vec2,
+        scale: f32,
+        time: f64,
+        _to_app: mpsc::Sender<WorkerToGuiMessage>,
+    }
+
+    impl AppScreen {
+        fn new(pixels: [f32; 2], scale: f32) -> Self {
+            let ctx = egui::Context::default();
+            let (to_worker, _) = mpsc::channel();
+            let (to_app, from_worker) = mpsc::channel();
+            let folder = "/home/someone/Downloads/a folder with a long name".to_string();
+            AppScreen {
+                gui: KGetGui::with_context(&ctx, to_worker, from_worker, folder),
+                ctx,
+                size: egui::vec2(pixels[0], pixels[1]) / scale,
+                scale,
+                time: 0.0,
+                _to_app: to_app,
+            }
+        }
+
+        fn frame(&mut self) -> egui::FullOutput {
+            let mut raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, self.size)),
+                time: Some(self.time),
+                ..Default::default()
+            };
+            raw.viewports
+                .entry(egui::ViewportId::ROOT)
+                .or_default()
+                .native_pixels_per_point = Some(self.scale);
+            self.time += 0.1;
+            let mut frame = eframe::Frame::_new_kittest();
+            self.ctx.run(raw, |ctx| {
+                eframe::App::update(&mut self.gui, ctx, &mut frame)
+            })
+        }
+
+        /// The third frame, once every panel knows its size.
+        fn settled(&mut self) -> egui::FullOutput {
+            self.frame();
+            self.frame();
+            self.frame()
+        }
+
+        /// The area right of the sidebar, inside its margins.
+        fn content(&self) -> egui::Rangef {
+            egui::Rangef::new(180.0 + 16.0, self.size.x - 16.0)
+        }
+
+        /// Every text drawn, with the horizontal space it takes.
+        fn widgets(&self, output: &egui::FullOutput) -> Vec<(String, egui::Rangef)> {
+            let mut found = Vec::new();
+            for shape in &output.shapes {
+                if let egui::Shape::Text(t) = &shape.shape {
+                    let x = t.visual_bounding_rect().x_range();
+                    found.push((t.galley.text().to_string(), x));
+                }
+            }
+            found
+        }
+
+        /// What passes the right edge of the content area.
+        fn too_wide(&self, output: &egui::FullOutput) -> Vec<String> {
+            let content = self.content();
+            let mut found: Vec<String> = self
+                .widgets(output)
+                .into_iter()
+                .filter(|(_, x)| x.min >= content.min - 1.0 && x.max > content.max + 1.0)
+                .map(|(text, x)| format!("{text:?} ends at {}", x.max))
+                .collect();
+            for shape in &output.shapes {
+                // Not shadows, drawn past the edge of their card on purpose,
+                // nor scroll bars, which go in the margin.
+                if let egui::Shape::Rect(r) = &shape.shape
+                    && r.blur_width == 0.0
+                    && r.rect.width() > 12.0
+                    && r.rect.min.x >= content.min - 1.0
+                    && r.rect.max.x > content.max + 1.0
+                    && r.rect.max.y < self.size.y - 30.0
+                {
+                    found.push(format!("a box ends at {}", r.rect.max.x));
+                }
+            }
+            found
+        }
+
+        /// Texts drawn one over the other.
+        fn overlaps(&self, output: &egui::FullOutput) -> Vec<String> {
+            let texts: Vec<_> = output
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => {
+                        let seen = t.visual_bounding_rect().intersect(s.clip_rect);
+                        Some((t.galley.text(), seen.shrink(1.0)))
+                    }
+                    _ => None,
+                })
+                .filter(|(text, r)| {
+                    !text.is_empty() && r.is_positive() && above_status_bar(r, self.size)
+                })
+                .collect();
+            let mut found = Vec::new();
+            for (i, (a, ra)) in texts.iter().enumerate() {
+                for (b, rb) in &texts[i + 1..] {
+                    if ra.intersects(*rb) {
+                        found.push(format!("{a:?} over {b:?}"));
+                    }
+                }
+            }
+            found
+        }
+    }
+
+    /// Above the status bar, which covers what scrolls under it.
+    fn above_status_bar(r: &egui::Rect, size: egui::Vec2) -> bool {
+        r.max.y < size.y - 30.0
+    }
+
+    const WIDTHS: [f32; 7] = [800.0, 823.0, 980.0, 1280.0, 1530.0, 1920.0, 2560.0];
+    const SCALES: [f32; 3] = [1.0, 1.25, 1.5];
+
+    fn at_every_size(mut check: impl FnMut(&mut AppScreen, String)) {
+        let _lock = TEST_CONFIG_DIR.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        kget::config::set_config_dir_override(Some(dir.path().to_path_buf()));
+        for scale in SCALES {
+            for width in WIDTHS {
+                let mut screen = AppScreen::new([width, 1000.0], scale);
+                check(&mut screen, format!("{width} px at {scale}"));
+            }
+        }
+        kget::config::set_config_dir_override(None);
+    }
+
+    /// Issue #100: the URL panel was wider than the window at any size, and
+    /// took the empty state with it.
+    #[test]
+    fn the_downloads_tab_fits_the_window_at_any_width_and_scale() {
+        let mut wrong = Vec::new();
+        at_every_size(|screen, at| {
+            screen.gui.verify_iso = true;
+            let out = screen.settled();
+            let found = [screen.too_wide(&out), screen.overlaps(&out)].concat();
+            wrong.extend(found.iter().map(|w| format!("{at}: {w}")));
+            let widgets = screen.widgets(&out);
+            for name in [
+                "Paste", "Download", "Turbo", "Verify", "Start", "Tags", "SHA256",
+            ] {
+                if !widgets.iter().any(|(text, _)| text == name) {
+                    wrong.push(format!("{at}: {name} is not there"));
+                }
+            }
+            let middle = screen.content().center();
+            let mut centered = |name: &str, x: egui::Rangef| {
+                if (x.center() - middle).abs() > 2.0 {
+                    wrong.push(format!("{at}: {name} is at {}, not {middle}", x.center()));
+                }
+            };
+            let find = |name: &str| widgets.iter().find(|(text, _)| text == name).unwrap().1;
+            centered("No Downloads", find("No Downloads"));
+            if screen.size.x > 620.0 {
+                let (first, last) = (find("HTTP"), find("yt-dlp"));
+                centered(
+                    "the row of kinds",
+                    egui::Rangef::new(first.center(), last.center()),
+                );
+            }
+        });
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
+    fn download_cards_and_the_copied_link_fit_the_window_too() {
+        let mut wrong = Vec::new();
+        at_every_size(|screen, at| {
+            let link = format!("https://example.com/{}/file.iso", "long-folder/".repeat(12));
+            screen.gui.clipboard_banner = Some(link.clone());
+            screen.gui.validation_error = Some("Destination folder does not exist".into());
+            for (id, status) in [
+                DownloadStatus::Downloading,
+                DownloadStatus::Completed,
+                DownloadStatus::Failed,
+                DownloadStatus::Paused,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let folder = "/home/someone/Downloads".to_string();
+                let mut d = DownloadItem::new(id as u64, link.clone(), folder, true, true, None);
+                d.filename = "a-long-name-of-a-linux-distribution-".repeat(4) + ".iso";
+                d.status = status;
+                d.speed = "120.5 MB/s".into();
+                d.speed_history = vec![1.0, 2.0, 3.0];
+                d.eta = "1h 20m".into();
+                d.total_size = "4.7 GB".into();
+                d.sha256 = Some("0123456789abcdef".repeat(4));
+                d.connections = 16;
+                screen.gui.downloads.push(d);
+            }
+            let out = screen.settled();
+            let found = [screen.too_wide(&out), screen.overlaps(&out)].concat();
+            wrong.extend(found.iter().map(|w| format!("{at}: {w}")));
+        });
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 }
