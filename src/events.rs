@@ -199,6 +199,13 @@ pub struct FileProgressEntry {
 /// {"v":1,"event":"update","current":"1.9.0","latest":"1.9.1","newer":true,"url":"https://github.com/…"}
 /// ```
 ///
+/// `kget update --jsonl --wait-pid <pid>`, which the macOS app runs to update
+/// itself, prints that line, then `progress` and `phase`, then (KGet 1.10):
+///
+/// ```text
+/// {"v":1,"event":"update_ready","version":"1.10.1"}
+/// ```
+///
 /// `kget --doctor --jsonl` prints one `doctor` line with the same facts as
 /// the text report ([`crate::cli::DoctorReport`]) (KGet 1.9):
 ///
@@ -391,6 +398,9 @@ pub enum UpdateEvent {
         newer: bool,
         url: String,
     },
+    /// `kget update --wait-pid`: the new macOS app is downloaded, checked and
+    /// ready to be put in place; see `app_update.rs` (KGet 1.10).
+    UpdateReady { version: String },
 }
 
 impl UpdateEvent {

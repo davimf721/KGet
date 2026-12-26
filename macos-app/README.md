@@ -28,6 +28,9 @@ A native macOS frontend for KGet built with SwiftUI, providing deep system integ
   window closed or the app quit. Downloads added in the app itself still run in the app
 - **Menu bar icon** — always accessible, with the number of downloads running; its panel lists the active downloads and
   takes a URL
+- **Updates** — looks for a new version once a day and with KGet > Check for Updates...; after a click on Update,
+  `kget-bin update --wait-pid` downloads and checks it, and replaces the app when you restart it. Active downloads
+  pause and go on in the new version. The app must be in a folder you can write to, such as Applications
 - **Share Extension** — share URLs from Safari (or any app) to KGet's New Download sheet
 - **URL scheme** — `kget://download?url=<encoded>` opens KGet with the link in the New Download sheet; the download
   starts when you click Download, never on its own

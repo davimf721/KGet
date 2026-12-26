@@ -228,7 +228,8 @@ needed without a terminal or with `--jsonl`. Every downloaded file is checked ag
 install is left to your AUR helper, and so is anything `kget update` did not install (a build in `target/`, Nix, an
 rpm package, a global Scoop install, a `kget` inside another program's AppImage or app): it says what to run
 instead. On Windows, the installer or package manager opens in its own window and
-`kget` exits so it can be replaced.
+`kget` exits so it can be replaced. The macOS app also updates itself: it looks for a new version once a day (Settings >
+General turns that off) or with KGet > Check for Updates..., and downloads it only after you click Update.
 
 ### Protocols
 

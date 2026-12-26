@@ -12,11 +12,13 @@ import UserNotifications
 struct KGetApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
     @StateObject private var downloadManager = DownloadManager.shared
+    @StateObject private var updates = UpdateManager.shared
     
     var body: some Scene {
         WindowGroup {
             ContentView()
                 .environmentObject(downloadManager)
+                .environmentObject(updates)
                 .onOpenURL { url in
                     handleURL(url)
                 }
@@ -26,6 +28,9 @@ struct KGetApp: App {
                 .handlesExternalEvents(preferring: ["*"], allowing: ["*"])
         }
         .commands {
+            CommandGroup(after: .appInfo) {
+                Button("Check for Updates…") { updates.check() }
+            }
             CommandGroup(replacing: .newItem) {
                 Button("New Download...") {
                     downloadManager.showNewDownloadSheet = true
@@ -40,6 +45,7 @@ struct KGetApp: App {
         MenuBarExtra {
             MenuBarView()
                 .environmentObject(downloadManager)
+                .environmentObject(updates)
         } label: {
             let running = downloadManager.runningCount
             HStack {
@@ -53,6 +59,7 @@ struct KGetApp: App {
         Settings {
             SettingsView()
                 .environmentObject(downloadManager)
+                .environmentObject(updates)
         }
     }
     
@@ -75,6 +82,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
         }
         
         DownloadManager.shared.startQueue()
+        DownloadManager.shared.resumeAfterUpdate()
+        UpdateManager.shared.appOpened()
 
         // Register for Services menu
         NSApp.servicesProvider = ServiceProvider.shared

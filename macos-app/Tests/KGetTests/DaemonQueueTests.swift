@@ -242,6 +242,38 @@ final class DaemonQueueTests: XCTestCase {
         XCTAssertEqual(manager.downloads.count, 1)
     }
 
+    func testADaemonOfAnotherProtocolVersionIsReportedAndSentNothingElse() throws {
+        // Answers every request with version 99 and writes down its method.
+        let other = """
+        import json, os, socketserver, sys
+        class H(socketserver.StreamRequestHandler):
+            def handle(self):
+                for line in self.rfile:
+                    r = json.loads(line)
+                    with open("methods", "a") as f: f.write(r["method"] + "\\n")
+                    a = {"jsonrpc": "2.0", "id": r["id"], "result": {"protocol": 99, "version": "9.0.0"}}
+                    self.wfile.write((json.dumps(a) + "\\n").encode())
+        class S(socketserver.ThreadingMixIn, socketserver.UnixStreamServer): daemon_threads = True
+        os.chdir(sys.argv[1])
+        s = S("daemon.sock", H); print("ready", flush=True); s.serve_forever()
+        """
+        let python = Process(), output = Pipe()
+        python.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+        python.arguments = ["python3", "-c", other, dir.path]
+        python.standardOutput = output
+        try python.run()
+        server = python
+        XCTAssertFalse(output.fileHandleForReading.availableData.isEmpty, "the fake daemon did not start")
+
+        manager.startQueue()
+        XCTAssertTrue(waitUntil {
+            if case .unavailable(let text) = self.manager.queueState { return text.contains("another version") }
+            return false
+        }, "\(manager.queueState)")
+        let methods = try String(contentsOf: dir.appendingPathComponent("methods"), encoding: .utf8)
+        XCTAssertEqual(Set(methods.split(separator: "\n")), ["version"])
+    }
+
     func testAFrozenDaemonIsReportedAndNoticedWhenItAnswersAgain() throws {
         try useRealDaemon()
         connect()
