@@ -124,6 +124,21 @@ check_changelog_fragments() {
     fi
 }
 
+# SECURITY.md promises fixes for the newest minor version only, so the row of
+# the one about to ship has to say so: "| 1.9.x | Yes |".
+check_supported_version() {
+    local minor="${VERSION%.*}.x"
+    if awk -F'|' -v minor="$minor" '
+        { gsub(/[[:space:]]/, "") }
+        $2 == minor && $3 == "Yes" { found = 1 }
+        END { exit !found }
+    ' SECURITY.md; then
+        ok "SECURITY.md lists ${minor} as supported"
+    else
+        problem "SECURITY.md does not list ${minor} as supported; update its table in the version-bump PR"
+    fi
+}
+
 check_version_files() {
     local plist key file stale
     check_version crates/kget-ffi/Cargo.toml "$(cargo_version crates/kget-ffi/Cargo.toml)"
@@ -148,6 +163,7 @@ check_version_files() {
         problem "CHANGELOG.md has no notes under '## [${VERSION}]'"
     fi
     check_changelog_fragments
+    check_supported_version
 
     # Visible version in the docs: worth fixing, but it does not break a release.
     for file in README.md translations/README.*.md; do
