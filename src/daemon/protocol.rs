@@ -15,6 +15,7 @@
 //! | `get` | `{id}` | job snapshot |
 //! | `wait` | `{id, timeout_secs?}` | `{finished, job}` |
 //! | `cancel` / `pause` / `resume` / `remove` | `{id}` | job snapshot |
+//! | `repeat` | [`RepeatParams`] | snapshot of the new job |
 //! | `subscribe` | `{ids?: [id], progress?: bool}` | `{subscribed: true}`, then `job.event` notifications |
 //! | `unsubscribe` | – | `{subscribed: false}` |
 //! | `history.query` | [`HistoryParams`] | `{entries: [entry], total}` |
@@ -47,6 +48,25 @@
 //! `scheduled_at` more than [`SCHEDULE_PAST_GRACE_SECS`] in the past or more
 //! than [`SCHEDULE_MAX_AHEAD_SECS`] ahead (a timestamp in milliseconds is a
 //! common mistake). `cancel` before the time means the job never starts.
+//!
+//! **Repeating a completed job**: `repeat` queues a new job with the options
+//! of a completed one, which stays in the list; other states answer
+//! `INVALID_STATE` (`resume` continues those). It downloads again even if the
+//! URL is in the history. By default no existing file is touched: a file is
+//! saved next to the first one as `name (1).ext`, and a torrent, Metalink,
+//! video or model in a new folder, beside the first file or, for torrents and
+//! Metalink, which report no path, in the download directory of the job. With
+//! `replace: true` a file takes the place of the first one once it is complete
+//! and its checksum is right, and the other kinds run again in the same
+//! folder, like a new `submit` of the link: what is complete there may be
+//! kept. Models in the Ollama or Hugging Face stores always run again in
+//! place. A login written in the URL is only sure to be there until the daemon
+//! restarts; one saved in the keychain stays. A daemon without `repeat` does
+//! not list it in `methods` of `version`.
+//!
+//! ```json
+//! {"jsonrpc":"2.0","id":1,"method":"repeat","params":{"id":7,"replace":false}}
+//! ```
 //!
 //! **Bandwidth** (KGet 1.9): every job shares one global limit, set by the
 //! time-of-day profiles in `config.bandwidth` or by metered mode (see
@@ -124,6 +144,7 @@ pub const METHODS: &[&str] = &[
     "pause",
     "resume",
     "remove",
+    "repeat",
     "subscribe",
     "unsubscribe",
     "history.query",
@@ -522,6 +543,16 @@ pub struct ThrottleParams {
 pub struct IdParams {
     /// Job id
     pub id: JobId,
+}
+
+/// Parameters of `repeat`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RepeatParams {
+    /// Id of a completed job
+    pub id: JobId,
+    /// Replace the file it saved, instead of saving `name (1).ext`
+    #[serde(default)]
+    pub replace: bool,
 }
 
 /// Parameters of `wait`.

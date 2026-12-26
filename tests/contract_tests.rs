@@ -1,0 +1,896 @@
+//! Contract of `kget --jsonl` and of the daemon (KGE-135).
+//!
+//! `tests/contract/jsonl-v1.json` and `tests/contract/daemon-v1.json` list,
+//! field by field, what the apps rely on. Something removed, renamed or with
+//! another type fails here; something added passes. See
+//! `tests/contract/README.md` for the rules and the notation.
+//!
+//! Two kinds of test: every type is read and written back with all of its
+//! fields filled in (which also covers events that need a torrent swarm), and
+//! the real binary runs downloads and a daemon whose output is checked.
+
+use kget::daemon::DaemonPaths;
+use kget::daemon::client::DaemonClient;
+use kget::daemon::protocol::{self, SubscribeParams, codes};
+use kget::daemon::transport::Endpoint;
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::Receiver;
+use std::time::{Duration, Instant};
+use tempfile::TempDir;
+
+const BIN: &str = env!("CARGO_BIN_EXE_kget");
+const BODY: &[u8] = b"kget contract test";
+
+// ============================================================================
+// The contract files
+// ============================================================================
+
+struct Contract(Value);
+
+impl Contract {
+    fn jsonl() -> Self {
+        Self(serde_json::from_str(include_str!("contract/jsonl-v1.json")).unwrap())
+    }
+
+    fn daemon() -> Self {
+        Self(serde_json::from_str(include_str!("contract/daemon-v1.json")).unwrap())
+    }
+
+    /// The object at `key` (`events`, `methods`, ...).
+    fn map(&self, key: &str) -> &Map<String, Value> {
+        self.0[key].as_object().unwrap_or_else(|| panic!("{key}"))
+    }
+
+    /// Follow `"@name"` to the shape in `types`.
+    fn resolve<'a>(&'a self, shape: &'a Value) -> &'a Value {
+        match shape.as_str().and_then(|s| s.strip_prefix('@')) {
+            Some(name) => {
+                let found = &self.0["types"][name];
+                assert!(!found.is_null(), "no type {name} in the contract");
+                self.resolve(found)
+            }
+            None => shape,
+        }
+    }
+
+    /// Objects that may be `null` as a whole (`throttle.profile`, ...).
+    fn nullable_object(&self, field: &str) -> bool {
+        self.0["nullable_objects"]
+            .as_array()
+            .is_some_and(|l| l.iter().any(|f| f == field))
+    }
+
+    /// What is wrong with `value` for `shape`. With `full`, a field that may
+    /// be missing or `null` must be there too.
+    fn problems(&self, shape: &Value, value: &Value, full: bool) -> Vec<String> {
+        let mut out = Vec::new();
+        self.check(shape, value, full, "", &mut out);
+        out
+    }
+
+    fn check(&self, shape: &Value, value: &Value, full: bool, at: &str, out: &mut Vec<String>) {
+        match self.resolve(shape) {
+            Value::Object(fields) => {
+                let Some(object) = value.as_object() else {
+                    return out.push(format!("{at}: expected an object, got {value}"));
+                };
+                for (key, shape) in fields {
+                    let (name, optional) = match key.strip_suffix('?') {
+                        Some(name) => (name, true),
+                        None => (key.as_str(), false),
+                    };
+                    let at = format!("{at}.{name}");
+                    match object.get(name) {
+                        None if optional && !full => {}
+                        None => out.push(format!("{at}: missing (removed or renamed?)")),
+                        Some(Value::Null) if !full && self.nullable_object(name) => {}
+                        Some(v) => self.check(shape, v, full, &at, out),
+                    }
+                }
+            }
+            Value::Array(item) => match value.as_array() {
+                Some(list) => {
+                    for (i, v) in list.iter().enumerate() {
+                        self.check(&item[0], v, full, &format!("{at}[{i}]"), out);
+                    }
+                }
+                None => out.push(format!("{at}: expected a list, got {value}")),
+            },
+            Value::String(text) => {
+                let (kind, nullable) = match text.strip_suffix("|null") {
+                    Some(kind) => (kind, true),
+                    None => (text.as_str(), false),
+                };
+                let ok = match kind {
+                    _ if value.is_null() => nullable && (!full || kind == "any"),
+                    "any" => true,
+                    "string" => value.is_string(),
+                    "int" => value.is_i64() || value.is_u64(),
+                    "number" => value.is_number(),
+                    "bool" => value.is_boolean(),
+                    "object" => value.is_object(),
+                    _ => match kind.strip_prefix('=') {
+                        Some(texts) => value
+                            .as_str()
+                            .is_some_and(|v| texts.split('|').any(|t| t == v)),
+                        None => panic!("{at}: unknown notation {text}"),
+                    },
+                };
+                if !ok {
+                    out.push(format!("{at}: expected {text}, got {value}"));
+                }
+            }
+            other => panic!("{at}: unknown notation {other}"),
+        }
+    }
+
+    /// A value with every field of `shape`; `n` picks among fixed texts. With
+    /// `nulls`, whatever may be `null` is.
+    fn sample(&self, shape: &Value, n: usize, nulls: bool) -> Value {
+        match self.resolve(shape) {
+            Value::Object(fields) => fields
+                .iter()
+                .map(|(key, shape)| {
+                    let name = key.trim_end_matches('?');
+                    let value = if nulls && self.nullable_object(name) {
+                        Value::Null
+                    } else {
+                        self.sample(shape, n, nulls)
+                    };
+                    (name.to_string(), value)
+                })
+                .collect(),
+            Value::Array(item) => json!([self.sample(&item[0], n, nulls)]),
+            Value::String(text) if nulls && text.ends_with("|null") => Value::Null,
+            Value::String(text) => match text.trim_end_matches("|null") {
+                "string" => json!("text"),
+                "int" => json!(7),
+                "number" => json!(1.5),
+                "bool" => json!(true),
+                "object" => json!({}),
+                "any" => Value::Null,
+                texts => {
+                    let texts: Vec<_> = texts.trim_start_matches('=').split('|').collect();
+                    json!(texts[n % texts.len()])
+                }
+            },
+            other => panic!("unknown notation {other}"),
+        }
+    }
+}
+
+/// Everything in `wanted` that `got` does not have with the same value.
+fn lost(wanted: &Value, got: &Value, at: &str) -> Vec<String> {
+    match (wanted, got) {
+        (Value::Object(w), Value::Object(g)) => w
+            .iter()
+            .flat_map(|(k, v)| {
+                let at = format!("{at}.{k}");
+                match g.get(k) {
+                    Some(g) => lost(v, g, &at),
+                    None => vec![format!("{at}: lost (removed or renamed?)")],
+                }
+            })
+            .collect(),
+        (Value::Array(w), Value::Array(g)) if w.len() == g.len() => w
+            .iter()
+            .zip(g)
+            .enumerate()
+            .flat_map(|(i, (w, g))| lost(w, g, &format!("{at}[{i}]")))
+            .collect(),
+        _ if wanted == got => Vec::new(),
+        _ => vec![format!("{at}: {wanted} became {got}")],
+    }
+}
+
+/// Read `sample` as a `T` and write it back: nothing may get lost.
+fn round_trip<T: Serialize + DeserializeOwned>(what: &str, sample: &Value) -> Value {
+    let read: T = serde_json::from_value(sample.clone()).unwrap_or_else(|e| {
+        panic!(
+            "{what}: {e}\nIf you added a field, make it an Option or give it #[serde(default)]: \
+             older daemons and saved jobs do not have it. Otherwise this breaks the contract; \
+             see tests/contract/README.md.\n{sample}"
+        )
+    });
+    let back = serde_json::to_value(read).unwrap();
+    let lost = lost(sample, &back, "");
+    assert!(lost.is_empty(), "{what}: {lost:#?}");
+    back
+}
+
+/// Round trips of `T` with every field of `shape` and every fixed text, and
+/// with `null` in every field that may have it: it has to be written too.
+fn whole_type<T: Serialize + DeserializeOwned>(c: &Contract, what: &str, shape: &Value) {
+    for n in 0..10 {
+        let back = round_trip::<T>(what, &c.sample(shape, n, false));
+        let problems = c.problems(shape, &back, true);
+        assert!(problems.is_empty(), "{what}: {problems:#?}\n{back}");
+        round_trip::<T>(what, &c.sample(shape, n, true));
+    }
+}
+
+fn assert_shape(c: &Contract, what: &str, shape: &Value, value: &Value) {
+    let problems = c.problems(shape, value, false);
+    assert!(
+        problems.is_empty(),
+        "{what} breaks the contract (see tests/contract/README.md): {problems:#?}\n{value:#}"
+    );
+}
+
+// ============================================================================
+// The checker itself
+// ============================================================================
+
+#[test]
+fn additions_pass_and_removals_renames_and_type_changes_fail() {
+    let c = Contract::jsonl();
+    let shape = &c.0["events"]["meta"];
+    let good = json!({"total": null, "filename": "a", "resumable": true});
+    let ok = |v: Value| c.problems(shape, &v, false).is_empty();
+    assert!(ok(good.clone()));
+    let with = |k: &str, v: Value| {
+        let mut e = good.clone();
+        e[k] = v;
+        e
+    };
+    assert!(ok(with("etag", json!("new field"))));
+    assert!(ok(with("total", json!(5))));
+    assert!(!ok(with("total", json!("5"))), "type change");
+    assert!(!ok(with("filename", Value::Null)), "null where never null");
+    let mut removed = good.clone();
+    removed.as_object_mut().unwrap().remove("total");
+    assert!(!ok(removed.clone()), "removed");
+    removed["size"] = json!(5);
+    assert!(!ok(removed), "renamed");
+
+    let phase = &c.0["events"]["phase"];
+    let phase = |v: Value, full| c.problems(phase, &v, full).is_empty();
+    assert!(phase(json!({"phase": "extracting"}), false));
+    assert!(!phase(json!({"phase": "extracting"}), true));
+    assert!(!phase(json!({"phase": "unpacking"}), false), "fixed text");
+    assert!(!lost(&json!({"a": 1}), &json!({"b": 1}), "").is_empty());
+}
+
+// ============================================================================
+// Types
+// ============================================================================
+
+/// `types` as the fields of an event: the tag and the event's own fields.
+fn tagged(c: &Contract, tag: &str, name: &str, shape: &Value) -> Value {
+    let mut fields = c.resolve(shape).clone();
+    fields[tag] = json!(format!("={name}"));
+    fields
+}
+
+#[test]
+fn every_jsonl_event_keeps_its_fields() {
+    use kget::events::{DaemonJobEvent, JSONL_VERSION, UpdateEvent};
+    let c = Contract::jsonl();
+    assert_eq!(c.0["version"], JSONL_VERSION);
+    for (name, shape) in c.map("events") {
+        whole_type::<kget::JsonEvent>(&c, name, &tagged(&c, "event", name, shape));
+    }
+    for (name, shape) in c.map("daemon_job_events") {
+        whole_type::<DaemonJobEvent>(&c, name, &tagged(&c, "event", name, shape));
+    }
+    for (name, shape) in c.map("update_events") {
+        whole_type::<UpdateEvent>(&c, name, &tagged(&c, "event", name, shape));
+    }
+}
+
+#[test]
+fn every_line_has_the_version() {
+    let line = kget::JsonEvent::Completed.to_line();
+    let v: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(v, json!({"v": 1, "event": "completed"}));
+}
+
+#[test]
+fn error_codes_keep_their_names() {
+    use kget::KgetError as E;
+    let s = || String::from("x");
+    let io = std::io::Error::other("x");
+    let mismatch = E::ChecksumMismatch {
+        algorithm: s(),
+        expected: s(),
+        got: s(),
+    };
+    for (error, code) in [
+        (E::Network(s()), "network"),
+        (E::Io(io), "io"),
+        (mismatch, "checksum_mismatch"),
+        (E::Protocol(s()), "protocol"),
+        (E::Cancelled, "cancelled"),
+        (E::from_status(404, s()), "http_404"),
+        (E::from_status(401, s()), "http_401"),
+        (E::from_status(503, s()), "http_503"),
+        (E::SidecarError(s()), "sidecar"),
+        (E::AuthFailed(s()), "auth_failed"),
+        (E::Other(s()), "error"),
+    ] {
+        assert_eq!(error.code(), code, "{error}");
+    }
+
+    for (code, number) in [
+        (codes::PARSE_ERROR, -32700),
+        (codes::INVALID_REQUEST, -32600),
+        (codes::METHOD_NOT_FOUND, -32601),
+        (codes::INVALID_PARAMS, -32602),
+        (codes::INTERNAL_ERROR, -32603),
+        (codes::JOB_NOT_FOUND, -32001),
+        (codes::INVALID_STATE, -32002),
+        (codes::PATH_NOT_ALLOWED, -32003),
+        (codes::UNAUTHORIZED, -32004),
+        (codes::REQUEST_TOO_LARGE, -32005),
+        (codes::SHUTTING_DOWN, -32006),
+        (codes::VERSION_MISMATCH, -32007),
+    ] {
+        assert_eq!(code, number);
+    }
+}
+
+#[test]
+fn every_daemon_type_keeps_its_fields() {
+    let c = Contract::daemon();
+    assert_eq!(c.0["version"], protocol::PROTOCOL_VERSION);
+    let shape = |name: &str| c.0["types"][name].clone();
+
+    for n in 0..10 {
+        for nulls in [false, true] {
+            let mut job = c.sample(&shape("job"), n, nulls);
+            // A tuple and a list of pairs, which the notation does not describe.
+            if !nulls {
+                job["job"]["checksum"] = json!(["sha256", "ab"]);
+            }
+            job["job"]["headers"] = json!([["Referer", "https://example.com/"]]);
+            job["progress"]["torrent"] = c.sample(&Contract::jsonl_torrent_stats(), n, nulls);
+            let back = round_trip::<kget::JobInfo>("job", &job);
+            let problems = c.problems(&shape("job"), &back, !nulls);
+            assert!(problems.is_empty(), "{problems:#?}\n{back}");
+        }
+    }
+    whole_type::<kget::queue::HistoryEntry>(&c, "history entry", &shape("history_entry"));
+    whole_type::<kget::jobs::BandwidthStatus>(&c, "throttle", &shape("throttle"));
+    whole_type::<kget::when_done::WhenDoneStatus>(&c, "when_done", &shape("when_done"));
+
+    for (name, shape) in c.map("notifications") {
+        for n in 0..10 {
+            for nulls in [false, true] {
+                let mut sample = c.sample(&tagged(&c, "type", name, shape), n, nulls);
+                if name == "download" {
+                    sample["event"] = json!({"event": "saved", "path": "/a", "bytes": 7});
+                }
+                round_trip::<kget::JobEvent>(name, &sample);
+            }
+        }
+    }
+}
+
+impl Contract {
+    /// `torrent_stats` with its trackers written out, to use elsewhere.
+    fn jsonl_torrent_stats() -> Value {
+        let c = Self::jsonl();
+        let mut stats = c.0["types"]["torrent_stats"].clone();
+        stats["trackers"] = json!([c.0["types"]["tracker"]]);
+        stats
+    }
+}
+
+#[test]
+fn every_daemon_method_keeps_its_parameters() {
+    use protocol::*;
+    let c = Contract::daemon();
+    fn params<T: Serialize + DeserializeOwned>(method: &str, spec: &Value) {
+        round_trip::<T>(method, &spec["accepts"]);
+        if let Some(defaults) = spec.get("defaults") {
+            // `id` has no default.
+            let mut least = json!({});
+            if matches!(method, "wait" | "repeat") {
+                least["id"] = json!(7);
+            }
+            let read: T = serde_json::from_value(least).unwrap();
+            let lost = lost(defaults, &serde_json::to_value(read).unwrap(), "");
+            assert!(lost.is_empty(), "defaults of {method}: {lost:#?}");
+        }
+    }
+    for (method, spec) in c.map("params") {
+        match method.as_str() {
+            "submit" => params::<SubmitParams>(method, spec),
+            "list" => params::<ListParams>(method, spec),
+            "get" => params::<IdParams>(method, spec),
+            "wait" => params::<WaitParams>(method, spec),
+            "repeat" => params::<RepeatParams>(method, spec),
+            "subscribe" => params::<SubscribeParams>(method, spec),
+            "history.query" => params::<HistoryParams>(method, spec),
+            "throttle.set" => params::<ThrottleParams>(method, spec),
+            "when_done.set" => params::<kget::when_done::WhenDone>(method, spec),
+            "auth" => params::<AuthParams>(method, spec),
+            other => panic!("{other} has no parameters type in this test"),
+        }
+    }
+
+    // Other accepted forms.
+    let submit = |v: Value| serde_json::from_value::<SubmitParams>(v).unwrap();
+    let short = submit(json!({
+        "url": "u", "turbo": true, "headers": {"A": "1"}, "tags": "work", "select_glob": "*.mkv"
+    }));
+    assert!(short.advanced);
+    assert_eq!(short.headers, [("A".to_string(), "1".to_string())]);
+    assert_eq!(short.tags, ["work"]);
+    assert_eq!(short.select_glob, ["*.mkv"]);
+}
+
+// ============================================================================
+// The real binary
+// ============================================================================
+
+/// Answers `GET /missing*` with 404 and everything else with [`BODY`].
+fn serve() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            std::thread::spawn(move || {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request = String::new();
+                loop {
+                    let mut line = String::new();
+                    match reader.read_line(&mut line) {
+                        Ok(n) if n > 0 && line != "\r\n" => request.push_str(&line),
+                        _ => break,
+                    }
+                }
+                let missing = request.contains(" /missing");
+                let (status, body) = if missing {
+                    ("404 Not Found", &b""[..])
+                } else {
+                    ("200 OK", BODY)
+                };
+                let mut out = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                )
+                .into_bytes();
+                if !request.starts_with("HEAD") {
+                    out.extend_from_slice(body);
+                }
+                let _ = (&stream).write_all(&out);
+            });
+        }
+    });
+    base
+}
+
+/// Config, runtime and download folders of one test.
+struct Dirs {
+    _root: TempDir,
+    config: PathBuf,
+    runtime: PathBuf,
+    downloads: PathBuf,
+}
+
+impl Dirs {
+    fn new() -> Self {
+        // A short path: a Unix socket goes in there.
+        let root = tempfile::Builder::new().prefix("kc").tempdir().unwrap();
+        let base = root.path().to_path_buf();
+        let dirs = Self {
+            config: base.join("c"),
+            runtime: base.join("r"),
+            downloads: base.join("dl"),
+            _root: root,
+        };
+        std::fs::create_dir_all(&dirs.config).unwrap();
+        std::fs::create_dir_all(&dirs.downloads).unwrap();
+        // A rule with a command and a bandwidth profile, so that nothing is
+        // empty in the answers. The command is kget itself.
+        let config = json!({
+            "rules_enabled": true,
+            "rules": [{
+                "name": "Bins",
+                "match": {"extensions": ["bin"]},
+                "action": {"tags": ["contract"], "run": [BIN, "--version"]}
+            }],
+            "bandwidth": {"profiles": [
+                {"name": "day", "start": "00:00", "end": "12:00", "limit": 1_000_000_000},
+                {"name": "night", "start": "12:00", "end": "00:00", "limit": 1_000_000_000}
+            ]}
+        });
+        std::fs::write(dirs.config.join("config.json"), config.to_string()).unwrap();
+        dirs
+    }
+
+    fn command(&self) -> Command {
+        let mut cmd = Command::new(BIN);
+        cmd.env("KGET_CONFIG_DIR", &self.config)
+            .env("KGET_RUNTIME_DIR", &self.runtime)
+            .env("KGET_KEYCHAIN", "off")
+            .env("KGET_TEST", "1")
+            .env_remove("KGET_DAEMON_TRANSPORT")
+            .env_remove("KGET_UPDATE_URL")
+            .current_dir(&self.downloads)
+            .stdin(Stdio::null());
+        cmd
+    }
+
+    /// Run `kget --jsonl` and check every line against the contract.
+    fn jsonl(&self, c: &Contract, args: &[&str], seen: &mut BTreeSet<String>) -> Vec<Value> {
+        let out = self.command().arg("--jsonl").args(args).output().unwrap();
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(!text.is_empty(), "{args:?}: {:?}", out.stderr);
+        text.lines()
+            .map(|line| {
+                let v: Value =
+                    serde_json::from_str(line).unwrap_or_else(|e| panic!("{args:?}: {e}: {line}"));
+                assert_eq!(v["v"], 1, "{line}");
+                let name = v["event"].as_str().expect("event").to_string();
+                let shape = ["events", "daemon_job_events", "update_events"]
+                    .iter()
+                    .find_map(|group| c.map(group).get(&name))
+                    .or_else(|| c.0.get(&name));
+                // An event that is not listed is an addition.
+                if let Some(shape) = shape {
+                    assert_shape(c, &name, shape, &v);
+                }
+                seen.insert(name);
+                v
+            })
+            .collect()
+    }
+}
+
+/// A stored ZIP with one empty file, `a.txt`.
+fn small_zip() -> Vec<u8> {
+    let name = b"a.txt";
+    let mut zip = Vec::new();
+    zip.extend(b"PK\x03\x04");
+    zip.extend([10, 0]);
+    zip.extend([0; 20]); // flags to sizes
+    zip.extend([name.len() as u8, 0, 0, 0]);
+    zip.extend(name);
+    let directory = zip.len() as u32;
+    zip.extend(b"PK\x01\x02");
+    zip.extend([10, 0, 10, 0]);
+    zip.extend([0; 20]);
+    zip.extend([name.len() as u8, 0]);
+    zip.extend([0; 16]); // extra field to local header offset
+    zip.extend(name);
+    let size = zip.len() as u32 - directory;
+    zip.extend(b"PK\x05\x06");
+    zip.extend([0; 4]);
+    zip.extend([1, 0, 1, 0]);
+    zip.extend(size.to_le_bytes());
+    zip.extend(directory.to_le_bytes());
+    zip.extend([0; 2]);
+    zip
+}
+
+#[test]
+fn the_command_line_prints_events_of_the_contract() {
+    let c = Contract::jsonl();
+    let dirs = Dirs::new();
+    let base = serve();
+    let url = format!("{base}/file.bin");
+    let hash = hex::encode(Sha256::digest(BODY));
+    let mut seen = BTreeSet::new();
+
+    let events = dirs.jsonl(&c, &["--sha256", &hash, &url], &mut seen);
+    assert_eq!(events.last().unwrap()["event"], "completed", "{events:#?}");
+    let command = events.iter().find(|e| e["event"] == "rule_command");
+    assert_eq!(command.unwrap()["ok"], true, "{events:#?}");
+    dirs.jsonl(&c, &["--duplicates", "skip", &url], &mut seen);
+
+    let missing = format!("{base}/missing.bin");
+    let events = dirs.jsonl(&c, &[&missing], &mut seen);
+    let last = events.last().unwrap();
+    assert_eq!(last["code"], "http_404", "{last}");
+    assert_eq!(last["retryable"], false, "{last}");
+
+    // Every line of a batch names its download.
+    let list = dirs.downloads.join("list.txt");
+    std::fs::write(&list, format!("{base}/a.dat\n{base}/b.dat\n")).unwrap();
+    let events = dirs.jsonl(&c, &["--batch", list.to_str().unwrap()], &mut seen);
+    let saved: BTreeSet<_> = events
+        .iter()
+        .filter(|e| e["event"] == "saved")
+        .map(|e| e["url"].as_str().expect("url in a batch").to_string())
+        .collect();
+    assert_eq!(saved.len(), 2, "{events:#?}");
+
+    let zip = dirs.downloads.join("small.zip");
+    std::fs::write(&zip, small_zip()).unwrap();
+    let events = dirs.jsonl(&c, &["--preview-zip", zip.to_str().unwrap()], &mut seen);
+    assert_eq!(events[0]["entries"][0]["name"], "a.txt", "{events:#?}");
+
+    let events = dirs.jsonl(&c, &["--doctor"], &mut seen);
+    assert_eq!(events.len(), 1);
+    for list in [
+        &events[0]["rules"]["commands"],
+        &events[0]["bandwidth"]["profiles"],
+    ] {
+        assert!(!list.as_array().unwrap().is_empty(), "{:#}", events[0]);
+    }
+
+    for name in [
+        "started",
+        "progress",
+        "phase",
+        "verified",
+        "rule",
+        "duplicate",
+        "saved",
+        "rule_command",
+        "completed",
+        "error",
+        "zip_preview",
+        "doctor",
+    ] {
+        assert!(seen.contains(name), "no {name} event; got {seen:?}");
+    }
+}
+
+/// `kget daemon`, killed on drop.
+struct Daemon(Child);
+
+impl Daemon {
+    fn start(dirs: &Dirs) -> (Self, DaemonClient) {
+        let child = dirs
+            .command()
+            .args(["daemon", "--foreground", "--download-dir"])
+            .arg(&dirs.downloads)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let daemon = Self(child);
+        let paths = DaemonPaths::in_dirs(&dirs.config, &dirs.runtime);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            match DaemonClient::connect(&paths) {
+                Ok(client) => return (daemon, client),
+                Err(e) => assert!(Instant::now() < deadline, "daemon did not start: {e}"),
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Notifications until the job `id` is removed.
+fn until_removed(events: &Receiver<Value>, id: &Value) -> Vec<Value> {
+    let mut all = Vec::new();
+    loop {
+        let event = events
+            .recv_timeout(Duration::from_secs(30))
+            .unwrap_or_else(|e| panic!("{e}: {all:#?}"));
+        let end = event["type"] == "removed" && event["id"] == *id;
+        all.push(event);
+        if end {
+            return all;
+        }
+    }
+}
+
+#[test]
+fn the_daemon_answers_as_in_the_contract() {
+    let c = Contract::daemon();
+    let jsonl = Contract::jsonl();
+    let dirs = Dirs::new();
+    let url = format!("{}/file.bin", serve());
+    let (daemon, client) = Daemon::start(&dirs);
+    let mut called = BTreeSet::new();
+    let mut call = |method: &str, params: Value| -> Value {
+        let result = client
+            .call(method, params)
+            .unwrap_or_else(|e| panic!("{method}: {e}"));
+        assert_shape(&c, method, &c.0["methods"][method], &result);
+        called.insert(method.to_string());
+        result
+    };
+    let events = client.events(&SubscribeParams::default()).unwrap();
+
+    let version = call("version", Value::Null);
+    assert_eq!(version["protocol"], 1);
+    let served: BTreeSet<_> = version["methods"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m.as_str().unwrap().to_string())
+        .collect();
+    for method in c.map("methods").keys() {
+        assert!(served.contains(method), "{method} is gone from {served:?}");
+    }
+
+    let hash = hex::encode(Sha256::digest(BODY));
+    let job = call(
+        "submit",
+        json!({"url": url, "checksum": format!("sha256:{hash}"), "headers": {"X-Test": "1"}, "organize": true}),
+    );
+    let id = job["id"].clone();
+    assert_eq!(job["job"]["checksum"], json!(["sha256", hash]));
+    assert_eq!(job["job"]["headers"], json!([["X-Test", "<redacted>"]]));
+    assert_eq!(job["job"]["overwrite"], "rename", "documented default");
+    let done = call("wait", json!({"id": id, "timeout_secs": 30}));
+    assert_eq!(done["finished"], true, "{done:#}");
+    assert_eq!(done["job"]["state"], "completed", "{done:#}");
+    assert!(Path::new(done["job"]["path"].as_str().unwrap()).is_file());
+    call("get", json!({ "id": id }));
+    let list = call("list", json!({"states": ["completed"]}));
+    assert_eq!(list["jobs"].as_array().unwrap().len(), 1, "{list:#}");
+    let again = call("repeat", json!({ "id": id }))["id"].clone();
+    let done = call("wait", json!({"id": again, "timeout_secs": 30}));
+    assert_eq!(done["job"]["state"], "completed", "{done:#}");
+    call("remove", json!({ "id": id }));
+    let history = call("history.query", json!({"limit": 5}));
+    assert_eq!(history["total"], 2, "{history:#}");
+    assert_eq!(history["entries"].as_array().unwrap().len(), 2);
+
+    // The notifications of that job, and the events inside them.
+    let mut kinds = BTreeSet::new();
+    for event in until_removed(&events, &id) {
+        let kind = event["type"].as_str().unwrap().to_string();
+        if let Some(shape) = c.map("notifications").get(&kind) {
+            assert_shape(&c, &kind, shape, &event);
+        }
+        if kind == "download" {
+            let name = event["event"]["event"].as_str().unwrap();
+            if let Some(shape) = jsonl.map("events").get(name) {
+                assert_shape(&jsonl, name, shape, &event["event"]);
+            }
+        }
+        kinds.insert(kind);
+    }
+    for kind in c.map("notifications").keys() {
+        assert!(kinds.contains(kind), "no {kind} notification");
+    }
+
+    // A job that waits for its time can be paused, resumed and cancelled.
+    let at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 3600;
+    let later = call("submit", json!({"url": url, "scheduled_at": at}));
+    assert_eq!(later["scheduled_at"], at);
+    let id = later["id"].clone();
+    for (method, state) in [
+        ("pause", "paused"),
+        ("resume", "queued"),
+        ("cancel", "cancelled"),
+    ] {
+        assert_eq!(call(method, json!({ "id": id }))["state"], state);
+    }
+
+    call("subscribe", Value::Null);
+    call("unsubscribe", Value::Null);
+    let config = call("config.get", Value::Null);
+    assert_eq!(config["config"]["rules"][0]["name"], "Bins");
+    call("config.reload", Value::Null);
+    let throttle = call("throttle.get", Value::Null);
+    assert!(throttle["profile"].is_object(), "{throttle:#}");
+    let on = call("throttle.set", json!({"on": true, "limit": 1000}));
+    assert_eq!(on["metered"]["on"], true);
+    call("throttle.set", json!({"on": false}));
+    call("when_done.get", Value::Null);
+    call(
+        "when_done.set",
+        json!({"action": "command", "command": [BIN, "--version"]}),
+    );
+    let cancelled = call("when_done.cancel", Value::Null);
+    assert_eq!(cancelled["cancelled"], false, "no countdown was running");
+
+    for (method, params, code) in [
+        ("no.such.method", Value::Null, -32601),
+        ("get", json!({"id": 999}), -32001),
+        ("get", json!({}), -32602),
+        ("submit", json!({"url": url, "bogus": 1}), -32602),
+        ("submit", json!({"url": url, "dir": "../.."}), -32003),
+    ] {
+        let error = client.call(method, params.clone()).unwrap_err();
+        assert_eq!(error.code, code, "{method} {params}: {error}");
+    }
+
+    // On TCP (Windows) every connection has already sent its token.
+    let unix = version["transport"] == "unix";
+    if unix {
+        call("auth", json!({"token": ""}));
+    }
+    assert_eq!(call("shutdown", Value::Null)["ok"], true);
+    if !unix {
+        called.insert("auth".into());
+    }
+    let listed: BTreeSet<_> = c.map("methods").keys().cloned().collect();
+    assert_eq!(called, listed, "every method of the contract is called");
+    drop(daemon);
+}
+
+/// The messages themselves, without KGet's own client: it shares its names
+/// with the daemon and would not notice a change.
+#[test]
+fn the_daemon_speaks_json_rpc_as_in_the_contract() {
+    let c = Contract::daemon();
+    let dirs = Dirs::new();
+    let url = format!("{}/file.dat", serve());
+    let (_daemon, _client) = Daemon::start(&dirs);
+    let paths = DaemonPaths::in_dirs(&dirs.config, &dirs.runtime);
+    let endpoint = Endpoint::discover(&paths).unwrap();
+    let mut stream = endpoint.connect().unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .unwrap();
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    let mut next = || -> Value {
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap_or_else(|e| panic!("{e}: {line:?}"))
+    };
+    let mut send = |line: &str| stream.write_all(format!("{line}\n").as_bytes()).unwrap();
+    let message = |name: &str, v: &Value| assert_shape(&c, name, &c.0["messages"][name], v);
+
+    if let Some(token) = endpoint.token() {
+        let params = json!({ "token": token });
+        send(&json!({"jsonrpc": "2.0", "id": 1, "method": "auth", "params": params}).to_string());
+        message("response", &next());
+    }
+    send(r#"{"jsonrpc":"2.0","id":2,"method":"version"}"#);
+    let answer = next();
+    message("response", &answer);
+    assert_eq!(answer["id"], 2);
+    assert_eq!(answer["result"]["protocol"], 1);
+
+    send(r#"{"jsonrpc":"2.0","id":3,"method":"get","params":{"id":999}}"#);
+    let answer = next();
+    message("error", &answer);
+    assert_eq!(answer["id"], 3);
+    assert_eq!(answer["error"]["code"], -32001);
+    send("not json");
+    let answer = next();
+    message("error", &answer);
+    assert!(answer["id"].is_null(), "{answer}");
+    assert_eq!(answer["error"]["code"], -32700);
+
+    send(r#"{"jsonrpc":"2.0","id":4,"method":"subscribe"}"#);
+    message("response", &next());
+    let submit = json!({"jsonrpc": "2.0", "id": 5, "method": "submit", "params": {"url": url}});
+    send(&submit.to_string());
+    // The answer and the notifications come in any order.
+    let (mut answered, mut notified) = (false, false);
+    while !(answered && notified) {
+        let v = next();
+        if v.get("id").is_some() {
+            message("response", &v);
+            assert_eq!(v["id"], 5);
+            answered = true;
+        } else {
+            message("notification", &v);
+            assert!(v["params"]["type"].is_string(), "{v}");
+            notified = true;
+        }
+    }
+}
+
+#[test]
+fn via_daemon_starts_with_a_queued_event() {
+    let c = Contract::jsonl();
+    let dirs = Dirs::new();
+    let url = format!("{}/file.dat", serve());
+    let (_daemon, _client) = Daemon::start(&dirs);
+    let mut seen = BTreeSet::new();
+    let events = dirs.jsonl(&c, &["--via-daemon", &url], &mut seen);
+    assert_eq!(events[0]["event"], "queued", "{events:#?}");
+    assert_eq!(events.last().unwrap()["event"], "completed", "{events:#?}");
+}
