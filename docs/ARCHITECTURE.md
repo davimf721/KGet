@@ -68,7 +68,7 @@ commands and events instead of reimplementing download behavior.
 - Tabs beside the downloads: History (`src/gui_history.rs`, `history.db` with the `kget --history` filters) and Rules & Tags (`src/gui_rules.rs`, the smart rules in `config.json`, read with the `kget --rules add` parser)
 - Torrents (`src/gui_torrent.rs`): file choice from `torrent::list_files` (the `--select` numbers) and the swarm panel from the `torrent_stats` event
 
-**FFI bindings** (`crates/kget-ffi`): UniFFI bindings (Swift, Kotlin) over `JobManager`, generated with `scripts/gen-bindings.sh`.
+**FFI bindings** (`crates/kget-ffi`): UniFFI bindings (Swift, Kotlin) over `JobManager`, generated with `scripts/gen-bindings.sh`. `mobile/ios` is the smallest iOS app over them; its README lists what the bindings still lack.
 
 **Browser extension** (`browser-extension/`): Manifest V3 extension for Chromium browsers and Firefox; talks to the daemon through `kget native-host`.
 
