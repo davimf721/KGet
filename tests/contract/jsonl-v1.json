@@ -40,7 +40,7 @@
       "kind": "=url|content", "action": "=skip|download|link|linked|kept", "path": "string",
       "existing_id?": "string", "sha256?": "string"
     },
-    "saved": { "path": "string", "bytes": "int" },
+    "saved": { "path": "string", "bytes": "int", "kept_existing?": "bool" },
     "rule_command": {
       "rule": "string", "program": "string", "ok": "bool", "exit_code?": "int",
       "message": "string", "output?": "string"
@@ -53,8 +53,24 @@
     "detached": { "job_id": "int", "state": "string", "scheduled_at": "int|null" }
   },
   "update_events": {
-    "update": { "current": "string", "latest": "string", "newer": "bool", "url": "string" }
+    "update": { "current": "string", "latest": "string", "newer": "bool", "url": "string" },
+    "update_ready": { "version": "string" }
   },
+  "url_list_events": {
+    "url_list": { "count": "int", "urls": ["string"], "outputs": ["string|null"] }
+  },
+  "config_events": {
+    "config": {
+      "key": "string", "value": "any|null",
+      "daemon": "=reloaded|not_running|restart_required|failed", "daemon_message?": "string"
+    }
+  },
+  "error_codes": [
+    "zip_preview_failed",
+    "invalid_url_pattern", "too_many_urls", "output_is_a_file",
+    "config_unreadable", "config_unknown_key", "config_invalid_value", "config_write_failed",
+    "update_not_app", "update_move_app", "update_check_failed", "update_failed", "update_manual"
+  ],
   "zip_preview": {
     "files": "int", "size": "int", "compressed_size": "int", "entries": ["@zip_entry"]
   },

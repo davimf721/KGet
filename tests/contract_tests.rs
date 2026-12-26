@@ -60,6 +60,14 @@ impl Contract {
     }
 
     /// The object at `key` (`events`, `methods`, ...).
+    /// The shape of a `--jsonl` event, whichever list it is in.
+    fn event(&self, name: &str) -> Option<&Value> {
+        let lists = self.0.as_object().unwrap().iter();
+        lists
+            .filter(|(key, _)| key.ends_with("_events") || *key == "events")
+            .find_map(|(_, list)| list.get(name))
+    }
+
     fn map(&self, key: &str) -> &Map<String, Value> {
         self.0[key].as_object().unwrap_or_else(|| panic!("{key}"))
     }
@@ -336,12 +344,6 @@ fn every_event_and_field_of_the_source_is_in_the_contract() {
             }
         }
     };
-    let events: Vec<_> =
-        c.0.as_object()
-            .unwrap()
-            .iter()
-            .filter(|(k, _)| k.ends_with("events"))
-            .collect();
     for (name, ty) in source_types(include_str!("../src/events.rs")) {
         let shape = match name.as_str() {
             "FileEntry" => Some("file"),
@@ -354,9 +356,8 @@ fn every_event_and_field_of_the_source_is_in_the_contract() {
         };
         for (variant, fields) in &ty.variants {
             if ty.tag.as_deref() == Some("event") {
-                let shape = events.iter().find_map(|(_, list)| list.get(variant));
                 // The fields of a boxed struct are checked on the struct.
-                compare(format!("event {variant}"), fields, shape);
+                compare(format!("event {variant}"), fields, c.event(variant));
             } else {
                 compare(name.clone(), fields, shape.map(|s| &c.0["types"][s]));
             }
@@ -503,7 +504,7 @@ fn tagged(c: &Contract, tag: &str, name: &str, shape: &Value) -> Value {
 
 #[test]
 fn every_jsonl_event_keeps_its_fields() {
-    use kget::events::{DaemonJobEvent, JSONL_VERSION, UpdateEvent};
+    use kget::events::{ConfigEvent, DaemonJobEvent, JSONL_VERSION, UpdateEvent, UrlListEvent};
     let c = Contract::jsonl();
     assert_eq!(c.0["version"], JSONL_VERSION);
     for (name, shape) in c.map("events") {
@@ -514,6 +515,12 @@ fn every_jsonl_event_keeps_its_fields() {
     }
     for (name, shape) in c.map("update_events") {
         whole_type::<UpdateEvent>(&c, name, &tagged(&c, "event", name, shape));
+    }
+    for (name, shape) in c.map("url_list_events") {
+        whole_type::<UrlListEvent>(&c, name, &tagged(&c, "event", name, shape));
+    }
+    for (name, shape) in c.map("config_events") {
+        whole_type::<ConfigEvent>(&c, name, &tagged(&c, "event", name, shape));
     }
 }
 
@@ -565,6 +572,33 @@ fn error_codes_keep_their_names() {
         (codes::VERSION_MISMATCH, -32007),
     ] {
         assert_eq!(code, number);
+    }
+}
+
+/// The codes that are not of a `KgetError`. Some need a macOS app or a folder
+/// without write permission, so this looks for all of them in the source.
+#[test]
+fn error_codes_of_single_commands_keep_their_names() {
+    fn read(dir: &Path, source: &mut String) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                read(&path, source);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                source.push_str(&std::fs::read_to_string(&path).unwrap());
+            }
+        }
+    }
+    let mut source = String::new();
+    read(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+        &mut source,
+    );
+    let c = Contract::jsonl();
+    let codes = c.0["error_codes"].as_array().unwrap();
+    assert!(!codes.is_empty());
+    for code in codes {
+        assert!(source.contains(&code.to_string()), "{code} is gone");
     }
 }
 
@@ -753,7 +787,12 @@ impl Dirs {
 
     /// Run `kget --jsonl` and check every line against the contract.
     fn jsonl(&self, c: &Contract, args: &[&str], seen: &mut BTreeSet<String>) -> Vec<Value> {
-        let out = self.command().arg("--jsonl").args(args).output().unwrap();
+        self.lines(c, &[&["--jsonl"], args].concat(), seen)
+    }
+
+    /// The same for a command that has its own flag for JSON.
+    fn lines(&self, c: &Contract, args: &[&str], seen: &mut BTreeSet<String>) -> Vec<Value> {
+        let out = self.command().args(args).output().unwrap();
         let text = String::from_utf8(out.stdout).unwrap();
         assert!(!text.is_empty(), "{args:?}: {:?}", out.stderr);
         text.lines()
@@ -762,10 +801,7 @@ impl Dirs {
                     serde_json::from_str(line).unwrap_or_else(|e| panic!("{args:?}: {e}: {line}"));
                 assert_eq!(v["v"], 1, "{line}");
                 let name = v["event"].as_str().expect("event").to_string();
-                let shape = ["events", "daemon_job_events", "update_events"]
-                    .iter()
-                    .find_map(|group| c.map(group).get(&name))
-                    .or_else(|| c.0.get(&name));
+                let shape = c.event(&name).or_else(|| c.0.get(&name));
                 // An event that is not listed is an addition.
                 if let Some(shape) = shape {
                     assert_shape(c, &name, shape, &v);
@@ -849,6 +885,48 @@ fn the_command_line_prints_events_of_the_contract() {
         assert!(!list.as_array().unwrap().is_empty(), "{:#}", events[0]);
     }
 
+    let list = format!("{base}/f[1-2].dat");
+    let events = dirs.jsonl(&c, &["--expand-url", &list], &mut seen);
+    assert_eq!(events[0]["count"], 2, "{events:#?}");
+    let set = ["config", "set", "bandwidth.limit", "1GB", "--json"];
+    let events = dirs.lines(&c, &set, &mut seen);
+    assert_eq!(events[0]["daemon"], "not_running", "{events:#?}");
+
+    let zip = zip.to_str().unwrap();
+    let not_zip = dirs.downloads.join("list.txt");
+    for (code, args) in [
+        (
+            "zip_preview_failed",
+            &["--preview-zip", not_zip.to_str().unwrap(), "--jsonl"][..],
+        ),
+        (
+            "invalid_url_pattern",
+            &["--jsonl", "--expand-url", "http://a.test/[1-5:0]"],
+        ),
+        (
+            "too_many_urls",
+            &["--jsonl", "--expand-url", "http://a.test/[1-99999999]"],
+        ),
+        (
+            "output_is_a_file",
+            &["--jsonl", "--expand-url", "-O", zip, &list],
+        ),
+        (
+            "config_unknown_key",
+            &["config", "set", "nope", "1", "--json"],
+        ),
+        (
+            "config_invalid_value",
+            &["config", "set", "bandwidth.limit", "fast", "--json"],
+        ),
+    ] {
+        let events = dirs.lines(&c, args, &mut seen);
+        assert_eq!(events[0]["code"], code, "{args:?}: {events:#?}");
+    }
+    std::fs::write(dirs.config.join("config.json"), "{").unwrap();
+    let events = dirs.lines(&c, &set, &mut seen);
+    assert_eq!(events[0]["code"], "config_unreadable", "{events:#?}");
+
     for name in [
         "started",
         "progress",
@@ -862,6 +940,8 @@ fn the_command_line_prints_events_of_the_contract() {
         "error",
         "zip_preview",
         "doctor",
+        "url_list",
+        "config",
     ] {
         assert!(seen.contains(name), "no {name} event; got {seen:?}");
     }
@@ -1114,12 +1194,28 @@ fn the_daemon_speaks_json_rpc_as_in_the_contract() {
 fn via_daemon_starts_with_a_queued_event() {
     let c = Contract::jsonl();
     let dirs = Dirs::new();
-    let url = format!("{}/file.dat", serve());
+    let base = serve();
+    let url = format!("{base}/file.dat");
     let (_daemon, _client) = Daemon::start(&dirs);
     let mut seen = BTreeSet::new();
     let events = dirs.jsonl(&c, &["--via-daemon", &url], &mut seen);
     assert_eq!(events[0]["event"], "queued", "{events:#?}");
     assert_eq!(events.last().unwrap()["event"], "completed", "{events:#?}");
+
+    // With several URLs, every line names its URL and its job.
+    let urls = format!("{base}/g[1-2].dat");
+    let events = dirs.jsonl(&c, &["--glob", "--via-daemon", &urls], &mut seen);
+    let mut jobs = BTreeSet::new();
+    for e in &events {
+        let url = e["url"].as_str().unwrap_or_else(|| panic!("no url: {e}"));
+        let job = e["job_id"].as_u64();
+        jobs.insert((url, job.unwrap_or_else(|| panic!("no job_id: {e}"))));
+    }
+    assert_eq!(jobs.len(), 2, "{events:#?}");
+
+    let set = ["config", "set", "bandwidth.limit", "1GB", "--json"];
+    let events = dirs.lines(&c, &set, &mut seen);
+    assert_eq!(events[0]["daemon"], "reloaded", "{events:#?}");
 }
 
 // ============================================================================
