@@ -31,6 +31,7 @@ struct MenuBarView: View {
         VStack(alignment: .leading, spacing: 0) {
             headerSection
             Divider().opacity(0.35)
+            QueueNotice()
             quickInputSection
             Divider().opacity(0.35)
             downloadsSection
@@ -393,7 +394,7 @@ struct MenuBarDownloadRow: View {
                 .frame(height: 4)
 
             if download.status != .downloading {
-                Text(download.status.displayName)
+                Text(download.startsAt ?? download.status.displayName)
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             } else if !download.speed.isEmpty || !download.eta.isEmpty {

@@ -35,9 +35,18 @@ struct KGetApp: App {
         }
         
         // Menu Bar Extra (always visible in menu bar)
-        MenuBarExtra("KGet", systemImage: "arrow.down.circle.fill") {
+        // The number of running downloads stays next to the icon, also with
+        // the window closed.
+        MenuBarExtra {
             MenuBarView()
                 .environmentObject(downloadManager)
+        } label: {
+            let running = downloadManager.runningCount
+            HStack {
+                Image(systemName: "arrow.down.circle.fill")
+                if running > 0 { Text("\(running)") }
+            }
+            .accessibilityLabel(running == 0 ? "KGet" : "KGet, \(running) running")
         }
         .menuBarExtraStyle(.window)
         
@@ -65,6 +74,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
             }
         }
         
+        DownloadManager.shared.startQueue()
+
         // Register for Services menu
         NSApp.servicesProvider = ServiceProvider.shared
         NSUpdateDynamicServices()
