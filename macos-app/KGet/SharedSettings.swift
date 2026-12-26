@@ -196,23 +196,25 @@ extension DownloadManager {
         return parts(path).starts(with: parts(folder))
     }
 
-    /// Stops the daemon and starts it with the settings of the app. Its
-    /// downloads are saved and go on.
-    func restartQueue() {
+    /// Stops the daemon and starts it again, so it reads config.json. Its
+    /// downloads are saved and go on. With `useFolder`, the app's folder
+    /// replaces the one in config.json. The notices go away once another
+    /// daemon answers: one that is frozen does not stop.
+    func restartQueue(useFolder: Bool) {
         guard !restartingQueue, let binary = kgetBinaryPath() else { return }
         restartingQueue = true
         let environment = buildEnvironment()
-        writeSharedSetting(.folder) { [weak self] in
+        let restart = { [weak self] in
             guard let self else { return }
             self.queue.disconnect()
             self.settingWrites.async {
                 _ = Self.run(binary, ["daemon", "stop"], environment)
                 DispatchQueue.main.async {
                     self.restartingQueue = false
-                    self.settingNotices = self.settingNotices.filter { !$0.value.canRestart }
                     self.startQueue()
                 }
             }
         }
+        if useFolder { writeSharedSetting(.folder, then: restart) } else { restart() }
     }
 }

@@ -225,6 +225,10 @@ final class DaemonQueue {
 
     /// The only folder the connected daemon saves in; nil if it takes any.
     private(set) var folder: String?
+    /// Which daemon process answered last.
+    private(set) var process: String?
+    /// The connection is to another daemon process than the one before.
+    var onNewProcess: (() -> Void)?
 
     private var connection: DaemonConnection?
     /// Events that came before the list, which may be older than them.
@@ -351,6 +355,9 @@ final class DaemonQueue {
                 }
                 self.folder = version["allow_outside_download_dir"] as? Bool == true
                     ? nil : version["download_dir"] as? String
+                let process = "\(version["pid"] ?? "") \(version["started_at"] ?? "")"
+                if let last = self.process, last != process { self.onNewProcess?() }
+                self.process = process
                 connection.call("subscribe", ["progress": true], timeout: self.replyTimeout) { [weak self] result in
                     if case .failure(let error) = result { self?.refuse(error) }
                 }
@@ -429,6 +436,11 @@ extension DownloadManager {
                 self.downloads[index].speed = ""
                 self.downloads[index].eta = ""
             }
+        }
+        // It read config.json when it started.
+        queue.onNewProcess = { [weak self] in
+            guard let self else { return }
+            self.settingNotices = self.settingNotices.filter { !$0.value.canRestart }
         }
         queue.onJobs = { [weak self] jobs in self?.replaceQueue(with: jobs) }
         queue.onEvent = { [weak self] event in self?.handleQueueEvent(event) }

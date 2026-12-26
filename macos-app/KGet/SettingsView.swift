@@ -85,7 +85,7 @@ struct SettingsView: View {
                                 .controlSize(.small)
                         }
                     }
-                    SettingNoticeRow(notice: downloadManager.folderNotice)
+                    SettingNoticeRow(notice: downloadManager.folderNotice, isFolder: true)
                 }
 
                 // Notifications section
@@ -372,6 +372,7 @@ struct SettingsView: View {
 struct SettingNoticeRow: View {
     @EnvironmentObject var downloadManager: DownloadManager
     let notice: SettingNotice?
+    var isFolder = false
 
     var body: some View {
         if let notice {
@@ -384,7 +385,7 @@ struct SettingNoticeRow: View {
                 Spacer(minLength: 8)
                 if notice.canRestart {
                     Button(downloadManager.restartingQueue ? "Restarting…" : "Restart Queue") {
-                        downloadManager.restartQueue()
+                        downloadManager.restartQueue(useFolder: isFolder)
                     }
                     .disabled(downloadManager.restartingQueue)
                     .help("Downloads in the queue pause and then go on.")

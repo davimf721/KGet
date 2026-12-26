@@ -400,7 +400,7 @@ final class DaemonQueueTests: XCTestCase {
         XCTAssertEqual((saved["bandwidth"] as? [String: Any])?["limit"] as? Int, 200 * 1024)
 
         XCTAssertEqual(manager.folderNotice?.canRestart, true)
-        manager.restartQueue()
+        manager.restartQueue(useFolder: true)
         XCTAssertTrue(waitUntil(30) { !self.manager.restartingQueue && self.manager.queueState == .connected })
         XCTAssertNil(manager.folderNotice)
 
@@ -430,12 +430,42 @@ final class DaemonQueueTests: XCTestCase {
         XCTAssertTrue(waitUntil { self.row("slow.bin")!.progress > 5 })
         manager.defaultDownloadPath = try newFolder("other")
         manager.sharedSettingChanged(.folder)
-        manager.restartQueue() // also before the change was written
+        manager.restartQueue(useFolder: true) // also before the change was written
         XCTAssertTrue(waitUntil(30) { !self.manager.restartingQueue && self.manager.queueState == .connected })
         XCTAssertNil(manager.folderNotice)
         XCTAssertTrue(waitUntil(20) { self.row("slow.bin")?.status == .completed }, "\(String(describing: row("slow.bin")))")
         XCTAssertEqual(row("slow.bin")?.queueJobId, job)
         XCTAssertEqual(try Data(contentsOf: dir.appendingPathComponent("dl/slow.bin")).count, 1 << 20)
+    }
+
+    func testARestartForAnotherSettingKeepsTheFolderInTheFile() throws {
+        try useRealDaemon()
+        manager.defaultDownloadPath = try newFolder("mine")
+        connect()
+        let before = manager.queue.process
+        manager.settingNotices[.ytdlp] = SettingNotice(message: "", canRestart: true)
+        manager.restartQueue(useFolder: false)
+        XCTAssertTrue(waitUntil(30) { !self.manager.restartingQueue && self.manager.queueState == .connected })
+        XCTAssertNotEqual(manager.queue.process, before)
+        XCTAssertNil(manager.settingNotices[.ytdlp])
+        XCTAssertEqual((try config()["daemon"] as? [String: Any])?["download_dir"] as? String,
+                       dir.appendingPathComponent("dl").path)
+        XCTAssertNotNil(manager.folderNotice)
+    }
+
+    func testTheNoticeStaysWhenAFrozenDaemonDidNotRestart() throws {
+        try useRealDaemon()
+        connect()
+        let pid = try XCTUnwrap(daemonPid())
+        manager.settingNotices[.limit] = SettingNotice(message: "", canRestart: true)
+        manager.queue.replyTimeout = 1
+        kill(pid, SIGSTOP)
+        manager.restartQueue(useFolder: false)
+        XCTAssertTrue(waitUntil(40) { !self.manager.restartingQueue })
+        kill(pid, SIGCONT)
+        XCTAssertTrue(waitUntil(30) { self.manager.queueState == .connected })
+        XCTAssertEqual(daemonPid(), pid)
+        XCTAssertNotNil(manager.settingNotices[.limit])
     }
 
     func testSettingsKeptOnlyInTheAppAreWrittenBeforeTheQueueStarts() throws {
