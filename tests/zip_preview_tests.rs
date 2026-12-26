@@ -3,10 +3,14 @@
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use assert_cmd::Command;
-use kget::{ProxyConfig, ZipEntryInfo, inspect_zip_target};
+use kget::{
+    KgetError, ProxyConfig, ZipEntryInfo, ZipPreviewOptions, inspect_zip_target, preview_zip,
+};
 use predicates::prelude::*;
 use tempfile::TempDir;
 
@@ -491,4 +495,159 @@ fn after_a_304_the_date_must_be_the_same() {
     let (url, _) = serve(big_zip(), Mode::WebrickDated(false));
     let error = inspect(&url).unwrap_err();
     assert!(error.contains("changed on the server"), "{error}");
+}
+
+/// Serves a small ZIP only to requests with a `Referer`; 403 to the others.
+/// Records the `Referer` of every request.
+fn serve_with_referer() -> (String, Arc<Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+    let log = seen.clone();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut referer = String::new();
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap_or(0) > 0 && line != "\r\n" {
+                if line.to_ascii_lowercase().starts_with("referer:") {
+                    referer = line["referer:".len()..].trim().to_string();
+                }
+                line.clear();
+            }
+            let (status, body) = if referer.is_empty() {
+                ("403 Forbidden", Vec::new())
+            } else {
+                ("200 OK", simple_zip())
+            };
+            log.lock().unwrap().push(referer);
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(&body);
+        }
+    });
+    (base, seen)
+}
+
+/// KGE-130: the download worked on such a server and the preview did not.
+#[test]
+fn the_preview_sends_the_automatic_referer() {
+    let (base, seen) = serve_with_referer();
+    let url = format!("{base}/a.zip?token=secret");
+    let options = ZipPreviewOptions::default();
+    assert_eq!(preview_zip(&url, &options).unwrap().len(), 2);
+
+    let own = ZipPreviewOptions {
+        headers: vec![("referer".into(), "https://mine.example/page".into())],
+        ..Default::default()
+    };
+    preview_zip(&url, &own).unwrap();
+
+    let off = ZipPreviewOptions {
+        auto_referer: false,
+        ..Default::default()
+    };
+    let error = preview_zip(&url, &off).unwrap_err();
+    assert_eq!(error.code(), "http_403");
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [
+            format!("{base}/"),
+            "https://mine.example/page".into(),
+            "".into()
+        ]
+    );
+}
+
+#[test]
+fn cli_preview_follows_the_auto_referer_setting() {
+    let (base, _) = serve_with_referer();
+    let dir = TempDir::new().unwrap();
+    let kget = |args: &[&str]| {
+        Command::new(assert_cmd::cargo::cargo_bin!("kget"))
+            .env("KGET_CONFIG_DIR", dir.path())
+            .env("KGET_KEYCHAIN", "off")
+            .args(["--preview-zip", &format!("{base}/a.zip")])
+            .args(args)
+            .assert()
+    };
+    kget(&[])
+        .success()
+        .stdout(predicate::str::contains("a.txt"));
+    kget(&["--no-auto-referer"])
+        .failure()
+        .stderr(predicate::str::contains("403"));
+}
+
+/// Reads each request, sends `answer` and then nothing more. (An answer sent
+/// before the request is a protocol error for the client.)
+fn stalls_after(answer: &'static str) -> (String, Arc<Mutex<usize>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/a.zip", listener.local_addr().unwrap());
+    let hits: Arc<Mutex<usize>> = Arc::default();
+    let count = hits.clone();
+    std::thread::spawn(move || {
+        let mut held = Vec::new();
+        for mut stream in listener.incoming().flatten() {
+            let mut request = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            while request.read_line(&mut line).unwrap_or(0) > 0 && line != "\r\n" {
+                line.clear();
+            }
+            let _ = stream.write_all(answer.as_bytes());
+            *count.lock().unwrap() += 1;
+            held.push(stream);
+        }
+    });
+    (url, hits)
+}
+
+#[test]
+fn a_cancel_ends_the_preview_while_the_server_is_silent() {
+    for answer in ["", "HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\nabc"] {
+        let (url, hits) = stalls_after(answer);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let options = ZipPreviewOptions {
+            cancel: Some(cancel.clone()),
+            ..Default::default()
+        };
+        let preview = std::thread::spawn(move || preview_zip(&url, &options));
+        let waiting = Instant::now();
+        while *hits.lock().unwrap() == 0 {
+            assert!(waiting.elapsed().as_secs() < 30, "no request");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!preview.is_finished());
+        let cancelled = Instant::now();
+        cancel.store(true, Ordering::Relaxed);
+        let error = preview.join().unwrap().unwrap_err();
+        assert!(matches!(error, KgetError::Cancelled), "{error:?}");
+        // The request alone would take 60 s to give up.
+        assert!(cancelled.elapsed().as_secs() < 10);
+    }
+}
+
+#[test]
+fn a_cancelled_preview_sends_no_other_request() {
+    let (url, seen) = serve(big_zip(), Mode::Ranges);
+    let options = ZipPreviewOptions {
+        cancel: Some(Arc::new(AtomicBool::new(true))),
+        ..Default::default()
+    };
+    let error = preview_zip(&url, &options).unwrap_err();
+    assert_eq!(error.code(), "cancelled");
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(seen.lock().unwrap().is_empty());
+}
+
+#[test]
+fn preview_reads_local_files_too() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("a.zip");
+    std::fs::write(&path, simple_zip()).unwrap();
+    let entries = preview_zip(path.to_str().unwrap(), &Default::default()).unwrap();
+    assert_eq!(entries.len(), 2);
 }
