@@ -54,9 +54,11 @@ use crate::config::Config;
 use crate::events::{JsonEvent, Phase};
 use crate::protocol::Protocol;
 use crate::runner::{self, DownloadJob, Outcome, Reporter, RunContext};
+use crate::utils;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::fmt;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
@@ -348,6 +350,8 @@ struct State {
     metered: MeteredState,
     clock: Clock,
     jobs: BTreeMap<JobId, Entry>,
+    /// Completed jobs so far
+    completed: u64,
 }
 
 impl State {
@@ -366,6 +370,58 @@ impl State {
         }
     }
 
+    /// Job `id` starts and will write to the file of `job`, its smart rules
+    /// applied. When that file belongs to another job, give this one
+    /// `name (1).ext`, as the daemon does.
+    ///
+    /// It belongs to a job that started and is not finished, to a paused one
+    /// (but its own URL continues it), and to one that completed while this
+    /// one waited in the queue.
+    fn place(&mut self, id: JobId, job: &mut DownloadJob) {
+        let Some(waited_from) = self.jobs.get(&id).map(|e| e.waited_from) else {
+            return;
+        };
+        let Some(file) = runner::target_file(job) else {
+            return;
+        };
+        let mut key = utils::name_key(&file);
+        let others = || {
+            self.jobs
+                .values()
+                .filter(|e| {
+                    let same_url = e.info.job.url == job.url;
+                    e.info.id != id
+                        && match e.info.state {
+                            DownloadState::Paused => !same_url,
+                            DownloadState::Completed => {
+                                !same_url
+                                    && job.overwrite != crate::OverwritePolicy::Skip
+                                    && e.completed.is_some_and(|n| n > waited_from)
+                            }
+                            state => !state.is_finished(),
+                        }
+                })
+                .filter_map(|e| e.file.as_ref())
+        };
+        let mut free = None;
+        if others().any(|f| *f == key) {
+            let taken: HashSet<_> = others().collect();
+            let path =
+                utils::numbered_path(&file, |p| taken.contains(&utils::name_key(p)) || p.exists());
+            key = utils::name_key(&path);
+            free = Some(path.to_string_lossy().into_owned());
+        }
+        if free.is_some() {
+            job.output = free.clone();
+        }
+        if let Some(entry) = self.jobs.get_mut(&id) {
+            if free.is_some() {
+                entry.info.job.output = free;
+            }
+            entry.file = Some(key);
+        }
+    }
+
     /// Take `id` out of the run queue and the schedule.
     fn dequeue(&mut self, id: JobId) {
         self.queue.retain(|q| *q != id);
@@ -375,6 +431,12 @@ impl State {
 
 struct Entry {
     info: JobInfo,
+    /// [`utils::name_key`] of the file it writes to, once it started
+    file: Option<PathBuf>,
+    /// [`State::completed`] when it was submitted
+    waited_from: u64,
+    /// [`State::completed`] when it completed, itself included
+    completed: Option<u64>,
     cancel: Arc<AtomicBool>,
     /// Why the running job was asked to stop
     stop: Option<DownloadState>,
@@ -401,6 +463,7 @@ impl JobManager {
                 metered: MeteredState::default(),
                 clock: Arc::new(unix_now),
                 jobs: BTreeMap::new(),
+                completed: 0,
             }),
             changed: Condvar::new(),
             timer: Condvar::new(),
@@ -543,6 +606,9 @@ impl JobManager {
     }
 
     /// Queue a job and return its id. It starts as soon as a slot is free.
+    ///
+    /// If by then its file belongs to another job of this manager, it gets a
+    /// free name, `name (1).ext`: see [`DownloadJob::output`] in [`get`](Self::get).
     pub fn submit(&self, job: DownloadJob) -> JobId {
         self.submit_scheduled(job, None)
     }
@@ -572,10 +638,14 @@ impl JobManager {
         };
         {
             let mut st = self.inner.lock();
+            let waited_from = st.completed;
             st.jobs.insert(
                 id,
                 Entry {
                     info,
+                    file: None,
+                    waited_from,
+                    completed: None,
                     cancel: Arc::new(AtomicBool::new(false)),
                     stop: None,
                 },
@@ -615,11 +685,20 @@ impl JobManager {
             if st.jobs.contains_key(&id) {
                 return false;
             }
+            let waited_from = st.completed;
+            // It may have partial data there.
+            let file = (info.started_at.is_some() && info.job.output.is_some())
+                .then(|| runner::target_file(&info.job))
+                .flatten()
+                .map(|f| utils::name_key(&f));
             self.inner.next_id.fetch_max(id + 1, Ordering::Relaxed);
             st.jobs.insert(
                 id,
                 Entry {
                     info,
+                    file,
+                    waited_from,
+                    completed: None,
                     cancel: Arc::new(AtomicBool::new(false)),
                     stop: None,
                 },
@@ -1010,7 +1089,7 @@ impl Inner {
         let result = crate::guard::catch(|| {
             #[cfg(test)]
             tests::inject_panic(&job);
-            runner::run_job(&job, &ctx, &reporter)
+            runner::run_job_with(&job, &ctx, &reporter, &|job| self.lock().place(id, job))
         })
         .unwrap_or_else(|msg| Err(format!("Download thread panicked: {msg}").into()));
         self.finish(id, result);
@@ -1080,7 +1159,10 @@ impl Inner {
         {
             let mut st = self.lock();
             st.running = st.running.saturating_sub(1);
+            let completed = st.completed + u64::from(result.is_ok());
+            st.completed = completed;
             if let Some(entry) = st.jobs.get_mut(&id) {
+                entry.completed = result.is_ok().then_some(completed);
                 let (state, error) = match (&result, entry.stop) {
                     // Finished before the stop request took effect.
                     (Ok(outcome), _) => {

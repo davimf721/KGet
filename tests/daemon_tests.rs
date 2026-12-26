@@ -1668,3 +1668,131 @@ async fn when_done_shutdown_is_refused_in_tests_and_logged() {
     );
     daemon.shutdown(&dirs);
 }
+
+/// A completed job runs again as a new one, with what the daemon alone
+/// knows: the password and the headers, which clients see redacted.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_completed_job_can_be_repeated() {
+    let server = MockServer::start().await;
+    let answer = |body: &'static str, times| {
+        Mock::given(method("GET"))
+            .and(path("/f.bin"))
+            .and(wiremock::matchers::basic_auth("me", "pw"))
+            .and(wiremock::matchers::header("X-Token", "t"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(body))
+            .up_to_n_times(times)
+            .mount(&server)
+    };
+    answer("one", 1).await;
+    answer("two", 2).await;
+    answer("three", 1).await;
+    let url = server.uri().replace("http://", "http://me:pw@") + "/f.bin";
+
+    let dirs = Dirs::new();
+    let daemon = Daemon::start(&dirs, &[], &[]);
+    let c = client(&dirs);
+    let read = |name: &str| std::fs::read_to_string(dirs.downloads.join(name)).unwrap();
+    let ended = |job: Value| wait_state(&c, job["id"].as_u64().unwrap(), &["completed", "failed"]);
+    let repeat = |params: Value| ended(c.call("repeat", params).unwrap());
+
+    let first = ended(
+        c.call(
+            "submit",
+            json!({"url": url, "headers": {"X-Token": "t"}, "retries": 1}),
+        )
+        .unwrap(),
+    );
+    assert_eq!(first["state"], "completed", "{first:#}");
+    let id = first["id"].clone();
+
+    let second = repeat(json!({ "id": id }));
+    assert_eq!(second["state"], "completed", "{second:#}");
+    assert_ne!(second["id"], id);
+    assert_eq!(
+        (read("f.bin").as_str(), read("f (1).bin").as_str()),
+        ("one", "two")
+    );
+    let third = repeat(json!({"id": second["id"]}));
+    assert!(third["path"].as_str().unwrap().ends_with("f (2).bin"));
+
+    let replaced = repeat(json!({"id": id, "replace": true}));
+    assert_eq!(replaced["state"], "completed", "{replaced:#}");
+    assert_eq!(read("f.bin"), "three");
+    // The server has no more answers: the file stays.
+    let failed = repeat(json!({"id": id, "replace": true}));
+    assert_eq!(failed["state"], "failed", "{failed:#}");
+    assert_eq!(read("f.bin"), "three");
+
+    assert_eq!(c.get(id.as_u64().unwrap()).unwrap()["state"], "completed");
+    let code = |params: Value| c.call("repeat", params).unwrap_err().code;
+    assert_eq!(code(json!({"id": failed["id"]})), codes::INVALID_STATE);
+    assert_eq!(code(json!({"id": 999})), codes::JOB_NOT_FOUND);
+    daemon.shutdown(&dirs);
+}
+
+/// The checksum is checked once the new file is in place: a mismatch must not
+/// take the first file with it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replacement_that_fails_its_checksum_brings_the_first_file_back() {
+    use sha2::{Digest, Sha256};
+    let server = MockServer::start().await;
+    let good = hex::encode(Sha256::digest(b"good"));
+    let answer = |file: &'static str, body: String, times| {
+        Mock::given(method("GET"))
+            .and(path(file))
+            .respond_with(ResponseTemplate::new(200).set_body_string(body))
+            .up_to_n_times(times)
+            .mount(&server)
+    };
+    answer("/f.bin", "good".into(), 1).await;
+    answer("/f.bin", "other".into(), 1).await;
+    answer("/f.bin", "good".into(), 9).await;
+    answer("/g.bin", "good".into(), 9).await;
+    // The checksum file is gone when the job is repeated.
+    answer("/g.sha256", format!("{good}  g.bin"), 1).await;
+
+    let dirs = Dirs::new();
+    let daemon = Daemon::start(&dirs, &[], &[]);
+    let c = client(&dirs);
+    let run = |method: &str, params: Value| {
+        let id = c.call(method, params).unwrap()["id"].as_u64().unwrap();
+        wait_state(&c, id, &["completed", "failed"])
+    };
+    let files = || {
+        let mut all: Vec<_> = std::fs::read_dir(&dirs.downloads)
+            .unwrap()
+            .map(|f| f.unwrap().path())
+            .map(|p| {
+                (
+                    p.file_name().unwrap().to_owned(),
+                    std::fs::read_to_string(p).unwrap(),
+                )
+            })
+            .collect();
+        all.sort();
+        all
+    };
+    let uri = server.uri();
+    let f = run(
+        "submit",
+        json!({"url": format!("{uri}/f.bin"), "checksum": format!("sha256:{good}"), "retries": 1}),
+    );
+    let g = run(
+        "submit",
+        json!({"url": format!("{uri}/g.bin"), "checksum_url": format!("{uri}/g.sha256"), "retries": 1}),
+    );
+    let first: Vec<(std::ffi::OsString, String)> = vec![
+        ("f.bin".into(), "good".into()),
+        ("g.bin".into(), "good".into()),
+    ];
+    assert_eq!(files(), first);
+    for job in [&f, &g] {
+        let again = run("repeat", json!({"id": job["id"], "replace": true}));
+        assert_eq!(again["state"], "failed", "{again:#}");
+        assert_eq!(files(), first);
+    }
+    let again = run("repeat", json!({"id": f["id"], "replace": true}));
+    assert_eq!(again["state"], "completed", "{again:#}");
+    assert_eq!(files(), first, "nothing else is left in the folder");
+    daemon.shutdown(&dirs);
+}

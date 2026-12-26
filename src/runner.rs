@@ -379,6 +379,17 @@ pub fn run_job(
     ctx: &RunContext,
     reporter: &Reporter,
 ) -> Result<Outcome, BoxError> {
+    run_job_with(job, ctx, reporter, &|_| {})
+}
+
+/// [`run_job`], with `place` called once the smart rules chose the folder and
+/// before anything is written: it may change the job's output.
+pub(crate) fn run_job_with(
+    job: &DownloadJob,
+    ctx: &RunContext,
+    reporter: &Reporter,
+    place: &dyn Fn(&mut DownloadJob),
+) -> Result<Outcome, BoxError> {
     let proto = job.protocol();
     if let Some(flag) = &ctx.cancel_aware {
         flag.store(is_cancel_aware(proto), Ordering::SeqCst);
@@ -391,6 +402,9 @@ pub fn run_job(
             Ok((tags, run)) => (tags, run, Ok(())),
             Err(e) => (job.tags.clone(), None, Err(e)),
         };
+    if rule_check.is_ok() {
+        place(&mut job);
+    }
     let job = &job;
     let ctx = &ruled_ctx;
     reporter.emit(&JsonEvent::Started {
@@ -444,8 +458,12 @@ pub fn run_job(
             Ok(Outcome::Saved(Some(path)))
         }
         Ok(None) => {
-            let result = dispatch(job, ctx, reporter, proto, &creds, &mut kept);
-            result.and_then(|outcome| {
+            let first = FirstFile::keep(job, proto);
+            let result = match &first {
+                Ok(_) => dispatch(job, ctx, reporter, proto, &creds, &mut kept),
+                Err(e) => Err(format!("Cannot keep the existing file: {e}").into()),
+            };
+            let result = result.and_then(|outcome| {
                 // Checksums and dedupe apply to single files, not hf:// directories.
                 if let Outcome::Saved(Some(path)) = &outcome
                     && path.is_file()
@@ -468,7 +486,11 @@ pub fn run_job(
                     }
                 }
                 Ok(outcome)
-            })
+            });
+            if let (Ok(_), Ok(Some(first))) = (&result, first) {
+                first.discard();
+            }
+            result
         }
     };
     // Offer to save / save accepted passwords once the progress output is done.
@@ -717,6 +739,75 @@ fn record_history(
 /// `--sha256`, `--checksum` or `--checksum-url` was given.
 fn has_checksum(job: &DownloadJob) -> bool {
     job.sha256.is_some() || job.checksum.is_some() || job.checksum_url.is_some()
+}
+
+/// The file a job replaces, kept under a second name while its checksum can
+/// still fail: [`post_verify`] runs once the new file is in its place.
+/// Dropped, it brings the first file back.
+struct FirstFile {
+    file: PathBuf,
+    kept: PathBuf,
+}
+
+impl FirstFile {
+    /// `None` when `job` replaces nothing or its engine checks the file
+    /// before it takes the place of the first one.
+    fn keep(job: &DownloadJob, proto: Protocol) -> std::io::Result<Option<Self>> {
+        let checked_later = job.checksum.is_some()
+            || job.checksum_url.is_some()
+            || (job.sha256.is_some() && !engine_checks_sha256(proto));
+        if !checked_later || job.overwrite != OverwritePolicy::Overwrite {
+            return Ok(None);
+        }
+        let Some(file) = target_file(job) else {
+            return Ok(None);
+        };
+        // Short, as `<name>.old` could be too long for the file system.
+        let name = file.file_name().unwrap_or_default().to_string_lossy();
+        let id = hex::encode(&<sha2::Sha256 as sha2::Digest>::digest(name.as_bytes())[..6]);
+        let kept = file.with_file_name(format!(".kget-{id}.old"));
+        // Left by a KGet that was killed. The file may have changed since, and
+        // nothing tells which one is good: keep both.
+        if kept.is_file() {
+            if !file.exists() {
+                std::fs::rename(&kept, &file)?;
+            } else if same_content(&kept, &file)? {
+                std::fs::remove_file(&kept)?;
+            } else {
+                std::fs::rename(&kept, utils::numbered_path(&file, Path::exists))?;
+            }
+        }
+        if !file.is_file() {
+            return Ok(None);
+        }
+        crate::dedupe::link_or_copy(&file, &kept)?;
+        Ok(Some(Self { file, kept }))
+    }
+
+    /// The new file is good.
+    fn discard(self) {
+        let _ = std::fs::remove_file(&self.kept);
+    }
+}
+
+fn same_content(a: &Path, b: &Path) -> std::io::Result<bool> {
+    if std::fs::metadata(a)?.len() != std::fs::metadata(b)?.len() {
+        return Ok(false);
+    }
+    let hash = |p| compute_checksum(p, &ChecksumAlgorithm::Sha256);
+    match (hash(a), hash(b)) {
+        (Ok(a), Ok(b)) => Ok(a == b),
+        (Err(e), _) | (_, Err(e)) => Err(std::io::Error::other(e.to_string())),
+    }
+}
+
+impl Drop for FirstFile {
+    fn drop(&mut self) {
+        // Renaming a hard link to its own file succeeds and leaves both.
+        if std::fs::rename(&self.kept, &self.file).is_ok() {
+            let _ = std::fs::remove_file(&self.kept);
+        }
+    }
 }
 
 /// `path` was last modified more than two seconds before `since`, so it
@@ -1322,6 +1413,20 @@ fn history_url(job: &DownloadJob, proto: Protocol) -> String {
     } else {
         job.url.clone()
     }
+}
+
+/// The file `job` writes to, as far as its output and URL tell. `None` for the
+/// kinds that save into a folder.
+pub(crate) fn target_file(job: &DownloadJob) -> Option<PathBuf> {
+    let default_name = match job.protocol() {
+        Protocol::Http => "download",
+        Protocol::WebDav => "webdav_output",
+        Protocol::Ftp => "ftp_output",
+        Protocol::Sftp => "sftp_output",
+        _ => return None,
+    };
+    let path = utils::resolve_output_path(job.output.clone(), &job.url, default_name);
+    Some(absolute(&path))
 }
 
 fn absolute(p: &str) -> PathBuf {
@@ -1939,6 +2044,50 @@ pub fn wait_until(time: &str, quiet: bool) -> Result<(), BoxError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A KGet that was killed left its copy; the file may have changed since.
+    #[test]
+    fn a_copy_left_behind_never_costs_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("f.bin");
+        let mut job = DownloadJob::new("http://127.0.0.1:9/f.bin");
+        job.output = Some(file.to_string_lossy().into_owned());
+        job.checksum = Some((ChecksumAlgorithm::Md5, "00".into()));
+        let keep = || FirstFile::keep(&job, Protocol::Http).unwrap().unwrap();
+        let read = |name: &str| std::fs::read_to_string(dir.path().join(name)).ok();
+        let count = || std::fs::read_dir(dir.path()).unwrap().count();
+        // Killed: neither dropped nor discarded.
+        let killed = || std::mem::forget(keep());
+        // Files are replaced by a rename, never written in place.
+        let replace = |text: &str| {
+            let part = dir.path().join("f.bin.part");
+            std::fs::write(&part, text).unwrap();
+            std::fs::rename(&part, &file).unwrap();
+        };
+
+        // Killed before the new file came: the copy is the same file.
+        replace("v1");
+        killed();
+        drop(keep());
+        assert_eq!((read("f.bin").as_deref(), count()), (Some("v1"), 1));
+
+        // Replaced since: both are kept, and the current one comes back.
+        killed();
+        replace("v2");
+        let first = keep();
+        replace("bad");
+        drop(first);
+        assert_eq!(read("f.bin").as_deref(), Some("v2"));
+        assert_eq!(read("f (1).bin").as_deref(), Some("v1"));
+        assert_eq!(count(), 2);
+
+        // Killed after the bad file was removed.
+        killed();
+        std::fs::remove_file(&file).unwrap();
+        drop(keep());
+        assert_eq!(read("f.bin").as_deref(), Some("v2"));
+        assert_eq!(count(), 2);
+    }
 
     /// KGE-120: the event behind the JSONL output and the frontends.
     #[test]

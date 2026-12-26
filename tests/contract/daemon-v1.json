@@ -1,0 +1,152 @@
+{
+  "version": 1,
+  "types": {
+    "ok": { "ok": "bool" },
+    "state": "=queued|running|verifying|paused|cancelled|completed|failed",
+    "protocol": "=http|ftp|sftp|webdav|torrent|metalink|video|hf|ollama",
+    "progress": {
+      "bytes": "int", "total": "int|null", "percent": "number|null", "speed_bps": "int",
+      "eta_secs": "int|null", "torrent?": "object"
+    },
+    "download_job": {
+      "url": "string", "output": "string|null",
+      "protocol": "=http|ftp|sftp|webdav|torrent|metalink|video|hf|ollama|null",
+      "advanced": "bool", "verify_iso": "bool", "sha256": "string|null",
+      "checksum": "any|null", "checksum_url": "string|null", "headers": "any",
+      "quality": "=best|1080p|720p|480p|360p|audio", "resume": "bool",
+      "overwrite": "=overwrite|skip|rename", "retries": "int", "timeout": "int",
+      "extract": "bool", "save_credentials": "bool", "include": ["string"], "exclude": ["string"],
+      "revision": "string|null", "hf_cache": "bool", "parallel_files": "int", "tags": ["string"],
+      "organize": "bool|null", "base_dir": "string|null",
+      "duplicates": "=skip|ask|download|link|null", "dedupe": "bool",
+      "torrent?": {
+        "select": { "indices": ["int"], "globs": ["string"] },
+        "seed_ratio": "number|null", "seed_time_secs": "int|null"
+      },
+      "auto_referer?": "bool"
+    },
+    "job": {
+      "id": "int", "job": "@download_job", "protocol": "@protocol", "state": "@state",
+      "created_at": "int", "started_at": "int|null", "finished_at": "int|null",
+      "progress": "@progress", "path": "string|null", "error": "string|null",
+      "handed_off": "bool", "scheduled_at": "int|null", "metered_pause": "bool"
+    },
+    "history_entry": {
+      "id": "string", "url": "string", "filename": "string", "output_dir": "string",
+      "status": "=completed|failed|cancelled|handed_off", "bytes_total": "int|null",
+      "sha256": "string|null", "expected_sha256": "string|null",
+      "created_at": "int", "finished_at": "int|null", "error": "string|null",
+      "protocol": "string|null", "duration_ms": "int|null", "avg_speed": "int|null",
+      "checksum_ok": "bool|null", "tags": ["string"]
+    },
+    "config": {
+      "config": {
+        "proxy": "object", "optimization": "object", "torrent": "object", "ftp": "object",
+        "sftp": "object", "rules": ["object"], "rules_enabled": "bool", "daemon": "object",
+        "bandwidth": "object"
+      },
+      "download_dir": "string", "allow_outside_download_dir": "bool", "max_concurrent": "int"
+    },
+    "throttle": {
+      "metered": { "on": "bool", "mode": "=limit|pause", "limit": "int" },
+      "limit": "int|null", "paused": "bool",
+      "profile": { "name?": "string", "start": "string", "end": "string", "limit": "int|null" },
+      "next_change_at": "int|null"
+    },
+    "when_done": {
+      "setting": {
+        "action": "=off|shutdown|sleep|command", "command?": ["string"], "always": "bool"
+      },
+      "countdown_secs": "int",
+      "pending": { "action": "=shutdown|sleep", "at": "int" },
+      "last": {
+        "action": "=shutdown|sleep|command", "at": "int", "ok": "bool", "message": "string"
+      },
+      "cancelled?": "bool"
+    }
+  },
+  "nullable_objects": ["profile", "pending", "last"],
+  "methods": {
+    "version": {
+      "protocol": "int", "kget": "string", "pid": "int", "started_at": "int",
+      "transport": "=unix|tcp", "download_dir": "string", "allow_outside_download_dir": "bool",
+      "methods": ["string"]
+    },
+    "auth": "@ok",
+    "submit": "@job",
+    "list": { "jobs": ["@job"] },
+    "get": "@job",
+    "wait": { "finished": "bool", "job": "@job" },
+    "cancel": "@job",
+    "pause": "@job",
+    "resume": "@job",
+    "remove": "@job",
+    "repeat": "@job",
+    "subscribe": { "subscribed": "bool" },
+    "unsubscribe": { "subscribed": "bool" },
+    "history.query": { "entries": ["@history_entry"], "total": "int" },
+    "config.get": "@config",
+    "config.reload": "@config",
+    "throttle.get": "@throttle",
+    "throttle.set": "@throttle",
+    "when_done.get": "@when_done",
+    "when_done.set": "@when_done",
+    "when_done.cancel": "@when_done",
+    "shutdown": "@ok"
+  },
+  "params": {
+    "submit": {
+      "accepts": {
+        "url": "https://example.com/a.iso", "dir": "isos", "filename": "a.iso", "protocol": "http",
+        "advanced": true, "sha256": "ab", "checksum": "sha512:ab",
+        "checksum_url": "https://example.com/SHA256SUMS", "headers": [["Referer", "https://example.com/"]],
+        "quality": "720p", "resume": true, "overwrite": "skip", "retries": 3, "timeout": 20,
+        "extract": true, "include": ["*.gguf"], "exclude": ["*.md"], "revision": "main",
+        "hf_cache": true, "tags": ["work"], "organize": true, "duplicates": "link", "dedupe": true,
+        "select": "1,3-5", "select_glob": ["*.mkv"], "seed_ratio": 1.5, "seed_time_secs": 60,
+        "scheduled_at": 1797735600, "auto_referer": false
+      },
+      "defaults": { "url": "", "advanced": false, "resume": false, "extract": false }
+    },
+    "list": {
+      "accepts": { "states": ["queued", "running"], "limit": 5 },
+      "defaults": { "states": [], "limit": null }
+    },
+    "get": { "accepts": { "id": 7 } },
+    "repeat": {
+      "accepts": { "id": 7, "replace": true },
+      "defaults": { "replace": false }
+    },
+    "wait": {
+      "accepts": { "id": 7, "timeout_secs": 5 },
+      "defaults": { "timeout_secs": null }
+    },
+    "subscribe": {
+      "accepts": { "ids": [7], "progress": false },
+      "defaults": { "ids": [], "progress": true }
+    },
+    "history.query": {
+      "accepts": {
+        "search": "iso", "status": ["completed"], "domain": "example.com", "tags": ["work"],
+        "file_type": "video", "protocol": "http", "since": "7d", "until": "today",
+        "sort": "largest", "limit": 5, "offset": 10
+      },
+      "defaults": { "search": null, "status": [], "tags": [], "sort": null, "limit": null, "offset": 0 }
+    },
+    "throttle.set": { "accepts": { "on": true, "mode": "pause", "limit": 1000 } },
+    "when_done.set": { "accepts": { "action": "command", "command": ["notify-send", "done"], "always": true } },
+    "auth": { "accepts": { "token": "x" } }
+  },
+  "messages": {
+    "response": { "jsonrpc": "=2.0", "id": "int", "result": "any|null" },
+    "error": {
+      "jsonrpc": "=2.0", "id": "int|null", "error": { "code": "int", "message": "string" }
+    },
+    "notification": { "jsonrpc": "=2.0", "method": "=job.event", "params": "object" }
+  },
+  "notifications": {
+    "state": { "id": "int", "state": "@state", "error": "string|null" },
+    "download": { "id": "int", "event": "object" },
+    "removed": { "id": "int" }
+  }
+}

@@ -807,6 +807,15 @@ impl Worker {
         let Some(tracked) = self.jobs.get_mut(&job_id) else {
             return;
         };
+        // As it starts, it gets another file name if its own is taken.
+        if let JobEvent::Download {
+            event: JsonEvent::Started { .. },
+            ..
+        } = &event
+            && let Some(info) = source.get(job_id)
+        {
+            tracked.identity = identity(&info.job);
+        }
         let (message, stopped) = translate(|id| source.get(id), tracked, event);
         let remove = stopped && tracked.remove_when_done;
         if let Some(m) = message {
@@ -1361,6 +1370,33 @@ mod tests {
         wait_for(&rx, |m| {
             matches!(m, WorkerToGuiMessage::Forgotten { id: 99 })
         });
+    }
+
+    #[test]
+    fn a_started_job_is_known_by_its_new_file_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config::default();
+        let manager = JobManager::with_concurrency(config.clone(), 1);
+        manager.set_record_history(false);
+        let source = LocalSource::new(manager.clone());
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut worker = Worker::new(Box::new(source), config, tx);
+        worker.command(start(1, dir.path(), Some(manager.now() + 3600)));
+        let job_id = manager.list()[0].id;
+        manager.cancel(job_id).unwrap();
+        let mut renamed = manager.remove(job_id).unwrap();
+        renamed.job.output = Some(dir.path().join("never (1).iso").to_string_lossy().into());
+        assert!(manager.restore(renamed.clone()));
+        worker.event(JobEvent::Download {
+            id: job_id,
+            event: JsonEvent::Started {
+                url: renamed.job.url.clone(),
+                protocol: "http".into(),
+                advanced: false,
+                output: renamed.job.output.clone().unwrap(),
+            },
+        });
+        assert_eq!(worker.jobs[&job_id].identity, identity(&renamed.job));
     }
 
     /// A daemon that can stop answering and come back: a local queue that

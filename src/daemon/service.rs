@@ -7,14 +7,15 @@
 
 use super::paths::PathPolicy;
 use super::protocol::{
-    self, HistoryParams, IdParams, ListParams, RpcError, SubmitParams, SubscribeParams,
-    ThrottleParams, WaitParams, codes, parse_params, redact_info,
+    self, HistoryParams, IdParams, ListParams, RepeatParams, RpcError, SubmitParams,
+    SubscribeParams, ThrottleParams, WaitParams, codes, parse_params, redact_info,
 };
 use super::store::JobStore;
 use super::when_done::{Step, WhenDoneCell};
 use super::{Logger, PROTOCOL_VERSION};
 use crate::bandwidth::MeteredState;
-use crate::jobs::{DownloadState, JobEvent, JobId, JobManager};
+use crate::dedupe::DuplicatePolicy;
+use crate::jobs::{DownloadState, JobError, JobEvent, JobId, JobInfo, JobManager};
 use crate::protocol::Protocol;
 use crate::queue::{DownloadHistory, redact_url};
 use crate::runner::{self, DownloadJob};
@@ -267,7 +268,8 @@ impl Service {
                             JobEvent::State { id, .. }
                             | JobEvent::Download {
                                 id,
-                                event: JsonEvent::Saved { .. },
+                                // Started: it may have got another file name.
+                                event: JsonEvent::Saved { .. } | JsonEvent::Started { .. },
                             } => match manager.get(*id) {
                                 Some(info) => store.save(&info),
                                 None => Ok(()),
@@ -371,6 +373,13 @@ impl Service {
                 let info = m.remove(p.id)?;
                 self.logger().info(&format!("remove job {}", p.id));
                 Ok(redact_info(&info))
+            }
+            "repeat" => {
+                let p: RepeatParams = parse_params_required(params)?;
+                let id = self.repeat(&p)?;
+                self.logger()
+                    .info(&format!("repeat job {} as job {id}", p.id));
+                self.snapshot(id)
             }
             "history.query" => {
                 let p: HistoryParams = parse_params(params)?;
@@ -853,6 +862,126 @@ impl Service {
         Ok(job)
     }
 
+    /// Queue a completed job again as a new one; see [`RepeatParams`].
+    fn repeat(&self, p: &RepeatParams) -> Result<JobId, RpcError> {
+        let m = &self.inner.manager;
+        let info = m.get(p.id).ok_or(JobError::NotFound(p.id))?;
+        if info.state != DownloadState::Completed {
+            return Err(JobError::InvalidState {
+                id: p.id,
+                state: info.state,
+                action: "repeat",
+            }
+            .into());
+        }
+        // Until the new job is in the list, no other may choose its name.
+        let _guard = self
+            .inner
+            .submit_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let job = self.repeat_job(&info, p.replace)?;
+        Ok(m.submit(job))
+    }
+
+    /// The job that downloads what the completed `info` did.
+    fn repeat_job(&self, info: &JobInfo, replace: bool) -> Result<DownloadJob, RpcError> {
+        let mut job = info.job.clone();
+        job.resume = false;
+        // Asked for: not skipped or linked because the URL is in the history.
+        job.duplicates = Some(DuplicatePolicy::Download);
+        job.overwrite = OverwritePolicy::Overwrite;
+
+        // The download directory may have changed since that job ran.
+        let policy = &self.inner.policy;
+        if job.output.is_none() && job.base_dir.is_none() {
+            // Saved in the store of Ollama or Hugging Face.
+            if !policy.allows_outside() {
+                return Err(RpcError::new(
+                    codes::PATH_NOT_ALLOWED,
+                    "this model is stored outside the download directory; start the daemon with --allow-outside-download-dir",
+                ));
+            }
+            return Ok(job);
+        }
+        let saved = info.path.as_deref().map(PathBuf::from);
+        if let Some(file) = saved.clone().or_else(|| runner::target_file(&job))
+            && runner::target_file(&job).is_some()
+        {
+            let dir = file.parent().unwrap_or(policy.root()).to_string_lossy();
+            let mut name = utils::file_name_or(&file, "download");
+            if !replace {
+                // Repeating `name (1).ext` gives `name (2).ext`.
+                let from_url = utils::get_filename_from_url_or_default(&job.url, "download");
+                let (stem, ext) = utils::split_name(&from_url);
+                if utils::is_numbered(&name, &stem, &ext) {
+                    name = from_url;
+                }
+            }
+            let mut path = policy.resolve_file(Some(&dir), &name)?;
+            if !replace {
+                let (stem, ext) = utils::split_name(&name);
+                path = self.free_path(path, &stem, &ext);
+            }
+            job.output = Some(path.to_string_lossy().into_owned());
+            return Ok(job);
+        }
+
+        // With smart rules only the saved path tells the folder of the rule.
+        let ruled = match (&job.output, &saved) {
+            (None, Some(path)) if !replace => path.parent().map(|d| d.to_string_lossy()),
+            _ => None,
+        };
+        let folder = (job.output.as_deref())
+            .or(ruled.as_deref())
+            .or(job.base_dir.as_deref());
+        let folder = policy.resolve_dir(folder)?;
+        if !replace {
+            let name = match &saved {
+                Some(path) if path.is_dir() => utils::file_name_or(path, "download"),
+                Some(path) => utils::split_name(&utils::file_name_or(path, "download")).0,
+                None if job.url.starts_with("magnet:") => "torrent".into(),
+                None => {
+                    let name = utils::get_filename_from_url_or_default(&job.url, "download");
+                    utils::split_name(&name).0
+                }
+            };
+            let name = utils::sanitize_filename(&name);
+            // Beside the folder of an earlier repeat, not inside it.
+            let own = utils::file_name_or(&folder, "");
+            let parent = match folder.parent() {
+                Some(up) if folder != policy.root() && utils::is_numbered(&own, &name, "") => up,
+                _ => &folder,
+            };
+            let dir = parent.to_string_lossy();
+            let mut out = self
+                .free_path(policy.resolve_file(Some(&dir), &name)?, &name, "")
+                .to_string_lossy()
+                .into_owned();
+            out.push(std::path::MAIN_SEPARATOR);
+            job.output = Some(out);
+        }
+        Ok(job)
+    }
+
+    /// `path`, or the first `stem (1)ext` beside it that neither exists nor
+    /// belongs to a job that is not finished.
+    fn free_path(&self, path: PathBuf, stem: &str, ext: &str) -> PathBuf {
+        let reserved: HashSet<_> = self
+            .reserved_paths()
+            .iter()
+            .map(|p| utils::name_key(p))
+            .collect();
+        let taken = |p: &Path| p.exists() || reserved.contains(&utils::name_key(p));
+        if !taken(&path) {
+            return path;
+        }
+        (1u32..)
+            .map(|i| path.with_file_name(format!("{stem} ({i}){ext}")))
+            .find(|p| !taken(p))
+            .unwrap_or(path)
+    }
+
     /// Reject a `scheduled_at` in the past (beyond the grace) or too far
     /// ahead, measured on the manager's clock.
     fn check_schedule(&self, at: Option<u64>) -> Result<(), RpcError> {
@@ -1306,6 +1435,89 @@ mod tests {
         p.organize = Some(true);
         let job = s.build_job(p).unwrap();
         assert_eq!(job.base_dir.as_deref(), root.join("isos").to_str());
+    }
+
+    #[test]
+    fn a_repeated_job_keeps_what_the_first_one_saved() {
+        let (s, dir) = service();
+        let root = dir.path().canonicalize().unwrap();
+        // A completed job: its URL and output, and the path it reported.
+        let done = |url: &str, output: Option<&Path>, path: Option<&Path>| {
+            let later = s.manager().now() + 3600;
+            let id = s
+                .manager()
+                .submit_scheduled(DownloadJob::new(url), Some(later));
+            let mut info = s.manager().get(id).unwrap();
+            info.state = DownloadState::Completed;
+            info.job.output = output.map(|o| o.to_string_lossy().into_owned());
+            info.path = path.map(|p| p.to_string_lossy().into_owned());
+            info
+        };
+        let output = |info: &JobInfo, replace| {
+            let job = s.repeat_job(info, replace).unwrap();
+            assert_eq!(job.duplicates, Some(DuplicatePolicy::Download));
+            job.output.map(PathBuf::from)
+        };
+        let in_root = |name: &str| Some(root.join(name));
+
+        // The server chose the name.
+        std::fs::write(root.join("report.pdf"), b"x").unwrap();
+        let file = done(
+            "http://127.0.0.1:9/get?id=1",
+            Some(&root.join("get")),
+            Some(&root.join("report.pdf")),
+        );
+        assert_eq!(output(&file, false), in_root("report (1).pdf"));
+        assert_eq!(output(&file, true), in_root("report.pdf"));
+        // Gone since: nothing to keep.
+        std::fs::remove_file(root.join("report.pdf")).unwrap();
+        assert_eq!(output(&file, false), in_root("report.pdf"));
+
+        // Kinds that save into a folder.
+        let model = root.join("Llama-3.2-1B");
+        std::fs::create_dir(&model).unwrap();
+        let hf = done("hf://org/Llama-3.2-1B", Some(&root), Some(&model));
+        assert_eq!(output(&hf, false), in_root("Llama-3.2-1B (1)"));
+        assert_eq!(output(&hf, true), in_root(""));
+        let again = root.join("Llama-3.2-1B (1)");
+        std::fs::create_dir_all(again.join("Llama-3.2-1B")).unwrap();
+        let hf = done(
+            "hf://org/Llama-3.2-1B",
+            Some(&again),
+            Some(&again.join("Llama-3.2-1B")),
+        );
+        assert_eq!(output(&hf, false), in_root("Llama-3.2-1B (2)"));
+        // In the folder a smart rule chose.
+        std::fs::create_dir(root.join("Movies")).unwrap();
+        let clip = root.join("Movies").join("clip.mp4");
+        std::fs::write(&clip, b"x").unwrap();
+        let mut video = done("https://youtu.be/abc", None, Some(&clip));
+        video.job.base_dir = Some(root.to_string_lossy().into_owned());
+        assert_eq!(
+            output(&video, false),
+            Some(root.join("Movies").join("clip"))
+        );
+        assert_eq!(output(&video, true), None, "the rule chooses again");
+        let magnet = done("magnet:?xt=urn:btih:abc", Some(&root), None);
+        assert_eq!(output(&magnet, false), in_root("torrent"));
+        let list = done("http://127.0.0.1:9/set.meta4", Some(&root), None);
+        std::fs::create_dir(root.join("set")).unwrap();
+        assert_eq!(output(&list, false), in_root("set (1)"));
+
+        // Saved by a daemon with another download directory, or in the
+        // models directory of Ollama.
+        let other = tempfile::tempdir().unwrap();
+        let out = other.path().join("a.bin");
+        let ollama = done("ollama://llama3.2:1b", None, None);
+        for replace in [false, true] {
+            for info in [
+                &done("http://127.0.0.1:9/a.bin", Some(&out), Some(&out)),
+                &ollama,
+            ] {
+                let err = s.repeat_job(info, replace).unwrap_err();
+                assert_eq!(err.code, codes::PATH_NOT_ALLOWED);
+            }
+        }
     }
 
     #[test]
