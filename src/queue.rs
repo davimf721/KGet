@@ -898,6 +898,7 @@ impl HistoryStore {
         for mut e in entries {
             // Older versions could have stored credentials; never keep them.
             e.url = redact_url(&e.url);
+            e.error = e.error.as_deref().map(redact_urls_in_text);
             insert_row(&tx, &e, true)?;
         }
         prune(&tx)?;
@@ -1047,7 +1048,7 @@ impl HistoryStore {
 fn finalise(entry: &mut HistoryEntry, status: EntryStatus, error: Option<String>) {
     entry.status = status;
     entry.finished_at = Some(unix_now());
-    entry.error = error;
+    entry.error = error.as_deref().map(redact_urls_in_text);
     if entry.avg_speed.is_none()
         && entry.status == EntryStatus::Completed
         && let (Some(bytes), Some(ms)) = (entry.bytes_total, entry.duration_ms)
@@ -1212,6 +1213,8 @@ fn to_i64(v: u64) -> i64 {
 ///
 /// assert_eq!(redact_url("sftp://me:secret@host/f"), "sftp://host/f");
 /// assert_eq!(redact_url("https://example.com/a"), "https://example.com/a");
+/// // Not a valid URL, but the password is one all the same.
+/// assert_eq!(redact_url("http://me:secret@host:99999/f"), "http://host:99999/f");
 /// ```
 pub fn redact_url(raw: &str) -> String {
     match url::Url::parse(raw) {
@@ -1220,8 +1223,64 @@ pub fn redact_url(raw: &str) -> String {
             let _ = u.set_username("");
             u.to_string()
         }
-        _ => raw.to_string(),
+        _ => match raw.split_once("://") {
+            Some((scheme, rest)) => format!("{scheme}://{}", &rest[userinfo_len(rest)..]),
+            None => without_bare_userinfo(raw).to_string(),
+        },
     }
+}
+
+/// `text` (an error or status message) without the user name and password of
+/// any URL in it.
+///
+/// ```rust
+/// use kget::queue::redact_urls_in_text;
+///
+/// assert_eq!(
+///     redact_urls_in_text("HTTP error 401 for http://me:secret@host/f"),
+///     "HTTP error 401 for http://host/f"
+/// );
+/// assert_eq!(redact_urls_in_text("mail me@host at 10:30"), "mail me@host at 10:30");
+/// ```
+pub fn redact_urls_in_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(i) = rest.find("://") {
+        let (before, url) = rest.split_at(i + 3);
+        out.push_str(before);
+        let end = url
+            .find(|c: char| c.is_whitespace() || "\"<>".contains(c))
+            .unwrap_or(url.len());
+        rest = &url[userinfo_len(&url[..end])..];
+    }
+    out.push_str(rest);
+    out.split_inclusive(|c: char| c.is_whitespace() || "(\"<>".contains(c))
+        .map(without_bare_userinfo)
+        .collect()
+}
+
+/// `me:secret@host/f`, a URL whose scheme was forgotten, from its host on.
+fn without_bare_userinfo(word: &str) -> &str {
+    let host_end = word.find(['/', '?', '#', '\\']).unwrap_or(word.len());
+    match word[..host_end].rfind('@') {
+        Some(at) if word[..at].contains(':') => &word[at + 1..],
+        _ => word,
+    }
+}
+
+/// Length of the `user:password@` that `rest`, a URL after its `://`, starts
+/// with.
+fn userinfo_len(rest: &str) -> usize {
+    let host_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..host_end];
+    let at = authority.rfind('@').or_else(|| {
+        // A `/`, `?` or `#` typed in the password ends the authority early;
+        // what follows the `:` is then no port.
+        let (_, port) = authority.rsplit_once(':')?;
+        let is_port = port.ends_with(']') || port.bytes().all(|b| b.is_ascii_digit());
+        if is_port { None } else { rest.rfind('@') }
+    });
+    at.map_or(0, |at| at + 1)
 }
 
 fn unix_now() -> u64 {

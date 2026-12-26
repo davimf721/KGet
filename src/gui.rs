@@ -3133,7 +3133,7 @@ impl KGetGui {
 
                 // URL row
                 ui.add_space(2.0);
-                let url_display = ellipsize(&download.url, 80);
+                let url_display = ellipsize(&kget::queue::redact_url(&download.url), 80);
                 ui.label(
                     egui::RichText::new(&url_display)
                         .size(11.0)

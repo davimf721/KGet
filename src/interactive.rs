@@ -981,7 +981,7 @@ fn show_config(config: &Config) {
         if config.proxy.enabled {
             format!(
                 "{} ({:?})",
-                config.proxy.url.as_deref().unwrap_or("(no URL)"),
+                kget::queue::redact_url(config.proxy.url.as_deref().unwrap_or("(no URL)")),
                 config.proxy.proxy_type
             )
         } else {
@@ -1108,6 +1108,11 @@ fn cmd_config(parts: &[&str], config: &mut Config) -> Result<(), BoxError> {
                 }
             }
             config.save()?;
+            let value = if key == "proxy" {
+                kget::queue::redact_url(value)
+            } else {
+                value.to_string()
+            };
             println!("Saved: {key} = {value}");
         }
         other => {
@@ -1457,7 +1462,7 @@ pub fn interactive_mode() {
                 match execute(&mut session, &parts) {
                     Ok(true) => {}
                     Ok(false) => break,
-                    Err(e) => eprintln!("✗ {e}"),
+                    Err(e) => eprintln!("✗ {}", kget::queue::redact_urls_in_text(&e.to_string())),
                 }
             }
             Err(ReadlineError::Interrupted) => {

@@ -287,7 +287,7 @@ fn render_detail(f: &mut Frame, app: &App, area: Rect) {
     };
     let mut lines = vec![
         kv("Name", &j.name),
-        kv("URL", &j.url),
+        kv("URL", &kget::queue::redact_url(&j.url)),
         kv(
             "Saved",
             j.path
@@ -363,7 +363,7 @@ fn render_detail(f: &mut Frame, app: &App, area: Rect) {
         for tr in &t.trackers {
             lines.push(Line::from(format!(
                 "  tracker {} [{}] {}",
-                tr.url,
+                kget::queue::redact_url(&tr.url),
                 tr.status,
                 tr.message.clone().unwrap_or_default()
             )));
@@ -694,6 +694,17 @@ mod tests {
             info(2, "magnet:?xt=urn:btih:abc&dn=Show", DownloadState::Queued),
         ]);
         app
+    }
+
+    /// `kget tui --local` has the whole URL, to download it again.
+    #[test]
+    fn the_password_of_a_url_is_not_on_the_screen() {
+        let mut app = App::new("local");
+        let url = "http://me:marked-pw@host.example/f.iso";
+        app.sync(&[info(1, url, DownloadState::Failed)]);
+        let text = screen(&app, 140, 40).join("\n");
+        assert!(text.contains("http://host.example/f.iso"), "{text}");
+        assert!(!text.contains("marked-pw"), "{text}");
     }
 
     #[test]

@@ -599,8 +599,9 @@ impl DownloadBuilder {
         let resp = crate::http::send(&client, client.get(sidecar_url))?;
         if !resp.status().is_success() {
             return Err(KgetError::SidecarError(format!(
-                "HTTP {} fetching {sidecar_url}",
-                resp.status()
+                "HTTP {} fetching {}",
+                resp.status(),
+                crate::queue::redact_url(sidecar_url)
             )));
         }
         let text = resp.text().map_err(KgetError::from)?;
