@@ -23,6 +23,8 @@ final class UpdateManager: ObservableObject {
         case downloading(version: String, fraction: Double?)
         case ready(version: String)
         case restarting
+        /// The first time this version is open, however it was installed.
+        case updated(version: String)
         case failed(String)
     }
 
@@ -38,10 +40,14 @@ final class UpdateManager: ObservableObject {
         static let automatic = "checkForUpdatesAutomatically"
         static let lastCheck = "lastUpdateCheck"
         static let updatingTo = "updatingToVersion"
+        static let lastOpened = "lastOpenedVersion"
     }
 
     private let defaults: UserDefaults
     private let currentVersion: String
+    /// The version open before this one; "0" is one up to 1.9, which kept no
+    /// version, only where its windows were. Nil when KGet is new here.
+    private let lastVersion: String?
     /// Only the kget-bin of this very app: one from Homebrew would update
     /// Homebrew's kget. Nil outside an app bundle.
     var binary: () -> URL? = {
@@ -61,18 +67,26 @@ final class UpdateManager: ObservableObject {
          currentVersion: String = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "") {
         self.defaults = defaults
         self.currentVersion = currentVersion
+        // Now: the first window of a new KGet writes its place soon.
+        lastVersion = defaults.string(forKey: Keys.lastOpened)
+            ?? (defaults.dictionaryRepresentation().keys.contains { $0.hasPrefix("NSWindow Frame") } ? "0" : nil)
         checksAutomatically = defaults.object(forKey: Keys.automatic) as? Bool ?? true
     }
 
-    /// When the app opens: says if the last update did not finish, else looks
-    /// for a new version at most once a day.
+    /// When the app opens: says once that it was updated, or that the last
+    /// update did not finish; else looks for a new version at most once a day.
     func appOpened(now: Date = Date()) {
+        defaults.set(currentVersion, forKey: Keys.lastOpened)
         if let version = defaults.string(forKey: Keys.updatingTo) {
             defaults.removeObject(forKey: Keys.updatingTo)
             if version != currentVersion {
                 state = .failed("KGet could not be updated to \(version). This version still works.")
                 return
             }
+        }
+        if let lastVersion, lastVersion.compare(currentVersion, options: .numeric) == .orderedAscending {
+            state = .updated(version: currentVersion)
+            return
         }
         let last = defaults.object(forKey: Keys.lastCheck) as? Date ?? .distantPast
         // A date in the future means the clock changed: check.
@@ -187,7 +201,7 @@ final class UpdateManager: ObservableObject {
     func putOff() {
         isPutOff = true
         switch state {
-        case .failed, .upToDate: state = .idle
+        case .failed, .upToDate, .updated: state = .idle
         default: break
         }
     }
@@ -254,9 +268,10 @@ private struct SavedDownload: Codable {
     let wasRunning: Bool
 
     static func withoutAccessData(_ url: String) -> String {
-        // FTP and SFTP keep the user name, which SSH keys need.
+        if UrlPattern.hasBrokenLogin(url) { return UrlPattern.shown(url) }
+        // FTP and SFTP keep the user name, which SSH keys need; it may have an "@".
         let named = url.range(of: "^s?ftp://", options: [.regularExpression, .caseInsensitive]) != nil
-        return url.replacingOccurrences(of: named ? "^([^:/?#]+://[^/?#:@]*):[^/?#]*(@)" : "^([^:/?#]+://)[^/?#]*@()",
+        return url.replacingOccurrences(of: named ? "^([^:/?#]+://[^/?#:]*):[^/?#]*(@)" : "^([^:/?#]+://)[^/?#]*@()",
                                         with: "$1$2", options: .regularExpression)
     }
 }
@@ -264,8 +279,13 @@ private struct SavedDownload: Codable {
 extension DownloadManager {
     private static let savedKey = "downloadsToResumeAfterUpdate"
 
-    private var ownUnfinished: [Download] {
-        downloads.filter { $0.queueJobId == nil && $0.isInFlight }
+    /// Not those on their way to the queue.
+    var ownUnfinished: [Download] {
+        downloads.filter { $0.queueJobId == nil && $0.isInFlight && unconfirmed[$0.id] == nil }
+    }
+
+    func hasAccessData(_ download: Download) -> Bool {
+        SavedDownload.withoutAccessData(download.url) != download.url
     }
 
     /// Downloads the restart interrupts; the daemon's are not among them.
@@ -274,6 +294,11 @@ extension DownloadManager {
     /// Saves the app's unfinished downloads, stops them as Pause does, and
     /// calls `done` when their processes are gone.
     func stopForUpdate(defaults: UserDefaults = .standard, done: @escaping () -> Void) {
+        stopOwn(goOnLater: true, defaults: defaults, done: done)
+    }
+
+    /// With `goOnLater` false they come back paused.
+    func stopOwn(goOnLater: Bool, defaults: UserDefaults = .standard, done: @escaping () -> Void) {
         let saved = ownUnfinished.map { download in
             let url = SavedDownload.withoutAccessData(download.url)
             return SavedDownload(
@@ -281,7 +306,7 @@ extension DownloadManager {
                 outputPath: download.outputPath, fullFilePath: download.fullFilePath,
                 progress: download.progress, isISO: download.isISO, isTorrent: download.isTorrent,
                 verifyIntegrity: download.verifyIntegrity, isAdvanced: download.isAdvanced,
-                expectedSHA256: download.expectedSHA256, wasRunning: download.status != .paused)
+                expectedSHA256: download.expectedSHA256, wasRunning: goOnLater && download.status != .paused)
         }
         if let data = try? JSONEncoder().encode(saved), !saved.isEmpty {
             defaults.set(data, forKey: Self.savedKey)
@@ -358,6 +383,7 @@ extension UpdateManager {
             return version.isEmpty ? "Downloading the update…" : "Downloading KGet \(version)…"
         case .ready(let version): return "KGet \(version) is ready to install."
         case .restarting: return "Pausing downloads and restarting…"
+        case .updated(let version): return "KGet was updated to \(version)."
         case .failed(let message): return message
         }
     }
@@ -398,6 +424,10 @@ struct UpdateActions: View {
             later
         case .restarting:
             ProgressView()
+        case .updated(let version):
+            Link("What's New", destination: URL(string: "https://github.com/davimf721/KGet/releases/tag/v\(version)")
+                ?? updates.releasePage)
+            if offersLater { Button("OK") { updates.putOff() } } else { check }
         case .failed:
             Button("Try Again") { updates.tryAgain() }
             Link("Open Release Page", destination: updates.releasePage)

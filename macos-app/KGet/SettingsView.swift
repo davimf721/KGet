@@ -89,12 +89,24 @@ struct SettingsView: View {
                                 .lineLimit(1)
                                 .truncationMode(.middle)
                                 .frame(maxWidth: 200, alignment: .trailing)
+                                .help(downloadPath)
                             Button("Choose…") { selectDownloadFolder() }
                                 .buttonStyle(.bordered)
                                 .controlSize(.small)
                         }
                     }
                     SettingNoticeRow(notice: downloadManager.folderNotice, isFolder: true)
+                }
+
+                GlassSection(header: "Download Queue") {
+                    GlassRow(
+                        icon: "tray.full.fill",
+                        iconColor: .green,
+                        title: downloadManager.queueStatus,
+                        subtitle: downloadManager.queueDetails ?? "Downloads go on in it while KGet is closed"
+                    ) {
+                        QueueServiceButton().controlSize(.small)
+                    }
                 }
 
                 // Notifications section
@@ -168,18 +180,6 @@ struct SettingsView: View {
                     SettingNoticeRow(notice: downloadManager.settingNotices[.referer])
                 }
 
-                // ISO Files section
-                GlassSection(header: "ISO Files") {
-                    GlassRow(
-                        icon: "checkmark.shield.fill",
-                        iconColor: .green,
-                        title: "Auto-verify integrity",
-                        subtitle: "Calculate SHA256 checksum after downloading .iso files"
-                    ) {
-                        Toggle("", isOn: $verifyISOIntegrity).labelsHidden()
-                    }
-                }
-
                 // Video section
                 GlassSection(header: "Video Downloads (yt-dlp)") {
                     GlassRow(icon: "play.rectangle.fill", iconColor: .red, title: "Default quality",
@@ -202,6 +202,7 @@ struct SettingsView: View {
                             TextField("/opt/homebrew/bin/yt-dlp", text: $ytdlpPath)
                                 .textFieldStyle(.roundedBorder)
                                 .frame(width: 170)
+                                .help(ytdlpPath)
                             Button("Choose…") {
                                 let panel = NSOpenPanel()
                                 panel.canChooseFiles = true
@@ -209,9 +210,33 @@ struct SettingsView: View {
                                 panel.allowsMultipleSelection = false
                                 if panel.runModal() == .OK, let url = panel.url { ytdlpPath = url.path }
                             }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
                         }
                     }
                     SettingNoticeRow(notice: downloadManager.settingNotices[.ytdlp])
+                }
+
+                GlassSection(header: "After Download") {
+                    GlassRow(
+                        icon: "archivebox.fill",
+                        iconColor: .indigo,
+                        title: "Auto-extract archives",
+                        subtitle: "Unzip/untar .zip, .tar.gz, .7z files after download"
+                    ) {
+                        Toggle("", isOn: $autoExtract).labelsHidden()
+                    }
+
+                    GlassDivider()
+
+                    GlassRow(
+                        icon: "checkmark.shield.fill",
+                        iconColor: .green,
+                        title: "Auto-verify ISO files",
+                        subtitle: "Calculate SHA256 checksum after downloading .iso files"
+                    ) {
+                        Toggle("", isOn: $verifyISOIntegrity).labelsHidden()
+                    }
                 }
 
                 // Diagnostics section
@@ -230,18 +255,6 @@ struct SettingsView: View {
                         .frame(height: 140)
                         .padding(.horizontal, 12)
                         .padding(.bottom, 8)
-                    }
-                }
-
-                // Archives section
-                GlassSection(header: "Archives") {
-                    GlassRow(
-                        icon: "archivebox.fill",
-                        iconColor: .indigo,
-                        title: "Auto-extract archives",
-                        subtitle: "Unzip/untar .zip, .tar.gz, .7z files after download"
-                    ) {
-                        Toggle("", isOn: $autoExtract).labelsHidden()
                     }
                 }
 
@@ -427,11 +440,7 @@ struct SettingNoticeRow: View {
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 8)
                 if notice.canRestart {
-                    Button(downloadManager.restartingQueue ? "Restarting…" : "Restart Queue") {
-                        downloadManager.restartQueue(useFolder: isFolder)
-                    }
-                    .disabled(downloadManager.restartingQueue)
-                    .help("Downloads in the queue pause and then go on.")
+                    RestartQueueButton(useFolder: isFolder)
                 }
             }
             .controlSize(.small)
@@ -518,7 +527,8 @@ struct GlassRow<Trailing: View>: View {
             }
 
             Spacer()
-            trailing
+            // Before the labels, which can wrap; a button would be cut.
+            trailing.layoutPriority(1)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 11)

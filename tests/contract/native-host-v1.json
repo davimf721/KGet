@@ -68,7 +68,7 @@
         "bytes": 50, "total": 200, "percent": 25.0, "speed_bps": 10, "eta_secs": 15
       },
       "path": null, "error": null, "handed_off": false, "scheduled_at": null,
-      "metered_pause": false
+      "metered_pause": false, "kept_existing": null
     },
     "events": [
       { "type": "event", "event": { "type": "state", "id": 7, "state": "running", "error": null } },
@@ -96,7 +96,10 @@
         "type": "event",
         "event": {
           "type": "download", "id": 7,
-          "event": { "event": "saved", "path": "/home/ana/Downloads/a (1).iso", "bytes": 200 }
+          "event": {
+            "event": "saved", "path": "/home/ana/Downloads/a (1).iso", "bytes": 200,
+            "kept_existing": false
+          }
         }
       },
       {

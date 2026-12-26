@@ -650,6 +650,10 @@ fn extension_js_unit_tests() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("browser-extension/tests");
     let tests = ["contract.test.js", "lib.test.js", "media.test.js"].map(|f| dir.join(f));
     let Ok(out) = Command::new("node").arg("--test").args(&tests).output() else {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "node not found: the CI has to run the extension's JS tests"
+        );
         eprintln!("node not found; skipping the extension's JS tests");
         return;
     };
