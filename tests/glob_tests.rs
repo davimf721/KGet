@@ -151,7 +151,11 @@ fn an_output_that_is_a_file_is_named_in_the_error() {
     std::fs::write(dir.path().join("out.zip"), b"mine").unwrap();
     std::fs::write(dir.path().join("list.txt"), format!("{base}/a\n")).unwrap();
     let url = format!("{base}/f[1-2].bin");
-    for args in [&["--glob", &url][..], &["--batch", "list.txt"][..]] {
+    for args in [
+        &["--glob", &url][..],
+        &["--batch", "list.txt"],
+        &["--expand-url", &url],
+    ] {
         kget(&dir)
             .args(["-q", "-O", "out.zip"])
             .args(args)
@@ -159,6 +163,13 @@ fn an_output_that_is_a_file_is_named_in_the_error() {
             .failure()
             .stderr(contains("out.zip' is an existing file").and(contains("-O is the folder")));
     }
+    let out = kget(&dir)
+        .args(["--expand-url", "--jsonl", "-O", "out.zip", &url])
+        .assert()
+        .failure();
+    let event: serde_json::Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+    assert_eq!(event["event"], "error");
+    assert_eq!(event["code"], "output_is_a_file");
     assert!(requests(&seen).is_empty());
     assert_eq!(std::fs::read(dir.path().join("out.zip")).unwrap(), b"mine");
 }

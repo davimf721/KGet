@@ -1069,11 +1069,18 @@ fn preview_zip(args: &Args, mut config: Config) -> i32 {
 fn expand_url(args: &Args, config: &Config) -> Result<i32, BoxError> {
     let dir = utils::expand_tilde(args.output.as_deref().unwrap_or("."));
     let dir = std::path::absolute(dir)?;
-    let mut jobs = kget::expand_url_jobs(&args.url, &dir, &args.job()?, config);
-    if let Ok([only]) = jobs.as_deref_mut() {
-        single_destination(only, args.output.as_deref())?;
-    }
-    match jobs {
+    let list = || -> Result<Vec<DownloadJob>, (String, BoxError)> {
+        let template = args.job().map_err(|e| ("error".into(), e))?;
+        let mut jobs = kget::expand_url_jobs(&args.url, &dir, &template, config)
+            .map_err(|e| (e.code().into(), e.into()))?;
+        match jobs.as_mut_slice() {
+            [only] => single_destination(only, args.output.as_deref())
+                .map_err(|e| ("error".into(), e.into()))?,
+            _ => runner::check_output_folder(&dir).map_err(|e| ("output_is_a_file".into(), e))?,
+        }
+        Ok(jobs)
+    };
+    match list() {
         Ok(jobs) if args.jsonl => {
             kget::events::UrlListEvent::from_jobs(&jobs).emit();
             Ok(0)
@@ -1084,16 +1091,16 @@ fn expand_url(args: &Args, config: &Config) -> Result<i32, BoxError> {
             }
             Ok(0)
         }
-        Err(e) if args.jsonl => {
+        Err((code, e)) if args.jsonl => {
             kget::events::JsonEvent::Error {
-                code: e.code().into(),
+                code,
                 message: e.to_string(),
                 retryable: false,
             }
             .emit();
             Ok(1)
         }
-        Err(e) => Err(e.into()),
+        Err((_, e)) => Err(e),
     }
 }
 

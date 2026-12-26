@@ -419,7 +419,8 @@ impl UpdateEvent {
 /// `kget --glob` would save it to (pass it with `-O`), a folder for sources
 /// with several files, or `null` when the source chooses the place
 /// (`ollama://`). A pattern that cannot be expanded is an `error` event with
-/// code `invalid_url_pattern` or `too_many_urls`.
+/// code `invalid_url_pattern` or `too_many_urls`; several URLs with `-O`
+/// naming an existing file, one with code `output_is_a_file`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum UrlListEvent {
