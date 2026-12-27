@@ -648,7 +648,13 @@ fn extension_manifest_is_valid() {
 #[test]
 fn extension_js_unit_tests() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("browser-extension/tests");
-    let tests = ["contract.test.js", "lib.test.js", "media.test.js"].map(|f| dir.join(f));
+    // From the folder, so that no new file is left out.
+    let tests: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.to_string_lossy().ends_with(".test.js"))
+        .collect();
+    assert!(!tests.is_empty(), "no tests in {}", dir.display());
     let Ok(out) = Command::new("node").arg("--test").args(&tests).output() else {
         assert!(
             std::env::var_os("CI").is_none(),
