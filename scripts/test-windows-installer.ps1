@@ -5,6 +5,10 @@
 #
 #   pwsh scripts/test-windows-installer.ps1 -Msi <file.msi> [-Version X.Y.Z]
 #       [-UpgradeMsi <file.msi> -UpgradeVersion X.Y.Z]
+#       [-LogDir <folder>] [-MsiexecSeconds N]
+#
+# Each msiexec writes a log in -LogDir and has -MsiexecSeconds to finish; one
+# that hangs is ended and fails the test, so CI can still upload the logs.
 #
 # Rounds: everything (the default for a silent install); without the "Add kget
 # to PATH" feature (ADDLOCAL=Main), which must leave PATH alone; and, with
@@ -15,7 +19,9 @@ param(
     [Parameter(Mandatory)] [string] $Msi,
     [string] $Version,
     [string] $UpgradeMsi,
-    [string] $UpgradeVersion
+    [string] $UpgradeVersion,
+    [string] $LogDir,
+    [int] $MsiexecSeconds = 300
 )
 
 $ErrorActionPreference = 'Stop'
@@ -37,7 +43,17 @@ function Check([bool] $ok, [string] $what) {
 }
 
 function Start-Msiexec([string[]] $arguments, [string] $log) {
-    $p = Start-Process msiexec.exe -ArgumentList ($arguments + @('/qn', '/norestart', '/l*v', "`"$log`"")) -Wait -PassThru
+    # "!" writes each line at once: the log of a hung msiexec has its last lines.
+    $p = Start-Process msiexec.exe -ArgumentList ($arguments + @('/qn', '/norestart', '/l*v!', "`"$log`"")) -PassThru
+    $null = $p.Handle # without it, ExitCode can be empty
+    if (-not $p.WaitForExit($MsiexecSeconds * 1000)) {
+        Get-CimInstance Win32_Process | Where-Object { $_.Name -match '^(msiexec|kget|kget-gui)\.exe$' } |
+            Format-List ProcessId, ParentProcessId, CreationDate, CommandLine | Out-Host
+        # Also the Windows Installer service, which does the work and holds the log.
+        Stop-Process -Name msiexec -Force -ErrorAction SilentlyContinue
+        if (Test-Path $log) { Get-Content $log -Tail 60 | Out-Host }
+        throw "msiexec $($arguments -join ' ') did not finish in $MsiexecSeconds s"
+    }
     return $p.ExitCode
 }
 
@@ -60,7 +76,10 @@ function MachinePath { (Get-ItemProperty $EnvKey).Path -split ';' | ForEach-Obje
 # works for kget-gui, a GUI-subsystem program that has no console.
 function VersionOf([string] $exe) {
     $out = New-TemporaryFile
-    $p = Start-Process $exe -ArgumentList '--version' -Wait -PassThru -NoNewWindow -RedirectStandardOutput $out.FullName
+    $p = Start-Process $exe -ArgumentList '--version' -PassThru -NoNewWindow -RedirectStandardOutput $out.FullName
+    $null = $p.Handle
+    if (-not $p.WaitForExit(120000)) { $p.Kill(); return 'nothing in 120 s' }
+    $p.WaitForExit() # the output is complete
     $text = (Get-Content -Raw $out.FullName).Trim()
     Remove-Item $out
     if ($p.ExitCode -ne 0) { return "exit code $($p.ExitCode)" }
@@ -101,7 +120,7 @@ function Test-Removed {
     Check (-not (Test-Path 'HKLM:\Software\KGet')) 'HKLM\Software\KGet removed'
 }
 
-$Logs = Join-Path ([System.IO.Path]::GetTempPath()) "kget-msi-logs-$PID"
+$Logs = if ($LogDir) { $LogDir } else { Join-Path ([System.IO.Path]::GetTempPath()) "kget-msi-logs-$PID" }
 New-Item -ItemType Directory -Force -Path $Logs | Out-Null
 
 Write-Host "== Install with every feature: $Msi"

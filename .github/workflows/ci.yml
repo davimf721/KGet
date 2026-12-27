@@ -27,6 +27,9 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    # Time limits in this file are several times the slowest run seen: they are
+    # there to end a job that hangs, not a slow one.
+    timeout-minutes: 60
     env:
       # Never touch a real user configuration from tests
       KGET_CONFIG_DIR: ${{ github.workspace }}/.kget-test-config
@@ -124,8 +127,11 @@ jobs:
         run: ./scripts/check-windows-icon.ps1 -Exe target/debug/kget-gui.exe
       # The release builds the same installer from release binaries; here the
       # debug ones are enough to check what it installs and removes.
-      - name: Windows installer (build, silent install, uninstall)
+      # Building and installing are separate steps, so that a hang shows which
+      # of them it was even when the log is lost.
+      - name: Windows installer (build)
         if: runner.os == 'Windows'
+        timeout-minutes: 15
         shell: pwsh
         run: |
           cargo build --locked --bin kget
@@ -133,7 +139,19 @@ jobs:
           ./scripts/build-windows-installer.ps1 -Kget target/debug/kget.exe -KgetGui target/debug/kget-gui.exe -Out installer/KGet-ci.msi
           # Same files with a higher version, to test upgrades and downgrades.
           ./scripts/build-windows-installer.ps1 -Version 9.9.9 -Kget target/debug/kget.exe -KgetGui target/debug/kget-gui.exe -Out installer/KGet-ci-9.9.9.msi
-          ./scripts/test-windows-installer.ps1 -Msi installer/KGet-ci.msi -UpgradeMsi installer/KGet-ci-9.9.9.msi -UpgradeVersion 9.9.9
+      - name: Windows installer (silent install, uninstall)
+        if: runner.os == 'Windows'
+        timeout-minutes: 15
+        shell: pwsh
+        run: ./scripts/test-windows-installer.ps1 -Msi installer/KGet-ci.msi -UpgradeMsi installer/KGet-ci-9.9.9.msi -UpgradeVersion 9.9.9 -LogDir "$env:RUNNER_TEMP/msiexec-logs"
+      - name: Keep the msiexec logs
+        if: failure() && runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: msiexec-logs-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/msiexec-logs
+          if-no-files-found: ignore
+          retention-days: 7
       # The release reads the MSI's ProductCode for the winget manifest.
       - name: MSI ProductCode for winget
         if: runner.os == 'Windows'
@@ -211,12 +229,14 @@ jobs:
           $reported = target/debug/kget.exe --version
           if ($reported -ne "Kget $env:OLD_VERSION") { throw "kget --version printed '$reported'" }
       - name: Installer with it
+        timeout-minutes: 15
         shell: pwsh
         run: |
           $gui = Join-Path $env:RUNNER_TEMP 'kget-gui.exe'
           Invoke-WebRequest "https://github.com/davimf721/KGet/releases/download/v$env:OLD_VERSION/kget-$env:OLD_VERSION-windows-x64-gui.exe" -OutFile $gui
           ./scripts/build-windows-installer.ps1 -Version $env:OLD_VERSION -Kget target/debug/kget.exe -KgetGui $gui -Out installer/KGet-old.msi
       - name: Update to the latest release
+        timeout-minutes: 15
         shell: pwsh
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -261,6 +281,7 @@ jobs:
           7z x $archive "-o$(Join-Path $env:RUNNER_TEMP 'mesa')" -y | Out-Null
           if ($LASTEXITCODE -ne 0) { throw '7z could not extract Mesa' }
       - name: Update the open app
+        timeout-minutes: 25
         shell: pwsh
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -272,6 +293,7 @@ jobs:
     name: Desktop app (Linux, Ubuntu 22.04 container)
     needs: windows-update-changes
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     # Same container and packages as the linux-x64-gui release job.
     # ubuntu:22.04 from Google's cache of Docker Hub (same image, same digest).
     # Anonymous pulls on shared runners hit the limits of the two other
@@ -389,6 +411,7 @@ jobs:
           mkdir -p /run/dbus
           dbus-daemon --system --fork
       - name: Update the open app
+        timeout-minutes: 15
         env:
           GITHUB_TOKEN: ${{ github.token }}
           LIBGL_ALWAYS_SOFTWARE: "1"
@@ -401,6 +424,7 @@ jobs:
     name: Linux packages (install test, clean Ubuntu 22.04)
     needs: gui-linux
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     container: mirror.gcr.io/library/ubuntu:22.04
     steps:
       - uses: actions/checkout@v4
@@ -701,6 +725,7 @@ jobs:
     needs: macos-dmg-changes
     if: needs.macos-dmg-changes.outputs.changed == 'true'
     runs-on: macos-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/macos-dmg

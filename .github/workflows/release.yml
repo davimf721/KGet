@@ -293,6 +293,10 @@ jobs:
     name: Linux packages (.deb, AppImage)
     needs: [prepare, build]
     runs-on: ubuntu-latest
+    # The limits of the package jobs are many times the slowest run seen (2
+    # minutes). One that hangs ends before anything is published, and "Re-run
+    # failed jobs" goes on from there. The jobs that publish have none.
+    timeout-minutes: 45
     container: mirror.gcr.io/library/ubuntu:22.04
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
@@ -328,6 +332,7 @@ jobs:
     name: Linux packages (install test)
     needs: [prepare, linux-packages]
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     container: mirror.gcr.io/library/ubuntu:22.04
     steps:
       - uses: actions/checkout@v4
@@ -344,6 +349,7 @@ jobs:
     name: Windows installer (MSI)
     needs: [prepare, build]
     runs-on: windows-latest
+    timeout-minutes: 60
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
     steps:
@@ -354,6 +360,7 @@ jobs:
           path: bins
           merge-multiple: true
       - name: Build the installer
+        timeout-minutes: 20
         shell: pwsh
         run: |
           ./scripts/build-windows-installer.ps1 -Version $env:VERSION `
@@ -361,8 +368,18 @@ jobs:
             -KgetGui "bins/kget-$env:VERSION-windows-x64-gui.exe" `
             -Out "dist/KGet-$env:VERSION-windows-x64.msi"
       - name: Install, check and uninstall
+        timeout-minutes: 20
         shell: pwsh
-        run: ./scripts/test-windows-installer.ps1 -Version $env:VERSION -Msi "dist/KGet-$env:VERSION-windows-x64.msi"
+        run: ./scripts/test-windows-installer.ps1 -Version $env:VERSION -Msi "dist/KGet-$env:VERSION-windows-x64.msi" -LogDir "$env:RUNNER_TEMP/msiexec-logs"
+      # Not named dist-*, so it is not a release file.
+      - name: Keep the msiexec logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: msiexec-logs-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/msiexec-logs
+          if-no-files-found: ignore
+          retention-days: 7
       - uses: actions/upload-artifact@v4
         with:
           name: dist-windows-installer
@@ -386,6 +403,9 @@ jobs:
     name: macOS app (DMG)
     needs: prepare
     runs-on: macos-latest
+    # About 10 minutes unsigned. With the APPLE_* secrets, Apple may take up to
+    # an hour for the app and another for the DMG (scripts/notarize.sh).
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
       # Same steps as the test DMG of pull requests (ci.yml). With the APPLE_*
