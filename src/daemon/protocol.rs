@@ -187,6 +187,9 @@ pub mod codes {
     /// Set by the client, never sent by the daemon: it did not answer in
     /// time (it is stopped, frozen or overloaded)
     pub const TIMEOUT: i64 = -32008;
+    /// The link was saved without its secret (`JobInfo::link_secret_removed`,
+    /// or `***` in the link of a `submit`): it cannot be downloaded
+    pub const LINK_SECRET_REMOVED: i64 = -32009;
 }
 
 /// JSON-RPC error object.
@@ -219,6 +222,16 @@ impl RpcError {
     /// [`codes::INTERNAL_ERROR`]
     pub fn internal(message: impl fmt::Display) -> Self {
         Self::new(codes::INTERNAL_ERROR, message.to_string())
+    }
+
+    /// [`codes::LINK_SECRET_REMOVED`], with the code of the `error` event in
+    /// `data.code`
+    pub fn link_secret_removed() -> Self {
+        let e = crate::KgetError::LinkSecretRemoved;
+        Self {
+            data: Some(json!({ "code": e.code() })),
+            ..Self::new(codes::LINK_SECRET_REMOVED, e.to_string())
+        }
     }
 
     /// [`codes::METHOD_NOT_FOUND`]
@@ -668,7 +681,8 @@ fn string_or_list<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Err
 // Redaction
 // ============================================================================
 
-/// A job snapshot safe to hand to clients: credentials removed from URLs and
+/// A job snapshot safe to hand to clients: credentials removed from URLs,
+/// secrets in their query hidden (see [`crate::privacy`]) and
 /// header values replaced by `"<redacted>"`.
 pub fn redact_info(info: &JobInfo) -> Value {
     let mut info = info.clone();
@@ -739,7 +753,7 @@ mod tests {
 
     #[test]
     fn redaction_hides_secrets() {
-        let mut job = DownloadJob::new("sftp://me:secret@host/f");
+        let mut job = DownloadJob::new("sftp://me:pa55w0rd@host/f?token=pa55w0rd");
         job.headers = vec![("Authorization".into(), "Bearer t0ken".into())];
         let info = JobInfo {
             id: 1,
@@ -755,10 +769,11 @@ mod tests {
             handed_off: false,
             scheduled_at: None,
             metered_pause: false,
+            link_secret_removed: false,
             kept_existing: None,
         };
         let text = redact_info(&info).to_string();
-        assert!(!text.contains("secret"), "{text}");
+        assert!(!text.contains("pa55w0rd"), "{text}");
         assert!(!text.contains("t0ken"), "{text}");
         assert!(text.contains("Authorization"));
     }

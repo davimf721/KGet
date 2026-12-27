@@ -494,7 +494,9 @@ fn is_method_not_found(error: &str) -> bool {
 }
 
 fn identity(job: &DownloadJob) -> (String, Option<String>) {
-    (job.url.clone(), job.output.clone())
+    // The daemon hides credentials and, if its settings say so, secrets.
+    let url = crate::queue::strip_userinfo(&job.url);
+    (crate::privacy::mask_link(&url), job.output.clone())
 }
 
 struct Worker {

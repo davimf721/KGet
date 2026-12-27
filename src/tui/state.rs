@@ -969,6 +969,7 @@ pub(crate) mod tests {
             handed_off: false,
             scheduled_at: None,
             metered_pause: false,
+            link_secret_removed: false,
             kept_existing: None,
         }
     }
