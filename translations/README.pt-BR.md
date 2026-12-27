@@ -244,9 +244,12 @@ Ele aceita peers na primeira porta livre de 6881 a 6889 (depois, em qualquer uma
 mesmo tempo; uma porta definida na configuração é a única usada. As duas coisas são contribuição de [Zaick99](https://github.com/Zaick99).
 
 Se um torrent não recebe nada por 15 segundos, o KGet diz por quê: nenhum peer encontrado, nenhum peer ao alcance, ou
-conectado, mas esperando um peer enviar. Ele continua tentando sozinho. Quando um peer para de enviar no meio, o KGet
-conecta de novo depois de 20 segundos; quando ninguém enviou nada ainda, depois de 1 minuto, e então cada vez mais
-raro, até uma vez a cada 10 minutos. Com `--jsonl`, o motivo é o campo `stall` de `torrent_stats`.
+conectado, mas esperando um peer enviar. Com `--jsonl`, o motivo é o campo `stall` de `torrent_stats`. Um peer que fica
+1 minuto em silêncio é desconectado e tentado de novo mais tarde. Quando não chega nada de ninguém, o KGet também pode
+refazer todas as conexões: depois de 20 segundos se os peers estavam enviando, depois de 1 minuto se nunca enviaram, e
+então cada vez mais raro. Ele só faz isso se der para achar os peers de novo sem o tracker (pela DHT ou pelo link
+magnet), nunca em torrent privado, e no máximo a cada 30 minutos, contados desde o início, se o torrent tem trackers.
+Um peer que só estava baixando de você também é desconectado e precisa voltar.
 
 Dois limites do cliente embutido vêm do motor BitTorrent dele (librqbit); os dois foram diagnosticados por
 [Zaick99](https://github.com/Zaick99). Ele não tem conexão criptografada (MSE/PE), então não usa peers que só aceitam
@@ -600,7 +603,7 @@ Rode `kget --help` para a lista completa.
 | `--preview-zip` | Lista os arquivos de um ZIP remoto ou local sem baixá-lo (exige `Range` HTTP para arquivos acima de 8 MiB; respeita `-H`, proxy e `--timeout`; com `--jsonl`, um evento `zip_preview`) |
 | `--select <lista>`, `--select-glob <padrão>` | Torrent: baixa só alguns arquivos (repetível) |
 | `--seed-ratio <r>`, `--seed-time <d>` | Torrent: continua semeando até um ratio / por um tempo (`30m`, `2h`) |
-| `--max-peers`, `--max-seeds`, `--torrent-port`, `--no-dht` | Ajustes do cliente torrent; `--max-peers` vale por torrent (padrão: 128) |
+| `--max-peers`, `--max-seeds`, `--torrent-port`, `--no-dht` | Ajustes do cliente torrent; `--max-peers` vale por torrent (padrão: 128). `--save-config` salva o valor em `peer_limit`, que vence um `max_peers` editado à mão |
 | `--organize`, `--no-organize` | Aplica (ou ignora) as regras inteligentes neste download |
 | `--rules <ação> …` | `list`, `test <url>`, `add chave=valor…`, `remove <nome>`, `enable\|disable [nome\|builtins]`, `suggest` (`--ai`, `--apply`) |
 | `--tag <tag>` | Tag gravada no histórico (repetível); com `--history`: filtra por tag |

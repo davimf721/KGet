@@ -100,7 +100,7 @@ http3 = ["reqwest/http3"]
 tui = ["dep:ratatui"]
 gui = ["eframe", "dep:ab_glyph", "egui", "rfd", "arboard", "image", "egui_extras", "torrent-native", "notify-rust", "tray-icon", "zbus"]
 torrent-transmission = ["transmission-rpc"]
-torrent-native = ["librqbit"]
+torrent-native = ["librqbit", "dep:futures-util"]
 
 [dependencies.eframe]
 version = "0.33.3"
@@ -163,6 +163,12 @@ features = ["default-rt", "proxy"]
 [dependencies.librqbit]
 version = "9.0.1"
 optional = true
+
+# To read the peers that the DHT names (librqbit already brings it).
+[dependencies.futures-util]
+version = "0.3"
+optional = true
+default-features = false
 
 [dev-dependencies]
 tempfile = "3.10"
