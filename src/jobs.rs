@@ -498,11 +498,21 @@ impl State {
     /// (but its own URL continues it), and to one that completed while this
     /// one waited in the queue.
     ///
-    /// `folder` is the [`utils::real_folder`] of that file.
-    fn place(&mut self, id: JobId, job: &mut DownloadJob, folder: &Path) {
-        let Some(waited_from) = self.jobs.get(&id).map(|e| e.waited_from) else {
+    /// A resumed job also leaves a file alone that came to the disk after the
+    /// job was submitted, unless the job itself saved it. Its owner may be
+    /// gone from the list, and older versions gave two jobs the same name.
+    ///
+    /// `folder` is the [`utils::real_folder`] of that file, and `written` when
+    /// it was last changed (Unix seconds), if it exists.
+    fn place(&mut self, id: JobId, job: &mut DownloadJob, folder: &Path, written: Option<u64>) {
+        let Some(entry) = self.jobs.get(&id) else {
             return;
         };
+        let waited_from = entry.waited_from;
+        let newer = entry.resumed
+            && job.overwrite == crate::OverwritePolicy::Overwrite
+            && written.is_some_and(|at| at >= entry.info.created_at);
+        let saved = entry.saved.clone();
         let Some(file) = runner::target_file(job) else {
             return;
         };
@@ -523,8 +533,14 @@ impl State {
                     }
             })
         };
+        let foreign = newer
+            && saved.is_none_or(|p| key_of(Path::new(&p)) != key)
+            && !self.files.get(&key, &self.jobs).any(|e| {
+                // The same link again: it replaces that file.
+                e.info.state == DownloadState::Completed && e.info.job.url == job.url
+            });
         let mut free = None;
-        if taken(&key) {
+        if foreign || taken(&key) {
             let path = utils::numbered_path(&file, |p| taken(&key_of(p)) || p.exists());
             key = key_of(&path);
             free = Some(path.to_string_lossy().into_owned());
@@ -554,6 +570,22 @@ struct Entry {
     cancel: Arc<AtomicBool>,
     /// Why the running job was asked to stop
     stop: Option<DownloadState>,
+    /// It was paused, stopped or restored since it was submitted
+    resumed: bool,
+    /// The file it saved, in this run or an earlier one
+    saved: Option<String>,
+}
+
+impl Entry {
+    /// No new job for `url` may get the file name of this one: it is not
+    /// finished, or it is paused, even before it wrote anything. The URL of
+    /// a paused job continues it, as in [`State::place`].
+    fn keeps_name_from(&self, url: &str) -> bool {
+        match self.info.state {
+            DownloadState::Paused => self.info.job.url != url,
+            state => !state.is_finished(),
+        }
+    }
 }
 
 impl JobManager {
@@ -767,6 +799,8 @@ impl JobManager {
                     completed: None,
                     cancel: Arc::new(AtomicBool::new(false)),
                     stop: None,
+                    resumed: false,
+                    saved: None,
                 },
             );
             if st.enqueue(id, at) {
@@ -799,6 +833,7 @@ impl JobManager {
             info.finished_at = None;
             info.error = None;
         }
+        let saved = (info.path.clone()).filter(|_| info.kept_existing != Some(true));
         // It may have partial data there.
         let file = (info.started_at.is_some() && info.job.output.is_some())
             .then(|| runner::target_file(&info.job))
@@ -823,6 +858,8 @@ impl JobManager {
                     completed: None,
                     cancel: Arc::new(AtomicBool::new(false)),
                     stop: None,
+                    resumed: true,
+                    saved,
                 },
             );
             if queued {
@@ -874,6 +911,7 @@ impl JobManager {
             entry.info.metered_pause = false;
             entry.cancel = Arc::new(AtomicBool::new(false));
             entry.stop = None;
+            entry.resumed = true;
             let at = entry.info.scheduled_at;
             if st.enqueue(id, at) {
                 self.inner.wake_timer(&mut st);
@@ -936,24 +974,24 @@ impl JobManager {
             .collect()
     }
 
-    /// Is `path` the output of a job that is not finished? `same` compares
-    /// paths that differ at most in case.
-    pub(crate) fn is_reserved(&self, path: &Path, same: impl Fn(&Path) -> bool) -> bool {
+    /// Is `path` the output of a job that keeps its name from a new job for
+    /// `url`? `same` compares paths that differ at most in case.
+    pub(crate) fn is_reserved(&self, path: &Path, url: &str, same: impl Fn(&Path) -> bool) -> bool {
         let st = self.inner.lock();
         st.outputs
             .get(&output_key(&path.to_string_lossy()), &st.jobs)
             .any(|e| {
-                !e.info.state.is_finished()
+                e.keeps_name_from(url)
                     && e.info.job.output.as_ref().is_some_and(|o| same(o.as_ref()))
             })
     }
 
-    /// Has a job that is not finished the file name of `url`?
+    /// Has a job that keeps its name from a new one the file name of `url`?
     pub(crate) fn has_url_name(&self, url: &str) -> bool {
         let st = self.inner.lock();
         st.url_names
             .get(&url_name(url), &st.jobs)
-            .any(|e| !e.info.state.is_finished())
+            .any(|e| e.keeps_name_from(url))
     }
 
     /// Is every job in a state that `ok` accepts?
@@ -1242,7 +1280,12 @@ impl Inner {
                 // Not under the lock: the disk may be slow.
                 if let Some(file) = runner::target_file(job) {
                     let folder = utils::real_folder(&file);
-                    self.lock().place(id, job, &folder);
+                    let written = std::fs::metadata(&file)
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|at| at.as_secs());
+                    self.lock().place(id, job, &folder, written);
                 }
             })
         })
@@ -1280,6 +1323,9 @@ impl Inner {
                     kept_existing,
                 } => {
                     entry.info.path = Some(path.clone());
+                    if *kept_existing != Some(true) {
+                        entry.saved = Some(path.clone());
+                    }
                     entry.info.kept_existing = *kept_existing;
                     entry.info.progress.bytes = *bytes;
                 }
@@ -1361,6 +1407,7 @@ impl Inner {
                 if lifted && let Some(entry) = st.jobs.get_mut(&id) {
                     entry.info.state = DownloadState::Queued;
                     entry.info.job.resume = true;
+                    entry.resumed = true;
                     entry.info.finished_at = None;
                     entry.info.metered_pause = false;
                     entry.cancel = Arc::new(AtomicBool::new(false));

@@ -295,9 +295,14 @@ impl Service {
                 let params: SubmitParams = parse_params(params)?;
                 let at = params.scheduled_at;
                 self.check_schedule(at)?;
-                let job = self.build_job(params)?;
-                let url = redact_url(&job.url);
-                let id = m.submit_scheduled(job, at);
+                let (id, url) = {
+                    // Until the new job is in the list, no other may choose
+                    // its name.
+                    let mut numbers = crate::guard::lock(&self.inner.submit_lock);
+                    let job = self.build_job_with(params, &mut numbers)?;
+                    let url = redact_url(&job.url);
+                    (m.submit_scheduled(job, at), url)
+                };
                 match at {
                     Some(at) => self
                         .logger()
@@ -682,6 +687,16 @@ impl Service {
 
     /// Validate `params` and turn them into a job writing inside the policy.
     pub fn build_job(&self, p: SubmitParams) -> Result<DownloadJob, RpcError> {
+        self.build_job_with(p, &mut crate::guard::lock(&self.inner.submit_lock))
+    }
+
+    /// [`build_job`](Self::build_job) for a caller that holds
+    /// `ServiceInner::submit_lock` (`numbers`).
+    fn build_job_with(
+        &self,
+        p: SubmitParams,
+        numbers: &mut HashMap<PathBuf, u32>,
+    ) -> Result<DownloadJob, RpcError> {
         let url = p.url.trim().to_string();
         validate_source(&url)?;
         let lost = crate::privacy::link_secret_removed;
@@ -803,7 +818,7 @@ impl Service {
                     proto,
                     Protocol::Http | Protocol::Ftp | Protocol::Sftp | Protocol::WebDav
                 )
-                && let Some(path) = self.organized_free_path(&job, &dir)?
+                && let Some(path) = self.organized_free_path(&job, &dir, numbers)?
             {
                 job.output = Some(path.to_string_lossy().into_owned());
                 job.overwrite = OverwritePolicy::Overwrite;
@@ -820,16 +835,11 @@ impl Service {
                     Some(n) => n.trim().to_string(),
                     None => utils::get_filename_from_url_or_default(&job.url, "download"),
                 };
-                let mut numbers = self
-                    .inner
-                    .submit_lock
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
                 let mut path = policy.resolve_file(Some(&dir_str), &name)?;
                 if overwrite == OverwritePolicy::Rename && !job.resume {
                     // Pick the free name now, so the job resumes into the same
                     // file after a restart.
-                    path = self.numbered(dir.join(&name), None, &mut numbers);
+                    path = self.numbered(dir.join(&name), &job.url, None, numbers);
                     job.overwrite = OverwritePolicy::Overwrite;
                 } else {
                     job.overwrite = overwrite;
@@ -922,7 +932,7 @@ impl Service {
             let mut path = policy.resolve_file(Some(&dir), &name)?;
             if !replace {
                 let (stem, ext) = utils::split_name(&name);
-                path = self.free_path(path, &stem, &ext);
+                path = self.free_path(path, &job.url, &stem, &ext);
             }
             job.output = Some(path.to_string_lossy().into_owned());
             return Ok(job);
@@ -956,7 +966,7 @@ impl Service {
             };
             let dir = parent.to_string_lossy();
             let mut out = self
-                .free_path(policy.resolve_file(Some(&dir), &name)?, &name, "")
+                .free_path(policy.resolve_file(Some(&dir), &name)?, &job.url, &name, "")
                 .to_string_lossy()
                 .into_owned();
             out.push(std::path::MAIN_SEPARATOR);
@@ -966,12 +976,12 @@ impl Service {
     }
 
     /// `path`, or the first `stem (1)ext` beside it that neither exists nor
-    /// belongs to a job that is not finished.
-    fn free_path(&self, path: PathBuf, stem: &str, ext: &str) -> PathBuf {
+    /// belongs to a job that keeps it from a new one for `url`.
+    fn free_path(&self, path: PathBuf, url: &str, stem: &str, ext: &str) -> PathBuf {
         let taken = |p: &Path| {
             let key = utils::name_key(p);
             let same = |other: &Path| utils::name_key(other) == key;
-            self.inner.manager.is_reserved(p, same) || p.exists()
+            self.inner.manager.is_reserved(p, url, same) || p.exists()
         };
         if !taken(&path) {
             return path;
@@ -1003,7 +1013,7 @@ impl Service {
     }
 
     /// A free path for an organized `job` whose file name is also the name of
-    /// an unfinished one; `None` when there is no such job.
+    /// an unfinished or paused one; `None` when there is no such job.
     ///
     /// The runner picks the rule's folder when the job starts and only sees
     /// finished files, so two jobs with the same name would write to the same
@@ -1012,13 +1022,9 @@ impl Service {
         &self,
         job: &DownloadJob,
         dir: &std::path::Path,
+        numbers: &mut HashMap<PathBuf, u32>,
     ) -> Result<Option<PathBuf>, RpcError> {
         let name = utils::get_filename_from_url_or_default(&job.url, "download");
-        let mut numbers = self
-            .inner
-            .submit_lock
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
         if !self.inner.manager.has_url_name(&job.url) {
             return Ok(None);
         }
@@ -1033,13 +1039,14 @@ impl Service {
         let path_in_folder = folder.join(&name);
         Ok(Some(self.numbered(
             path_in_folder,
+            &job.url,
             Some(&path),
-            &mut numbers,
+            numbers,
         )))
     }
 
     /// `path`, or the first number beside it that neither exists nor is the
-    /// output of an unfinished job nor `taken`. Names that differ only in
+    /// output of a job that keeps it from a new one for `url`, nor `taken`. Names that differ only in
     /// case count as the same: on macOS and Windows they are.
     ///
     /// `numbers` is `ServiceInner::submit_lock`: when thousands of queued jobs
@@ -1047,12 +1054,13 @@ impl Service {
     fn numbered(
         &self,
         path: PathBuf,
+        url: &str,
         taken: Option<&Path>,
         numbers: &mut HashMap<PathBuf, u32>,
     ) -> PathBuf {
         /// Up to here it is always the first free one.
         const SHORT: u32 = 100;
-        let queued = |p: &Path| self.inner.manager.is_reserved(p, |_| true);
+        let queued = |p: &Path| self.inner.manager.is_reserved(p, url, |_| true);
         let is_taken = |p: &Path| taken == Some(p) || queued(p) || p.exists();
         if !is_taken(&path) {
             return path;
@@ -1424,6 +1432,189 @@ mod tests {
         assert_eq!(submit("https://h/asia/F.zip"), Some(zips.join("F (2).zip")));
         assert_eq!(submit("https://h/other.zip"), None);
         drop(dir);
+    }
+
+    /// A paused job keeps its file name, also when nothing of it is on the
+    /// disk yet: the answer of `submit` already has the new job's own.
+    #[test]
+    fn a_new_job_does_not_get_the_name_of_a_paused_one() {
+        let (s, _dir) = service();
+        let later = s.inner.manager.now() + 3600;
+        let submit = |url: &str| {
+            let p = json!({ "url": url, "scheduled_at": later });
+            let job = s.handle("submit", p).unwrap();
+            let output = job["job"]["output"].as_str().unwrap().to_string();
+            (job["id"].as_u64().unwrap(), output)
+        };
+        let (first, output) = submit("https://h/f.bin?key=one");
+        s.handle("pause", json!({ "id": first })).unwrap();
+
+        let (_, other) = submit("https://h/F.bin?key=two");
+        assert!(other.ends_with("F (1).bin"), "{other}");
+        // The same link goes on with the paused job's data.
+        assert_eq!(submit("https://h/f.bin?key=one").1, output);
+    }
+
+    #[test]
+    fn an_organized_job_does_not_get_the_name_of_a_paused_one() {
+        let (s, _dir) = service();
+        let rule = json!({
+            "name": "zips",
+            "match": { "extensions": ["zip"] },
+            "action": { "folder": "Zips" }
+        });
+        s.inner.manager.set_config(crate::Config {
+            rules_enabled: true,
+            rules: vec![serde_json::from_value(rule).unwrap()],
+            ..Default::default()
+        });
+        let later = s.inner.manager.now() + 3600;
+        let submit = |url: &str| {
+            let p = json!({ "url": url, "scheduled_at": later });
+            s.handle("submit", p).unwrap()
+        };
+        let first = submit("https://h/f.zip?key=one");
+        s.handle("pause", json!({ "id": first["id"] })).unwrap();
+        let other = submit("https://h/f.zip?key=two");
+        let zips = s.inner.policy.root().join("Zips");
+        assert_eq!(
+            other["job"]["output"].as_str().map(PathBuf::from),
+            Some(zips.join("f (1).zip"))
+        );
+    }
+
+    /// The paused job never started, and the other one is no longer in the
+    /// list: only the name says that the file is not the paused job's.
+    #[test]
+    fn a_resumed_job_does_not_replace_the_file_of_another_link() {
+        use wiremock::matchers::query_param;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let server = rt.block_on(async {
+            let server = MockServer::start().await;
+            for key in ["one", "two"] {
+                Mock::given(query_param("key", key))
+                    .respond_with(ResponseTemplate::new(200).set_body_string(key))
+                    .mount(&server)
+                    .await;
+            }
+            server
+        });
+        let link = |key: &str| format!("{}/f.bin?key={key}", server.uri());
+        let (s, _dir) = service();
+        let (m, clock) = clocked_manager(1_000);
+        let s = Service::new(m, s.inner.policy.clone());
+        let run = |id: &Value| {
+            let done = s.handle("wait", json!({ "id": id, "timeout_secs": 20 }));
+            let job = done.unwrap()["job"].take();
+            assert_eq!(job["state"], "completed", "{job}");
+            PathBuf::from(job["path"].as_str().unwrap())
+        };
+
+        let p = json!({ "url": link("one"), "scheduled_at": 2_000 });
+        let first = s.handle("submit", p).unwrap()["id"].take();
+        s.handle("pause", json!({ "id": first })).unwrap();
+        let second = s.handle("submit", json!({ "url": link("two") })).unwrap()["id"].take();
+        let theirs = run(&second);
+        s.handle("remove", json!({ "id": second })).unwrap();
+
+        clock.store(3_000, Ordering::SeqCst);
+        s.handle("resume", json!({ "id": first })).unwrap();
+        let mine = run(&first);
+        assert_eq!(std::fs::read_to_string(&theirs).unwrap(), "two");
+        assert_eq!(std::fs::read_to_string(&mine).unwrap(), "one");
+    }
+
+    /// A queue saved by an older version, which gave both jobs one name.
+    #[test]
+    fn a_restored_job_does_not_replace_a_newer_file() {
+        use wiremock::matchers::path;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let server = rt.block_on(async {
+            let server = MockServer::start().await;
+            Mock::given(path("/f.bin"))
+                .respond_with(ResponseTemplate::new(200).set_body_string("mine"))
+                .mount(&server)
+                .await;
+            server
+        });
+        let (s, dir) = service();
+        let m = &s.inner.manager;
+        let file = dir.path().canonicalize().unwrap().join("f.bin");
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        // `created`: when the job was submitted; `saved`: it wrote the file.
+        let run = |id: u64, created: u64, saved: bool| {
+            std::fs::write(&file, "theirs").unwrap();
+            let info: JobInfo = serde_json::from_value(json!({
+                "id": id,
+                "job": {
+                    "url": format!("{}/f.bin", server.uri()),
+                    "output": file,
+                    "overwrite": "overwrite",
+                },
+                "protocol": "http",
+                "state": "failed",
+                "created_at": created,
+                "progress": crate::jobs::JobProgress::default(),
+                "path": saved.then_some(&file),
+                "handed_off": false,
+            }))
+            .unwrap();
+            assert!(m.restore(info));
+            m.resume(id).unwrap();
+            let done = m.wait(id, Some(Duration::from_secs(20))).unwrap();
+            assert_eq!(done.state, DownloadState::Completed, "{:?}", done.error);
+            m.remove(id).unwrap();
+            let path = PathBuf::from(done.path.unwrap());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "mine");
+            let kept = std::fs::read_to_string(&file).unwrap() == "theirs";
+            assert_eq!(kept, path != file);
+            kept
+        };
+        assert!(run(1, now - 60, false), "it came after the job");
+        assert!(!run(2, now + 60, false), "the job was to replace it");
+        assert!(!run(3, now - 60, true), "the job's own file");
+    }
+
+    /// Two programs may add downloads at the same moment.
+    #[test]
+    fn jobs_submitted_at_the_same_time_get_their_own_files() {
+        const CLIENTS: usize = 8;
+        const EACH: usize = 40;
+        let (s, _dir) = service();
+        let later = s.inner.manager.now() + 3600;
+        let together = std::sync::Barrier::new(CLIENTS);
+        let mut outputs: Vec<String> = std::thread::scope(|scope| {
+            let clients: Vec<_> = (0..CLIENTS)
+                .map(|client| {
+                    let (s, together) = (&s, &together);
+                    scope.spawn(move || {
+                        let mut outputs = Vec::new();
+                        for i in 0..EACH {
+                            together.wait();
+                            let url = format!("https://h/{client}/{i}/f.bin");
+                            let p = json!({ "url": url, "scheduled_at": later });
+                            let job = s.handle("submit", p).unwrap();
+                            outputs.push(job["job"]["output"].as_str().unwrap().to_string());
+                        }
+                        outputs
+                    })
+                })
+                .collect();
+            clients
+                .into_iter()
+                .flat_map(|c| c.join().unwrap())
+                .collect()
+        });
+        outputs.sort();
+        outputs.dedup();
+        assert_eq!(outputs.len(), CLIENTS * EACH, "two jobs share a file");
     }
 
     #[test]
