@@ -499,7 +499,8 @@ pub(crate) fn run_job_with(
                     if kept {
                         note_kept(job, reporter, path);
                     } else {
-                        let verified = post_verify(job, ctx, reporter, proto, path)?;
+                        let verified =
+                            post_verify(job, ctx, reporter, proto, path, first.is_some())?;
                         checked = has_checksum(job);
                         content_sha = dedupe_after(job, reporter, path, verified);
                     }
@@ -886,37 +887,27 @@ fn post_verify(
     reporter: &Reporter,
     proto: Protocol,
     path: &Path,
+    replaces: bool,
 ) -> Result<Option<String>, BoxError> {
     let mut expected = job.checksum.clone();
     if expected.is_none()
         && let Some(sidecar) = &job.checksum_url
     {
-        let client = crate::http::build_client(&ctx.config.proxy, &Default::default())?;
-        let resp = client.get(sidecar).send()?;
-        if !resp.status().is_success() {
-            return Err(Box::new(KgetError::SidecarError(format!(
-                "HTTP {} fetching {}",
-                resp.status(),
-                redact_url(sidecar)
-            ))));
-        }
-        let text = resp.text()?;
-        let name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        expected = parse_sidecar(&text, &name).or_else(|| {
-            parse_sidecar(
-                &text,
-                &utils::get_filename_from_url_or_default(&job.url, ""),
-            )
-        });
-        if expected.is_none() {
-            return Err(Box::new(KgetError::SidecarError(format!(
-                "No entry for '{name}' found in {}",
-                redact_url(sidecar)
-            ))));
-        }
+        // Without its checksum the file may still be good, and large: it is
+        // kept, unless there was one before it, and the error says so.
+        let found = sidecar_checksum(job, ctx, sidecar, path).map_err(|e| {
+            let state = if replaces {
+                "The file that was there before is back; the downloaded one was not checked and is gone".into()
+            } else {
+                format!("The downloaded file was kept, but NOT checked: {}", path.display())
+            };
+            match e {
+                KgetError::SidecarError(m) => KgetError::SidecarError(format!("{m}. {state}")),
+                KgetError::Network(m) => KgetError::Network(format!("{m}. {state}")),
+                e => e,
+            }
+        })?;
+        expected = Some(found);
     }
     let typed_sha256 = job.sha256.as_ref().map(|h| h.trim().to_ascii_lowercase());
     let mut checks: Vec<(ChecksumAlgorithm, String)> = expected.into_iter().collect();
@@ -947,6 +938,37 @@ fn post_verify(
         }
     }
     Ok(sha256)
+}
+
+/// The checksum that the file at the URL `sidecar` gives for `path`.
+fn sidecar_checksum(
+    job: &DownloadJob,
+    ctx: &RunContext,
+    sidecar: &str,
+    path: &Path,
+) -> Result<(ChecksumAlgorithm, String), KgetError> {
+    let client = crate::http::build_client(&ctx.config.proxy, &Default::default())?;
+    let resp = client.get(sidecar).send()?;
+    if !resp.status().is_success() {
+        return Err(KgetError::SidecarError(format!(
+            "HTTP {} fetching {}",
+            resp.status(),
+            redact_url(sidecar)
+        )));
+    }
+    let text = resp.text()?;
+    let name = utils::file_name_or(path, "");
+    parse_sidecar(&text, &name)
+        .or_else(|| {
+            let from_url = utils::get_filename_from_url_or_default(&job.url, "");
+            parse_sidecar(&text, &from_url)
+        })
+        .ok_or_else(|| {
+            KgetError::SidecarError(format!(
+                "No entry for '{name}' found in {}",
+                redact_url(sidecar)
+            ))
+        })
 }
 
 /// Compute `algo` of `path` and compare it with `want`; a mismatch removes
