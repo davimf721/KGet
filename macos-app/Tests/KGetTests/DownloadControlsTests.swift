@@ -42,9 +42,17 @@ final class DownloadControlsTests: XCTestCase {
             XCTAssertEqual(dl.waitsForFiles, stall == "metadata")
         }
         XCTAssertEqual(dl.speed + dl.eta, "", "those of the last data are gone")
-        dl.status = .paused
-        XCTAssertNil(dl.stallNotice)
-        dl.status = .downloading
+        for stopped in [DownloadStatus.paused, .failed, .cancelled, .pending] {
+            stats("no_peers", 3725)
+            XCTAssertNotNil(dl.stallNotice)
+            dl.status = stopped
+            XCTAssertNil(dl.stallNotice)
+            DownloadManager.apply(KEvent(event: "progress", raw: ["percent": 12]), to: &dl)
+            dl.status = .downloading
+            XCTAssertNil(dl.stallNotice, "an old reason after \(stopped)")
+            XCTAssertFalse(dl.waitsForFiles)
+        }
+        stats("no_peers", 20)
         stats(nil, nil)
         XCTAssertNil(dl.stallNotice, "data came")
     }

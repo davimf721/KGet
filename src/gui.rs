@@ -1267,6 +1267,13 @@ impl DownloadItem {
         item
     }
 
+    /// Why it stood still before a pause or a failure says nothing after it.
+    fn forget_stall(&mut self) {
+        if let Some(stats) = &mut self.torrent_stats {
+            (stats.stall, stats.stalled_secs) = (None, None);
+        }
+    }
+
     /// Queued until a time still to come.
     fn waits_until(&self, now: u64) -> Option<u64> {
         self.scheduled_at
@@ -1842,10 +1849,7 @@ impl KGetGui {
                 }
                 WorkerToGuiMessage::Paused { .. } => {
                     download.status = DownloadStatus::Paused;
-                    // Why it stood still before the pause says nothing after it.
-                    if let Some(stats) = &mut download.torrent_stats {
-                        (stats.stall, stats.stalled_secs) = (None, None);
-                    }
+                    download.forget_stall();
                     download.speed.clear();
                     download.eta.clear();
                     self.status_text = "Download paused".into();
@@ -1856,6 +1860,7 @@ impl KGetGui {
                 }
                 WorkerToGuiMessage::Started { .. } => {
                     download.status = DownloadStatus::Downloading;
+                    download.forget_stall();
                     download.scheduled_at = None;
                     download.start_time = Some(Instant::now());
                 }
@@ -5909,6 +5914,48 @@ mod tests {
         let escaped = link(r"https://e.com/f\[1\].zip");
         assert_eq!(escaped.as_deref(), Some("https://e.com/f[1].zip"));
         assert!(link(" https://e.com/a.zip ").is_some());
+    }
+
+    /// A torrent that goes on after a pause or a failure does not show why it
+    /// stood still before.
+    #[test]
+    fn an_old_reason_does_not_come_back_with_the_download() {
+        let mut screen = AppScreen::new([1280.0, 800.0], 1.0);
+        let link = "magnet:?xt=urn:btih:dd8255ecdc7ca55fb0bbf81323d87062db1f6d1c&dn=a";
+        let mut row = DownloadItem::new(1, link.into(), String::new(), false, false, None);
+        row.status = DownloadStatus::Downloading;
+        screen.gui.downloads = vec![row];
+        let still = kget::events::TorrentStats {
+            stall: Some(kget::events::TorrentStall::NoPeers),
+            stalled_secs: Some(3725),
+            ..Default::default()
+        };
+        let told = |out: &egui::FullOutput| {
+            out.shapes.iter().any(|s| match &s.shape {
+                egui::Shape::Text(t) => t.galley.text().starts_with("No peers found yet"),
+                _ => false,
+            })
+        };
+        let failed = WorkerToGuiMessage::Error {
+            id: 1,
+            message: "no".into(),
+        };
+        for stop in [WorkerToGuiMessage::Paused { id: 1 }, failed] {
+            let say = |message| screen._to_app.send(message).unwrap();
+            say(WorkerToGuiMessage::TorrentStats {
+                id: 1,
+                stats: still.clone(),
+            });
+            assert!(told(&screen.settled()));
+            screen._to_app.send(stop).unwrap();
+            assert!(!told(&screen.settled()));
+            screen
+                ._to_app
+                .send(WorkerToGuiMessage::Started { id: 1 })
+                .unwrap();
+            assert!(!told(&screen.settled()));
+            assert_eq!(screen.gui.downloads[0].status, DownloadStatus::Downloading);
+        }
     }
 
     /// A screen whose worker is the test, saving into `folder`.

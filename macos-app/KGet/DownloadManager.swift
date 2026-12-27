@@ -1241,7 +1241,12 @@ struct Download: Identifiable {
     var url: String
     var outputPath: String
     var fullFilePath: String
-    var status: DownloadStatus
+    var status: DownloadStatus {
+        didSet {
+            // Why it stood still before a pause or a failure says nothing after it.
+            if status != .downloading { stall = nil; stalledSecs = 0 }
+        }
+    }
     var progress: Double
     var speed: String
     var eta: String
