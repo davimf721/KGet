@@ -137,7 +137,7 @@ impl FilePicker {
         self.poll();
         let mut open = true;
         let mut outcome = None;
-        egui::Window::new("Choose files")
+        egui::Window::new("Choose Files")
             .collapsible(false)
             .resizable(true)
             .default_size([560.0, 420.0])
@@ -154,7 +154,7 @@ impl FilePicker {
                     State::Loading(_) => {
                         ui.horizontal(|ui| {
                             ui.spinner();
-                            ui.label("Reading the file list from the swarm...");
+                            ui.label("Reading the file list from the swarm…");
                         });
                         ctx.request_repaint_after(std::time::Duration::from_millis(200));
                         if ui.button("Cancel").clicked() {
@@ -251,7 +251,7 @@ fn file_list(
         };
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui
-                .add_enabled(chosen.is_some(), egui::Button::new("Use these files"))
+                .add_enabled(chosen.is_some(), egui::Button::new("Use These Files"))
                 .clicked()
             {
                 outcome = chosen.clone().map(PickerOutcome::Chosen);
@@ -269,7 +269,7 @@ fn short(text: &str, max: usize) -> String {
         text.to_string()
     } else {
         let head: String = text.chars().take(max - 3).collect();
-        format!("{head}...")
+        format!("{head}…")
     }
 }
 

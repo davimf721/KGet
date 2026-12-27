@@ -265,7 +265,7 @@ impl Updater {
         let text = match &self.support {
             None => return,
             Some(Support::Button) => "Update",
-            Some(_) => "How to update",
+            Some(_) => "How to Update",
         };
         let idle = self.run.is_none();
         if ui
@@ -464,7 +464,7 @@ impl Updater {
                 wrapped(ui, note, c.text_secondary);
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    if ui.button("Restart to update").clicked() {
+                    if ui.button("Restart to Update").clicked() {
                         ask = self.install();
                     }
                     if ui.button("Cancel").clicked() {
@@ -473,10 +473,10 @@ impl Updater {
                 });
             }
             Step::Restarting => {
-                ui.label("Closing KGet to update it...");
+                ui.label("Closing KGet to update it…");
             }
             Step::Cancelling => {
-                ui.label("Cancelling...");
+                ui.label("Cancelling…");
             }
             Step::UpToDate => {
                 ui.label("KGet is up to date.");

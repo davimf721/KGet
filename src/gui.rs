@@ -9,6 +9,8 @@ use std::time::Instant;
 // Entry point
 // ============================================================================
 
+#[path = "gui_fonts.rs"]
+mod fonts;
 #[path = "gui_history.rs"]
 mod history;
 #[path = "gui_login.rs"]
@@ -503,7 +505,7 @@ fn error_row(ui: &mut egui::Ui, error: &str, color: egui::Color32) {
             ui.label(error);
         });
         if ui
-            .small_button("Copy error")
+            .small_button("Copy Error")
             .on_hover_text("Copy the whole error")
             .clicked()
         {
@@ -872,12 +874,12 @@ impl Colors {
             border: C::from_rgb(209, 209, 214),
             text_primary: C::from_rgb(0, 0, 0),
             text_secondary: C::from_rgb(60, 60, 67),
-            text_muted: C::from_rgb(142, 142, 147),
-            accent: C::from_rgb(0, 122, 255),
-            success: C::from_rgb(52, 199, 89),
-            error: C::from_rgb(255, 59, 48),
-            warning: C::from_rgb(255, 149, 0),
-            purple: C::from_rgb(175, 82, 222),
+            text_muted: C::from_rgb(105, 105, 110),
+            accent: C::from_rgb(0, 100, 210),
+            success: C::from_rgb(28, 122, 50),
+            error: C::from_rgb(208, 0, 20),
+            warning: C::from_rgb(178, 72, 0),
+            purple: C::from_rgb(137, 68, 171),
             is_dark: false,
         }
     }
@@ -1017,7 +1019,7 @@ pub struct DownloadItem {
     pub expected_sha256: Option<String>,
     pub connections: u8,
     pub start_time: Option<Instant>,
-    /// Torrent swarm summary ("12 peers · ↑ 40 KiB/s · ratio 0.40")
+    /// Torrent swarm summary ("12 peers · up 40 KiB/s · ratio 0.40")
     pub torrent_info: String,
     /// Latest swarm statistics of a torrent
     pub torrent_stats: Option<kget::events::TorrentStats>,
@@ -1066,7 +1068,11 @@ impl DownloadItem {
             url.split("dn=")
                 .nth(1)
                 .and_then(|s| s.split('&').next())
-                .map(|s| urlencoding::decode(s).unwrap_or_default().to_string())
+                .map(|s| {
+                    // A "+" is a space here, and %2B a plus.
+                    let s = s.replace('+', " ");
+                    urlencoding::decode(&s).unwrap_or_default().to_string()
+                })
                 .unwrap_or_else(|| "Torrent Download".to_string())
         } else {
             // Without a path this is the host, never the login before it.
@@ -1480,6 +1486,7 @@ pub struct KGetGui {
     updater: updater::Updater,
     /// The new version is put in place once the app is gone
     quit_to_update: bool,
+    fonts: fonts::SystemFonts,
     /// The app's list of unfinished local downloads ([`saved`])
     saved: SavedList,
 
@@ -1566,6 +1573,7 @@ impl KGetGui {
             update: None,
             updater: updater::Updater::new(),
             quit_to_update: false,
+            fonts: Default::default(),
             saved: SavedList::new(None),
             logo_texture,
             download_tx,
@@ -1597,6 +1605,9 @@ impl KGetGui {
         .into();
         style.spacing.item_spacing = egui::vec2(8.0, 6.0);
         style.spacing.button_padding = egui::vec2(10.0, 5.0);
+        // Seen without the pointer over it: it says that there is more.
+        style.spacing.scroll.dormant_handle_opacity = 0.6;
+        style.spacing.scroll.floating_width = 4.0;
         ctx.set_style(style);
 
         let logo_bytes = include_bytes!("../logo.png");
@@ -1756,7 +1767,7 @@ impl KGetGui {
                 }
                 WorkerToGuiMessage::TorrentStats { stats, .. } => {
                     let mut info = format!(
-                        "{} peers · ↑ {}/s · ratio {:.2}",
+                        "{} peers · up {}/s · ratio {:.2}",
                         stats.peers,
                         format_bytes(stats.upload_bps),
                         stats.ratio
@@ -2689,23 +2700,9 @@ impl KGetGui {
             }
         }
 
-        ui.add_space(12.0 * gap);
-
-        // ---- HISTORY section ----
-        ui.horizontal(|ui| {
-            ui.add_space(16.0);
-            ui.label(
-                egui::RichText::new("HISTORY")
-                    .size(10.0)
-                    .color(c.text_muted)
-                    .strong(),
-            );
-        });
-        ui.add_space(4.0);
-
         let history_count = self.history.all();
         let history_selected = self.sidebar_tab == SidebarTab::History;
-        if Self::render_sidebar_item(ui, row, "All Downloads", history_count, history_selected, c) {
+        if Self::render_sidebar_item(ui, row, "History", history_count, history_selected, c) {
             self.sidebar_tab = SidebarTab::History;
             // Pick up downloads other KGet processes recorded meanwhile.
             self.history.invalidate();
@@ -2774,13 +2771,13 @@ impl KGetGui {
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             ui.add_space(14.0);
-            let icon = if self.dark_mode {
-                "☀ Light"
+            let theme = if self.dark_mode {
+                "Light Theme"
             } else {
-                "☾ Dark"
+                "Dark Theme"
             };
             if ui
-                .small_button(egui::RichText::new(icon).color(c.text_muted))
+                .small_button(egui::RichText::new(theme).color(c.text_muted))
                 .clicked()
             {
                 self.dark_mode = !self.dark_mode;
@@ -2822,12 +2819,12 @@ impl KGetGui {
         if let Some(status) = self.when_done.clone() {
             let line = when_done::summary(&status);
             let failure = when_done::last_failure(&status);
-            ui.horizontal(|ui| {
-                ui.add_space(14.0);
-                let label = ui.label(muted(line));
-                if let Some(failure) = failure {
-                    label.on_hover_text(failure);
-                }
+            let line_width = text_width(ui, &line, 11.0);
+            let button_width = text_width(ui, "Change", 11.0)
+                + 2.0 * ui.spacing().button_padding.x
+                + ui.spacing().item_spacing.x;
+            let room = ui.available_width() - 14.0 - 8.0;
+            let mut change = |ui: &mut egui::Ui| {
                 if ui
                     .small_button(egui::RichText::new("Change").size(11.0))
                     .on_hover_text("Shut down, sleep or run a command when the queue finishes")
@@ -2835,15 +2832,37 @@ impl KGetGui {
                 {
                     self.when_done_dialog = Some(when_done::WhenDoneDialog::open(&status));
                 }
+            };
+            // It takes back a shutdown: under the text when not beside it.
+            let beside = line_width + button_width <= room;
+            if !beside {
+                ui.horizontal(|ui| {
+                    ui.add_space(14.0);
+                    change(ui);
+                });
+            }
+            ui.horizontal(|ui| {
+                ui.add_space(14.0);
+                ui.vertical(|ui| {
+                    ui.set_max_width(room);
+                    let label = ui.add(egui::Label::new(muted(line)).wrap());
+                    if let Some(failure) = failure {
+                        label.on_hover_text(failure);
+                    }
+                });
+                if beside {
+                    change(ui);
+                }
             });
         }
         ui.horizontal(|ui| {
             ui.add_space(14.0);
             match &self.daemon {
                 Some(label) => {
-                    ui.label(muted("Downloads run in the KGet daemon".into()))
+                    ui.label(muted("Downloads run in the daemon".into()))
                         .on_hover_text(format!(
-                            "They continue when this window and the app are closed ({label})"
+                            "They continue when this window and the app are closed: the KGet \
+                             daemon has them ({label})"
                         ));
                 }
                 None => {
@@ -2894,7 +2913,7 @@ impl KGetGui {
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
-                            .small_button(egui::RichText::new("✕").color(c.text_muted))
+                            .small_button(egui::RichText::new("×").color(c.text_muted))
                             .on_hover_text("Dismiss")
                             .clicked()
                         {
@@ -2957,9 +2976,6 @@ impl KGetGui {
 
                 // URL input row
                 ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("↓").size(16.0).color(c.accent));
-                    ui.add_space(4.0);
-
                     // What the two buttons and the field's own margins take.
                     let gap = ui.spacing().item_spacing.x;
                     let paste = text_width(ui, "Paste", 13.0) + 2.0 * ui.spacing().button_padding.x;
@@ -3088,7 +3104,7 @@ impl KGetGui {
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
                         if ui
-                            .button("Choose files...")
+                            .button("Choose Files…")
                             .on_hover_text("Pick the files to download, like --select")
                             .clicked()
                         {
@@ -3106,7 +3122,7 @@ impl KGetGui {
                 if let Some(link) = self.zip_link() {
                     ui.add_space(8.0);
                     if ui
-                        .button("Show files...")
+                        .button("Show Files…")
                         .on_hover_text("See what is inside the ZIP without downloading it")
                         .clicked()
                     {
@@ -3352,6 +3368,8 @@ impl KGetGui {
         let mut action: Option<(u64, &'static str)> = None;
         let item_width = ui.available_width();
         let status_color = c.status_color(&download.status);
+        // Then "Copy URL" goes beside the link, to leave room for the name.
+        let narrow = item_width < 700.0;
 
         egui::Frame::new()
             .fill(c.card)
@@ -3392,7 +3410,7 @@ impl KGetGui {
                                 if ui.small_button("Remove").clicked() {
                                     action = Some((download.id, "remove"));
                                 }
-                                if ui.small_button("Folder").clicked() {
+                                if ui.small_button("Show in Folder").clicked() {
                                     action = Some((download.id, "open"));
                                 }
                                 if ui.small_button("Open").clicked() {
@@ -3427,7 +3445,7 @@ impl KGetGui {
                             }
                         }
 
-                        if ui.small_button("Copy URL").clicked() {
+                        if !narrow && ui.small_button("Copy URL").clicked() {
                             action = Some((download.id, "copy_url"));
                         }
                         ui.add_space(8.0);
@@ -3440,11 +3458,24 @@ impl KGetGui {
                 // URL row
                 ui.add_space(2.0);
                 let url_display = ellipsize(&kget::queue::redact_url(&download.url), 80);
-                ui.label(
-                    egui::RichText::new(&url_display)
-                        .size(11.0)
-                        .color(c.text_muted),
-                );
+                let url = egui::RichText::new(&url_display)
+                    .size(11.0)
+                    .color(c.text_muted);
+                if narrow {
+                    ui.horizontal(|ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("Copy URL").clicked() {
+                                action = Some((download.id, "copy_url"));
+                            }
+                            let left = egui::Layout::left_to_right(egui::Align::Center);
+                            ui.with_layout(left, |ui| {
+                                ui.add(egui::Label::new(url).truncate());
+                            });
+                        });
+                    });
+                } else {
+                    ui.label(url);
+                }
 
                 // Active: progress bar + stats + sparkline
                 if matches!(
@@ -3484,10 +3515,10 @@ impl KGetGui {
                             } else {
                                 if download.is_advanced && !download.is_torrent {
                                     ui.label(
-                                        egui::RichText::new(format!(
-                                            "{}x connections",
-                                            download.connections
-                                        ))
+                                        egui::RichText::new(match download.connections {
+                                            1 => "1 connection".to_string(),
+                                            n => format!("{n} connections"),
+                                        })
                                         .size(11.0)
                                         .color(c.warning),
                                     );
@@ -3500,7 +3531,7 @@ impl KGetGui {
                                             .color(c.success),
                                     );
                                     let label = if download.show_swarm {
-                                        "Hide swarm"
+                                        "Hide Swarm"
                                     } else {
                                         "Swarm"
                                     };
@@ -3632,8 +3663,6 @@ impl KGetGui {
                             100
                         })),
                 );
-            } else {
-                ui.label(egui::RichText::new("↓").size(48.0).color(c.text_muted));
             }
 
             ui.add_space(20.0);
@@ -4123,6 +4152,7 @@ impl eframe::App for KGetGui {
                 } else if self.sidebar_tab == SidebarTab::Settings {
                     let daemon = self.daemon.is_some();
                     let applied = egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
                         .show(ui, |ui| self.settings.show(ui, &c, daemon))
                         .inner;
                     if let Some(applied) = applied {
@@ -4141,6 +4171,7 @@ impl eframe::App for KGetGui {
         }
         // Slower repaint for clipboard polling even when idle
         ctx.request_repaint_after(std::time::Duration::from_millis(1500));
+        self.fonts.update(ctx);
     }
 }
 
@@ -4937,7 +4968,7 @@ mod tests {
         assert!(!commands(&out).contains(&egui::ViewportCommand::CancelClose));
     }
 
-    /// From the click on "Restart to update" to the app that ends, by the
+    /// From the click on "Restart to Update" to the app that ends, by the
     /// names that a screen reader (and the CI's update test) reads.
     #[test]
     fn restart_to_update_orders_the_installation_and_quits() {
@@ -4976,20 +5007,20 @@ mod tests {
         draw(&mut screen);
         let out = draw(&mut screen);
         // The button of the notice, off while the update runs.
-        assert!(Screen::shows(&out, "Update") && !Screen::shows(&out, "Restart to update"));
+        assert!(Screen::shows(&out, "Update") && !Screen::shows(&out, "Restart to Update"));
         say.send(updater::tests::READY).unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
         let out = loop {
             draw(&mut screen);
             let out = draw(&mut screen);
-            if Screen::shows(&out, "Restart to update") {
+            if Screen::shows(&out, "Restart to Update") {
                 break out;
             }
             assert!(Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(5));
         };
         assert_eq!(orders.text().as_deref(), Some(""));
-        screen.click(&out, "Restart to update");
+        screen.click(&out, "Restart to Update");
         let closes = |out: &egui::FullOutput| commands(out).contains(&egui::ViewportCommand::Close);
         let closed = (0..3).any(|_| closes(&draw(&mut screen)));
         assert!(closed, "the window did not close");
@@ -5097,7 +5128,7 @@ mod tests {
 
         // The button copies all of it.
         let out = screen.frame(draw);
-        screen.click(&out, "Copy error");
+        screen.click(&out, "Copy Error");
         screen.frame(draw);
         let out = screen.frame(draw);
         let copied: Vec<_> = out
@@ -5355,7 +5386,7 @@ mod tests {
             };
             for (support, name) in [
                 (kget::app_update::Support::Button, "Update"),
-                (by_hand, "How to update"),
+                (by_hand, "How to Update"),
             ] {
                 updater::tests::support(&mut screen.gui.updater, support);
                 let out = screen.settled();
@@ -5463,7 +5494,9 @@ mod tests {
                 if full {
                     status.next_change_at = Some(unix_now() + 3600);
                     screen.gui.daemon = Some("local".into());
-                    screen.gui.when_done = Some(kget::when_done::WhenDoneStatus::default());
+                    let mut when_done = kget::when_done::WhenDoneStatus::default();
+                    when_done.setting.action = kget::when_done::WhenDoneAction::Shutdown;
+                    screen.gui.when_done = Some(when_done);
                 }
                 screen.gui.bandwidth = Some(status);
                 let out = screen.settled();
@@ -5471,12 +5504,17 @@ mod tests {
                 let seen = |name: &str| {
                     out.shapes.iter().any(|s| match &s.shape {
                         egui::Shape::Text(t) if t.galley.text() == name => {
-                            s.clip_rect.contains_rect(t.visual_bounding_rect())
+                            let r = t.visual_bounding_rect();
+                            s.clip_rect.contains_rect(r) && !t.galley.elided && r.max.x <= 176.0
                         }
                         _ => false,
                     })
                 };
                 let mut names = vec!["All Downloads", "Suggest copied links", "Metered network"];
+                if full {
+                    // It takes back a shutdown.
+                    names.extend(["Downloads run in the daemon", "Change"]);
+                }
                 if !full || height > 600.0 {
                     names.extend(["Rules & Tags", "Settings"]);
                 }
@@ -5488,6 +5526,106 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// Long names, an error and every filter typed in.
+    #[test]
+    fn the_history_and_its_filters_fit_the_window() {
+        use kget::queue::{DownloadHistory, EntryStatus, HistoryEntry};
+        let mut wrong = Vec::new();
+        at_every_size(|screen, at| {
+            for (name, status, error) in [
+                ("photos.zip", EntryStatus::Completed, None),
+                (
+                    &*("a-long-name-".repeat(9) + ".iso"),
+                    EntryStatus::Failed,
+                    Some("no space left ".repeat(12)),
+                ),
+            ] {
+                let url = format!("https://example.com/{}/{name}", "folder/".repeat(12));
+                let entry = HistoryEntry::new(&url, "/home/someone/Downloads", None);
+                DownloadHistory::append(entry, status, error).unwrap();
+            }
+            screen.gui.sidebar_tab = SidebarTab::History;
+            history::tests::type_filters(&mut screen.gui.history);
+            let out = screen.settled();
+            let found = [screen.too_wide(&out), screen.overlaps(&out)].concat();
+            wrong.extend(found.iter().map(|w| format!("{at}: {w}")));
+            for text in [
+                "zip,iso",
+                "http",
+                "2020-01-01",
+                "completed",
+                "Download Again",
+            ] {
+                let whole = out.shapes.iter().any(|s| match &s.shape {
+                    egui::Shape::Text(t) => {
+                        t.galley.text() == text
+                            && s.clip_rect.contains_rect(t.visual_bounding_rect())
+                    }
+                    _ => false,
+                });
+                if !whole {
+                    wrong.push(format!("{at}: {text} is not whole"));
+                }
+            }
+        });
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// Its buttons used to be in the middle of a window as high as the app.
+    #[test]
+    fn the_login_window_is_as_high_as_its_fields() {
+        at_every_size(|screen, at| {
+            let keychain = Some(kget::credentials::Keychain::mock());
+            let url = "ftp://files.example.com/a.iso";
+            screen.gui.login_dialog = Some(login::LoginDialog::open(1, url, keychain));
+            let out = screen.settled();
+            let y = |name: &str| {
+                let found = out.shapes.iter().find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text() == name => Some(t.pos.y),
+                    _ => None,
+                });
+                found.unwrap_or_else(|| panic!("{at}: no {name}"))
+            };
+            assert!(y("Cancel") - y("User name") < 160.0, "{at}");
+        });
+    }
+
+    /// 4.5 to 1 is what WCAG asks of small text.
+    #[test]
+    fn small_text_can_be_read_in_both_themes() {
+        let light = |c: egui::Color32| {
+            let [r, g, b, _] = egui::Rgba::from(c).to_array();
+            0.2126 * r + 0.7152 * g + 0.0722 * b + 0.05
+        };
+        for c in [Colors::light(), Colors::dark()] {
+            for (name, text) in [
+                ("primary", c.text_primary),
+                ("secondary", c.text_secondary),
+                ("muted", c.text_muted),
+                ("accent", c.accent),
+                ("success", c.success),
+                ("error", c.error),
+                ("warning", c.warning),
+                ("purple", c.purple),
+            ] {
+                for behind in [c.bg, c.card, c.sidebar_bg] {
+                    let (a, b) = (light(text), light(behind));
+                    let contrast = a.max(b) / a.min(b);
+                    assert!(contrast >= 4.5, "{name}, dark {}: {contrast}", c.is_dark);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_magnet_name_has_its_spaces() {
+        let name = |dn: &str| {
+            let url = format!("magnet:?xt=urn:btih:abc&dn={dn}&tr=x");
+            DownloadItem::new(1, url, "/d".into(), false, false, None).filename
+        };
+        assert_eq!(name("Big+Buck+Bunny%2B4K"), "Big Buck Bunny+4K");
     }
 
     /// The rows of a pattern, in the form at every size.
@@ -5550,7 +5688,7 @@ mod tests {
             screen.gui.url = "https://example.com/a.zip".into();
             let out = screen.settled();
             wrong.extend(screen.too_wide(&out).iter().map(|w| format!("{at}: {w}")));
-            if !(screen.widgets(&out).iter()).any(|(t, _)| t == "Show files...") {
+            if !(screen.widgets(&out).iter()).any(|(t, _)| t == "Show Files…") {
                 wrong.push(format!("{at}: no button"));
             }
             screen.size.y = 560.0;

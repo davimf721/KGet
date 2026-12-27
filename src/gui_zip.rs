@@ -138,7 +138,7 @@ impl ZipFiles {
                     State::Loading(_) => {
                         ui.horizontal(|ui| {
                             ui.spinner();
-                            ui.label("Reading the list of files...");
+                            ui.label("Reading the list of files…");
                         });
                         ctx.request_repaint_after(Duration::from_millis(100));
                         ui.add_space(6.0);
