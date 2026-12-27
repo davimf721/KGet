@@ -357,8 +357,8 @@ struct State {
     jobs: BTreeMap<JobId, Entry>,
     /// Jobs by [`Entry::file`]
     files: Index<PathBuf>,
-    /// Jobs by their output path, see [`folded`]
-    outputs: Index<String>,
+    /// Jobs by their output path, see [`output_key`]
+    outputs: Index<PathBuf>,
     /// Jobs by the file name of their URL, see [`folded`]
     url_names: Index<String>,
     /// Completed jobs so far
@@ -414,6 +414,11 @@ fn folded(name: &str) -> String {
     name.to_lowercase()
 }
 
+/// A path and not text, so that `dir` and `dir/` are the same output.
+fn output_key(output: &str) -> PathBuf {
+    folded(output).into()
+}
+
 fn url_name(url: &str) -> String {
     folded(&utils::get_filename_from_url_or_default(url, "download"))
 }
@@ -421,7 +426,7 @@ fn url_name(url: &str) -> String {
 impl State {
     fn insert(&mut self, id: JobId, entry: Entry) {
         let job = &entry.info.job;
-        let output = job.output.as_deref().map(folded);
+        let output = job.output.as_deref().map(output_key);
         let (name, file) = (url_name(&job.url), entry.file.clone());
         self.jobs.insert(id, entry);
         self.url_names.add(name, id);
@@ -438,7 +443,7 @@ impl State {
         let job = &entry.info.job;
         self.url_names.forget(&url_name(&job.url), id);
         if let Some(output) = &job.output {
-            self.outputs.forget(&folded(output), id);
+            self.outputs.forget(&output_key(output), id);
         }
         if let Some(file) = &entry.file {
             self.files.forget(file, id);
@@ -456,9 +461,9 @@ impl State {
         }
         self.files.add(file, id);
         if let Some(output) = output {
-            let key = folded(&output);
+            let key = output_key(&output);
             if let Some(old) = entry.info.job.output.replace(output) {
-                self.outputs.forget(&folded(&old), id);
+                self.outputs.forget(&output_key(&old), id);
             }
             self.outputs.add(key, id);
         }
@@ -929,7 +934,7 @@ impl JobManager {
     pub(crate) fn is_reserved(&self, path: &Path, same: impl Fn(&Path) -> bool) -> bool {
         let st = self.inner.lock();
         st.outputs
-            .get(&folded(&path.to_string_lossy()), &st.jobs)
+            .get(&output_key(&path.to_string_lossy()), &st.jobs)
             .any(|e| {
                 !e.info.state.is_finished()
                     && e.info.job.output.as_ref().is_some_and(|o| same(o.as_ref()))

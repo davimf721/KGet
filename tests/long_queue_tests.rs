@@ -1,9 +1,10 @@
 //! Thousands of jobs in the queue of the daemon (KGE-163). Nothing is
 //! downloaded: every job is scheduled for later.
 
+use kget::bandwidth::{MeteredMode, MeteredState};
 use kget::daemon::paths::PathPolicy;
 use kget::daemon::service::Service;
-use kget::jobs::JobManager;
+use kget::jobs::{DownloadState, JobManager};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
@@ -104,4 +105,51 @@ fn many_equal_names_never_share_a_file_and_start_again() {
     }
     assert_eq!(submit(&s, "https://h/f.bin").1, "f.bin");
     assert_eq!(submit(&s, "https://h/f.bin").1, "f (1).bin");
+}
+
+/// Folders are saved with a separator at the end and searched without it.
+#[test]
+fn repeats_that_wait_never_share_a_folder() {
+    for (url, saved, folders) in [
+        (
+            "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+            "movie",
+            ["movie (1)", "movie (2)", "movie (3)"],
+        ),
+        (
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            "clip.mp4",
+            ["clip", "clip (1)", "clip (2)"],
+        ),
+    ] {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let s = service(&dir);
+        // Nothing starts on a metered network.
+        s.manager().set_metered(MeteredState {
+            on: true,
+            mode: MeteredMode::Pause,
+            limit: 1,
+        });
+        let id = call(&s, "submit", json!({"url": url}))["id"].clone();
+        let mut done = s.manager().get(id.as_u64().unwrap()).unwrap();
+        call(&s, "cancel", json!({"id": id}));
+        call(&s, "remove", json!({"id": id}));
+        let path = root.join(saved);
+        if saved == "movie" {
+            std::fs::create_dir(&path).unwrap();
+        } else {
+            std::fs::write(&path, "x").unwrap();
+        }
+        done.state = DownloadState::Completed;
+        done.path = Some(path.to_string_lossy().into_owned());
+        assert!(s.manager().restore(done));
+        let repeat = || {
+            let job = call(&s, "repeat", json!({"id": id}));
+            let job = s.manager().get(job["id"].as_u64().unwrap()).unwrap();
+            assert_eq!(job.state, DownloadState::Queued);
+            std::path::PathBuf::from(job.job.output.unwrap())
+        };
+        assert_eq!([(); 3].map(|()| repeat()), folders.map(|f| root.join(f)));
+    }
 }
