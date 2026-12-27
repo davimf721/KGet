@@ -562,16 +562,19 @@ fn save_config_puts_proxy_password_in_keychain() {
             "--proxy-user",
             "me",
             "--proxy-pass",
-            "secret",
+            "pa55w0rd",
         ])
         .assert()
         .success()
         .stdout(predicate::str::contains(
             "Proxy password saved in the system keychain (http://me@proxy.local:3128)",
         ))
-        .stdout(predicate::str::contains("secret").not());
+        .stdout(predicate::str::contains("pa55w0rd").not());
     let text = std::fs::read_to_string(dir.path().join("config.json")).unwrap();
-    assert!(!text.contains("secret"), "password leaked into config.json");
+    assert!(
+        !text.contains("pa55w0rd"),
+        "password leaked into config.json"
+    );
 }
 
 #[test]
@@ -585,13 +588,13 @@ fn save_config_without_keychain_warns_and_drops_password() {
             "--proxy-user",
             "me",
             "--proxy-pass",
-            "secret",
+            "pa55w0rd",
         ])
         .assert()
         .success()
         .stderr(predicate::str::contains("proxy password not saved"));
     let text = std::fs::read_to_string(dir.path().join("config.json")).unwrap();
-    assert!(!text.contains("secret"));
+    assert!(!text.contains("pa55w0rd"));
 }
 
 #[test]
