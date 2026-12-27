@@ -282,7 +282,7 @@ mod tests {
             metered_pause: false,
             link_secret_removed: false,
             kept_existing: None,
-            replaces: false,
+            replaces: None,
         }
     }
 

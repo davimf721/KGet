@@ -1546,16 +1546,23 @@ mod tests {
         let (s, dir) = service();
         let m = &s.inner.manager;
         let file = dir.path().canonicalize().unwrap().join("f.bin");
-        // `replaces`: `None` in a queue of an older version. `part`: the job
-        // had not finished when the daemon died.
-        let run = |id: u64, state: &str, replaces: Option<bool>, part: bool| {
+        const DAY: u64 = 86_400;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        // `replaces`: the job may replace that file. `started`: days ago.
+        // `part`: the job had not finished when the daemon died.
+        let run = |id: u64, state: &str, replaces: bool, started: u64, part: bool| {
             std::fs::write(&file, "theirs").unwrap();
             // A file keeps its date when it is moved here.
-            let old = std::time::SystemTime::now() - Duration::from_secs(30 * 86_400);
+            let old = std::time::SystemTime::now() - Duration::from_secs(30 * DAY);
             let theirs = std::fs::File::options().write(true).open(&file).unwrap();
             theirs.set_modified(old).unwrap();
+            let partial = dir.path().join("f.bin.part");
+            let _ = std::fs::remove_file(&partial);
             if part {
-                std::fs::write(dir.path().join("f.bin.part"), "mi").unwrap();
+                std::fs::write(&partial, "mi").unwrap();
             }
             let mut info = json!({
                 "id": id,
@@ -1566,12 +1573,14 @@ mod tests {
                 },
                 "protocol": "http",
                 "state": state,
-                "created_at": 1_798_000_000,
+                "created_at": now - 50 * DAY,
+                "started_at": now - started * DAY,
                 "progress": crate::jobs::JobProgress::default(),
                 "handed_off": false,
             });
-            if let Some(replaces) = replaces {
-                info["replaces"] = replaces.into();
+            // An older version has no such field.
+            if replaces {
+                info["replaces"] = crate::jobs::file_mark(&file).into();
             }
             assert!(m.restore(serde_json::from_value(info).unwrap()));
             if state == "failed" {
@@ -1586,16 +1595,227 @@ mod tests {
             assert_eq!(kept, path != file);
             kept
         };
-        assert!(run(1, "failed", None, false), "saved by an older version");
-        assert!(run(2, "failed", Some(false), false), "the name was free");
-        assert!(!run(3, "failed", Some(true), false), "it was to replace it");
+        assert!(run(1, "failed", false, 40, false), "nothing says it may");
+        assert!(!run(2, "failed", true, 40, false), "it was to replace it");
         // The daemon died after the file got its name, or before.
-        assert!(!run(4, "running", Some(false), false), "the job's own file");
-        assert!(
-            !run(5, "verifying", Some(false), false),
-            "the job's own file"
+        for state in ["running", "verifying"] {
+            assert!(!run(3, state, false, 40, false), "the job's own file");
+            assert!(run(4, state, false, 40, true), "the job had a .part");
+            assert!(run(5, state, false, 1, false), "older than the start");
+        }
+    }
+
+    /// The first try leaves `f.bin` not checked, or KGet deletes it. Then
+    /// something happens to the file, perhaps the daemon restarts, and the
+    /// job is resumed: it replaces its own file and nothing else.
+    #[test]
+    fn a_resumed_job_replaces_only_its_own_file() {
+        use wiremock::matchers::path;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Then {
+            Nothing,
+            DeletedByKget,
+            Deleted,
+            Moved,
+            Edited,
+            /// By a file of the same size, with an old date
+            Swapped,
+            /// The queue is of an older version
+            Forgotten,
+        }
+        use Then::*;
+        let old = std::time::SystemTime::now() - Duration::from_secs(30 * 86_400);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        for then in [
+            Nothing,
+            DeletedByKget,
+            Deleted,
+            Moved,
+            Edited,
+            Swapped,
+            Forgotten,
+        ] {
+            for (restart, removed) in [(false, false), (false, true), (true, false), (true, true)] {
+                let case = format!("{then:?}, restart {restart}, removed {removed}");
+                let server = rt.block_on(async {
+                    let server = MockServer::start().await;
+                    let ok = |b: String| ResponseTemplate::new(200).set_body_string(b);
+                    let sum = hex::encode(&<sha2::Sha256 as sha2::Digest>::digest(b"mine")[..]);
+                    let first = if then == DeletedByKget {
+                        ok(format!("{}  f.bin\n", "0".repeat(64)))
+                    } else {
+                        ResponseTemplate::new(503)
+                    };
+                    for (at, answer, times) in [
+                        ("/a/f.bin", ok("mine".into()), u64::MAX),
+                        ("/b/f.bin", ok("theirs".into()), u64::MAX),
+                        ("/sum", first, 1),
+                        ("/sum", ok(format!("{sum}  f.bin\n")), u64::MAX),
+                    ] {
+                        let mock = Mock::given(path(at)).respond_with(answer);
+                        mock.up_to_n_times(times).mount(&server).await;
+                    }
+                    server
+                });
+                let (mut s, dir) = service();
+                let link = |name: &str| format!("{}/{name}", server.uri());
+                let go = |s: &Service, p: Value| {
+                    let id = s.handle("submit", p).unwrap()["id"].as_u64().unwrap();
+                    let m = &s.inner.manager;
+                    (id, m.wait(id, Some(Duration::from_secs(20))).unwrap())
+                };
+                let p =
+                    json!({ "url": link("a/f.bin"), "checksum_url": link("sum"), "retries": 1 });
+                let (first, info) = go(&s, p);
+                assert_eq!(info.state, DownloadState::Failed, "{case}");
+
+                let file = dir.path().join("f.bin");
+                // The files that are not the job's.
+                let mut others = Vec::new();
+                match then {
+                    Nothing | Forgotten => {}
+                    DeletedByKget => assert!(!file.exists(), "{case}"),
+                    Deleted => std::fs::remove_file(&file).unwrap(),
+                    Moved => {
+                        let to = dir.path().join("kept.bin");
+                        std::fs::rename(&file, &to).unwrap();
+                        others.push((to, "mine"));
+                    }
+                    Edited => {
+                        std::fs::write(&file, "edited").unwrap();
+                        others.push((file.clone(), "edited"));
+                    }
+                    Swapped => {
+                        let new = dir.path().join("new");
+                        std::fs::write(&new, "yarn").unwrap();
+                        let open = std::fs::File::options().write(true).open(&new);
+                        open.unwrap().set_modified(old).unwrap();
+                        std::fs::rename(&new, &file).unwrap();
+                        others.push((file.clone(), "yarn"));
+                    }
+                }
+                if then == Forgotten {
+                    others.push((file.clone(), "mine"));
+                }
+                let (second, info) = go(&s, json!({ "url": link("b/f.bin") }));
+                assert_eq!(info.state, DownloadState::Completed, "{case}");
+                others.push((PathBuf::from(info.path.unwrap()), "theirs"));
+
+                if removed {
+                    s.inner.manager.remove(second).unwrap();
+                }
+                if restart || then == Forgotten {
+                    let m = JobManager::new(crate::Config::default());
+                    m.set_record_history(false);
+                    for info in s.inner.manager.list() {
+                        let mut saved = serde_json::to_value(info).unwrap();
+                        if then == Forgotten {
+                            saved.as_object_mut().unwrap().remove("replaces");
+                        }
+                        assert!(m.restore(serde_json::from_value(saved).unwrap()));
+                    }
+                    s = Service::new(m, s.inner.policy.clone());
+                }
+                let m = &s.inner.manager;
+                m.resume(first).unwrap();
+                let done = m.wait(first, Some(Duration::from_secs(20))).unwrap();
+                assert_eq!(
+                    done.state,
+                    DownloadState::Completed,
+                    "{case}: {:?}",
+                    done.error
+                );
+                let mine = PathBuf::from(done.path.unwrap());
+                assert_eq!(std::fs::read_to_string(&mine).unwrap(), "mine", "{case}");
+                for (path, text) in &others {
+                    let now = std::fs::read_to_string(path).unwrap();
+                    assert_eq!(&now, text, "{case}: {}", path.display());
+                }
+                let files = std::fs::read_dir(dir.path()).unwrap().count();
+                assert_eq!(files, others.len() + 1, "{case}: no copy is left");
+            }
+        }
+    }
+
+    /// The folder of a rule is only known when the job starts.
+    #[test]
+    fn an_organized_job_replaces_a_file_only_when_asked() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let server = rt.block_on(wiremock::MockServer::start());
+        let body = wiremock::ResponseTemplate::new(200).set_body_string("mine");
+        rt.block_on(
+            wiremock::Mock::given(wiremock::matchers::any())
+                .respond_with(body)
+                .mount(&server),
         );
-        assert!(run(6, "running", Some(false), true), "it had a .part");
+        let (s, _dir) = service();
+        let rule = json!({
+            "name": "zips",
+            "match": { "extensions": ["zip"] },
+            "action": { "folder": "Zips" }
+        });
+        s.inner.manager.set_config(crate::Config {
+            rules_enabled: true,
+            rules: vec![serde_json::from_value(rule).unwrap()],
+            ..Default::default()
+        });
+        let file = s.inner.policy.root().join("Zips/f.zip");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        for (overwrite, name) in [("overwrite", "f.zip"), ("rename", "f (1).zip")] {
+            std::fs::write(&file, "theirs").unwrap();
+            let p = json!({ "url": format!("{}/f.zip", server.uri()), "overwrite": overwrite });
+            let id = s.handle("submit", p).unwrap()["id"].take();
+            let done = s.handle("wait", json!({ "id": id, "timeout_secs": 20 }));
+            let path = done.unwrap()["job"]["path"].as_str().unwrap().to_string();
+            assert!(path.ends_with(name), "{overwrite}: {path}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "mine");
+        }
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "theirs");
+    }
+
+    /// `overwrite` with a checksum that fails: the first file comes back, and
+    /// the resumed job still replaces it.
+    #[test]
+    fn a_job_asked_to_replace_a_file_still_does_after_it_failed() {
+        use wiremock::matchers::path;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let sum = hex::encode(&<sha2::Sha256 as sha2::Digest>::digest(b"mine")[..]);
+        let server = rt.block_on(async {
+            let server = MockServer::start().await;
+            for (at, text, times) in [
+                ("/f.bin", "mine".to_string(), u64::MAX),
+                ("/sum", format!("{}  f.bin\n", "0".repeat(64)), 1),
+                ("/sum", format!("{sum}  f.bin\n"), u64::MAX),
+            ] {
+                Mock::given(path(at))
+                    .respond_with(ResponseTemplate::new(200).set_body_string(text))
+                    .up_to_n_times(times)
+                    .mount(&server)
+                    .await;
+            }
+            server
+        });
+        let (s, dir) = service();
+        let m = &s.inner.manager;
+        let file = dir.path().join("f.bin");
+        std::fs::write(&file, "old").unwrap();
+        let p = json!({
+            "url": format!("{}/f.bin", server.uri()),
+            "checksum_url": format!("{}/sum", server.uri()),
+            "overwrite": "overwrite",
+        });
+        let id = s.handle("submit", p).unwrap()["id"].as_u64().unwrap();
+        let wait = || m.wait(id, Some(Duration::from_secs(20))).unwrap();
+        assert_eq!(wait().state, DownloadState::Failed);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "old");
+        m.resume(id).unwrap();
+        assert_eq!(wait().state, DownloadState::Completed);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "mine");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     /// The name was free when the job got it.
@@ -1728,7 +1948,7 @@ mod tests {
             let mut p = json!({ "url": format!("https://h/{name}"), "scheduled_at": later });
             let more = more.as_object().unwrap().clone();
             p.as_object_mut().unwrap().extend(more);
-            s.handle("submit", p).unwrap()["replaces"] == true
+            s.handle("submit", p).unwrap()["replaces"].is_string()
         };
         assert!(!replaces("old.bin", json!({})), "it gets a free name");
         assert!(replaces("old.bin", json!({ "overwrite": "overwrite" })));

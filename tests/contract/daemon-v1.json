@@ -31,7 +31,7 @@
       "progress": "@progress", "path": "string|null", "error": "string|null",
       "handed_off": "bool", "scheduled_at": "int|null", "metered_pause": "bool",
       "kept_existing": "bool|null", "link_secret_removed": "bool",
-      "replaces": "bool"
+      "replaces": "string|null"
     },
     "history_entry": {
       "id": "string", "url": "string", "filename": "string", "output_dir": "string",

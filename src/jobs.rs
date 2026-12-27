@@ -209,12 +209,12 @@ pub struct JobInfo {
     /// `***` in it.
     #[serde(default)]
     pub link_secret_removed: bool,
-    /// The job may replace the file at its output: it was there when the job
-    /// was submitted, or the job downloaded it. A job that finds any other
-    /// file there when it starts gets a free name. `false` in jobs saved
-    /// before KGet 1.10.
+    /// Which file at its output the job may replace: the one that was there
+    /// when it was submitted, or the one it downloaded. An opaque mark of
+    /// that very file. A job that finds any other file there when it starts
+    /// gets a free name. `None`: no file, as in jobs saved before KGet 1.10.
     #[serde(default)]
-    pub replaces: bool,
+    pub replaces: Option<String>,
 }
 
 impl JobInfo {
@@ -505,19 +505,18 @@ impl State {
     /// `.part` is there, and to one that completed while this one waited in
     /// the queue.
     ///
-    /// A file on the disk (`exists`) is also left alone, unless the job is to
-    /// replace it ([`JobInfo::replaces`]): its own partial data is in a
-    /// `.part`. The owner may be gone from the list, or no job at all, and
+    /// The file on the disk (`there`, its [`file_mark`]) is also left alone,
+    /// unless the job is to replace that very file ([`JobInfo::replaces`]):
+    /// its own partial data is in a `.part`. The owner may be gone from the list, or no job at all, and
     /// older versions gave two jobs the same name.
     ///
     /// `folder` is the [`utils::real_folder`] of that file.
-    fn place(&mut self, id: JobId, job: &mut DownloadJob, folder: &Path, exists: bool) {
+    fn place(&mut self, id: JobId, job: &mut DownloadJob, folder: &Path, there: Option<&str>) {
         let Some(entry) = self.jobs.get(&id) else {
             return;
         };
         let waited_from = entry.waited_from;
-        let foreign = exists
-            && !entry.info.replaces
+        let foreign = there.is_some_and(|mark| !is_marked(mark, entry.info.replaces.as_deref()))
             && match job.overwrite {
                 crate::OverwritePolicy::Overwrite => true,
                 // The engine chooses a free name, except to continue.
@@ -597,6 +596,49 @@ impl Entry {
             DownloadState::Queued | DownloadState::Running | DownloadState::Verifying => true,
         }
     }
+}
+
+/// The smart rules choose the folder of the job when it starts.
+fn is_organized(job: &DownloadJob) -> bool {
+    job.output.is_none() && job.base_dir.is_some()
+}
+
+/// Tells the file at `path` from any other that is there later: its size, the
+/// time it was last written and, on Unix, its number on the disk. A rename
+/// keeps them. `None` when there is no file.
+pub(crate) fn file_mark(path: &Path) -> Option<String> {
+    let meta = match std::fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        // It is there, but nothing proves whose it is: see `is_marked`.
+        Err(_) => return Some(String::new()),
+    };
+    let written = (meta.modified().ok())
+        .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |at| at.as_nanos());
+    #[cfg(unix)]
+    let number = {
+        use std::os::unix::fs::MetadataExt;
+        format!("{}-{}", meta.dev(), meta.ino())
+    };
+    #[cfg(not(unix))]
+    let number = (meta.created().ok())
+        .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |at| at.as_nanos());
+    Some(format!("{}-{written}-{number}", meta.len()))
+}
+
+/// Is the file with the mark `there` the one that `expected` marks?
+fn is_marked(there: &str, expected: Option<&str>) -> bool {
+    !there.is_empty() && expected == Some(there)
+}
+
+/// The file at `path` was written at `since` (Unix seconds) or later.
+fn changed_since(path: &Path, since: Option<u64>) -> bool {
+    let written = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+    written
+        .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
+        .is_some_and(|at| since.is_some_and(|since| at.as_secs() >= since))
 }
 
 /// The partial data of a download to `path` is there.
@@ -792,13 +834,10 @@ impl JobManager {
     /// rejects one (see [`crate::daemon::protocol::SubmitParams`]).
     pub fn submit_scheduled(&self, job: DownloadJob, at: Option<u64>) -> JobId {
         use crate::OverwritePolicy::Overwrite;
-        let replaces = if job.output.is_none() && job.base_dir.is_some() {
-            // The smart rules choose the folder when the job starts.
-            job.overwrite == Overwrite
-        } else {
-            (job.overwrite == Overwrite || job.resume)
-                && runner::target_file(&job).is_some_and(|file| file.exists())
-        };
+        // With smart rules the folder is known when the job starts.
+        let replaces = (!is_organized(&job) && (job.overwrite == Overwrite || job.resume))
+            .then(|| runner::target_file(&job).and_then(|file| file_mark(&file)))
+            .flatten();
         let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
         let info = JobInfo {
             id,
@@ -864,13 +903,13 @@ impl JobManager {
             info.error = None;
         }
         // Stopped between the final name and the end of the job: with no
-        // `.part` left, the file is the job's own.
+        // `.part` left, a file written since it started is the job's own.
         if was_running
             && let Some(file) = runner::target_file(&info.job)
-            && file.exists()
+            && changed_since(&file, info.started_at)
             && !has_part(&file)
         {
-            info.replaces = true;
+            info.replaces = file_mark(&file);
         }
         // It may have partial data there.
         let file = (info.started_at.is_some() && info.job.output.is_some())
@@ -1256,7 +1295,7 @@ impl Inner {
             }
         }
         loop {
-            let (id, job, ctx) = {
+            let (id, job, ctx, first) = {
                 let mut st = self.lock();
                 if st.running >= st.max_concurrent || st.metered.pauses() {
                     return;
@@ -1273,7 +1312,7 @@ impl Inner {
                     continue;
                 }
                 entry.info.state = DownloadState::Running;
-                entry.info.started_at = Some(unix_now());
+                let first = entry.info.started_at.replace(unix_now()).is_none();
                 entry.info.progress = JobProgress::default();
                 // Of an earlier run, if the job was resumed.
                 entry.info.path = None;
@@ -1284,21 +1323,21 @@ impl Inner {
                 let job = entry.info.job.clone();
                 st.running += 1;
                 self.broadcast(state_event(id, DownloadState::Running, None));
-                (id, job, ctx)
+                (id, job, ctx, first)
             };
 
             let inner = self.clone();
             let spawned = std::thread::Builder::new()
                 .name(format!("kget-job-{id}"))
-                .spawn(move || inner.run(id, job, ctx));
+                .spawn(move || inner.run(id, job, ctx, first));
             if let Err(e) = spawned {
                 self.finish(id, Err(format!("Cannot start download thread: {e}").into()));
             }
         }
     }
 
-    /// Worker thread body.
-    fn run(self: Arc<Self>, id: JobId, job: DownloadJob, ctx: RunContext) {
+    /// Worker thread body. `first`: the job never started before.
+    fn run(self: Arc<Self>, id: JobId, job: DownloadJob, ctx: RunContext, first: bool) {
         let reporter = Reporter {
             quiet: true,
             events: Some({
@@ -1308,29 +1347,50 @@ impl Inner {
         };
         // A panic anywhere in a download fails that job only: the slot is
         // freed and the queue keeps going (state locks recover from poison).
+        let before = std::cell::RefCell::new(None);
         let result = crate::guard::catch(|| {
             #[cfg(test)]
             tests::inject_panic(&job);
+            let organized = is_organized(&job);
             let place = |job: &mut DownloadJob| {
                 // Not under the lock: the disk may be slow.
                 if let Some(file) = runner::target_file(job) {
                     let folder = utils::real_folder(&file);
-                    let exists = file.exists();
-                    self.lock().place(id, job, &folder, exists);
+                    let there = file_mark(&file);
+                    let mut st = self.lock();
+                    if first
+                        && organized
+                        && job.overwrite == crate::OverwritePolicy::Overwrite
+                        && let Some(entry) = st.jobs.get_mut(&id)
+                    {
+                        // Asked to replace what is in the folder of the rule.
+                        entry.info.replaces = there.clone();
+                    }
+                    st.place(id, job, &folder, there.as_deref());
+                    drop(st);
+                    before.replace(runner::target_file(job).map(|file| (file, there)));
                 }
             };
             let named = |path: &Path| {
                 let name = path.file_name().unwrap_or_default();
                 let key = utils::name_key(&utils::real_folder(path).join(name));
+                let mark = file_mark(path);
                 if let Some(entry) = self.lock().jobs.get_mut(&id)
                     && entry.file == Some(key)
                 {
-                    entry.info.replaces = true;
+                    entry.info.replaces = mark;
                 }
             };
             runner::run_job_with(&job, &ctx, &reporter, &place, &named)
         })
         .unwrap_or_else(|msg| Err(format!("Download thread panicked: {msg}").into()));
+        // The new file failed its checksum and the first one is back.
+        if let (Err(_), Some((file, Some(before)))) = (&result, before.into_inner())
+            && file_mark(&file).is_some_and(|mark| is_marked(&mark, Some(&before)))
+            && let Some(entry) = self.lock().jobs.get_mut(&id)
+        {
+            entry.info.replaces = Some(before);
+        }
         self.finish(id, result);
     }
 
