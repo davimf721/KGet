@@ -574,7 +574,10 @@ fn cmd_info(s: &Session, url: Option<&str>) -> Result<(), BoxError> {
 
     println!("Status        {}", resp.status());
     if resp.url().as_str() != url {
-        println!("Final URL     {}", resp.url());
+        println!(
+            "Final URL     {}",
+            kget::queue::redact_url(resp.url().as_str())
+        );
     }
     println!("File name     {name}");
     println!(
@@ -639,7 +642,10 @@ fn print_history(entries: &[HistoryEntry], total: usize) {
             e.filename
         );
         if let Some(err) = &e.error {
-            println!("     └ {}", truncate(err, 70));
+            println!(
+                "     └ {}",
+                truncate(&kget::queue::redact_urls_in_text(err), 70)
+            );
         }
     }
     if total > entries.len() {
@@ -766,7 +772,10 @@ fn find_entry(reference: &str) -> Option<HistoryEntry> {
 fn cmd_retry(s: &mut Session, parts: &[&str]) -> Result<(), BoxError> {
     let reference = parts.first().copied().unwrap_or("last");
     let entry = find_entry(reference).ok_or_else(|| format!("No history entry '{reference}'"))?;
-    println!("Retrying {} …", entry.url);
+    if entry.link_secret_removed {
+        return Err(kget::KgetError::LinkSecretRemoved.into());
+    }
+    println!("Retrying {} …", kget::queue::redact_url(&entry.url));
     let mut a = parse_download_args(&parts[parts.len().min(1)..])?;
     a.urls = vec![entry.url.clone()];
     if a.output.is_none() {
@@ -1437,6 +1446,7 @@ pub fn interactive_mode() {
         .ok()
         .map(|d| d.join("repl_history.txt"));
     if let Some(f) = &history_file {
+        kget::privacy::clean_text_file(f);
         let _ = rl.load_history(f);
     }
 
@@ -1481,6 +1491,7 @@ pub fn interactive_mode() {
             let _ = std::fs::create_dir_all(dir);
         }
         let _ = rl.save_history(f);
+        kget::privacy::clean_text_file(f);
     }
     println!("Goodbye!");
 }

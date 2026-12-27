@@ -30,7 +30,7 @@
       "created_at": "int", "started_at": "int|null", "finished_at": "int|null",
       "progress": "@progress", "path": "string|null", "error": "string|null",
       "handed_off": "bool", "scheduled_at": "int|null", "metered_pause": "bool",
-      "kept_existing": "bool|null"
+      "kept_existing": "bool|null", "link_secret_removed": "bool"
     },
     "history_entry": {
       "id": "string", "url": "string", "filename": "string", "output_dir": "string",
@@ -38,13 +38,13 @@
       "sha256": "string|null", "expected_sha256": "string|null",
       "created_at": "int", "finished_at": "int|null", "error": "string|null",
       "protocol": "string|null", "duration_ms": "int|null", "avg_speed": "int|null",
-      "checksum_ok": "bool|null", "tags": ["string"]
+      "checksum_ok": "bool|null", "tags": ["string"], "link_secret_removed": "bool"
     },
     "config": {
       "config": {
         "proxy": "object", "optimization": "object", "torrent": "object", "ftp": "object",
         "sftp": "object", "rules": ["object"], "rules_enabled": "bool", "daemon": "object",
-        "bandwidth": "object"
+        "bandwidth": "object", "privacy": { "hide_link_secrets": "bool" }
       },
       "download_dir": "string", "allow_outside_download_dir": "bool", "max_concurrent": "int"
     },

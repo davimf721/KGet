@@ -1,5 +1,5 @@
-//! The password of a URL (`https://user:password@host/`) shows up nowhere:
-//! not on the terminal, in `--jsonl`, in the daemon's answers, events and
+//! The password of a URL (`https://user:password@host/`) and the secrets in its
+//! query (`?token=...`) show up nowhere: not on the terminal, in `--jsonl`, in the daemon's answers, events and
 //! log, in the MCP server or in the history.
 
 use kget::daemon::client::DaemonClient;
@@ -14,8 +14,10 @@ use tempfile::TempDir;
 use wiremock::matchers::{method, path_regex};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-/// Stands for the password in every URL of these tests.
+/// Stands for the password and the token in every URL of these tests.
 const MARK: &str = "marked-pw";
+/// The query of those URLs, as it is shown.
+const HIDDEN: &str = "?token=***&v=1";
 
 struct Dirs {
     root: TempDir,
@@ -111,29 +113,35 @@ async fn the_cli_and_the_history_never_show_the_password_of_a_url() {
     let (url, host) = serve(&server).await;
     tokio::task::spawn_blocking(move || {
         let dirs = Dirs::new();
-        let at = |path: &str| format!("{url}/{path}");
-        let refused = format!("401 for http://{host}/auth");
-        let missing = format!("Not Found: http://{host}/gone");
+        let at = |path: &str| format!("{url}/{path}?token={MARK}&v=1");
+        let refused = format!("401 for http://{host}/auth{HIDDEN}");
+        let missing = format!("Not Found: http://{host}/gone{HIDDEN}");
         dirs.check(&["--jsonl", &at("ok1")], "\"completed\"");
         dirs.check(&["--jsonl", &at("auth")], &refused);
         dirs.check(&["--jsonl", "-a", &at("gone")], "\"error\"");
         dirs.check(&[&at("auth")], &refused);
         dirs.check(&[&at("gone")], &missing);
         let pattern = at("ok[2-3]");
-        let tag = format!("\"url\":\"http://{host}/ok2\"");
+        let tag = format!("\"url\":\"http://{host}/ok2{HIDDEN}\"");
         dirs.check(&["--glob", "--jsonl", &pattern], &tag);
         dirs.check(
             &["--glob", &at("ok[4-5]")],
-            &format!("[OK]   http://{host}/ok4"),
+            &format!("[OK]   http://{host}/ok4{HIDDEN}"),
         );
         let list = dirs.path("list.txt");
         std::fs::write(&list, format!("{}\n{}\n", at("ok6"), at("gone"))).unwrap();
         let list = list.to_str().unwrap();
-        dirs.check(&["--batch", list], &format!("[FAIL] http://{host}/gone"));
+        dirs.check(
+            &["--batch", list],
+            &format!("[FAIL] http://{host}/gone{HIDDEN}"),
+        );
         dirs.check(&["--batch", list, "--jsonl"], &missing);
         let sidecar = at("gone.sha256");
         let args = ["--jsonl", "--checksum-url", &sidecar, &at("ok7")];
-        dirs.check(&args, &format!("fetching http://{host}/gone.sha256"));
+        dirs.check(
+            &args,
+            &format!("fetching http://{host}/gone.sha256{HIDDEN}"),
+        );
         for bad in [&["--expand-url"][..], &["--expand-url", "--jsonl"]] {
             let urls = format!("http://h/{{{},b}}/[1-5:0]", at("a"));
             dirs.check(&[bad, &[urls.as_str()]].concat(), "invalid step");
@@ -196,7 +204,7 @@ async fn the_daemon_never_shows_the_password_of_a_url() {
         let dirs = Dirs::new();
         let (mut daemon, client) = start_daemon(&dirs);
         let events = client.subscribe(SubscribeParams::default()).unwrap();
-        let at = |path: &str| format!("{url}/{path}");
+        let at = |path: &str| format!("{url}/{path}?token={MARK}&v=1");
         let refused = format!("401 for http://{host}/auth");
         dirs.check(&["queue", "add", "--wait", &at("auth1")], &refused);
         dirs.check(
@@ -213,6 +221,9 @@ async fn the_daemon_never_shows_the_password_of_a_url() {
         while let Ok(event) = events.recv_timeout(Duration::from_secs(2)) {
             let text = event.to_string();
             assert_clean("job.event", &text);
+            if text.contains(&refused) {
+                assert!(text.contains(HIDDEN), "{text}");
+            }
             state |= event["type"] == "state" && text.contains(&refused);
             error |= event["event"]["event"] == "error" && text.contains(&refused);
         }
@@ -265,13 +276,13 @@ async fn the_mcp_server_never_shows_the_password_of_a_url() {
             json!({"name": name, "arguments": arguments, "_meta": {"progressToken": "p"}})
         };
         for (id, path) in [(2, "ok"), (3, "auth")] {
-            let url = format!("{url}/{path}");
+            let url = format!("{url}/{path}?token={MARK}&v=1");
             request(id, "tools/call", call("download", json!({ "url": url })));
         }
         request(4, "tools/call", call("list_downloads", json!({})));
         assert_clean("the MCP session", &all);
-        assert!(all.contains(&format!("% of http://{host}/ok")), "{all}");
-        assert!(all.contains(&format!("401 for http://{host}/auth")), "{all}");
+        assert!(all.contains(&format!("% of http://{host}/ok{HIDDEN}")), "{all}");
+        assert!(all.contains(&format!("401 for http://{host}/auth{HIDDEN}")), "{all}");
     })
     .await
     .unwrap();
@@ -321,7 +332,7 @@ fn an_interrupted_download_leaves_no_password_behind() {
     let url = stalling_server();
     for (name, args) in [("one.bin", &[][..]), ("two.bin", &["-a"])] {
         let dirs = Dirs::new();
-        let url = format!("{url}/{name}");
+        let url = format!("{url}/{name}?token={MARK}");
         let run = dirs
             .command(args)
             .arg(&url)

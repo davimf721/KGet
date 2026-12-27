@@ -427,6 +427,37 @@ pub enum DaemonApply {
     Failed,
 }
 
+/// Result of `kget config privacy --json` (same `"v": 1` protocol).
+///
+/// ```text
+/// {"v":1,"event":"privacy","hide_link_secrets":true,"link_secrets_cleaned":12}
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum PrivacyEvent {
+    /// How the secrets in links are treated (see [`crate::privacy`]).
+    Privacy {
+        /// `privacy.hide_link_secrets` in `config.json`
+        hide_link_secrets: bool,
+        /// Links saved by an older KGet, or while the setting was off, that
+        /// lost their secret and the user was not told about. Tell once, then
+        /// run `kget config privacy --seen <this number>`
+        link_secrets_cleaned: u64,
+    },
+}
+
+impl PrivacyEvent {
+    /// Serialize to a single JSON line (including `"v":1`).
+    pub fn to_line(&self) -> String {
+        versioned_line(self)
+    }
+
+    /// Print the event to stdout as one line.
+    pub fn emit(&self) {
+        print_line(&self.to_line());
+    }
+}
+
 impl ConfigEvent {
     /// Serialize to a single JSON line (including `"v":1`).
     pub fn to_line(&self) -> String {

@@ -65,6 +65,9 @@
       "daemon": "=reloaded|not_running|restart_required|failed", "daemon_message?": "string"
     }
   },
+  "privacy_events": {
+    "privacy": { "hide_link_secrets": "bool", "link_secrets_cleaned": "int" }
+  },
   "error_codes": [
     "zip_preview_failed",
     "invalid_url_pattern", "too_many_urls", "output_is_a_file",

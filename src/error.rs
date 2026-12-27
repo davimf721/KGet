@@ -51,6 +51,11 @@ pub enum KgetError {
     /// report a refused login as [`KgetError::Http`] with status 401.
     AuthFailed(String),
 
+    /// The link was saved (in the history, or in the queue once complete)
+    /// without the secret it needs, such as `?token=`; see
+    /// [`crate::privacy`]. Only the site can give the whole link again.
+    LinkSecretRemoved,
+
     /// Catch-all for errors that don't fit a more specific variant.
     Other(String),
 }
@@ -76,6 +81,13 @@ impl fmt::Display for KgetError {
             }
             KgetError::SidecarError(e) => write!(f, "Checksum sidecar error: {}", clean(e)),
             KgetError::AuthFailed(e) => write!(f, "Login refused: {}", clean(e)),
+            KgetError::LinkSecretRemoved => write!(
+                f,
+                "This link was saved without its secret (a token, signature or password in the \
+                 link), for your safety, so it cannot be downloaded again. Copy the link from \
+                 the site again. To keep whole links from now on: \
+                 kget config set privacy.hide_link_secrets false"
+            ),
             KgetError::Other(e) => write!(f, "{}", clean(e)),
         }
     }
@@ -126,6 +138,7 @@ impl KgetError {
             KgetError::Http { status, .. } => format!("http_{status}"),
             KgetError::SidecarError(_) => "sidecar".into(),
             KgetError::AuthFailed(_) => "auth_failed".into(),
+            KgetError::LinkSecretRemoved => "link_secret_removed".into(),
             KgetError::Other(_) => "error".into(),
         }
     }

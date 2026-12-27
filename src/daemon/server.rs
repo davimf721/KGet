@@ -123,6 +123,10 @@ pub fn run(options: DaemonOptions) -> Result<(), BoxError> {
         true,
     )?;
 
+    // KGet 1.9 and older logged the whole link of a new job.
+    for log in [paths.log(), paths.log().with_extension("log.1")] {
+        crate::privacy::clean_text_file(&log);
+    }
     let logger = Arc::new(Logger::open(&paths.log(), options.echo_log));
     let mut config = match options.config.clone() {
         Some(c) => c,
