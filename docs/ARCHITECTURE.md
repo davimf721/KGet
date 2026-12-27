@@ -21,6 +21,8 @@ commands and events instead of reimplementing download behavior.
 | `src/mcp/` | MCP server for AI agents (see below) |
 | `src/native_host/` | Native-messaging host between the browser extension and the daemon |
 | `src/error.rs` | `KgetError` typed enum with `From` impls for `reqwest::Error`, `io::Error`, `Box<dyn Error>` |
+| `src/self_update.rs` | `kget update`: finds out how KGet was installed and plans the update for it |
+| `src/app_update.rs` | Update of an open desktop app: `support`, `start` and `last_result` for the app, and the hidden mode (`--wait-pid`) that downloads, waits for the app to quit, puts the new version in place and opens it again |
 | `src/events.rs` | `DownloadEvent` channel variants (`Progress`, `Status`, `Completed`, `Error`) and `JsonEvent`, the versioned `--jsonl` protocol (see below) |
 | `src/http.rs` | Shared reqwest client construction: proxy (HTTP/HTTPS/SOCKS5, never silently bypassed), timeouts, user agent |
 | `src/protocol.rs` | `detect(url)` → `Protocol` routing used by every frontend |
