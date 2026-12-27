@@ -7,15 +7,15 @@
   `gui` or `torrent-native`.
 
 ### pt-BR
-- **O `kget update` mantém o app e as features que você escolheu.** Um `kget-gui` copiado à mão é
+- **O `kget update` mantém o app e os recursos que você escolheu.** Um `kget-gui` copiado à mão é
   reconhecido como o app, então a atualização dele é o novo `kget-gui`, e não o `kget` de linha de
-  comando. Depois de um `cargo install`, a atualização mantém as features com que o KGet foi
+  comando. Depois de um `cargo install`, a atualização mantém os recursos com que o KGet foi
   instalado, como `gui` ou `torrent-native`.
 
 ### es
-- **`kget update` conserva la app y las features que elegiste.** Un `kget-gui` copiado a mano se
+- **`kget update` conserva la app y las funciones que elegiste.** Un `kget-gui` copiado a mano se
   reconoce como la app, así que su actualización es el nuevo `kget-gui`, y no el `kget` de línea
-  de comandos. Tras un `cargo install`, la actualización conserva las features con las que se
+  de comandos. Tras un `cargo install`, la actualización conserva las funciones con las que se
   instaló KGet, como `gui` o `torrent-native`.
 
 ## Developer

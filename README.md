@@ -116,8 +116,6 @@ Most download tools are either too simple (single-connection wget-clones) or too
 | <img src="https://github.com/user-attachments/assets/d5603a9c-f1f7-46b9-bdc5-0072d21f96cb" width="400"/> | <img src="https://github.com/user-attachments/assets/084ed2b1-9663-429b-8719-890a16bd545c" width="400"/> |<img src="https://github.com/user-attachments/assets/b49bb298-fd53-41f0-99fc-f02ae811f348" width="400"/>|
 
 ---
-<img width="909" height="618" alt="image" src="https://github.com/user-attachments/assets/084ed2b1-9663-429b-8719-890a16bd545c" />
-
 
 ## Installation
 
@@ -229,7 +227,8 @@ install is left to your AUR helper, and so is anything `kget update` did not ins
 rpm package, a global Scoop install, a `kget` inside another program's AppImage or app): it says what to run
 instead. On Windows, the installer or package manager opens in its own window and
 `kget` exits so it can be replaced. The macOS app also updates itself: it looks for a new version once a day (Settings >
-General turns that off) or with KGet > Check for Updates..., and downloads it only after you click Update.
+General turns that off) or with KGet > Check for Updates..., and downloads it only after you click Update. The
+[desktop app for Windows and Linux](docs/DESKTOP.md#the-main-window) does the same from its status bar.
 `cargo install` keeps the features KGet was installed with.
 
 ### Protocols
