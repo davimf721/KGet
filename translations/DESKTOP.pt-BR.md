@@ -282,7 +282,8 @@ marcador no lugar do programa, um tempo limite sem comando.
   keychain do sistema, nunca para o `config.json`.
 - **Speed**: o limite de velocidade de cada download (`500K`, `2MB`, `1.5G`; vazio para nenhum) e as conexões de um
   download turbo (de 1 a 32).
-- **Torrent**: a porta de escuta.
+- **Torrent**: a porta de escuta. Vazia é automática: a primeira livre de 6881 a 6889 e, depois, qualquer uma livre.
+  Uma porta definida aqui é a única usada, então os torrents rodam um por vez.
 - **Downloads folder**, com **Browse…**: a pasta do **Save to** do app (`gui.download_dir`, que o `--save-config`
   não grava).
 - **Privacy**: **Send Referer automatically** (`optimization.auto_referer`, ligado por padrão). Diz ao site que o

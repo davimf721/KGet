@@ -286,7 +286,8 @@ comando.
   llavero del sistema, nunca a `config.json`.
 - **Speed**: el límite de velocidad de cada descarga (`500K`, `2MB`, `1.5G`; vacío para ninguno) y las conexiones de
   una descarga turbo (de 1 a 32).
-- **Torrent**: el puerto de escucha.
+- **Torrent**: el puerto de escucha. Vacío es automático: el primero libre de 6881 a 6889 y, después, cualquiera libre.
+  Un puerto definido aquí es el único usado, así que los torrents van de uno en uno.
 - **Downloads folder**, con **Browse…**: la carpeta de **Save to** de la app (`gui.download_dir`, que
   `--save-config` no guarda).
 - **Privacy**: **Send Referer automatically** (`optimization.auto_referer`, activado por defecto). Le dice al sitio que

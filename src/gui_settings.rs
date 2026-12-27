@@ -79,7 +79,8 @@ struct SettingsForm {
     /// `2MB`, `500K` (per second); empty = no limit.
     speed_limit: String,
     connections: String,
-    /// Empty = the default (6881, forwarded with UPnP).
+    /// Empty = the first free one from 6881 to 6889, then any (forwarded
+    /// with UPnP). A port set here is the only one used.
     torrent_port: String,
     /// Empty = the default (the daemon's folder, else the OS one).
     folder: String,
@@ -653,8 +654,12 @@ impl SettingsView {
                 ui.label("Listening port");
                 ui.add(
                     egui::TextEdit::singleline(&mut form.torrent_port)
-                        .hint_text("6881 (default)")
+                        .hint_text("automatic")
                         .desired_width(120.0),
+                )
+                .on_hover_text(
+                    "Empty: the first free port from 6881 to 6889, then any free one. A port set \
+                     here is the only one used, so torrents run one at a time.",
                 );
                 ui.end_row();
             });

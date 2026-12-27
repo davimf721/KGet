@@ -277,7 +277,8 @@ command.
   system keychain, never to `config.json`.
 - **Speed**: the speed limit of each download (`500K`, `2MB`, `1.5G`; empty for none) and the connections of a
   turbo download (1 to 32).
-- **Torrent**: the listening port.
+- **Torrent**: the listening port. Empty means automatic: the first free one from 6881 to 6889, then any free one. A
+  port set here is the only one used, so torrents run one at a time.
 - **Downloads folder**, with **Browse…**: the app's **Save to** folder (`gui.download_dir`, which
   `--save-config` does not set).
 - **Privacy**: **Send Referer automatically** (`optimization.auto_referer`, on by default). It tells a site that the
