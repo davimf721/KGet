@@ -136,7 +136,9 @@ pub enum TorrentStall {
 }
 
 impl TorrentStall {
-    /// One line in English for a person.
+    /// One line in English for a person. The macOS app has a copy of these
+    /// words (`stallNotice` in `macos-app/KGet/DownloadManager.swift`): change
+    /// both.
     pub fn text(self) -> &'static str {
         match self {
             Self::Metadata => "Looking for peers that have this torrent",

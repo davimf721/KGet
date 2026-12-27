@@ -243,6 +243,11 @@ La tarjeta de un torrent en curso muestra los peers, la velocidad de subida y la
 detalles (**Hide Swarm** los cierra): peers, seeders y leechers, velocidades, descargado y subido, proporción,
 tiempo compartiendo, archivos y tracker.
 
+Cuando un torrent no recibe nada durante 15 segundos, su tarjeta dice el motivo y desde hace cuánto: nadie envió
+todavía la lista de archivos del enlace magnet, no se encontraron peers, ningún peer responde (la red puede bloquear
+BitTorrent, o los peers están desconectados), o hay un peer conectado que no envía nada. KGet se conecta de nuevo
+solo; no hay que pulsar nada.
+
 ## Reglas y etiquetas
 
 **Rules & Tags** muestra y cambia las reglas inteligentes, como `kget --rules`. Ordenan las descargas en carpetas y

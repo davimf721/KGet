@@ -241,6 +241,11 @@ O card de um torrent em andamento mostra os peers, a velocidade de envio e a pro
 (**Hide Swarm** os fecha): peers, seeders e leechers, velocidades, baixado e enviado, proporção, tempo semeando,
 arquivos e tracker.
 
+Quando um torrent não recebe nada por 15 segundos, o card diz o motivo e há quanto tempo: ninguém enviou ainda a lista
+de arquivos do link magnet, nenhum peer foi encontrado, nenhum peer responde (a rede pode bloquear BitTorrent, ou os
+peers estão offline), ou há um peer conectado que não envia nada. O KGet conecta de novo sozinho; não é preciso
+apertar nada.
+
 ## Regras e tags
 
 **Rules & Tags** mostra e muda as regras inteligentes, como o `kget --rules`. Elas separam os downloads em pastas e

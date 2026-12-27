@@ -1078,6 +1078,13 @@ class DownloadManager: ObservableObject {
             if let ratio = ev.double("ratio") { parts.append(String(format: "ratio %.2f", ratio)) }
             if ev.bool("seeding") == true { parts.append("seeding") }
             dl.torrentStats = parts.joined(separator: " · ")
+            dl.stall = ev.string("stall")
+            dl.stalledSecs = ev.int64("stalled_secs") ?? 0
+            if dl.stallNotice != nil {
+                // Of the last data that came, minutes ago perhaps.
+                dl.speed = ""
+                dl.eta = ""
+            }
         case "verified":
             if ev.bool("ok") == true, let hash = ev.string("hash"), ev.string("algorithm") == "sha256" {
                 dl.sha256Checksum = hash
@@ -1234,7 +1241,12 @@ struct Download: Identifiable {
     var url: String
     var outputPath: String
     var fullFilePath: String
-    var status: DownloadStatus
+    var status: DownloadStatus {
+        didSet {
+            // Why it stood still before a pause or a failure says nothing after it.
+            if status != .downloading { stall = nil; stalledSecs = 0 }
+        }
+    }
     var progress: Double
     var speed: String
     var eta: String
@@ -1257,6 +1269,8 @@ struct Download: Identifiable {
     var verifyingAlgorithm: String?  // from `phase` events, e.g. "sha256"
     var reportsPhases: Bool          // the binary sends structured `phase` events
     var torrentStats: String?        // from `torrent_stats` events
+    var stall: String?               // why a torrent receives nothing, from `torrent_stats`
+    var stalledSecs: Int64 = 0       // for how long
     var queueJobId: UInt64?          // set when the daemon runs it, not the app
     var isSingleFile = false         // in the queue: not a torrent, video, model or Metalink
     var handedOff = false            // the daemon gave it to the system's torrent app
@@ -1312,6 +1326,26 @@ struct Download: Identifiable {
         self.torrentStats = nil
     }
     
+    /// The file list of a magnet link did not come yet: no size, no percent.
+    var waitsForFiles: Bool { status == .downloading && stall == "metadata" }
+
+    /// Why the card stands still, for the person. Peers often take 15 seconds
+    /// to answer, so nothing is said before that. Same words as
+    /// `TorrentStall::text` in the engine.
+    var stallNotice: String? {
+        guard status == .downloading, let stall, stalledSecs >= 15 else { return nil }
+        let reason: String
+        switch stall {
+        case "metadata": reason = "Looking for peers that have this torrent"
+        case "no_peers": reason = "No peers found yet"
+        case "unreachable":
+            reason = "No peer can be reached; this network may block BitTorrent, or the peers are offline"
+        case "waiting": reason = "Connected, waiting for a peer to send data"
+        default: reason = "Waiting for data" // a reason newer than this app
+        }
+        return "\(reason) (\(Formatters.formatTime(Double(stalledSecs)))). KGet keeps trying."
+    }
+
     /// Real file name (from `Content-Disposition`/yt-dlp once the binary reports it).
     var filename: String {
         let name = (fullFilePath as NSString).lastPathComponent
