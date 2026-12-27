@@ -471,11 +471,11 @@ pub(crate) fn run_job_with(
             Ok(Outcome::Saved(Some(path)))
         }
         Ok(None) => {
-            let first = FirstFile::keep(job, proto);
-            let result = match &first {
-                Ok(_) => dispatch(job, ctx, reporter, proto, &creds, &mut kept),
-                Err(e) => Err(format!("Cannot keep the existing file: {e}").into()),
-            };
+            let mut first = None;
+            let result = FirstFile::keep(job, proto).and_then(|file| {
+                first = file;
+                dispatch(job, ctx, reporter, proto, &creds, &mut kept, &mut first)
+            });
             let result = result.and_then(|outcome| {
                 // Before `dedupe_after`, which may put a link to an older
                 // file in the place of the one this job downloaded.
@@ -506,7 +506,7 @@ pub(crate) fn run_job_with(
                 }
                 Ok(outcome)
             });
-            if let (Ok(_), Ok(Some(first))) = (&result, first) {
+            if let (Ok(_), Some(first)) = (&result, first) {
                 first.discard();
             }
             result
@@ -772,16 +772,25 @@ struct FirstFile {
 impl FirstFile {
     /// `None` when `job` replaces nothing or its engine checks the file
     /// before it takes the place of the first one.
-    fn keep(job: &DownloadJob, proto: Protocol) -> std::io::Result<Option<Self>> {
+    fn keep(job: &DownloadJob, proto: Protocol) -> Result<Option<Self>, BoxError> {
+        match target_file(job) {
+            Some(file) if Self::needed(job, proto) => Self::keep_file(file),
+            _ => Ok(None),
+        }
+    }
+
+    fn needed(job: &DownloadJob, proto: Protocol) -> bool {
         let checked_later = job.checksum.is_some()
             || job.checksum_url.is_some()
             || (job.sha256.is_some() && !engine_checks_sha256(proto));
-        if !checked_later || job.overwrite != OverwritePolicy::Overwrite {
-            return Ok(None);
-        }
-        let Some(file) = target_file(job) else {
-            return Ok(None);
-        };
+        checked_later && job.overwrite == OverwritePolicy::Overwrite
+    }
+
+    fn keep_file(file: PathBuf) -> Result<Option<Self>, BoxError> {
+        Self::link(file).map_err(|e| format!("Cannot keep the existing file: {e}").into())
+    }
+
+    fn link(file: PathBuf) -> std::io::Result<Option<Self>> {
         // Short, as `<name>.old` could be too long for the file system.
         let name = file.file_name().unwrap_or_default().to_string_lossy();
         let id = hex::encode(&<sha2::Sha256 as sha2::Digest>::digest(name.as_bytes())[..6]);
@@ -1013,6 +1022,7 @@ fn dispatch(
     proto: Protocol,
     creds: &Arc<CredentialResolver>,
     kept: &mut bool,
+    first: &mut Option<FirstFile>,
 ) -> Result<Outcome, BoxError> {
     let config = &ctx.config;
     let optimizer = Optimizer::from_config(config.optimization.clone())
@@ -1355,17 +1365,21 @@ fn dispatch(
                 cancel: Some(ctx.cancel.clone()),
                 progress_callback: event_progress(reporter),
             };
-            let path = if jsonl {
-                crate::download_to_path(
-                    &job.url,
-                    config.proxy.clone(),
-                    optimizer,
-                    options,
-                    Some(&status),
-                )?
-            } else {
-                crate::download_to_path(&job.url, config.proxy.clone(), optimizer, options, None)?
+            // The server may choose another name than the one `first` is for.
+            let mut before_save = |path: &Path| {
+                if FirstFile::needed(job, proto) && first.as_ref().is_none_or(|f| f.file != path) {
+                    *first = FirstFile::keep_file(path.to_path_buf())?;
+                }
+                Ok(())
             };
+            let path = crate::download::download_to_path_with(
+                &job.url,
+                config.proxy.clone(),
+                optimizer,
+                options,
+                jsonl.then_some(&status as &(dyn Fn(String) + Send + Sync)),
+                &mut before_save,
+            )?;
 
             let is_iso = path
                 .extension()

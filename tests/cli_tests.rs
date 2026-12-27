@@ -1493,3 +1493,63 @@ fn turbo_text_output_has_no_debug_lines_in_a_terminal() {
         "{output}"
     );
 }
+
+/// KGE-166: the name comes in the answer, after the job chose what to protect.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_checksum_brings_back_the_file_the_server_named() {
+    use sha2::{Digest, Sha256};
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+    let server = MockServer::start().await;
+    let answer = ResponseTemplate::new(200)
+        .insert_header("Content-Disposition", "attachment; filename=\"f.bin\"")
+        .set_body_string("new");
+    Mock::given(path("/get"))
+        .respond_with(answer)
+        .mount(&server)
+        .await;
+
+    let config = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    // `get` is the name in the URL.
+    std::fs::write(dir.path().join("f.bin"), "first").unwrap();
+    std::fs::write(dir.path().join("get"), "another").unwrap();
+    let files = || {
+        let mut all: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|f| f.unwrap().path())
+            .map(|p| {
+                let name = p.file_name().unwrap().to_string_lossy().into_owned();
+                (name, std::fs::read_to_string(p).unwrap())
+            })
+            .collect();
+        all.sort();
+        all
+    };
+    let with = |f: &str| {
+        vec![
+            ("f.bin".to_string(), f.to_string()),
+            ("get".to_string(), "another".to_string()),
+        ]
+    };
+    let run = |args: &[&str]| {
+        kget_in(config.path())
+            .current_dir(dir.path())
+            .arg(format!("{}/get", server.uri()))
+            .args(args)
+            .assert()
+    };
+    let wrong = format!("sha256:{}", "0".repeat(64));
+    let missing = format!("{}/none.sha256", server.uri());
+    let folder = format!("{}/", dir.path().display());
+    for args in [
+        &["--checksum", wrong.as_str()][..],
+        &["--checksum", &wrong, "-O", &folder],
+        &["--checksum-url", &missing],
+    ] {
+        run(args).failure();
+        assert_eq!(files(), with("first"), "{args:?}");
+    }
+    let good = format!("sha256:{}", hex::encode(Sha256::digest(b"new")));
+    run(&["--checksum", &good]).success();
+    assert_eq!(files(), with("new"));
+}

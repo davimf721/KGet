@@ -177,6 +177,30 @@ pub fn download_to_path(
     options: DownloadOptions,
     status_callback: Option<&(dyn Fn(String) + Send + Sync)>,
 ) -> Result<PathBuf, Box<dyn Error + Send + Sync>> {
+    download_to_path_with(
+        target,
+        proxy,
+        optimizer,
+        options,
+        status_callback,
+        &mut |_| Ok(()),
+    )
+}
+
+/// Called with the final path of a complete file, before it is there.
+type BeforeSave<'a> = dyn FnMut(&Path) -> Result<(), Box<dyn Error + Send + Sync>> + 'a;
+
+/// [`download_to_path`], with `before_save` called with the final path right
+/// before the complete file takes its place: only then is the name sure, as
+/// the server may choose it. An error stops the download there.
+pub(crate) fn download_to_path_with(
+    target: &str,
+    proxy: ProxyConfig,
+    optimizer: Optimizer,
+    options: DownloadOptions,
+    status_callback: Option<&(dyn Fn(String) + Send + Sync)>,
+    before_save: &mut BeforeSave<'_>,
+) -> Result<PathBuf, Box<dyn Error + Send + Sync>> {
     let quiet_mode = options.quiet_mode;
     let max_attempts = options.retries.max(1);
     let headers = http::download_headers(target, &options.extra_headers, optimizer.auto_referer());
@@ -604,6 +628,7 @@ pub fn download_to_path(
         return Err(e);
     }
 
+    before_save(&final_path)?;
     std::fs::rename(&part_path, &final_path).map_err(|e| {
         format!(
             "Failed to move {} to {}: {}",
