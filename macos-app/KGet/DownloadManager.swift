@@ -49,9 +49,10 @@ struct KEvent {
 
 // MARK: - Formatters
 
-private struct Formatters {
+struct Formatters {
+    /// 1 KB is 1024 bytes, as in the speeds and the speed limit.
     static func formatBytes(_ bytes: Int64) -> String {
-        ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+        ByteCountFormatter.string(fromByteCount: bytes, countStyle: .binary)
     }
     
     static func formatSpeed(_ bytesPerSecond: Double) -> String {
@@ -483,9 +484,11 @@ class DownloadManager: ObservableObject {
     }
 
     /// Without the user and password: a copied link is often sent to others.
-    func copyURL(_ download: Download) {
+    func copyURL(_ download: Download) { copyText(download.shownURL) }
+
+    func copyText(_ text: String) {
         pasteboard.clearContents()
-        pasteboard.setString(download.shownURL, forType: .string)
+        pasteboard.setString(text, forType: .string)
     }
 
     func copySHA256(_ download: Download) {
@@ -809,7 +812,7 @@ class DownloadManager: ObservableObject {
                     dl.progress = 100
                     dl.verificationProgress = 100
                 }
-                self?.sendNotification(title: "ISO Verification Complete", body: "SHA256: \(String(checksum?.prefix(16) ?? ""))...")
+                self?.sendNotification(title: "ISO Verification Complete", body: "SHA256: \(String(checksum?.prefix(16) ?? ""))…")
             }
         }
     }
@@ -1211,8 +1214,8 @@ struct TorrentFile: Identifiable {
     var downloaded: Int64
     var progress: Double
     
-    var sizeFormatted: String { ByteCountFormatter.string(fromByteCount: size, countStyle: .file) }
-    var downloadedFormatted: String { ByteCountFormatter.string(fromByteCount: downloaded, countStyle: .file) }
+    var sizeFormatted: String { Formatters.formatBytes(size) }
+    var downloadedFormatted: String { Formatters.formatBytes(downloaded) }
 }
 
 struct Download: Identifiable {
@@ -1310,6 +1313,10 @@ struct Download: Identifiable {
     var canRestart: Bool {
         [.failed, .cancelled].contains(status) || (status == .completed && queueJobId == nil)
     }
+    /// What `canRestart` offers, in the menu.
+    var restartTitle: String { status == .completed ? "Download Again" : "Retry" }
+    /// The bar of the step under way.
+    var shownProgress: Double { status == .verifying ? verificationProgress : progress }
     /// See `DownloadManager.canRepeat`.
     var isRepeatable: Bool { status == .completed && queueJobId != nil && !handedOff }
     /// "Starts at 14:30", for a job waiting for its time.
@@ -1322,7 +1329,7 @@ struct Download: Identifiable {
     var isInFlight: Bool { [.pending, .downloading, .paused, .verifying, .extracting].contains(status) }
     var fileSize: String? {
         guard let size = try? FileManager.default.attributesOfItem(atPath: fullFilePath)[.size] as? UInt64 else { return nil }
-        return ByteCountFormatter.string(fromByteCount: Int64(size), countStyle: .file)
+        return Formatters.formatBytes(Int64(size))
     }
 }
 
@@ -1387,8 +1394,9 @@ struct HistoryEntry: Codable, Identifiable {
     }
 
     var bytesFormatted: String? {
-        guard let bytes = bytesTotal else { return nil }
-        return ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+        // One that failed before its size was known has 0.
+        guard let bytes = bytesTotal, bytes > 0 || status == "completed" else { return nil }
+        return Formatters.formatBytes(bytes)
     }
 
     var statusColor: Color {

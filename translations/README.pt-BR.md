@@ -419,6 +419,10 @@ keychain do sistema), lista de novo os downloads inacabados depois de reiniciar 
 rodando. Instale pelo `.msi` do Windows, pelo `.deb` ou AppImage do Linux, ou pelos executáveis `-gui` simples do
 release. O [guia do app de desktop](DESKTOP.pt-BR.md) explica cada parte dele.
 
+| Escuro | Claro |
+|---|---|
+| ![O app de desktop com downloads em andamento, tema escuro](../docs/images/desktop-main-dark.png) | ![A mesma janela no tema claro](../docs/images/desktop-main-light.png) |
+
 ### Interface de terminal
 
 ```bash
