@@ -1,6 +1,6 @@
 <img width="1000" height="500" alt="KGet Banner" src="https://github.com/user-attachments/assets/d0888e3f-90a2-42d6-a9aa-b216dc36f1f4" />
 
-# KGet v1.9.3
+# KGet v1.10.0
 
 **A fast, modern download manager written in Rust.**  
 HTTP/HTTPS · FTP/SFTP · WebDAV · BitTorrent · Metalink · yt-dlp · Hugging Face · Ollama · CLI · TUI · GUI · MCP · Library
@@ -11,11 +11,11 @@ HTTP/HTTPS · FTP/SFTP · WebDAV · BitTorrent · Metalink · yt-dlp · Hugging 
 [![crates.io](https://img.shields.io/crates/v/Kget.svg)](https://crates.io/crates/Kget)
 [![docs.rs](https://docs.rs/Kget/badge.svg)](https://docs.rs/Kget)
 
-> **1.9** brings the desktop app to Linux and Windows, with an installer for each system in every release: an `.msi`,
-> an AppImage and a `.deb`. The daemon queue gains scheduled downloads, bandwidth profiles by time of day, a metered
-> mode and an action for when the queue finishes, and a smart rule can run a command after a download.
-> On macOS, Share > KGet works from Safari, and links open in the window that is already open.
-> `kget --doctor --jsonl` gives the diagnostics to scripts. See the [CHANGELOG](CHANGELOG.md).
+> **1.10** lets the desktop apps for macOS, Windows and Linux update themselves from their own window. The macOS app puts
+> its downloads in the daemon's queue, so they go on with the window closed. Links with a pattern (`f[01-10].zip`) and
+> the files inside a ZIP are shown before the download, and a torrent that stands still says why.
+> **Updating from 1.9:** secrets such as `?token=...` are removed from the links already in the history, and this cannot
+> be undone. To keep them, [turn this off before updating](#secrets-in-links). See the [CHANGELOG](CHANGELOG.md).
 
 ---
 
@@ -157,14 +157,14 @@ brew trust davimf721/kget
 ### Pre-built binaries
 
 Download the latest release from [Releases](https://github.com/davimf721/KGet/releases):
-- **macOS app** — `KGet-1.9.3-macOS-Native.dmg` (native SwiftUI app for Apple Silicon, no Rust needed)
-- **Windows installer** — `KGet-1.9.3-windows-x64.msi` (desktop app, Start menu shortcut, optional `kget` in PATH)
-- **Linux packages** — `KGet-1.9.3-x86_64.AppImage` (any distro) and `kget_1.9.3_amd64.deb` (Debian, Ubuntu); both need glibc 2.35 or newer
-- **Desktop app without installing** — `kget-1.9.3-linux-x64-gui` / `.tar.gz` (Linux x86_64), `kget-1.9.3-windows-x64-gui.exe` / `.zip` (Windows x64)
-- **macOS CLI** — `kget-1.9.3-macos-arm64` (Apple Silicon) / `kget-1.9.3-macos-x64` (Intel)
-- **Linux CLI** — `kget-1.9.3-linux-x64`, `kget-1.9.3-linux-x64-static` (musl), `kget-1.9.3-linux-arm64`
-- **Windows CLI** — `kget-1.9.3-windows-x64.exe` / `.zip`
-- Verify with `SHA256SUMS-1.9.3.txt`
+- **macOS app** — `KGet-1.10.0-macOS-Native.dmg` (native SwiftUI app for Apple Silicon, no Rust needed)
+- **Windows installer** — `KGet-1.10.0-windows-x64.msi` (desktop app, Start menu shortcut, optional `kget` in PATH)
+- **Linux packages** — `KGet-1.10.0-x86_64.AppImage` (any distro) and `kget_1.10.0_amd64.deb` (Debian, Ubuntu); both need glibc 2.35 or newer
+- **Desktop app without installing** — `kget-1.10.0-linux-x64-gui` / `.tar.gz` (Linux x86_64), `kget-1.10.0-windows-x64-gui.exe` / `.zip` (Windows x64)
+- **macOS CLI** — `kget-1.10.0-macos-arm64` (Apple Silicon) / `kget-1.10.0-macos-x64` (Intel)
+- **Linux CLI** — `kget-1.10.0-linux-x64`, `kget-1.10.0-linux-x64-static` (musl), `kget-1.10.0-linux-arm64`
+- **Windows CLI** — `kget-1.10.0-windows-x64.exe` / `.zip`
+- Verify with `SHA256SUMS-1.10.0.txt`
 
 ### From crates.io
 
@@ -780,13 +780,13 @@ KGet is also a reusable Rust library. Add it to your project:
 
 ```toml
 [dependencies]
-Kget = "1.9.3"
+Kget = "1.10.0"
 
 # Optional: torrent client
-Kget = { version = "1.9.3", features = ["torrent-native"] }
+Kget = { version = "1.10.0", features = ["torrent-native"] }
 
 # Optional: async API
-Kget = { version = "1.9.3", features = ["async"] }
+Kget = { version = "1.10.0", features = ["async"] }
 ```
 
 ### Builder API (recommended)
@@ -937,8 +937,9 @@ Tests use a temporary `KGET_CONFIG_DIR`, so they never change your real configur
 
 ## Contributors
 
-Thank you to everyone who has contributed to KGet, including [yehia2amer](https://github.com/yehia2amer)
-and [gladson](https://github.com/gladson). [CONTRIBUTORS.md](CONTRIBUTORS.md) lists what each person brought.
+Thank you to everyone who has contributed to KGet, including [Zaick99](https://github.com/Zaick99),
+[yehia2amer](https://github.com/yehia2amer) and [gladson](https://github.com/gladson).
+[CONTRIBUTORS.md](CONTRIBUTORS.md) lists what each person brought.
 
 ## License
 
