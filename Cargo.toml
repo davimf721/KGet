@@ -134,7 +134,7 @@ features = ["all_loaders"]
 optional = true
 
 [target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies.notify-rust]
-version = "4.11"
+version = "4.19"
 optional = true
 
 # System tray of the egui app (src/gui_tray.rs). On Linux it uses the KSNI
@@ -152,12 +152,13 @@ default-features = false
 features = ["ksni"]
 
 # Asks the session bus whether a tray host is running before the window
-# closes to the tray (stock GNOME has none). Same zbus that ksni uses.
+# closes to the tray (stock GNOME has none). tray-icon and egui still bring
+# zbus 5 with them (RUSTSEC-2026-0724).
 [target.'cfg(target_os = "linux")'.dependencies.zbus]
-version = "5"
+version = "6.9"
 optional = true
 default-features = false
-features = ["async-io", "blocking-api"]
+features = ["default-rt", "proxy"]
 
 [dependencies.librqbit]
 version = "9.0.1"
@@ -192,7 +193,7 @@ apple-native-keyring-store = { version = "1.0.2", optional = true, features = ["
 # Secret Service over zbus with RustCrypto: no libdbus/OpenSSL, so musl and
 # cross builds keep working.
 [target.'cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))'.dependencies]
-zbus-secret-service-keyring-store = { version = "1.0.1", optional = true, features = ["crypto-rust"] }
+zbus-secret-service-keyring-store = { version = "2.0", optional = true, features = ["crypto-rust"] }
 
 # Smaller target/ and faster builds: backtraces keep file and line for KGet's own
 # code, dependencies carry no debug info. To inspect KGet's variables in a debugger,
