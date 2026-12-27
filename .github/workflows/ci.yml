@@ -666,6 +666,9 @@ jobs:
         run: ./scripts/gen-bindings.sh
       - name: Swift smoke test
         run: ./scripts/swift-smoke-test.sh
+      # Stand-ins for the tools of Apple: no iPhone and no account.
+      - name: Messages of the iPhone install script
+        run: ./mobile/ios/test-run-device.sh
 
   macos-app:
     name: macOS app (SwiftPM)
