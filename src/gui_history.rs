@@ -352,14 +352,19 @@ impl HistoryView {
     fn filter_bar(&mut self, ui: &mut egui::Ui, c: &Colors) {
         let mut typed = false;
         let mut picked = false;
-        ui.horizontal(|ui| {
-            typed |= ui
-                .add(
-                    egui::TextEdit::singleline(&mut self.filters.search)
-                        .hint_text("Search URL or file name")
-                        .desired_width(220.0),
-                )
-                .changed();
+        // As high as the boxes, so that everything is centered in the row.
+        let row =
+            ui.text_style_height(&egui::TextStyle::Button) + 2.0 * ui.spacing().button_padding.y;
+        let interact = std::mem::replace(&mut ui.spacing_mut().interact_size.y, row);
+        // The boxes do not go to the next row by themselves.
+        let narrow = ui.available_width() < 600.0;
+        if narrow {
+            typed |= search(ui, &mut self.filters.search, f32::INFINITY);
+        }
+        ui.horizontal_wrapped(|ui| {
+            if !narrow {
+                typed |= search(ui, &mut self.filters.search, 220.0);
+            }
             picked |= combo(ui, "history-status", &mut self.filters.status, &STATUSES);
             picked |= combo(ui, "history-sort", &mut self.filters.sort, &SORTS);
             let label = if self.more_filters {
@@ -377,11 +382,13 @@ impl HistoryView {
                 picked = true;
             }
         });
+        ui.spacing_mut().interact_size.y = interact;
 
         if self.more_filters {
             ui.add_space(6.0);
+            // Two fields in a row, where they fit.
+            let one_by_one = ui.available_width() < 520.0;
             egui::Grid::new("history-filters")
-                .num_columns(4)
                 .spacing([10.0, 6.0])
                 .show(ui, |ui| {
                     let mut field =
@@ -406,6 +413,9 @@ impl HistoryView {
                         &mut self.filters.file_type,
                         "video, archive or iso,zip",
                     );
+                    if one_by_one {
+                        ui.end_row();
+                    }
                     field(ui, "Domain", &mut self.filters.domain, "example.com");
                     ui.end_row();
                     field(
@@ -414,6 +424,9 @@ impl HistoryView {
                         &mut self.filters.protocol,
                         "http, ftp, torrent",
                     );
+                    if one_by_one {
+                        ui.end_row();
+                    }
                     field(ui, "Tags", &mut self.filters.tags, "work,linux");
                     ui.end_row();
                     field(
@@ -422,6 +435,9 @@ impl HistoryView {
                         &mut self.filters.since,
                         "7d, today, 2026-12-01",
                     );
+                    if one_by_one {
+                        ui.end_row();
+                    }
                     field(ui, "Until", &mut self.filters.until, "2026-12-31");
                     ui.end_row();
                 });
@@ -433,6 +449,13 @@ impl HistoryView {
             self.edited_at = None;
         }
     }
+}
+
+fn search(ui: &mut egui::Ui, text: &mut String, width: f32) -> bool {
+    let field = egui::TextEdit::singleline(text)
+        .hint_text("Search URL or file name")
+        .desired_width(width);
+    ui.add(field).changed()
 }
 
 /// A choice box over `(value, label)` pairs; true when the value changed.
@@ -618,7 +641,7 @@ pub(super) mod tests {
     pub fn type_filters(view: &mut HistoryView) {
         view.more_filters = true;
         view.filters.file_type = "zip,iso".into();
-        view.filters.protocol = "https".into();
+        view.filters.protocol = "http".into();
         view.filters.since = "2020-01-01".into();
         view.invalidate();
     }

@@ -225,7 +225,7 @@ seeding are done: that shared piece is needed to seed or check the torrent again
 
 <!-- SCREENSHOT: desktop-torrent-files.png: the Choose files window with some files ticked -->
 
-A running torrent's card shows its peers, upload speed and ratio. **Swarm** opens the details (**Hide swarm**
+A running torrent's card shows its peers, upload speed and ratio. **Swarm** opens the details (**Hide Swarm**
 closes them): peers, seeders and leechers, speeds, downloaded and uploaded, ratio, seeding time, files and tracker.
 
 ## Rules and tags

@@ -11,7 +11,7 @@ has this checkout built as --old-version: kget and kget-gui (.exe), and the
 release.
 
 Each round installs the old version, opens the app and clicks Update and then
-"Restart to update", through the accessibility tree that screen readers use.
+"Restart to Update", through the accessibility tree that screen readers use.
 Then the new version has to be in place and the app open again. Before that,
 in the same installation, the updates that must fail: a wrong SHA-256, no
 permission, and an app that does not quit. After each one the old version
@@ -478,11 +478,11 @@ class Round:
     def click_update(self, pid):
         """The two clicks, until the app is gone."""
         screen = Screen(pid)
-        if not screen.click("Update") or not screen.says("Restart to update", 300):
+        if not screen.click("Update") or not screen.says("Restart to Update", 300):
             return False
         self.is_at(self.old)
         check(self.result(0)[0] is None and pid in apps(), "nothing is installed before the second click")
-        if not screen.click("Restart to update"):
+        if not screen.click("Restart to Update"):
             return False
         self.app_quits(pid)
         return True

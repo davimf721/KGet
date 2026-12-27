@@ -458,7 +458,6 @@ impl eframe::App for Window {
             self.guard.quit_now(ctx);
         }
         self.guard.show(ctx, uses_daemon);
-        gui.fonts.update(ctx);
     }
 }
 
@@ -1020,7 +1019,7 @@ pub struct DownloadItem {
     pub expected_sha256: Option<String>,
     pub connections: u8,
     pub start_time: Option<Instant>,
-    /// Torrent swarm summary ("12 peers · ↑ 40 KiB/s · ratio 0.40")
+    /// Torrent swarm summary ("12 peers · up 40 KiB/s · ratio 0.40")
     pub torrent_info: String,
     /// Latest swarm statistics of a torrent
     pub torrent_stats: Option<kget::events::TorrentStats>,
@@ -2844,11 +2843,13 @@ impl KGetGui {
             }
             ui.horizontal(|ui| {
                 ui.add_space(14.0);
-                ui.set_max_width(room);
-                let label = ui.add(egui::Label::new(muted(line)).wrap());
-                if let Some(failure) = failure {
-                    label.on_hover_text(failure);
-                }
+                ui.vertical(|ui| {
+                    ui.set_max_width(room);
+                    let label = ui.add(egui::Label::new(muted(line)).wrap());
+                    if let Some(failure) = failure {
+                        label.on_hover_text(failure);
+                    }
+                });
                 if beside {
                     change(ui);
                 }
@@ -3367,6 +3368,8 @@ impl KGetGui {
         let mut action: Option<(u64, &'static str)> = None;
         let item_width = ui.available_width();
         let status_color = c.status_color(&download.status);
+        // Then "Copy URL" goes beside the link, to leave room for the name.
+        let narrow = item_width < 700.0;
 
         egui::Frame::new()
             .fill(c.card)
@@ -3442,7 +3445,7 @@ impl KGetGui {
                             }
                         }
 
-                        if ui.small_button("Copy URL").clicked() {
+                        if !narrow && ui.small_button("Copy URL").clicked() {
                             action = Some((download.id, "copy_url"));
                         }
                         ui.add_space(8.0);
@@ -3455,11 +3458,24 @@ impl KGetGui {
                 // URL row
                 ui.add_space(2.0);
                 let url_display = ellipsize(&kget::queue::redact_url(&download.url), 80);
-                ui.label(
-                    egui::RichText::new(&url_display)
-                        .size(11.0)
-                        .color(c.text_muted),
-                );
+                let url = egui::RichText::new(&url_display)
+                    .size(11.0)
+                    .color(c.text_muted);
+                if narrow {
+                    ui.horizontal(|ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("Copy URL").clicked() {
+                                action = Some((download.id, "copy_url"));
+                            }
+                            let left = egui::Layout::left_to_right(egui::Align::Center);
+                            ui.with_layout(left, |ui| {
+                                ui.add(egui::Label::new(url).truncate());
+                            });
+                        });
+                    });
+                } else {
+                    ui.label(url);
+                }
 
                 // Active: progress bar + stats + sparkline
                 if matches!(
@@ -3515,7 +3531,7 @@ impl KGetGui {
                                             .color(c.success),
                                     );
                                     let label = if download.show_swarm {
-                                        "Hide swarm"
+                                        "Hide Swarm"
                                     } else {
                                         "Swarm"
                                     };
@@ -4155,6 +4171,7 @@ impl eframe::App for KGetGui {
         }
         // Slower repaint for clipboard polling even when idle
         ctx.request_repaint_after(std::time::Duration::from_millis(1500));
+        self.fonts.update(ctx);
     }
 }
 
@@ -5536,7 +5553,7 @@ mod tests {
             wrong.extend(found.iter().map(|w| format!("{at}: {w}")));
             for text in [
                 "zip,iso",
-                "https",
+                "http",
                 "2020-01-01",
                 "completed",
                 "Download Again",
