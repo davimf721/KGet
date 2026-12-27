@@ -29,6 +29,7 @@ prefs = {
     "none": {"DVTDeveloperAccountManagerAppleIDLists": {"IDE.Prod": []}},
     "no-team": {"DVTDeveloperAccountManagerAppleIDLists": {"IDE.Prod": [{}]}},
     "free": {"IDEProvisioningTeamByIdentifier": {"a": [team("FREE", True)]}},
+    "other-shape": {"IDEProvisioningTeamByIdentifier": {"a": {"x": "FREE"}}},
     "both": {"IDEProvisioningTeamByIdentifier": {"a": [team("FREE", True), team("PAID", False)]}},
 }[os.environ["ACCOUNT"]]
 sys.stdout.buffer.write(plistlib.dumps(prefs))'
@@ -44,6 +45,7 @@ fake "$T/bin/xcrun" <<'END'
 #!/bin/bash
 case "$*" in
     "devicectl list devices"*)
+        [ "$PHONES" = fails ] && exit 1
         python3 - "$PHONES" "${@: -1}" <<'PY'
 import json, sys
 devices = []
@@ -88,18 +90,25 @@ check "the free team signs" 0 "DEVELOPMENT_TEAM=FREE"
 check "a paid team goes first" 0 "DEVELOPMENT_TEAM=PAID" ACCOUNT=both
 check "the team can be given" 0 "DEVELOPMENT_TEAM=MINE" ACCOUNT=none KGET_TEAM_ID=MINE
 check "another identifier" 0 "--device ID0 my.app" KGET_BUNDLE_ID=my.app
+# After a good run, whose list must not be used again.
+check "the list of iPhones fails" 1 "Ligue o iPhone neste Mac" PHONES=fails
 check "no account" 1 "Coloque o seu Apple ID no Xcode" ACCOUNT=none
 check "account without a team" 1 "não achei o time" ACCOUNT=no-team
 check "no iPhone" 1 "Ligue o iPhone neste Mac" PHONES=
+check "teams in another shape" 1 "KGET_TEAM_ID=" ACCOUNT=other-shape
 check "both at once" 1 "  2. Ligue o iPhone" ACCOUNT=none PHONES=
 check "iPhone not here now" 1 "Ligue o iPhone neste Mac" PHONES=paired,enabled,unavailable
 check "Mac not trusted" 1 'toque em "Confiar"' PHONES=unpaired,unknown,unavailable
 check "Developer Mode off" 1 "Ligue o Modo de Desenvolvedor" PHONES=paired,disabled,disconnected
 check "two iPhones" 1 "ID1 Meu iPhone 1" PHONES="paired,enabled,connected paired,enabled,connected"
+check "one that trusts the Mac" 0 "id=UDID1" PHONES="unpaired,unknown,unavailable paired,enabled,connected"
 check "one of two" 0 "id=UDID1" PHONES="paired,enabled,connected paired,enabled,connected" KGET_DEVICE=ID1
 check "session expired" 1 "entre de novo na conta" BUILD='error: No Account for Team "FREE".'
 check "identifier taken" 1 "KGET_BUNDLE_ID=" \
     BUILD='error: The app identifier "x" cannot be registered to your development team because it is not available.'
+check "old iOS" 1 "precisa do iOS 17" \
+    BUILD="error: Meu iPhone's iOS 16.7 doesn't match KGetMini.app's iOS 17.0 deployment target."
+check "locked while building" 1 "Desbloqueie e deixe a tela ligada" BUILD="error: Unlock Meu iPhone to continue"
 check "other build error" 1 "O registro completo" BUILD="error: something else"
 check "too many apps" 1 "permite 3 apps" \
     INSTALL="This device has reached the maximum number of installed apps using a free developer profile"

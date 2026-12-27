@@ -47,25 +47,30 @@ try:
     prefs = plistlib.loads(sys.stdin.buffer.read())
 except Exception:
     prefs = {}
-teams = [t for ts in (prefs.get("IDEProvisioningTeamByIdentifier") or {}).values() for t in ts if t.get("teamID")]
-accounts = prefs.get("DVTDeveloperAccountManagerAppleIDLists") or {}
-if teams:
+try:
+    teams = [t for ts in (prefs.get("IDEProvisioningTeamByIdentifier") or {}).values() for t in ts if t.get("teamID")]
+    accounts = any((prefs.get("DVTDeveloperAccountManagerAppleIDLists") or {}).values())
     # A paid team first: its apps do not stop after 7 days.
-    print(min(teams, key=lambda t: bool(t.get("isFreeProvisioningTeam")))["teamID"])
-elif any(accounts.values()):
+    teams.sort(key=lambda t: bool(t.get("isFreeProvisioningTeam")))
+    print(teams[0]["teamID"] if teams else "?" if accounts else "")
+except Exception:
+    # Xcode writes them in another way now.
     print("?")'
 }
 
 # "<identifier> <paired|...> <enabled|disabled|...> <name>" of each connected
-# iPhone or iPad.
+# iPhone or iPad. Those that trust this Mac come alone, if there are any and
+# KGET_DEVICE does not choose.
 find_devices() {
+    rm -f "$WORK/devices.json"
     xcrun devicectl list devices --json-output "$WORK/devices.json" >/dev/null 2>&1 || true
     python3 - "$WORK/devices.json" <<'PY'
-import json, sys
+import json, os, sys
 try:
     devices = json.load(open(sys.argv[1]))["result"]["devices"]
 except (OSError, ValueError, KeyError):
     devices = []
+found = []
 for d in devices:
     hard, link, soft = (d.get(k) or {} for k in ("hardwareProperties", "connectionProperties", "deviceProperties"))
     if hard.get("platform") not in ("iOS", "iPadOS") or hard.get("reality", "physical") != "physical":
@@ -74,11 +79,16 @@ for d in devices:
     # Known to this Mac, but not here now.
     if paired == "paired" and link.get("tunnelState") == "unavailable":
         continue
-    print(d["identifier"], paired, soft.get("developerModeStatus", "unknown"), soft.get("name", "iPhone"))
+    found.append((d["identifier"], paired, soft.get("developerModeStatus", "unknown"), soft.get("name", "iPhone")))
+if not os.environ.get("KGET_DEVICE"):
+    found = [f for f in found if f[1] == "paired"] or found
+for f in found:
+    print(*f)
 PY
 }
 
 TRUST_MAC='Desbloqueie o iPhone, toque em "Confiar" na pergunta sobre este computador e digite o código do iPhone.'
+LOCKED='could not be,? unlocked|device (is|was) (pass(word|code).protected|locked)|reason: Locked|Unlock .* to continue'
 DEV_MODE='Ligue o Modo de Desenvolvedor no iPhone: Ajustes > Privacidade e Segurança > Modo de Desenvolvedor (no fim da lista).
      O iPhone reinicia; depois, desbloqueie e confirme em "Ativar".
      Se a opção não aparecer: com o cabo ligado, abra o Xcode em Window > Devices and Simulators e olhe de novo.'
@@ -94,7 +104,7 @@ if [ -z "$BUILD_ONLY" ]; then
     MISSING=()
     TEAM="${KGET_TEAM_ID:-$(find_team)}"
     case "$TEAM" in
-        "") MISSING+=('Coloque o seu Apple ID no Xcode (o gratuito serve): menu Xcode > Settings > Accounts (ou Apple Accounts) > botao "+" > Apple ID.') ;;
+        "") MISSING+=('Coloque o seu Apple ID no Xcode (o gratuito serve): menu Xcode > Settings > Accounts (ou Apple Accounts) > botão "+" > Apple ID.') ;;
         "?") MISSING+=("O Xcode tem uma conta, mas não achei o time dela. Abra o Xcode em Settings > Accounts, escolha a conta e veja se aparece um time (Personal Team).
      Se aparecer e este aviso continuar, rode com o código do time: KGET_TEAM_ID=XXXXXXXXXX mobile/ios/run-device.sh") ;;
     esac
@@ -154,7 +164,7 @@ if ! xcodebuild -project "$PROJECT" -scheme KGetMini -configuration Release \
     if grep -qiE 'No Accounts?( for Team|:)|Unable to log in|session has expired|Failed to authenticate' "$LOG"; then
         stop "O Xcode não conseguiu usar o seu Apple ID. Abra o Xcode em Settings > Accounts e entre de novo na conta. $AGAIN"
     elif grep -qiE 'license agreement|PLA Update' "$LOG"; then
-        stop "A Apple pede que voce aceite um contrato novo: entre em https://developer.apple.com/account. $AGAIN"
+        stop "A Apple pede que você aceite um contrato novo: entre em https://developer.apple.com/account. $AGAIN"
     elif grep -qiE 'cannot be registered to your development team|bundle identifier .*not available' "$LOG"; then
         stop "Outra conta já usa o identificador $APP_ID. Escolha um só seu, por exemplo:
   KGET_BUNDLE_ID=$APP_ID.meu mobile/ios/run-device.sh"
@@ -163,6 +173,10 @@ if ! xcodebuild -project "$PROJECT" -scheme KGetMini -configuration Release \
     elif grep -qiE 'Developer Mode (is )?disabled' "$LOG"; then
         stop "$DEV_MODE
 $AGAIN"
+    elif grep -qiE "$LOCKED" "$LOG"; then
+        stop "O iPhone está bloqueado. Desbloqueie e deixe a tela ligada. $AGAIN"
+    elif grep -qiE 'deployment target' "$LOG"; then
+        stop "O iOS deste iPhone é antigo: o KGetMini precisa do iOS 17 ou mais novo. Atualize em Ajustes > Geral > Atualização de Software. $AGAIN"
     elif grep -qiE 'iOS [0-9.]+ is not installed|platform.*not installed' "$LOG"; then
         stop "Falta o suporte a iOS no Xcode (vários GB): xcodebuild -downloadPlatform iOS. $AGAIN"
     fi
@@ -171,7 +185,6 @@ fi
 echo "    $APP"
 [ -z "$BUILD_ONLY" ] || exit 0
 
-LOCKED='could not be,? unlocked|device (is|was) (pass(word|code).protected|locked)|reason: Locked'
 echo "==> Instalando em $NAME"
 LOG="$WORK/install.log"
 if ! xcrun devicectl device install app --device "$DEVICE" "$APP" >"$LOG" 2>&1; then
