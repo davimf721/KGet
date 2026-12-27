@@ -31,8 +31,7 @@ struct MenuBarView: View {
         VStack(alignment: .leading, spacing: 0) {
             headerSection
             Divider().opacity(0.35)
-            UpdateNotice()
-            QueueNotice()
+            Notices()
             quickInputSection
             Divider().opacity(0.35)
             downloadsSection
@@ -262,25 +261,18 @@ struct MenuBarView: View {
     // MARK: - Footer
 
     private var footerSection: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 6) {
             // Stats pills
             let active    = downloadManager.downloads.filter { $0.status == .downloading }.count
             let completed = downloadManager.downloads.filter { $0.status == .completed }.count
 
-            HStack(spacing: 6) {
-                statPill(
-                    icon: "arrow.down",
-                    label: "\(active) active",
-                    color: active > 0 ? Color.accentColor : Color.secondary
-                )
-                statPill(
-                    icon: "checkmark",
-                    label: "\(completed) done",
-                    color: completed > 0 ? Color.green : Color.secondary
-                )
+            // Only the numbers when the words do not fit in one line.
+            ViewThatFits(in: .horizontal) {
+                statPills(active, completed, words: true)
+                statPills(active, completed, words: false)
             }
 
-            Spacer()
+            Spacer(minLength: 0)
 
             // Action buttons
             HStack(spacing: 6) {
@@ -300,11 +292,22 @@ struct MenuBarView: View {
         .padding(.vertical, 10)
     }
 
-    private func statPill(icon: String, label: String, color: Color) -> some View {
-        HStack(spacing: 4) {
-            Image(systemName: icon).font(.system(size: 9, weight: .semibold))
-            Text(label).font(.system(size: 10, weight: .medium))
+    private func statPills(_ active: Int, _ completed: Int, words: Bool) -> some View {
+        HStack(spacing: 6) {
+            statPill(icon: "arrow.down", count: active, what: "downloading", words: words, color: .accentColor)
+            statPill(icon: "checkmark", count: completed, what: "completed", words: words, color: .green)
         }
+    }
+
+    private func statPill(icon: String, count: Int, what: String, words: Bool, color: Color) -> some View {
+        let color = count > 0 ? color : .secondary
+        return HStack(spacing: 4) {
+            Image(systemName: icon).font(.system(size: 9, weight: .semibold))
+            Text(words ? "\(count) \(what)" : "\(count)").font(.system(size: 10, weight: .medium)).lineLimit(1)
+        }
+        .help("\(count) \(what)")
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(count) \(what)")
         .foregroundStyle(color)
         .padding(.horizontal, 7)
         .padding(.vertical, 4)
@@ -386,14 +389,14 @@ struct MenuBarDownloadRow: View {
 
                 Spacer()
 
-                Text("\(Int(download.progress))%")
+                Text("\(Int(download.shownProgress))%")
                     .font(.system(size: 11, weight: .semibold, design: .monospaced))
                     .foregroundStyle(dotColor)
 
                 controls
             }
 
-            LiquidProgressBar(progress: download.progress / 100.0, color: dotColor)
+            LiquidProgressBar(progress: download.shownProgress / 100.0, color: dotColor)
                 .frame(height: 4)
 
             if download.status != .downloading {

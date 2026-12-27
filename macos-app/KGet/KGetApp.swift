@@ -32,7 +32,7 @@ struct KGetApp: App {
                 Button("Check for Updates…") { updates.check() }
             }
             CommandGroup(replacing: .newItem) {
-                Button("New Download...") {
+                Button("New Download…") {
                     downloadManager.showNewDownloadSheet = true
                 }
                 .keyboardShortcut("n", modifiers: .command)
