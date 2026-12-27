@@ -27,3 +27,4 @@ bindings/
 
 # Python bytecode (scripts/changelog.py)
 __pycache__/
+xcuserdata/
