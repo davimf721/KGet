@@ -179,7 +179,8 @@ pub fn detect(probe: &Probe, owner: impl Fn(&Path) -> Option<Owner>) -> Install 
     // Compare with forward slashes and, on Windows, without case.
     let mut text = exe.to_string_lossy().replace('\\', "/");
     if probe.os == "windows" {
-        text = text.to_lowercase();
+        // `canonicalize` gives `\\?\C:\...`.
+        text = text.trim_start_matches("//?/").to_lowercase();
     }
     if probe.os != "windows" && text.starts_with("/nix/store/") {
         return unmanaged(
@@ -252,7 +253,7 @@ pub fn detect(probe: &Probe, owner: impl Fn(&Path) -> Option<Owner>) -> Install 
 
 /// Is the executable at `path` (with `/` separators) in a cargo build
 /// folder (`target/release`, `target/debug`, `target/<triple>/release`)?
-fn built_from_source(path: &str) -> bool {
+pub(crate) fn built_from_source(path: &str) -> bool {
     let mut names: Vec<_> = path.split('/').map(str::to_lowercase).collect();
     names.pop();
     names.iter().rposition(|n| n == "target").is_some_and(|i| {
@@ -443,12 +444,7 @@ pub fn plan(
                 .join(if windows { "cargo.exe" } else { "cargo" })
                 .to_string_lossy()
                 .into_owned();
-            let args = vec![
-                "install".into(),
-                "Kget".into(),
-                "--locked".into(),
-                "--force".into(),
-            ];
+            let args = cargo_install_args(bin_dir);
             if windows {
                 vec![Step::RunAfterExit {
                     program: cargo,
@@ -482,27 +478,106 @@ pub fn plan(
         }],
         Install::MacApp { .. } => vec![manual_download()],
         Install::Standalone { exe } => {
-            let Some(asset) = binary_asset(version, os, arch, static_build) else {
-                return vec![manual_download()];
-            };
-            let mut steps = Vec::new();
-            // A kget-gui next to kget comes from the same release. It goes
-            // first: on Windows it is the one an open tray app can hold, and
-            // a failure there must not leave a new kget with an old GUI.
-            let gui = exe.with_file_name(if windows { "kget-gui.exe" } else { "kget-gui" });
-            if gui.is_file()
-                && let Some(asset) = gui_asset(version, os, arch)
-            {
-                steps.push(Step::Replace { asset, target: gui });
-            }
-            steps.push(Step::Replace {
-                asset,
-                target: exe.clone(),
-            });
-            steps
+            let steps = standalone_steps(exe, is_gui_name(exe), version, os, arch, static_build);
+            steps.unwrap_or_else(|| vec![manual_download()])
         }
         Install::Unmanaged { reason, .. } => vec![Step::Manual(reason.clone())],
     }
+}
+
+/// Is `exe` the desktop app, by its name? `kget-gui`, or the name of the
+/// release file (`kget-1.10.0-linux-x64-gui`).
+pub(crate) fn is_gui_name(exe: &Path) -> bool {
+    // Not `file_stem`: it would cut `kget-1.10.0-linux-x64-gui` at a dot.
+    exe.file_name().is_some_and(|n| {
+        let name = n.to_string_lossy().to_lowercase();
+        name.strip_suffix(".exe").unwrap_or(&name).ends_with("-gui")
+    })
+}
+
+/// The files to replace for a binary copied by hand: `exe`, which is the
+/// desktop app if `gui`, and the other of `kget` and `kget-gui` when it is
+/// next to it, because both come from the same release. `None`: the release
+/// has no such file for this system.
+pub(crate) fn standalone_steps(
+    exe: &Path,
+    gui: bool,
+    version: &str,
+    os: &str,
+    arch: &str,
+    static_build: bool,
+) -> Option<Vec<Step>> {
+    let suffix = if os == "windows" { ".exe" } else { "" };
+    let beside = |name: &str| {
+        let path = exe.with_file_name(format!("{name}{suffix}"));
+        (path != exe && path.is_file()).then_some(path)
+    };
+    let replace = |asset: String, target: PathBuf| Step::Replace { asset, target };
+    let binary = || binary_asset(version, os, arch, static_build);
+    let app = || gui_asset(version, os, arch);
+    // The app goes first: on Windows it is the one an open tray app can
+    // hold, and a failure there must not leave a new kget with an old GUI.
+    let mut steps = Vec::new();
+    if gui {
+        steps.push(replace(app()?, exe.to_path_buf()));
+        if let (Some(target), Some(asset)) = (beside("kget"), binary()) {
+            steps.push(replace(asset, target));
+        }
+    } else {
+        let asset = binary()?;
+        if let (Some(target), Some(asset)) = (beside("kget-gui"), app()) {
+            steps.push(replace(asset, target));
+        }
+        steps.push(replace(asset, exe.to_path_buf()));
+    }
+    Some(steps)
+}
+
+/// `cargo install` for the KGet in `bin_dir`, with the features it was
+/// installed with: without them, an update would take the GUI or the
+/// torrent client away.
+pub(crate) fn cargo_install_args(bin_dir: &Path) -> Vec<String> {
+    let mut args: Vec<String> = ["install", "Kget", "--locked", "--force"]
+        .map(String::from)
+        .to_vec();
+    let record = bin_dir.with_file_name(".crates2.json");
+    if let Ok(text) = std::fs::read_to_string(record) {
+        args.extend(cargo_features(&text));
+    }
+    args
+}
+
+/// The feature options of `Kget` in cargo's record of installed programs
+/// (`.crates2.json`).
+fn cargo_features(record: &str) -> Vec<String> {
+    let Ok(record) = serde_json::from_str::<serde_json::Value>(record) else {
+        return Vec::new();
+    };
+    let Some(kget) = record["installs"]
+        .as_object()
+        .and_then(|all| all.iter().find(|(name, _)| name.starts_with("Kget ")))
+        .map(|(_, v)| v)
+    else {
+        return Vec::new();
+    };
+    let mut args = Vec::new();
+    if kget["no_default_features"] == true {
+        args.push("--no-default-features".to_string());
+    }
+    if kget["all_features"] == true {
+        args.push("--all-features".to_string());
+    }
+    let names: Vec<_> = kget["features"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|f| f.as_str())
+        .collect();
+    if !names.is_empty() {
+        args.push("--features".into());
+        args.push(names.join(","));
+    }
+    args
 }
 
 /// Error of [`execute`].
@@ -562,9 +637,9 @@ pub fn execute(
         let url = asset_url(release, asset, custom_server)?;
         let expected = expected_sum(sums, asset)?;
         status(format!("Downloading {asset}"));
-        let file = download_to(&url, dir, proxy, &mut |_, _| {})?;
+        let file = download_to(&url, dir, proxy, &mut |_, _| true)?;
         status(format!("Checking the SHA-256 of {asset}"));
-        check_sum(&file, asset, expected)?;
+        check_sum(file.path(), asset, expected)?;
         Ok(file)
     };
     if let Some(m) = steps.iter().find_map(|s| match s {
@@ -734,12 +809,8 @@ fn expected_sum<'a>(sums: &'a [(String, String)], asset: &str) -> Result<&'a str
         .ok_or_else(|| UpdateFailed(format!("{asset} is not in the release's SHA256SUMS")))
 }
 
-fn check_sum(
-    file: &tempfile::NamedTempFile,
-    asset: &str,
-    expected: &str,
-) -> Result<(), UpdateFailed> {
-    let got = sha256_file(file.path())?;
+pub(crate) fn check_sum(file: &Path, asset: &str, expected: &str) -> Result<(), UpdateFailed> {
+    let got = sha256_file(file)?;
     if !got.eq_ignore_ascii_case(expected) {
         return fail(format!(
             "{asset} does not match the release's SHA256SUMS (expected {expected}, got {got}); \
@@ -750,32 +821,47 @@ fn check_sum(
 }
 
 /// Downloads `asset` into `dir` and checks it as [`execute`] does.
-/// `progress` gets the bytes so far and the total; `checking` is called
+/// `progress` gets the bytes so far and the total, and stops the download
+/// by returning `false`; `checking` is called
 /// between the download and the check.
-#[cfg(target_os = "macos")]
 pub(crate) fn fetch_release_file(
     release: &LatestRelease,
     proxy: &ProxyConfig,
     asset: &str,
     dir: &Path,
-    progress: &mut dyn FnMut(u64, Option<u64>),
+    progress: &mut dyn FnMut(u64, Option<u64>) -> bool,
     checking: &dyn Fn(),
-) -> Result<tempfile::NamedTempFile, UpdateFailed> {
+) -> Result<Fetched, FetchFailed> {
     // As in `execute`: another server only for tests.
     let custom_server = std::env::var_os(crate::system_open::TEST_ENV).is_some()
         && std::env::var_os(crate::update::UPDATE_URL_ENV).is_some_and(|v| !v.is_empty());
-    let sums = release_sums(release, proxy, custom_server)?;
-    let expected = expected_sum(&sums, asset)?;
-    let url = asset_url(release, asset, custom_server)?;
-    let file = download_to(&url, dir, proxy, progress)?;
+    let other = FetchFailed::Other;
+    let sums = release_sums(release, proxy, custom_server).map_err(other)?;
+    let sha256 = expected_sum(&sums, asset).map_err(other)?.to_string();
+    let url = asset_url(release, asset, custom_server).map_err(other)?;
+    let file = download_to(&url, dir, proxy, progress).map_err(other)?;
     checking();
-    check_sum(&file, asset, expected)?;
-    Ok(file)
+    check_sum(file.path(), asset, &sha256).map_err(FetchFailed::Checksum)?;
+    Ok(Fetched { file, sha256 })
+}
+
+/// A release file and the SHA-256 the release gives for it.
+pub(crate) struct Fetched {
+    pub file: tempfile::NamedTempFile,
+    pub sha256: String,
+}
+
+/// Why [`fetch_release_file`] has no file.
+#[derive(Debug)]
+pub(crate) enum FetchFailed {
+    /// It is not the file the release announced
+    Checksum(UpdateFailed),
+    Other(UpdateFailed),
 }
 
 /// Under `KGET_TEST`: is `target` the file `named` ([`EXE_ENV`]), or the
 /// `kget-gui` next to it?
-fn test_may_replace(target: &Path, named: Option<&std::ffi::OsStr>) -> bool {
+pub(crate) fn test_may_replace(target: &Path, named: Option<&std::ffi::OsStr>) -> bool {
     let Some(named) = named.filter(|v| !v.is_empty()) else {
         return false;
     };
@@ -877,12 +963,12 @@ fn download_text(url: &str, proxy: &ProxyConfig) -> Result<String, UpdateFailed>
 }
 
 /// Download `url` into a new temporary file in `dir`. `progress` gets the
-/// bytes so far and the total.
+/// bytes so far and the total, and stops the download by returning `false`.
 fn download_to(
     url: &str,
     dir: &Path,
     proxy: &ProxyConfig,
-    progress: &mut dyn FnMut(u64, Option<u64>),
+    progress: &mut dyn FnMut(u64, Option<u64>) -> bool,
 ) -> Result<tempfile::NamedTempFile, UpdateFailed> {
     let mut file = tempfile::Builder::new()
         .prefix(".kget-update-")
@@ -902,7 +988,9 @@ fn download_to(
             .write_all(&buffer[..n])
             .map_err(|e| UpdateFailed(format!("cannot write {}: {e}", file.path().display())))?;
         bytes += n as u64;
-        progress(bytes, total);
+        if !progress(bytes, total) {
+            return fail("the update was cancelled");
+        }
     }
     file.as_file_mut()
         .flush()
@@ -1001,12 +1089,7 @@ fn replace_file(
     target: &Path,
     move_aside: bool,
 ) -> Result<(), UpdateFailed> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(file.path(), std::fs::Permissions::from_mode(0o755))
-            .map_err(|e| UpdateFailed(format!("cannot make the new file executable: {e}")))?;
-    }
+    make_executable(&file)?;
     if move_aside && target.exists() {
         // A running .exe cannot be overwritten, but it can be renamed.
         let old = free_old_path(target)?;
@@ -1022,6 +1105,64 @@ fn replace_file(
     file.persist(target)
         .map(|_| ())
         .map_err(|e| UpdateFailed(format!("cannot write {}: {}", target.display(), e.error)))
+}
+
+fn make_executable(file: &tempfile::NamedTempFile) -> Result<(), UpdateFailed> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(file.path(), std::fs::Permissions::from_mode(0o755))
+            .map_err(|e| UpdateFailed(format!("cannot make the new file executable: {e}")))?;
+    }
+    #[cfg(not(unix))]
+    let _ = file;
+    Ok(())
+}
+
+/// Puts every file at its target, or none: when one fails, the old files
+/// are back in their places. An old file still in use (Windows) stays next
+/// to the new one until [`cleanup_old`].
+pub(crate) fn replace_all(
+    files: Vec<(tempfile::NamedTempFile, PathBuf)>,
+) -> Result<(), UpdateFailed> {
+    // (target, where the old one is)
+    let mut done: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
+    let mut put = |file: tempfile::NamedTempFile, target: PathBuf| {
+        make_executable(&file)?;
+        let mut old = None;
+        if target.exists() {
+            let aside = free_old_path(&target)?;
+            std::fs::rename(&target, &aside).map_err(|e| {
+                UpdateFailed(format!("cannot move {} aside: {e}", target.display()))
+            })?;
+            old = Some(aside);
+        }
+        let written = file.persist(&target).map(|_| ()).map_err(|e| e.error);
+        let message = written
+            .err()
+            .map(|e| format!("cannot write {}: {e}", target.display()));
+        done.push((target, old));
+        message.map_or(Ok(()), fail)
+    };
+    let result = files.into_iter().try_for_each(|(f, t)| put(f, t));
+    for (target, old) in done.into_iter().rev() {
+        match old {
+            Some(old) if result.is_ok() => {
+                let _ = std::fs::remove_file(old);
+            }
+            Some(old) => {
+                // Not over a new file that is there: Windows renames over it
+                // too, but only if nothing has it open.
+                let _ = std::fs::remove_file(&target);
+                let _ = std::fs::rename(old, target);
+            }
+            None if result.is_err() => {
+                let _ = std::fs::remove_file(target);
+            }
+            None => {}
+        }
+    }
+    result
 }
 
 /// Name of the new app next to the old one, until [`swap_app`].
@@ -1156,13 +1297,13 @@ fn winget_has_package() -> bool {
 }
 
 #[cfg(unix)]
-fn is_root() -> bool {
+pub(crate) fn is_root() -> bool {
     // SAFETY: geteuid has no preconditions and cannot fail.
     unsafe { libc::geteuid() == 0 }
 }
 
 #[cfg(not(unix))]
-fn is_root() -> bool {
+pub(crate) fn is_root() -> bool {
     false
 }
 
@@ -1363,6 +1504,99 @@ fn start_in_new_console(program: &str, args: &[String]) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_desktop_app_is_never_replaced_by_the_command_line_tool() {
+        let dir = tempfile::tempdir().unwrap();
+        for (os, suffix) in [("linux", ""), ("windows", ".exe")] {
+            let at = |name: &str| dir.path().join(format!("{name}{suffix}"));
+            let gui_file = format!("kget-9.9.9-{os}-x64-gui{suffix}");
+            let cli_file = format!("kget-9.9.9-{os}-x64{suffix}");
+            let steps = |exe: PathBuf| -> Vec<(String, PathBuf)> {
+                plan(&Install::Standalone { exe }, "9.9.9", os, "x86_64", false)
+                    .into_iter()
+                    .map(|s| match s {
+                        Step::Replace { asset, target } => (asset, target),
+                        other => panic!("{other:?}"),
+                    })
+                    .collect()
+            };
+            // Alone, under the usual name or the one it was downloaded with.
+            for name in ["kget-gui", "kget-1.10.0-linux-x64-gui"] {
+                assert_eq!(steps(at(name)), [(gui_file.clone(), at(name))]);
+            }
+            // With the other one beside it, both are replaced, the app first.
+            let both = [(gui_file, at("kget-gui")), (cli_file, at("kget"))];
+            std::fs::write(at("kget"), "").unwrap();
+            assert_eq!(steps(at("kget-gui")), both);
+            std::fs::write(at("kget-gui"), "").unwrap();
+            assert_eq!(steps(at("kget")), both);
+        }
+    }
+
+    #[test]
+    fn cargo_install_keeps_the_features() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        let plain = ["install", "Kget", "--locked", "--force"];
+        assert_eq!(cargo_install_args(&bin), plain);
+        let record = |kget: &str| {
+            format!(
+                r#"{{"installs":{{"Kgetter 1.0.0 (x)":{{"features":["other"]}},"Kget 1.9.3 (registry)":{kget}}}}}"#
+            )
+        };
+        let args = |kget: &str| cargo_features(&record(kget)).join(" ");
+        let features =
+            r#"{"features":["gui","http3"],"all_features":false,"no_default_features":false}"#;
+        assert_eq!(args(features), "--features gui,http3");
+        let none = r#"{"features":[],"all_features":false,"no_default_features":true}"#;
+        assert_eq!(args(none), "--no-default-features");
+        let all = r#"{"features":[],"all_features":true,"no_default_features":false}"#;
+        assert_eq!(args(all), "--all-features");
+        assert!(cargo_features("not json").is_empty());
+        std::fs::write(dir.path().join(".crates2.json"), record(features)).unwrap();
+        assert_eq!(cargo_install_args(&bin)[4..], ["--features", "gui,http3"]);
+    }
+
+    #[test]
+    fn several_files_are_replaced_together_or_not_at_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let new = |text: &str| {
+            let mut f = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+            f.write_all(text.as_bytes()).unwrap();
+            f
+        };
+        let at = |name: &str| dir.path().join(name);
+        let read = |name: &str| std::fs::read_to_string(at(name)).unwrap();
+        std::fs::write(at("kget-gui"), "old gui").unwrap();
+        std::fs::write(at("kget"), "old kget").unwrap();
+        // The second one cannot be put in a folder that does not exist.
+        let e = replace_all(vec![
+            (new("new gui"), at("kget-gui")),
+            (new("new kget"), at("missing/kget")),
+        ])
+        .unwrap_err();
+        assert!(e.0.contains("cannot write"), "{e}");
+        assert_eq!(
+            (read("kget-gui"), read("kget")),
+            ("old gui".into(), "old kget".into())
+        );
+
+        replace_all(vec![
+            (new("new gui"), at("kget-gui")),
+            (new("new kget"), at("kget")),
+        ])
+        .unwrap();
+        assert_eq!(
+            (read("kget-gui"), read("kget")),
+            ("new gui".into(), "new kget".into())
+        );
+        assert_eq!(
+            std::fs::read_dir(dir.path()).unwrap().count(),
+            2,
+            "nothing left behind"
+        );
+    }
 
     fn probe(exe: &str, os: &'static str) -> Probe {
         Probe {

@@ -230,6 +230,7 @@ rpm package, a global Scoop install, a `kget` inside another program's AppImage 
 instead. On Windows, the installer or package manager opens in its own window and
 `kget` exits so it can be replaced. The macOS app also updates itself: it looks for a new version once a day (Settings >
 General turns that off) or with KGet > Check for Updates..., and downloads it only after you click Update.
+`cargo install` keeps the features KGet was installed with.
 
 ### Protocols
 
