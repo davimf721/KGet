@@ -6,7 +6,8 @@
 #
 # RUSTSEC-2026-0724 (zbus 5, Linux only, KGE-175): the fix is only in zbus 6.9,
 # and the newest tray-icon and egui still need zbus 5. A program of the same
-# user can cut KGet off from D-Bus; it cannot read or change anything.
+# user can stop the desktop app's tray icon and screen reader support; it cannot
+# read or change anything.
 # Added on 2026-12-27. Review by 2027-01-31, see SECURITY.md.
 [advisories]
 ignore = ["RUSTSEC-2026-0293", "RUSTSEC-2026-0724"]
