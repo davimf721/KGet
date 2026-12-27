@@ -239,6 +239,11 @@ La selección, `--list-files` y `--seed-time` requieren el cliente nativo (`--fe
 Transmission admite `--select` y `--seed-ratio`. Con `--jsonl`, los eventos `torrent_stats` informan de peers,
 seeders, velocidades, ratio y trackers.
 
+En un enlace magnet, KGet pide la lista de archivos a los peers hasta cuatro veces y desiste tras 5 minutos sin
+respuesta. Acepta peers en el primer puerto libre de 6881 a 6889 (después, en cualquiera libre), así que varios torrents
+funcionan a la vez; un puerto definido en la configuración es el único usado. Ambas cosas son contribución de
+[Zaick99](https://github.com/Zaick99).
+
 Con el cliente integrado, un archivo que no elegiste puede aparecer igual en la carpeta de la descarga, a veces con su
 tamaño completo: las piezas de un torrent cruzan el límite entre archivos, así que la pieza que comparte con un archivo
 elegido también se escribe en él. Solo esa pieza ocupa espacio en sistemas de archivos con archivos dispersos (APFS,
