@@ -24,8 +24,16 @@ pub(super) const TELL_AFTER: Duration = Duration::from_secs(15);
 pub(super) const PEER_SILENCE: Duration = Duration::from_secs(60);
 
 /// A tracker asks to be left alone for this long between announces: 30 minutes
-/// is the usual value. librqbit does not tell the one of each tracker.
+/// is the usual value. librqbit does not tell the one of each tracker. Only the
+/// first restart may come sooner: a client that stops and comes back once is
+/// normal.
 const TRACKER_INTERVAL: Duration = Duration::from_secs(1800);
+
+/// Shortest silence before a restart of a torrent with trackers. A peer that
+/// says nothing at all is dropped by [`PEER_SILENCE`] before that and tried
+/// again, which costs no other peer; the restart is for the one that dropped
+/// our requests and still says that it is there.
+const EARLY_RESTART: Duration = Duration::from_secs(90);
 
 /// When [`Watch`] connects again.
 #[derive(Clone, Copy)]
@@ -39,8 +47,10 @@ pub(super) struct Limits {
     pub max: Duration,
     /// Shortest time between two restarts
     pub apart: Duration,
-    /// Shortest time between two announces, see [`TRACKER_INTERVAL`]
+    /// The same for a torrent with trackers, see [`TRACKER_INTERVAL`]
     pub tracker: Duration,
+    /// Shortest silence with trackers, see [`EARLY_RESTART`]
+    pub early: Duration,
     /// Silence of one peer, see [`PEER_SILENCE`]
     pub peer: Duration,
 }
@@ -53,6 +63,7 @@ impl Default for Limits {
             max: Duration::from_secs(600),
             apart: Duration::from_secs(60),
             tracker: TRACKER_INTERVAL,
+            early: EARLY_RESTART,
             peer: PEER_SILENCE,
         }
     }
@@ -84,20 +95,29 @@ pub(super) struct Watch {
 }
 
 impl Watch {
-    /// `trackers`: the torrent has some, and they were asked just now.
+    /// `trackers`: the torrent has some.
     pub fn new(mut limits: Limits, trackers: bool, now: Instant) -> Self {
         if trackers {
             limits.apart = limits.apart.max(limits.tracker);
+            limits.lost = limits.lost.max(limits.early);
+            limits.first = limits.first.max(limits.early);
         }
         Self {
             limits,
             fetched: 0,
             last_byte: now,
             connected: now,
-            not_before: trackers.then(|| now + limits.tracker),
+            not_before: None,
             in_vain: 0,
             reason: None,
         }
+    }
+
+    /// The files on disk are being checked: nothing can come yet. A restart
+    /// made before still counts.
+    pub fn checking(&mut self, now: Instant) {
+        (self.fetched, self.last_byte, self.connected) = (0, now, now);
+        self.reason = None;
     }
 
     /// Take a reading into account. `true` when it is time to
@@ -218,7 +238,7 @@ mod tests {
         assert_eq!(next[0], 85);
     }
 
-    /// Not even once, nor when every restart brings a little.
+    /// After the first restart, even when every one brings a little.
     #[test]
     fn a_tracker_is_not_asked_more_often_than_it_wants() {
         let start = Instant::now();
@@ -233,7 +253,20 @@ mod tests {
                 since = s;
             }
         }
-        assert_eq!(restarts, [1800, 3600, 5400]);
+        assert_eq!(restarts, [95, 1895, 3695, 5495]);
+    }
+
+    #[test]
+    fn checking_the_files_does_not_allow_another_early_restart() {
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        let mut watch = Watch::new(Limits::default(), true, start);
+        assert!(!watch.read(peers(0, 1, 1), at(89)));
+        assert!(watch.read(peers(0, 1, 1), at(90)));
+        watch.restarted(at(90));
+        watch.checking(at(100));
+        assert!(!watch.read(peers(0, 1, 1), at(1889)));
+        assert!(watch.read(peers(0, 1, 1), at(1890)));
     }
 
     #[test]
