@@ -107,7 +107,41 @@ const FILE_EXTENSIONS: &[&str] = &[
     "pt", "pth", "onnx", "gguf", "ggml", "safetensors", "ckpt", "tflite", "shp", "kml", "gpx",
     "geojson", "pbf", "bak", "dump", "js", "css", "wasm", "py", "sh", "rs", "cpp", "java",
     // Beside a download
-    "torrent", "metalink", "meta4", "nzb", "sha1", "sha256", "sha512", "md5", "asc", "sig",
+    "torrent", "metalink", "meta4", "nzb", "par2", "sfv", "sha1", "sha256", "sha512", "md5", "asc",
+    "sig", "part",
+    // Less common archives, packages, disks and firmware
+    "lzma", "lz", "lzh", "lha", "arj", "ace", "tlz", "tzst", "wim", "esd", "swm", "xar", "sit",
+    "sitx", "cbt", "cb7", "msu", "msp", "mpkg", "aar", "ear", "egg", "phar", "appx", "obb", "apks",
+    "apkm", "dsc", "udeb", "box", "sqsh", "squashfs", "raucb", "swu", "ipsw", "hex", "elf", "efi",
+    "cap", "fd", "vfd", "nrg", "mdf", "mds", "cue", "ccd", "toast", "cdr", "sparseimage", "qcow",
+    "qed", "hdd", "vma", "vbox", "e01", "aff4", "chd", "cso", "gba", "nds", "nes", "sfc", "xci",
+    "nsp", "wbfs", "rvz",
+    // Less common media, raw photos and design
+    "mxf", "mts", "vob", "rm", "rmvb", "divx", "f4v", "ivf", "y4m", "hevc", "h264", "h265", "av1",
+    "ape", "wv", "tta", "dsf", "dff", "amr", "caf", "ac3", "dts", "mka", "mod", "sf2", "sub", "idx",
+    "ssa", "nef", "nrw", "cr2", "cr3", "crw", "arw", "srf", "sr2", "raf", "orf", "rw2", "pef",
+    "srw", "x3f", "3fr", "iiq", "erf", "kdc", "dcr", "mrw", "rwl", "gpr", "jxl", "jp2", "j2k",
+    "jpf", "jpx", "heif", "hdr", "exr", "dpx", "tga", "dds", "pbm", "pgm", "ppm", "pnm", "xcf",
+    "psb", "kra", "indd", "sketch", "fig", "dwg", "dxf", "step", "stp", "igs", "iges", "3mf", "ply",
+    "usdz", "usd", "abc", "vdb", "dae", "ttc", "eot",
+    // Science, maps and data sets
+    "vcf", "bcf", "bam", "bai", "sam", "cram", "crai", "fastq", "fq", "fasta", "fa", "fai", "fna",
+    "faa", "gff", "gff3", "gtf", "bed", "bw", "bigwig", "bigbed", "tbi", "csi", "h5ad", "loom",
+    "mtx", "pdb", "cif", "mol", "sdf", "mzml", "nii", "dcm", "edf", "fits", "fit", "grib", "grib2",
+    "grb", "grb2", "nc4", "cdf", "bufr", "las", "laz", "copc", "e57", "pcd", "geotiff", "vrt",
+    "cog", "hgt", "dem", "gpkg", "shx", "dbf", "prj", "mbtiles", "pmtiles", "osm", "kmz",
+    "topojson", "zarr", "orc", "feather", "lance", "duckdb", "sqlite3", "db3", "mdb", "accdb",
+    "sas7bdat", "sav", "dta", "rds", "rdata", "mat", "dat", "data", "lst", "arff", "libsvm",
+    "tfrecord", "tfrecords", "record", "mcap", "bag", "root", "warc", "wacz", "zim", "ipynb",
+    "pickle", "joblib", "pb", "mlmodel", "keras", "caffemodel", "llamafile", "engine", "bz3", "wat",
+    "trec", "conllu", "arpa", "bson", "avsc", "proto",
+    // Backups, logs and text
+    "backup", "old", "bkp", "tib", "gho", "vbk", "vib", "dmp", "ldf", "bacpac", "dacpac", "trn",
+    "cfg", "properties", "rst", "adoc", "org", "xhtml", "mht", "mhtml", "rss", "atom", "xsd", "xsl",
+    "ps", "djv", "azw", "fb2", "lit", "chm", "xps", "oxps", "pages", "numbers", "key", "xlsm",
+    "xlsb", "docm", "ppsx", "odg", "msg", "eml", "mbox", "pst", "ost", "ics", "vcard", "jsx", "tsx",
+    "mjs", "map", "go", "rb", "php", "kt", "swift", "cs", "lua", "pl", "ps1", "bat", "cmd", "patch",
+    "diff", "srpm", "drpm", "bundle", "pack",
 ];
 
 static HIDE: AtomicBool = AtomicBool::new(true);
@@ -328,7 +362,12 @@ fn is_file_name(value: &str) -> bool {
     };
     name.rsplit_once('.').is_some_and(|(stem, extension)| {
         let extension = extension.to_ascii_lowercase();
-        !stem.is_empty() && FILE_EXTENSIONS.contains(&extension.as_str())
+        // Parts of a split RAR or ZIP: `a.r00`, `a.z01`.
+        let part = matches!(
+            extension.as_bytes(),
+            [b'r' | b'z', b'0'..=b'9', b'0'..=b'9']
+        );
+        !stem.is_empty() && (part || FILE_EXTENSIONS.contains(&extension.as_str()))
     })
 }
 
@@ -560,6 +599,11 @@ mod tests {
             "https://h/a?key=A.ISO&v=1",
             "https://h/a?key=a.tar.gz",
             "https://h/a?key=a.7z.001",
+            "https://h/a?key=a.r00",
+            "https://h/a?key=a.z01&v=1",
+            "https://h/a?key=run/1.fastq.gz",
+            "https://h/a?key=run/1.bam",
+            "https://h/a?key=DSC_1.NEF",
             "https://h/a?code=1&ticket=2&md5=3&design=4&rhythm=5&agenda=6",
             "https://h/a?q=what?token",
             "https://h/a?u=https%3A%2F%2Fi%2Fb%3Fv%3D1",
@@ -611,7 +655,7 @@ mod tests {
     fn a_new_rule_needs_a_new_version() {
         assert_eq!(
             [NAME_ENDINGS.len(), NAMES.len(), FILE_EXTENSIONS.len()],
-            [19, 18, 189],
+            [19, 18, 520],
             "raise RULES_VERSION once 1.10.0 is out, then this line"
         );
     }
