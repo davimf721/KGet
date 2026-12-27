@@ -816,6 +816,13 @@ pub fn privacy(seen: Option<u64>, json: bool) -> Result<(), BoxError> {
         return Ok(());
     }
     println!("privacy.hide_link_secrets = {hide_link_secrets}");
+    if let Some(name) = crate::privacy::setting_in_doubt() {
+        println!(
+            "Warning: config.json has `{name}`, which is not a setting of KGet. If you meant \
+             `privacy.hide_link_secrets`, set it with `kget config set` and remove that name. \
+             Until then, the links saved by KGet 1.9 are not cleaned."
+        );
+    }
     if let Some(notice) = link_secrets_notice(link_secrets_cleaned) {
         println!("{notice}");
     }

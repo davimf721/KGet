@@ -87,7 +87,9 @@ Most download tools are either too simple (single-connection wget-clones) or too
 - **Diagnostics** (`--doctor`) — config path, yt-dlp location, extract tools, compiled features
 
 ### History & Persistence
-- **Download history** — every download recorded in a SQLite `history.db` (multi-process safe; credentials and [secrets in links](#secrets-in-links) left out; `history.json` is migrated); searchable with filters, tags and `--json`
+- **Download history** — every download recorded in a SQLite `history.db` (multi-process safe; credentials and
+  [secrets in links](#secrets-in-links) left out; `history.json` is migrated); searchable with filters, tags and
+  `--json`
 - **Smart rules** — auto-organize into folders, tag downloads, skip or hard-link duplicates
 - **Background daemon** — `kget daemon` + `kget queue …`: a persistent queue that survives restarts
 - **Configuration** — flags apply only to the current run; `--save-config` persists them (proxy passwords are never written). `KGET_CONFIG_DIR` overrides the config directory
@@ -388,13 +390,14 @@ over a rule's folder. `--rules suggest --ai` needs `ANTHROPIC_API_KEY` and sends
 confirm. Without `--duplicates`, KGet asks on a terminal and downloads again otherwise.
 
 A rule's `run` action (`"run": ["program", "arg", ...]` in `config.json`) runs a command once the file is in place,
-with `{path}`, `{name}`, `{url}` (without the user name and password, and with `***` for [secrets](#secrets-in-links)) and `{size}` replaced in its arguments. It runs
-with no shell, no stdin and a time limit (`run_timeout`, 600 seconds by default), for a file the job saved: not for a
-failed download or a file `--no-clobber` kept. A non-zero exit is a warning (and a `rule_command` event in `--jsonl`,
-and a line in the daemon's log); the download still succeeds. Only `config.json` sets it: jobs sent through the MCP
-server, the browser extension or the daemon cannot. On Windows a `.bat` or `.cmd` runs through `cmd.exe`; name an
-`.exe` to avoid that. The command runs in the file's folder. `{name}` comes from the server and may start with `-`,
-which a program can take for an option: prefer `{path}`, which is absolute.
+with `{path}`, `{name}`, `{url}` (without the user name and password, and with `***` for [secrets](#secrets-in-links))
+and `{size}` replaced in its arguments. It runs with no shell, no stdin and a time limit (`run_timeout`, 600 seconds
+by default), for a file the job saved: not for a failed download or a file `--no-clobber` kept. A non-zero exit is a
+warning (and a `rule_command` event in `--jsonl`, and a line in the daemon's log); the download still succeeds. Only
+`config.json` sets it: jobs sent through the MCP server, the browser extension or the daemon cannot. On Windows a
+`.bat` or `.cmd` runs through `cmd.exe`; name an `.exe` to avoid that. The command runs in the file's folder. `{name}`
+comes from the server and may start with `-`, which a program can take for an option: prefer `{path}`, which is
+absolute.
 
 ### Saved passwords (keychain)
 
@@ -427,8 +430,11 @@ download completes; only your user can read these files.
 
 **Updating from KGet 1.9 or older cleans the links that are already saved.** The first time KGet 1.10 opens the
 history, it removes the secrets from the old links in `history.db`, in what is left of `history.json`
-(`history.json.bak`), in the daemon's completed downloads and in its log. **This cannot be undone**, and there is no
-copy, because the copy would have the secrets. KGet tells you once how many links it cleaned.
+(`history.json.bak`, `history.json.corrupt`), in the daemon's completed downloads and its log, and in the commands
+typed in the interactive mode (`repl_history.txt`). **Downloads that failed or were cancelled are cleaned too**, if
+they are only in the history: to try one again, copy its link from the site. Only what is still in a queue keeps its
+link. **This cannot be undone**, and there is no copy, because the copy would have the secrets. KGet tells you once
+how many links it cleaned.
 
 To keep whole links, turn this off **before updating**. KGet 1.9 has no command for it:
 
@@ -444,8 +450,9 @@ To keep whole links, turn this off **before updating**. KGet 1.9 has no command 
    }
    ```
 
-   If the file already has settings, add only the `"privacy"` line inside the outer braces, with a comma between it and
-   the next setting.
+   If the file already has settings, add only the `"privacy"` line inside the outer braces, with a comma between it
+   and the next setting. Copy the names exactly. If KGet finds a similar name, or this one in the wrong place, it
+   cleans nothing until you correct it, and `kget config privacy` tells you.
 3. Update right away, before using KGet 1.9 again: it does not know this setting, and `--save-config` or `config set` in
    its interactive mode write the file without it.
 

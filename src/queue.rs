@@ -49,7 +49,7 @@
 //! ```
 
 use crate::privacy::{
-    hide_link_secrets, link_secret_removed, mask_link, mask_text, may_clean_links,
+    RULES_VERSION, hide_link_secrets, link_secret_removed, mask_link, mask_text, may_clean_links,
 };
 use crate::utils::get_filename_from_url_or_default;
 use rusqlite::types::Value;
@@ -807,12 +807,23 @@ const MIGRATIONS: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS notes (
         key    TEXT PRIMARY KEY,
         value  INTEGER NOT NULL
-    );",
+    );
+    CREATE TRIGGER IF NOT EXISTS history_added AFTER INSERT ON history BEGIN
+        UPDATE notes SET value = min(value, NEW.seq - 1) WHERE key = 'links_clean_to';
+    END;
+    CREATE TRIGGER IF NOT EXISTS history_changed AFTER UPDATE OF url, error ON history BEGIN
+        UPDATE notes SET value = min(value, NEW.seq - 1) WHERE key = 'links_clean_to';
+    END;",
 ];
 
 /// `notes`: rows up to this `seq` have no secret in their links. Not there
 /// while `privacy.hide_link_secrets` is off, or before the first cleaning.
+/// Triggers lower it for a row written at or below it: a `seq` is used again
+/// after the last rows are deleted, and a daemon of KGet 1.9 that still runs
+/// after the update writes whole links, but runs the triggers too.
 const NOTE_CLEAN_TO: &str = "links_clean_to";
+/// `notes`: the [`RULES_VERSION`] of the last cleaning.
+const NOTE_RULES: &str = "links_clean_rules";
 /// `notes`: links that lost their secret and the user was not told about.
 const NOTE_CLEANED: &str = "link_secrets_cleaned";
 /// `notes`: something was removed, but its bytes may still be in the file.
@@ -935,22 +946,27 @@ impl HistoryStore {
     /// this version while `privacy.hide_link_secrets` was off, here and in
     /// what is left of `history.json`. Each row is looked at once.
     fn clean_links(&mut self) -> rusqlite::Result<()> {
-        let done = note(&self.conn, NOTE_CLEAN_TO)?;
+        // With other rules every row is looked at again.
+        let done = |conn: &Connection| -> rusqlite::Result<Option<i64>> {
+            let same_rules = note(conn, NOTE_RULES)? == Some(RULES_VERSION);
+            Ok(note(conn, NOTE_CLEAN_TO)?.filter(|_| same_rules))
+        };
+        let cleaned_to = done(&self.conn)?;
         // Without a new row the configuration is not even read.
         let newest = |conn: &Connection| -> rusqlite::Result<i64> {
             conn.query_row("SELECT coalesce(max(seq), 0) FROM history", [], |r| {
                 r.get(0)
             })
         };
-        if let Some(done) = done
+        if let Some(cleaned_to) = cleaned_to
             && hide_link_secrets()
-            && done >= newest(&self.conn)?
+            && cleaned_to >= newest(&self.conn)?
         {
             return Ok(());
         }
         if !may_clean_links() {
             // Rows added from now on are whole: start over once it is on.
-            if done.is_some() && !hide_link_secrets() {
+            if cleaned_to.is_some() && !hide_link_secrets() {
                 (self.conn).execute("DELETE FROM notes WHERE key = ?1", [NOTE_CLEAN_TO])?;
             }
             return Ok(());
@@ -959,7 +975,7 @@ impl HistoryStore {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         // Again under the write lock: another process may have done it.
-        let done = note(&tx, NOTE_CLEAN_TO)?.unwrap_or(0);
+        let done = done(&tx)?.unwrap_or(0);
         let hide = |url: &str| mask_link(&strip_userinfo(url));
         let hide_in_text = |text: &str| mask_text(&strip_userinfo_in_text(text));
         let (links, rows) = clean_rows(&tx, done, hide, hide_in_text)?;
@@ -973,6 +989,7 @@ impl HistoryStore {
         clean_old_json(&self.path.with_file_name("history.json"), hide_in_text);
         let newest = newest(&tx)?;
         set_note(&tx, NOTE_CLEAN_TO, newest)?;
+        set_note(&tx, NOTE_RULES, RULES_VERSION)?;
         tx.commit()
     }
 
@@ -1063,14 +1080,13 @@ impl HistoryStore {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        insert_row(&tx, entry, &redact_url(&entry.url), false)?;
         // Saved clean: the next start need not look at it.
         tx.execute(
             "UPDATE notes SET value = value + 1 WHERE key = ?1 AND ?2 \
-             AND value = (SELECT coalesce(max(seq), 0) FROM history) \
-             AND NOT EXISTS (SELECT 1 FROM history WHERE id = ?3)",
-            params![NOTE_CLEAN_TO, hide_link_secrets(), entry.id],
+             AND value + 1 = (SELECT max(seq) FROM history)",
+            params![NOTE_CLEAN_TO, hide_link_secrets()],
         )?;
-        insert_row(&tx, entry, &redact_url(&entry.url), false)?;
         prune(&tx)?;
         tx.commit()?;
         Ok(())

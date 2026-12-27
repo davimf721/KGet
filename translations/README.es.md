@@ -81,7 +81,8 @@ La mayoría de las herramientas de descarga son demasiado simples (clones de wge
 - **Eventos JSONL** (`--jsonl`) — eventos versionados (`"v":1`) legibles por máquina para todos los protocolos
 
 ### Historial y Persistencia
-- **Historial de descargas** — cada descarga registrada en SQLite (`history.db`, `history.json` se migra); búsqueda con filtros, etiquetas y `--json`
+- **Historial de descargas** — cada descarga registrada en SQLite (`history.db`, `history.json` se migra); búsqueda
+  con filtros, etiquetas y `--json`
 - **Reglas inteligentes** — organiza en carpetas, añade etiquetas, omite o enlaza los duplicados
 - **Daemon en segundo plano** — `kget daemon` + `kget queue …`: cola persistente que sobrevive a reinicios
 - **REPL interactivo** (`--interactive`) — todas las opciones de descarga de la CLI, lotes, retry, checksums, autocompletado con Tab, historial persistente, Ctrl+C para pausar
@@ -336,14 +337,15 @@ solo recuentos agregados, tras tu confirmación. Sin `--duplicates`, KGet pregun
 descargar en los demás casos.
 
 La acción `run` de una regla (`"run": ["programa", "arg", ...]` en `config.json`) ejecuta un comando cuando el archivo
-ya está en su sitio, reemplazando `{path}`, `{name}`, `{url}` (sin usuario ni contraseña, y con `***` en los [secretos](#secretos-en-los-enlaces)) y `{size}` en sus
-argumentos. Se ejecuta sin shell, sin stdin y con un tiempo límite (`run_timeout`, 600 segundos por defecto), para un
-archivo que el trabajo guardó: no para una descarga fallida ni para un archivo conservado por `--no-clobber`. Un código
-de salida distinto de cero es un aviso (y un evento `rule_command` en `--jsonl`, y una línea en el registro del
-daemon); la descarga sigue siendo correcta. Solo `config.json` define el comando: los trabajos enviados por el
-servidor MCP, la extensión del navegador o el daemon no pueden. En Windows, un `.bat` o `.cmd` se ejecuta con
-`cmd.exe`; indica un `.exe` para evitarlo. El comando se ejecuta en la carpeta del archivo. `{name}` viene del
-servidor y puede empezar por `-`, que un programa puede tomar por una opción: prefiere `{path}`, que es absoluto.
+ya está en su sitio, reemplazando `{path}`, `{name}`, `{url}` (sin usuario ni contraseña, y con `***` en los
+[secretos](#secretos-en-los-enlaces)) y `{size}` en sus argumentos. Se ejecuta sin shell, sin stdin y con un tiempo
+límite (`run_timeout`, 600 segundos por defecto), para un archivo que el trabajo guardó: no para una descarga fallida
+ni para un archivo conservado por `--no-clobber`. Un código de salida distinto de cero es un aviso (y un evento
+`rule_command` en `--jsonl`, y una línea en el registro del daemon); la descarga sigue siendo correcta. Solo
+`config.json` define el comando: los trabajos enviados por el servidor MCP, la extensión del navegador o el daemon no
+pueden. En Windows, un `.bat` o `.cmd` se ejecuta con `cmd.exe`; indica un `.exe` para evitarlo. El comando se ejecuta
+en la carpeta del archivo. `{name}` viene del servidor y puede empezar por `-`, que un programa puede tomar por una
+opción: prefiere `{path}`, que es absoluto.
 
 ### Contraseñas guardadas (llavero)
 
@@ -376,8 +378,11 @@ la descarga termina; solo tu usuario puede leer esos archivos.
 
 **Actualizar desde KGet 1.9 o anterior limpia los enlaces ya guardados.** La primera vez que KGet 1.10 abre el
 historial, quita los secretos de los enlaces antiguos en `history.db`, en lo que quedó de `history.json`
-(`history.json.bak`), en las descargas completadas del daemon y en su registro. **Esto no se puede deshacer**, y no
-queda copia, porque la copia tendría los secretos. KGet avisa una vez de cuántos enlaces limpió.
+(`history.json.bak`, `history.json.corrupt`), en las descargas completadas y el registro del daemon, y en los comandos
+escritos en el modo interactivo (`repl_history.txt`). **Las descargas que fallaron o se cancelaron también se
+limpian**, si solo están en el historial: para intentarlo otra vez, copia el enlace del sitio. Solo lo que sigue en
+una cola conserva su enlace. **Esto no se puede deshacer**, y no queda copia, porque la copia tendría los secretos.
+KGet avisa una vez de cuántos enlaces limpió.
 
 Para conservar los enlaces completos, desactiva la opción **antes de actualizar**. KGet 1.9 no tiene un comando para
 ello:
@@ -395,7 +400,8 @@ ello:
    ```
 
    Si el archivo ya tiene ajustes, añade solo la línea `"privacy"` dentro de las llaves de fuera, con una coma entre
-   ella y el ajuste siguiente.
+   ella y el ajuste siguiente. Copia los nombres exactamente. Si KGet encuentra un nombre parecido, o este en otro
+   lugar, no limpia nada hasta que lo corrijas, y `kget config privacy` te avisa.
 3. Actualiza enseguida, sin volver a usar KGet 1.9: no conoce esta opción, y `--save-config` o el `config set` del modo
    interactivo escriben el archivo sin ella.
 

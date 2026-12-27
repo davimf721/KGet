@@ -16,6 +16,8 @@
 //! its own, is not recognized. Hiding by the look of a value would also take
 //! the ids and checksums that tell one file from another.
 
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Stands for a hidden value.
@@ -26,6 +28,10 @@ const HIDDEN_JWT: &str = "eyJ***";
 
 /// Links inside the parameters of links that are looked into.
 const MAX_DEPTH: usize = 4;
+
+/// Raised with every change to what is hidden ([`NAME_ENDINGS`], [`NAMES`],
+/// [`is_secret`]...), so that the links already saved are looked at again.
+pub(crate) const RULES_VERSION: i64 = 1;
 
 /// Endings of the names that hold a secret, in lower case and without
 /// punctuation: `X-Amz-Security-Token`, `access_token`, `apiKey`...
@@ -46,6 +52,10 @@ const NAME_ENDINGS: &[&str] = &[
     "passkey",
     "sessionid",
     "sessid",
+    // SharePoint and OneDrive, Google Drive, Dropbox.
+    "tempauth",
+    "resourcekey",
+    "rlkey",
 ];
 
 /// Whole names, too short or too common to be endings.
@@ -65,6 +75,10 @@ const NAMES: &[&str] = &[
     "hdnea",
     "hdnts",
     "hdntl",
+    // Akamai's `__gda__`, Discord, and several CDNs.
+    "gda",
+    "hm",
+    "sign",
 ];
 
 static HIDE: AtomicBool = AtomicBool::new(true);
@@ -90,17 +104,51 @@ pub fn follow_config() {
 }
 
 /// Whether the secrets of links saved whole may be removed now. There is no way
-/// back, so the default is not enough: `config.json` is read again, and one
-/// that cannot be read may have the setting off.
+/// back, so the default is not enough: `config.json` is read again. One that
+/// cannot be read, or that [has the setting written wrong](setting_in_doubt),
+/// may be from someone who wants it off.
 pub(crate) fn may_clean_links() -> bool {
-    hide_link_secrets() && crate::Config::saved_hide_link_secrets() == Some(true)
+    hide_link_secrets()
+        && crate::Config::saved_hide_link_secrets() == Some(true)
+        && setting_in_doubt().is_none()
+}
+
+/// The name in `config.json` that looks like `privacy.hide_link_secrets`
+/// misspelled or in the wrong place, if there is one. The links saved before
+/// are not cleaned until it is corrected or removed.
+pub fn setting_in_doubt() -> Option<String> {
+    let path = crate::Config::path().ok()?;
+    let config = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
+    name_in_doubt(&config, "")
+}
+
+fn name_in_doubt(value: &serde_json::Value, parent: &str) -> Option<String> {
+    if let Some(list) = value.as_array() {
+        return list
+            .iter()
+            .find_map(|v| name_in_doubt(v, &format!("{}[].", parent.trim_end_matches('.'))));
+    }
+    value.as_object()?.iter().find_map(|(name, value)| {
+        let path = format!("{parent}{name}");
+        match (parent, name.as_str()) {
+            ("", "privacy") if value.is_object() => return name_in_doubt(value, "privacy."),
+            ("privacy.", "hide_link_secrets") => return None,
+            _ => {}
+        }
+        let plain = plain_name(name);
+        let similar = ["privac", "hidelink", "linksecret"];
+        if parent == "privacy." || similar.iter().any(|s| plain.contains(s)) {
+            return Some(path);
+        }
+        name_in_doubt(value, &format!("{path}."))
+    })
 }
 
 /// Rewrite a text file of KGet (a log, the commands typed in the interactive
 /// mode) without what [`redact_urls_in_text`](crate::queue::redact_urls_in_text)
 /// leaves out, if it has any. Best effort: a file that cannot be read or
 /// written stays as it is.
-pub fn clean_text_file(path: &std::path::Path) {
+pub fn clean_text_file(path: &Path) {
     let Ok(bytes) = std::fs::read(path) else {
         return;
     };
@@ -192,7 +240,7 @@ fn mask_pairs(pairs: &str, depth: usize, out: &mut String) {
             };
             out.push_str(name);
             out.push('=');
-            if is_secret_name(name) && !rest[name.len() + 1..].is_empty() {
+            if is_secret(name, &rest[name.len() + 1..]) {
                 out.push_str(HIDDEN);
                 break;
             }
@@ -228,16 +276,42 @@ fn nested(value: &str, depth: usize) -> Option<String> {
         return None;
     }
     let link = urlencoding::decode(value).ok()?;
-    (link.contains("://") && link.contains(['?', '#'])).then(|| link.into_owned())
+    // With a host or without: `next=/d?token=...`.
+    let start = link.find(['?', '#'])?;
+    link[..start].contains('/').then(|| link.into_owned())
+}
+
+/// Whether `value` is hidden in a parameter called `name`.
+fn is_secret(name: &str, value: &str) -> bool {
+    // `key=pub/linux/a.iso` is the file in a bucket, not a secret.
+    !value.is_empty() && is_secret_name(name) && !(plain_name(name) == "key" && is_file_name(value))
+}
+
+/// Whether `value` ends like the name of a file. A `/` is not enough: base64
+/// has it too, but not the dot.
+fn is_file_name(value: &str) -> bool {
+    let value = urlencoding::decode(value).unwrap_or(value.into());
+    let last = value.rsplit('/').next().unwrap_or_default();
+    last.rsplit_once('.').is_some_and(|(stem, extension)| {
+        !stem.is_empty()
+            && (2..=5).contains(&extension.len())
+            && extension.bytes().all(|b| b.is_ascii_alphanumeric())
+            && extension.bytes().any(|b| b.is_ascii_alphabetic())
+            && !is_jwt(&value)
+    })
+}
+
+/// `name` in lower case and without punctuation.
+fn plain_name(name: &str) -> String {
+    let name = urlencoding::decode(name).unwrap_or(name.into());
+    name.chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
 }
 
 fn is_secret_name(name: &str) -> bool {
-    let name = urlencoding::decode(name).unwrap_or(name.into());
-    let name: String = name
-        .chars()
-        .filter(char::is_ascii_alphanumeric)
-        .map(|c| c.to_ascii_lowercase())
-        .collect();
+    let name = plain_name(name);
     NAMES.contains(&name.as_str()) || NAME_ENDINGS.iter().any(|end| name.ends_with(end))
 }
 
@@ -281,12 +355,77 @@ pub(crate) fn is_saved_link(saved: &str, mark: Option<&str>, url: &str) -> bool 
 }
 
 /// Short mark of a whole link, to tell apart two that look the same once
-/// their secrets are hidden. Only 32 bits: enough for a mix-up, too few to
-/// confirm a guess of the secret.
+/// their secrets are hidden. The `.kget` file may be in a shared folder, so the
+/// mark is an HMAC-SHA256 with a [key](mark_key) of this computer: without it,
+/// nobody can check a guess of the secret.
 fn link_mark(url: &str) -> String {
     use sha2::{Digest, Sha256};
-    let hash = Sha256::digest(url.as_bytes());
-    hash[..4].iter().map(|b| format!("{b:02x}")).collect()
+    let key = mark_key();
+    let pad = |with: u8| {
+        let mut block = [with; 64];
+        block.iter_mut().zip(key).for_each(|(b, k)| *b ^= k);
+        Sha256::new().chain_update(block)
+    };
+    let inner = pad(0x36).chain_update(url).finalize();
+    let hash = pad(0x5c).chain_update(inner).finalize();
+    hash[..8].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// File of the config directory with the key of [`link_mark`].
+const MARK_KEY_FILE: &str = "link-marks.key";
+
+type MarkKey = [u8; 32];
+
+/// The key in [`MARK_KEY_FILE`], made on first use. If it cannot be saved, it
+/// lasts as long as the process, and a partial download of a link with a secret
+/// starts over in the next one.
+fn mark_key() -> MarkKey {
+    static KEY: Mutex<Option<(PathBuf, MarkKey)>> = Mutex::new(None);
+    let dir = crate::config::config_dir().unwrap_or_default();
+    let mut known = KEY.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((of, key)) = known.as_ref()
+        && *of == dir
+    {
+        return *key;
+    }
+    let key = saved_mark_key(&dir.join(MARK_KEY_FILE)).unwrap_or_else(|_| random_key());
+    *known = Some((dir, key));
+    key
+}
+
+fn random_key() -> MarkKey {
+    let mut key = MarkKey::default();
+    // Without a source of randomness no mark may be guessed either: a mark
+    // that never matches only makes a download start over.
+    if getrandom::fill(&mut key).is_err() {
+        let state = std::hash::RandomState::new();
+        for (n, part) in key.chunks_mut(8).enumerate() {
+            part.copy_from_slice(&std::hash::BuildHasher::hash_one(&state, n).to_le_bytes());
+        }
+    }
+    key
+}
+
+fn saved_mark_key(path: &Path) -> std::io::Result<MarkKey> {
+    let read = || std::fs::read(path).map(|bytes| MarkKey::try_from(bytes).ok());
+    match read() {
+        Ok(Some(key)) => return Ok(key),
+        Ok(None) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    // Under a lock: processes that start together must end up with one key.
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let lock = std::fs::File::create(path.with_extension("lock"))?;
+    fs2::FileExt::lock_exclusive(&lock)?;
+    if let Some(key) = read().ok().flatten() {
+        return Ok(key);
+    }
+    let key = random_key();
+    crate::config::write_atomic(path, &key, true)?;
+    Ok(key)
 }
 
 #[cfg(test)]
@@ -319,11 +458,34 @@ mod tests {
                 "https://h/a#access_token=s&x=1",
                 "https://h/a#access_token=***&x=1",
             ),
+            ("https://h/a?rlkey=s&dl=1", "https://h/a?rlkey=***&dl=1"),
+            (
+                "https://h/a?id=1&resourcekey=0-s",
+                "https://h/a?id=1&resourcekey=***",
+            ),
+            ("https://h/a?tempauth=s", "https://h/a?tempauth=***"),
+            (
+                "https://h/a?ex=6&is=5&hm=s&",
+                "https://h/a?ex=6&is=5&hm=***&",
+            ),
+            ("https://h/a?sign=s&t=1", "https://h/a?sign=***&t=1"),
+            ("https://h/a?__gda__=s", "https://h/a?__gda__=***"),
+            // A key that is no file, also in base64.
+            ("https://h/a?key=ab/cd+e==", "https://h/a?key=***"),
+            ("https://h/a?key=AIza.x", "https://h/a?key=***"),
             // `;` between parameters, and inside a secret.
             ("https://h/a?v=1;token=s;t", "https://h/a?v=1;token=***"),
             ("https://h/a?token=a=b?c", "https://h/a?token=***"),
             ("h/a?token=s", "h/a?token=***"),
-            // A link in a parameter.
+            // A link in a parameter, also of the same site.
+            (
+                "https://h/a?next=%2Fd%3Ftoken%3Ds&v=1",
+                "https://h/a?next=%2Fd%3Ftoken%3D***&v=1",
+            ),
+            (
+                "https://h/a?next=/d?token=s",
+                "https://h/a?next=/d?token=***",
+            ),
             (
                 "magnet:?xt=urn:btih:abc&tr=https%3A%2F%2Ft%2Fa%3Fpasskey%3Ds&dn=x",
                 "magnet:?xt=urn:btih:abc&tr=https%3A%2F%2Ft%2Fa%3Fpasskey%3D***&dn=x",
@@ -356,6 +518,10 @@ mod tests {
             "https://h/a?monkey=1&tokens=2&keyword=x&design=y&author=z&passenger=2",
             "https://h/a?AWSAccessKeyId=x&Expires=1",
             "https://h/token/abc",
+            "https://h/a?key=pub/linux/a.iso",
+            "https://h/a?key=pub%2Fa.7z&v=1",
+            "https://h/a?code=1&ticket=2&md5=3&design=4&rhythm=5&agenda=6",
+            "https://h/a?q=what?token",
             "https://h/a?u=https%3A%2F%2Fi%2Fb%3Fv%3D1",
             "magnet:?xt=urn:btih:abc&dn=x",
             "/a/b?c",
@@ -397,5 +563,79 @@ mod tests {
         mask_link(&link);
         mask_link(&"?a=".repeat(100_000));
         link_secret_removed(&"?u=https://".repeat(100_000));
+    }
+
+    /// A change to the rules without a new version would leave the links that
+    /// were already looked at as they are.
+    #[test]
+    fn a_new_rule_needs_a_new_version() {
+        assert_eq!(
+            (NAME_ENDINGS.len(), NAMES.len(), RULES_VERSION),
+            (19, 18, 1),
+            "raise RULES_VERSION once 1.10.0 is out, then this line"
+        );
+    }
+
+    #[test]
+    fn a_setting_that_is_written_wrong_is_noticed() {
+        let doubt = |text: &str| name_in_doubt(&serde_json::from_str(text).unwrap(), "");
+        for right in [
+            "{}",
+            r#"{"privacy": {}}"#,
+            r#"{"privacy": {"hide_link_secrets": false}, "ytdlp_path": null}"#,
+        ] {
+            assert_eq!(doubt(right), None, "{right}");
+        }
+        for (wrong, name) in [
+            (r#"{"hide_link_secrets": false}"#, "hide_link_secrets"),
+            (
+                r#"{"privacy": {"hide_link_secret": false}}"#,
+                "privacy.hide_link_secret",
+            ),
+            (r#"{"privacy": {"hide": false}}"#, "privacy.hide"),
+            (r#"{"Privacy": {"hide_link_secrets": false}}"#, "Privacy"),
+            (
+                r#"{"proxy": {"privacy": {"hide_link_secrets": false}}}"#,
+                "proxy.privacy",
+            ),
+            (
+                r#"{"privacy.hide_link_secrets": false}"#,
+                "privacy.hide_link_secrets",
+            ),
+            (
+                r#"{"rules": [{"hide-link-secrets": 0}]}"#,
+                "rules[].hide-link-secrets",
+            ),
+        ] {
+            assert_eq!(doubt(wrong).as_deref(), Some(name), "{wrong}");
+        }
+        // KGet's own file, with every setting.
+        let own = serde_json::to_string(&crate::Config::default()).unwrap();
+        assert_eq!(doubt(&own), None);
+    }
+
+    /// Two processes that start together must agree on the key.
+    #[test]
+    fn the_key_of_the_marks_is_made_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sub").join(MARK_KEY_FILE);
+        let keys: Vec<_> = std::thread::scope(|s| {
+            let all: Vec<_> = (0..8)
+                .map(|_| s.spawn(|| saved_mark_key(&path).unwrap()))
+                .collect();
+            all.into_iter().map(|k| k.join().unwrap()).collect()
+        });
+        assert!(keys.iter().all(|k| *k == keys[0]) && keys[0] != MarkKey::default());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        // A damaged file is replaced.
+        std::fs::write(&path, "short").unwrap();
+        let new = saved_mark_key(&path).unwrap();
+        assert_eq!(saved_mark_key(&path).unwrap(), new);
+        assert_ne!(new, keys[0]);
     }
 }

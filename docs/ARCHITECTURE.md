@@ -224,10 +224,13 @@ link, `submit` and `repeat` answer with the RPC error -32009 and
 The cleaning of links saved whole has no way back, so `history.db` and `jobs.db`
 read `config.json` again right before it and leave everything as it is when the
 file cannot be read. Any process that opens the history does it: the app, the
-CLI or the daemon. The `notes` table of `history.db` keeps the count and the last
-row that was looked at. A `.kget` file next to a partial download has the link
-with `***` and 32 bits of a hash of the whole one, so two links that look the
-same do not continue each other's data.
+CLI or the daemon. The `notes` table of `history.db` keeps the count, the last
+row that was looked at and the version of the rules (`RULES_VERSION`: raise it
+with every new name, and all rows are cleaned again). Triggers lower that row
+when a process, even an older KGet, writes at or below it. A `.kget` file next
+to a partial download has the link with `***` and an HMAC of the whole one, with
+a key of this computer (`link-marks.key` in the config directory), so two links
+that look the same do not continue each other's data.
 
 Versioning: new event types and new fields are additive and keep `"v": 1`;
 consumers must ignore events and fields they do not know. `"v"` is bumped only

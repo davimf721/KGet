@@ -519,3 +519,108 @@ fn a_partial_download_is_continued_only_with_its_own_link() {
     assert!(text.contains("Resuming"), "{text}");
     assert_eq!(std::fs::read(dirs.path("dl/f.bin")).unwrap(), vec![1; SIZE]);
 }
+
+/// KGet 1.9 still runs, such as its daemon, after 1.10 cleaned the history. SQLite
+/// uses the numbers of deleted rows again.
+#[test]
+fn what_an_old_process_writes_later_is_cleaned_too() {
+    let dirs = Dirs::new();
+    dirs.old_files();
+    assert_eq!(dirs.cleaned(), 40);
+    let old = Connection::open(dirs.path("c/history.db")).unwrap();
+    let link = format!("https://h.example/late.zip?token={MARK}");
+    let add = |id: &str| {
+        old.execute(
+            "INSERT INTO history (id, url, filename, output_dir, status, created_at)
+             VALUES (?1, ?2, 'f', '.', 'completed', 1)",
+            params![id, link],
+        )
+        .unwrap();
+    };
+    let whole = || {
+        old.query_row(
+            "SELECT count(*) FROM history WHERE url LIKE '%' || ?1 || '%'",
+            [MARK],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap()
+    };
+
+    dirs.run(&["--history-clear", "all"]);
+    assert!(dirs.history().is_empty());
+    add("after-clear");
+    assert_eq!(whole(), 1);
+    assert_eq!(dirs.cleaned(), 41);
+    assert_eq!(whole(), 0);
+
+    // The old process deletes and adds by itself, and changes a row in place.
+    add("last");
+    dirs.history();
+    old.execute("DELETE FROM history WHERE id = 'last'", [])
+        .unwrap();
+    add("in-its-place");
+    dirs.history();
+    assert_eq!(whole(), 0);
+    old.execute(
+        "UPDATE history SET url = ?1 WHERE id = 'after-clear'",
+        [&link],
+    )
+    .unwrap();
+    dirs.history();
+    assert_eq!(whole(), 0);
+    drop(old);
+    dirs.history();
+    assert_eq!(dirs.with_secret(), [""; 0]);
+}
+
+/// A later version that knows more names looks again at what this one cleaned.
+#[test]
+fn other_rules_clean_everything_again() {
+    let dirs = Dirs::new();
+    dirs.old_files();
+    assert_eq!(dirs.cleaned(), 40);
+    let conn = Connection::open(dirs.path("c/history.db")).unwrap();
+    // Seen by a version that did not know this name, so nothing lowers the mark.
+    conn.execute_batch("DROP TRIGGER history_changed").unwrap();
+    conn.execute(
+        "UPDATE history SET url = 'https://h/a?rlkey=' || ?1 WHERE seq = 1",
+        [MARK],
+    )
+    .unwrap();
+    assert_eq!(dirs.cleaned(), 40);
+    conn.execute(
+        "UPDATE notes SET value = 0 WHERE key = 'links_clean_rules'",
+        [],
+    )
+    .unwrap();
+    assert_eq!(dirs.cleaned(), 41);
+}
+
+/// Who wrote the setting wrong wanted it off: there is no way back.
+#[test]
+fn a_misspelled_setting_cleans_nothing_and_is_told() {
+    for (config, name) in [
+        (
+            r#"{"privacy": {"hide_link_secret": false}}"#,
+            "privacy.hide_link_secret",
+        ),
+        (r#"{"hide_link_secrets": false}"#, "hide_link_secrets"),
+    ] {
+        let dirs = Dirs::new();
+        dirs.old_files();
+        dirs.config(config);
+        assert_eq!(dirs.cleaned(), 0, "{config}");
+        assert!(dirs.with_secret().contains(&"history.db".to_string()));
+        // Shown with the secret hidden all the same.
+        let shown = dirs.run(&["--history", "--json", "--history-limit", "0"]);
+        assert!(!shown.contains(MARK));
+        let told = dirs.run(&["config", "privacy"]);
+        assert!(
+            told.contains(&format!("config.json has `{name}`")),
+            "{told}"
+        );
+        // Corrected.
+        dirs.config("{}");
+        assert_eq!(dirs.cleaned(), 40);
+    }
+}

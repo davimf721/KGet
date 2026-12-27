@@ -25,8 +25,11 @@ download completes; only your user can read these files.
 
 **Updating from KGet 1.9 or older cleans the links that are already saved.** The first time KGet 1.10 opens the
 history, it removes the secrets from the old links in `history.db`, in what is left of `history.json`
-(`history.json.bak`), in the daemon's completed downloads and in its log. **This cannot be undone**, and there is no
-copy, because the copy would have the secrets. KGet tells you once how many links it cleaned.
+(`history.json.bak`, `history.json.corrupt`), in the daemon's completed downloads and its log, and in the commands
+typed in the interactive mode (`repl_history.txt`). **Downloads that failed or were cancelled are cleaned too**, if
+they are only in the history: to try one again, copy its link from the site. Only what is still in a queue keeps its
+link. **This cannot be undone**, and there is no copy, because the copy would have the secrets. KGet tells you once
+how many links it cleaned.
 
 To keep whole links, turn this off **before updating**. KGet 1.9 has no command for it:
 
@@ -42,8 +45,9 @@ To keep whole links, turn this off **before updating**. KGet 1.9 has no command 
    }
    ```
 
-   If the file already has settings, add only the `"privacy"` line inside the outer braces, with a comma between it and
-   the next setting.
+   If the file already has settings, add only the `"privacy"` line inside the outer braces, with a comma between it
+   and the next setting. Copy the names exactly. If KGet finds a similar name, or this one in the wrong place, it
+   cleans nothing until you correct it, and `kget config privacy` tells you.
 3. Update right away, before using KGet 1.9 again: it does not know this setting, and `--save-config` or `config set` in
    its interactive mode write the file without it.
 
