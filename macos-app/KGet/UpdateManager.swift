@@ -56,6 +56,8 @@ final class UpdateManager: ObservableObject {
     }
     var quit: () -> Void = { NSApp.terminate(nil) }
 
+    /// The person asked for the last check, so its answer always shows.
+    private var wasAsked = false
     /// The person already clicked Update, so Retry may download.
     private var wantsUpdate = false
     private var updater: Process?
@@ -98,13 +100,18 @@ final class UpdateManager: ObservableObject {
     /// failure, such as being offline.
     func check(quietly: Bool = false, now: Date = Date()) {
         switch state {
-        case .checking, .downloading, .restarting: return
+        case .checking:
+            // Asked for while the one of the opening runs: that one answers.
+            if !quietly { wasAsked = true }
+            return
+        case .downloading, .restarting: return
         case .ready:
             isPutOff = false
             return
         default: break
         }
         isPutOff = false
+        wasAsked = !quietly
         wantsUpdate = false
         state = .checking
         var result: State?
@@ -123,10 +130,10 @@ final class UpdateManager: ObservableObject {
             guard let self, self.state == .checking else { return }
             let result = result ?? .failed($0 ?? Self.unknownError)
             if case .failed = result {
-                self.state = quietly ? .idle : result
+                self.state = self.wasAsked ? result : .idle
             } else {
                 self.defaults.set(now, forKey: Keys.lastCheck)
-                self.state = quietly && result == .upToDate ? .idle : result
+                self.state = !self.wasAsked && result == .upToDate ? .idle : result
             }
         })
     }
@@ -373,11 +380,17 @@ struct UpdateNotice: View {
 }
 
 extension UpdateManager {
-    /// News that nobody asked for, against an update under way or that failed.
-    var canWait: Bool {
+    /// Whether the notice shows with this problem of the queue. Only news that
+    /// nobody asked for waits, and only for a queue that does not work or an
+    /// error: an old queue may stay for weeks.
+    func showsNotice(with problem: QueueProblem?) -> Bool {
+        switch problem {
+        case nil, .old, .noTorrent: return true
+        case .unavailable, .error: break
+        }
         switch state {
-        case .idle, .checking, .upToDate, .available, .updated: return true
-        case .downloading, .ready, .restarting, .failed: return false
+        case .idle, .checking, .upToDate, .available, .updated: return wasAsked
+        case .downloading, .ready, .restarting, .failed: return true
         }
     }
 

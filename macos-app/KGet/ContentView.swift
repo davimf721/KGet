@@ -659,14 +659,14 @@ struct HistoryRowView: View {
 // MARK: - Notices
 
 /// The notices of the window and of the menu bar panel. A queue that does not
-/// work comes before the news of a version: with both, and a link to paste,
-/// little was left for the list in the smallest window.
+/// work comes before the news of a version that nobody asked for: with both,
+/// and a link to paste, little was left for the list in the smallest window.
 struct Notices: View {
     @EnvironmentObject var updates: UpdateManager
     @EnvironmentObject var downloadManager: DownloadManager
 
     var body: some View {
-        if downloadManager.queueProblem == nil || !updates.canWait { UpdateNotice() }
+        if updates.showsNotice(with: downloadManager.queueProblem) { UpdateNotice() }
         QueueNotice()
     }
 }

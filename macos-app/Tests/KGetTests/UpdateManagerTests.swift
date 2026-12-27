@@ -94,8 +94,40 @@ final class UpdateManagerTests: XCTestCase {
         downloads.queueError = nil
         updates.check() // there is no kget-bin
         XCTAssertNotNil(updates.noticeText)
-        XCTAssertFalse(updates.canWait, "a failure shows also with a queue problem")
+        XCTAssertTrue(updates.showsNotice(with: .error("x")), "a failure shows also with a queue problem")
         try check("update")
+    }
+
+    func testACheckThatWasAskedForAnswersAlsoWithAQueueProblem() throws {
+        let downloads = DownloadManager()
+        downloads.queueError = "x"
+        XCTAssertEqual(downloads.queueProblem, .error("x"))
+        let upToDate = #"echo '{"v":1,"event":"update","current":"1.0.0","latest":"1.0.0","newer":false}'"#
+        try fake(check: upToDate)
+        updates.check()
+        waitFor(.upToDate)
+        XCTAssertTrue(updates.showsNotice(with: downloads.queueProblem))
+
+        // Asked for while the check of the opening still runs.
+        try fake(check: "while [ ! -e go ] && [ -e args ]; do sleep 0.05; done; \(upToDate)")
+        updates = makeManager()
+        updates.check(quietly: true)
+        updates.check()
+        FileManager.default.createFile(atPath: dir.appendingPathComponent("go").path, contents: nil)
+        waitFor(.upToDate)
+        XCTAssertTrue(updates.showsNotice(with: downloads.queueProblem))
+    }
+
+    func testNewsWaitOnlyForAQueueThatDoesNotWork() throws {
+        try fake()
+        updates.check(quietly: true)
+        waitFor(.available(version: "2.0.0"))
+        for problem in [nil, .old(version: "1.9.3"), .noTorrent] as [QueueProblem?] {
+            XCTAssertTrue(updates.showsNotice(with: problem), "\(String(describing: problem))")
+        }
+        for problem in [.unavailable("x"), .error("x")] as [QueueProblem] {
+            XCTAssertFalse(updates.showsNotice(with: problem), "\(problem)")
+        }
     }
 
     func testNothingIsDownloadedBeforeTheClickAndTheAppQuitsOnlyAfterRestart() throws {
@@ -109,13 +141,12 @@ final class UpdateManagerTests: XCTestCase {
         """)
         updates.check()
         waitFor(.available(version: "2.0.0"))
-        XCTAssertTrue(updates.canWait, "only news: a queue problem comes first")
         XCTAssertEqual(updates.releasePage.absoluteString, "https://example.com/v2")
         XCTAssertEqual(text("args"), "--check-update --jsonl\n")
 
         updates.update()
         waitFor(.downloading(version: "2.0.0", fraction: 0.5))
-        XCTAssertFalse(updates.canWait)
+        XCTAssertTrue(updates.showsNotice(with: .error("x")))
         FileManager.default.createFile(atPath: dir.appendingPathComponent("go").path, contents: nil)
         waitFor(.ready(version: "2.0.0"))
         XCTAssertTrue(text("args").contains("--wait-pid \(ProcessInfo.processInfo.processIdentifier)"))

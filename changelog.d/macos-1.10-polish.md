@@ -2,18 +2,18 @@
 
 ### en
 - **macOS app:** the same names as in the Windows and Linux app (**Retry**, **Download Again**, **Remove**), sizes use
-  the same base as speeds (1 KB is 1024 bytes), so Finder shows slightly larger numbers, and a problem with the queue
-  is shown before the news of a version, which leaves more room for the list.
+  the same base as speeds (1 KB is 1024 bytes), so Finder shows slightly larger numbers, and a queue that does not
+  work is shown before the news of a version, which leaves more room for the list.
 
 ### pt-BR
 - **App do macOS:** os mesmos nomes do app de Windows e Linux (**Retry**, **Download Again**, **Remove**), os tamanhos
-  usam a mesma base das velocidades (1 KB são 1024 bytes), então o Finder mostra números um pouco maiores, e um
-  problema com a fila aparece antes do aviso de versão nova, o que deixa mais espaço para a lista.
+  usam a mesma base das velocidades (1 KB são 1024 bytes), então o Finder mostra números um pouco maiores, e uma
+  fila que não funciona aparece antes do aviso de versão nova, o que deixa mais espaço para a lista.
 
 ### es
 - **App de macOS:** los mismos nombres que en la app de Windows y Linux (**Retry**, **Download Again**, **Remove**), los
   tamaños usan la misma base que las velocidades (1 KB son 1024 bytes), por lo que Finder muestra números algo mayores,
-  y un problema con la cola aparece antes del aviso de versión nueva, lo que deja más espacio para la lista.
+  y una cola que no funciona aparece antes del aviso de versión nueva, lo que deja más espacio para la lista.
 
 ## Fixed
 
