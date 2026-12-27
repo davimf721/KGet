@@ -472,8 +472,9 @@ kget config privacy                               # the setting, and how many ol
 
 User names and passwords in front of the host (`https://user:password@host/`) are never shown or kept in the history,
 with either setting. Secrets are recognized by the name of the parameter, so one in the path of a link or in a
-parameter with an unusual name is not hidden. A damaged history that KGet put aside (`history.db.corrupt`) is not
-cleaned.
+parameter with an unusual name is not hidden. A link inside a parameter is looked into too, but not one without a `/`
+or encoded twice. A `key` that is a file name (`key=pub/a.iso`) stays. A damaged history that KGet put aside
+(`history.db.corrupt`) is not cleaned.
 
 ### HTTP/2 and HTTP/3
 

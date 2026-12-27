@@ -414,9 +414,10 @@ kget config privacy                               # la opción y cuántos enlace
 ```
 
 El usuario y la contraseña delante del host (`https://usuario:clave@host/`) nunca se muestran ni quedan en el
-historial, con cualquier valor de la opción. El secreto se reconoce por el nombre del parámetro: uno que esté en la ruta
-del enlace, o en un parámetro con un nombre poco común, no se oculta. Un historial dañado que KGet apartó
-(`history.db.corrupt`) no se limpia.
+historial, con cualquier valor de la opción. El secreto se reconoce por el nombre del parámetro: uno que esté en la
+ruta del enlace, o en un parámetro con un nombre poco común, no se oculta. Un enlace dentro de un parámetro también se
+examina, pero no uno sin `/` o codificado dos veces. Un `key` que es un nombre de archivo (`key=pub/a.iso`) se
+conserva. Un historial dañado que KGet apartó (`history.db.corrupt`) no se limpia.
 
 ### HTTP/2 y HTTP/3
 

@@ -30,7 +30,7 @@ const HIDDEN_JWT: &str = "eyJ***";
 const MAX_DEPTH: usize = 4;
 
 /// Raised with every change to what is hidden ([`NAME_ENDINGS`], [`NAMES`],
-/// [`is_secret`]...), so that the links already saved are looked at again.
+/// [`FILE_EXTENSIONS`], [`is_secret`]...), so that the links already saved are looked at again.
 pub(crate) const RULES_VERSION: i64 = 1;
 
 /// Endings of the names that hold a secret, in lower case and without
@@ -79,6 +79,35 @@ const NAMES: &[&str] = &[
     "gda",
     "hm",
     "sign",
+];
+
+/// Endings of file names, for [`is_file_name`].
+#[rustfmt::skip]
+const FILE_EXTENSIONS: &[&str] = &[
+    // Archives and packages
+    "zip", "7z", "rar", "tar", "gz", "tgz", "bz2", "tbz2", "xz", "txz", "zst", "lz4", "br", "cab",
+    "cpio", "deb", "rpm", "apk", "aab", "xapk", "ipa", "exe", "msi", "msix", "pkg", "appimage",
+    "flatpak", "snap", "jar", "war", "whl", "gem", "crate", "nupkg", "vsix", "crx", "xpi",
+    // Disks and firmware
+    "iso", "img", "dmg", "vhd", "vhdx", "vmdk", "vdi", "ova", "ovf", "qcow2", "bin", "rom", "uf2",
+    // Video, audio and subtitles
+    "mp4", "mkv", "webm", "avi", "mov", "m4v", "flv", "wmv", "mpg", "mpeg", "ts", "m2ts", "3gp",
+    "ogv", "m3u8", "mpd", "m4s", "mp3", "flac", "wav", "ogg", "oga", "opus", "m4a", "m4b", "aac",
+    "wma", "aiff", "alac", "mid", "srt", "vtt", "ass",
+    // Images and design
+    "jpg", "jpeg", "png", "gif", "webp", "avif", "heic", "bmp", "tif", "tiff", "svg", "ico", "raw",
+    "dng", "psd", "ai", "eps", "blend", "stl", "obj", "fbx", "glb", "gltf", "ttf", "otf", "woff",
+    "woff2",
+    // Documents and books
+    "pdf", "epub", "mobi", "azw3", "djvu", "cbz", "cbr", "doc", "docx", "xls", "xlsx", "ppt",
+    "pptx", "odt", "ods", "odp", "rtf", "txt", "md", "tex", "html", "htm",
+    // Data, models and code
+    "csv", "tsv", "json", "jsonl", "ndjson", "xml", "yaml", "yml", "toml", "ini", "conf", "log",
+    "sql", "db", "sqlite", "parquet", "arrow", "avro", "h5", "hdf5", "nc", "npy", "npz", "pkl",
+    "pt", "pth", "onnx", "gguf", "ggml", "safetensors", "ckpt", "tflite", "shp", "kml", "gpx",
+    "geojson", "pbf", "bak", "dump", "js", "css", "wasm", "py", "sh", "rs", "cpp", "java",
+    // Beside a download
+    "torrent", "metalink", "meta4", "nzb", "sha1", "sha256", "sha512", "md5", "asc", "sig",
 ];
 
 static HIDE: AtomicBool = AtomicBool::new(true);
@@ -287,17 +316,19 @@ fn is_secret(name: &str, value: &str) -> bool {
     !value.is_empty() && is_secret_name(name) && !(plain_name(name) == "key" && is_file_name(value))
 }
 
-/// Whether `value` ends like the name of a file. A `/` is not enough: base64
-/// has it too, but not the dot.
+/// Whether `value` ends like the name of a file. A `/` is not enough, base64
+/// has it too, and neither is any ending: `id.k3y` may be a secret.
 fn is_file_name(value: &str) -> bool {
     let value = urlencoding::decode(value).unwrap_or(value.into());
-    let last = value.rsplit('/').next().unwrap_or_default();
-    last.rsplit_once('.').is_some_and(|(stem, extension)| {
-        !stem.is_empty()
-            && (2..=5).contains(&extension.len())
-            && extension.bytes().all(|b| b.is_ascii_alphanumeric())
-            && extension.bytes().any(|b| b.is_ascii_alphabetic())
-            && !is_jwt(&value)
+    let name = value.rsplit('/').next().unwrap_or_default();
+    // A part of a split file, `a.7z.001`.
+    let name = match name.rsplit_once('.') {
+        Some((whole, part)) if part.len() == 3 && part.bytes().all(|b| b.is_ascii_digit()) => whole,
+        _ => name,
+    };
+    name.rsplit_once('.').is_some_and(|(stem, extension)| {
+        let extension = extension.to_ascii_lowercase();
+        !stem.is_empty() && FILE_EXTENSIONS.contains(&extension.as_str())
     })
 }
 
@@ -473,6 +504,12 @@ mod tests {
             // A key that is no file, also in base64.
             ("https://h/a?key=ab/cd+e==", "https://h/a?key=***"),
             ("https://h/a?key=AIza.x", "https://h/a?key=***"),
+            ("https://h/a?key=abc123.Zx9Q", "https://h/a?key=***"),
+            ("https://h/a?key=user.k3y", "https://h/a?key=***"),
+            (
+                "https://h/a?key=.zip&key=x.001",
+                "https://h/a?key=***&key=***",
+            ),
             // `;` between parameters, and inside a secret.
             ("https://h/a?v=1;token=s;t", "https://h/a?v=1;token=***"),
             ("https://h/a?token=a=b?c", "https://h/a?token=***"),
@@ -520,6 +557,9 @@ mod tests {
             "https://h/token/abc",
             "https://h/a?key=pub/linux/a.iso",
             "https://h/a?key=pub%2Fa.7z&v=1",
+            "https://h/a?key=A.ISO&v=1",
+            "https://h/a?key=a.tar.gz",
+            "https://h/a?key=a.7z.001",
             "https://h/a?code=1&ticket=2&md5=3&design=4&rhythm=5&agenda=6",
             "https://h/a?q=what?token",
             "https://h/a?u=https%3A%2F%2Fi%2Fb%3Fv%3D1",
@@ -570,8 +610,8 @@ mod tests {
     #[test]
     fn a_new_rule_needs_a_new_version() {
         assert_eq!(
-            (NAME_ENDINGS.len(), NAMES.len(), RULES_VERSION),
-            (19, 18, 1),
+            [NAME_ENDINGS.len(), NAMES.len(), FILE_EXTENSIONS.len()],
+            [19, 18, 189],
             "raise RULES_VERSION once 1.10.0 is out, then this line"
         );
     }

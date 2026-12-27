@@ -412,7 +412,9 @@ kget config privacy                               # a opção e quantos links an
 
 Usuário e senha antes do host (`https://usuario:senha@host/`) nunca são mostrados nem ficam no histórico, com qualquer
 valor da opção. O segredo é reconhecido pelo nome do parâmetro: um que esteja no caminho do link, ou num parâmetro com
-nome incomum, não é escondido. Um histórico danificado que o KGet separou (`history.db.corrupt`) não é limpo.
+nome incomum, não é escondido. Um link dentro de um parâmetro também é examinado, mas não um sem `/` ou codificado duas
+vezes. Um `key` que é nome de arquivo (`key=pub/a.iso`) continua. Um histórico danificado que o KGet separou
+(`history.db.corrupt`) não é limpo.
 
 ### HTTP/2 e HTTP/3
 
