@@ -393,16 +393,19 @@ pub fn run_job(
     ctx: &RunContext,
     reporter: &Reporter,
 ) -> Result<Outcome, BoxError> {
-    run_job_with(job, ctx, reporter, &|_| {})
+    run_job_with(job, ctx, reporter, &|_| {}, &|_| {})
 }
 
 /// [`run_job`], with `place` called once the smart rules chose the folder and
-/// before anything is written: it may change the job's output.
+/// before anything is written: it may change the job's output. `named` is
+/// called when a file this job downloaded has its final name, before its
+/// checksum is known.
 pub(crate) fn run_job_with(
     job: &DownloadJob,
     ctx: &RunContext,
     reporter: &Reporter,
     place: &dyn Fn(&mut DownloadJob),
+    named: &dyn Fn(&Path),
 ) -> Result<Outcome, BoxError> {
     let proto = job.protocol();
     if let Some(flag) = &ctx.cancel_aware {
@@ -498,6 +501,9 @@ pub(crate) fn run_job_with(
                 // file in the place of the one this job downloaded.
                 if let Outcome::Saved(Some(path)) = &outcome {
                     existed = kept || untouched_since(path, job_started);
+                    if !existed {
+                        named(path);
+                    }
                 }
                 // Checksums and dedupe apply to single files, not hf:// directories.
                 if let Outcome::Saved(Some(path)) = &outcome

@@ -300,6 +300,8 @@ impl Service {
                     // its name.
                     let mut numbers = crate::guard::lock(&self.inner.submit_lock);
                     let job = self.build_job_with(params, &mut numbers)?;
+                    #[cfg(test)]
+                    tests::hold_submit(&job);
                     let url = redact_url(&job.url);
                     (m.submit_scheduled(job, at), url)
                 };
@@ -1528,7 +1530,7 @@ mod tests {
 
     /// A queue saved by an older version, which gave both jobs one name.
     #[test]
-    fn a_restored_job_does_not_replace_a_newer_file() {
+    fn a_restored_job_does_not_replace_the_file_of_another() {
         use wiremock::matchers::path;
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -1544,14 +1546,18 @@ mod tests {
         let (s, dir) = service();
         let m = &s.inner.manager;
         let file = dir.path().canonicalize().unwrap().join("f.bin");
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
-        // `created`: when the job was submitted; `saved`: it wrote the file.
-        let run = |id: u64, created: u64, saved: bool| {
+        // `replaces`: `None` in a queue of an older version. `part`: the job
+        // had not finished when the daemon died.
+        let run = |id: u64, state: &str, replaces: Option<bool>, part: bool| {
             std::fs::write(&file, "theirs").unwrap();
-            let info: JobInfo = serde_json::from_value(json!({
+            // A file keeps its date when it is moved here.
+            let old = std::time::SystemTime::now() - Duration::from_secs(30 * 86_400);
+            let theirs = std::fs::File::options().write(true).open(&file).unwrap();
+            theirs.set_modified(old).unwrap();
+            if part {
+                std::fs::write(dir.path().join("f.bin.part"), "mi").unwrap();
+            }
+            let mut info = json!({
                 "id": id,
                 "job": {
                     "url": format!("{}/f.bin", server.uri()),
@@ -1559,15 +1565,18 @@ mod tests {
                     "overwrite": "overwrite",
                 },
                 "protocol": "http",
-                "state": "failed",
-                "created_at": created,
+                "state": state,
+                "created_at": 1_798_000_000,
                 "progress": crate::jobs::JobProgress::default(),
-                "path": saved.then_some(&file),
                 "handed_off": false,
-            }))
-            .unwrap();
-            assert!(m.restore(info));
-            m.resume(id).unwrap();
+            });
+            if let Some(replaces) = replaces {
+                info["replaces"] = replaces.into();
+            }
+            assert!(m.restore(serde_json::from_value(info).unwrap()));
+            if state == "failed" {
+                m.resume(id).unwrap();
+            }
             let done = m.wait(id, Some(Duration::from_secs(20))).unwrap();
             assert_eq!(done.state, DownloadState::Completed, "{:?}", done.error);
             m.remove(id).unwrap();
@@ -1577,44 +1586,190 @@ mod tests {
             assert_eq!(kept, path != file);
             kept
         };
-        assert!(run(1, now - 60, false), "it came after the job");
-        assert!(!run(2, now + 60, false), "the job was to replace it");
-        assert!(!run(3, now - 60, true), "the job's own file");
+        assert!(run(1, "failed", None, false), "saved by an older version");
+        assert!(run(2, "failed", Some(false), false), "the name was free");
+        assert!(!run(3, "failed", Some(true), false), "it was to replace it");
+        // The daemon died after the file got its name, or before.
+        assert!(!run(4, "running", Some(false), false), "the job's own file");
+        assert!(
+            !run(5, "verifying", Some(false), false),
+            "the job's own file"
+        );
+        assert!(run(6, "running", Some(false), true), "it had a .part");
+    }
+
+    /// The name was free when the job got it.
+    #[test]
+    fn a_waiting_job_does_not_replace_a_file_put_there_meanwhile() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let server = rt.block_on(wiremock::MockServer::start());
+        let body = wiremock::ResponseTemplate::new(200).set_body_string("mine");
+        rt.block_on(
+            wiremock::Mock::given(wiremock::matchers::any())
+                .respond_with(body)
+                .mount(&server),
+        );
+        let (s, dir) = service();
+        let (m, clock) = clocked_manager(1_000);
+        let s = Service::new(m, s.inner.policy.clone());
+        let p = json!({ "url": format!("{}/f.bin", server.uri()), "scheduled_at": 2_000 });
+        let id = s.handle("submit", p).unwrap()["id"].take();
+        let file = dir.path().join("f.bin");
+        std::fs::write(&file, "theirs").unwrap();
+        clock.store(3_000, Ordering::SeqCst);
+        s.inner.manager.poll_schedule();
+        let done = s.handle("wait", json!({ "id": id, "timeout_secs": 20 }));
+        let path = done.unwrap()["job"]["path"].as_str().unwrap().to_string();
+        assert!(path.ends_with("f (1).bin"), "{path}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "theirs");
+    }
+
+    /// The server of the checksum fails once: the file stays, not checked,
+    /// and the job downloads it again in its place.
+    #[test]
+    fn a_resumed_job_replaces_the_file_it_could_not_check() {
+        use wiremock::matchers::path;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let sum = hex::encode(&<sha2::Sha256 as sha2::Digest>::digest(b"mine")[..]);
+        let server = rt.block_on(async {
+            let server = MockServer::start().await;
+            let ok = |body: String| ResponseTemplate::new(200).set_body_string(body);
+            Mock::given(path("/f.bin"))
+                .respond_with(ok("mine".into()))
+                .mount(&server)
+                .await;
+            // Twice: the second time after a restart.
+            Mock::given(path("/f.bin.sha256"))
+                .respond_with(ResponseTemplate::new(503))
+                .up_to_n_times(2)
+                .mount(&server)
+                .await;
+            Mock::given(path("/f.bin.sha256"))
+                .respond_with(ok(format!("{sum}  f.bin\n")))
+                .mount(&server)
+                .await;
+            server
+        });
+        let (s, dir) = service();
+        let m = &s.inner.manager;
+        let url = format!("{}/f.bin", server.uri());
+        let p = json!({ "url": url, "checksum_url": format!("{url}.sha256"), "retries": 1 });
+        let id = s.handle("submit", p).unwrap()["id"].as_u64().unwrap();
+        let wait = || m.wait(id, Some(Duration::from_secs(20))).unwrap();
+        assert_eq!(wait().state, DownloadState::Failed);
+        m.resume(id).unwrap();
+        assert_eq!(wait().state, DownloadState::Failed);
+        // As the store writes and reads it.
+        let saved = serde_json::to_string(&m.remove(id).unwrap()).unwrap();
+        assert!(m.restore(serde_json::from_str(&saved).unwrap()));
+        m.resume(id).unwrap();
+        let done = wait();
+        assert_eq!(done.state, DownloadState::Completed, "{:?}", done.error);
+        let names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["f.bin"]);
+    }
+
+    /// A `.part` with no `.kget` beside it does not say whose it is.
+    #[test]
+    fn a_job_that_never_started_does_not_continue_the_part_of_another() {
+        use wiremock::{Mock, MockServer, Request, ResponseTemplate, matchers::any};
+
+        let mine = "m".repeat(4000);
+        let body = mine.clone();
+        let answer = move |r: &Request| {
+            let range = r.headers.get("range").and_then(|v| v.to_str().ok());
+            let from = range
+                .and_then(|v| v.strip_prefix("bytes=")?.split('-').next())
+                .and_then(|n| n.parse::<usize>().ok());
+            match from {
+                Some(n) => ResponseTemplate::new(206)
+                    .insert_header("content-range", format!("bytes {n}-3999/4000"))
+                    .set_body_string(&body[n..]),
+                None => ResponseTemplate::new(200).set_body_string(&body[..]),
+            }
+        };
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let server = rt.block_on(MockServer::start());
+        rt.block_on(Mock::given(any()).respond_with(answer).mount(&server));
+        for advanced in [false, true] {
+            let (s, dir) = service();
+            let m = &s.inner.manager;
+            let p = json!({
+                "url": format!("{}/f.bin", server.uri()),
+                "scheduled_at": m.now() + 3600,
+                "advanced": advanced,
+            });
+            let id = s.handle("submit", p).unwrap()["id"].as_u64().unwrap();
+            m.pause(id).unwrap();
+            let mut info = m.remove(id).unwrap();
+            info.scheduled_at = None;
+            std::fs::write(dir.path().join("f.bin.part"), "t".repeat(1000)).unwrap();
+            assert!(m.restore(info));
+            m.resume(id).unwrap();
+            let done = m.wait(id, Some(Duration::from_secs(20))).unwrap();
+            assert_eq!(done.state, DownloadState::Completed, "{:?}", done.error);
+            let got = std::fs::read_to_string(done.path.unwrap()).unwrap();
+            assert!(got == mine, "advanced={advanced}: another file's bytes");
+        }
+    }
+
+    /// Asked for when the file was there: also after a pause.
+    #[test]
+    fn a_job_knows_whether_it_replaces_a_file() {
+        let (s, _dir) = service();
+        let later = s.inner.manager.now() + 3600;
+        std::fs::write(s.inner.policy.root().join("old.bin"), "old").unwrap();
+        let replaces = |name: &str, more: Value| {
+            let mut p = json!({ "url": format!("https://h/{name}"), "scheduled_at": later });
+            let more = more.as_object().unwrap().clone();
+            p.as_object_mut().unwrap().extend(more);
+            s.handle("submit", p).unwrap()["replaces"] == true
+        };
+        assert!(!replaces("old.bin", json!({})), "it gets a free name");
+        assert!(replaces("old.bin", json!({ "overwrite": "overwrite" })));
+        assert!(!replaces("new.bin", json!({ "overwrite": "overwrite" })));
+        assert!(replaces("old.bin", json!({ "resume": true })));
+        assert!(!replaces("old.bin", json!({ "overwrite": "skip" })));
+    }
+
+    /// The submit of a job of this host takes a while (test builds only).
+    const SLOW_SUBMIT: &str = "https://slow-submit.test/";
+
+    pub(super) fn hold_submit(job: &DownloadJob) {
+        if job.url.starts_with(SLOW_SUBMIT) {
+            std::thread::sleep(Duration::from_millis(100));
+        }
     }
 
     /// Two programs may add downloads at the same moment.
     #[test]
     fn jobs_submitted_at_the_same_time_get_their_own_files() {
-        const CLIENTS: usize = 8;
-        const EACH: usize = 40;
+        const CLIENTS: usize = 4;
         let (s, _dir) = service();
         let later = s.inner.manager.now() + 3600;
         let together = std::sync::Barrier::new(CLIENTS);
+        let submit = |client: usize| {
+            together.wait();
+            let url = format!("{SLOW_SUBMIT}{client}/f.bin");
+            let p = json!({ "url": url, "scheduled_at": later });
+            let job = s.handle("submit", p).unwrap();
+            job["job"]["output"].as_str().unwrap().to_string()
+        };
         let mut outputs: Vec<String> = std::thread::scope(|scope| {
+            let submit = &submit;
             let clients: Vec<_> = (0..CLIENTS)
-                .map(|client| {
-                    let (s, together) = (&s, &together);
-                    scope.spawn(move || {
-                        let mut outputs = Vec::new();
-                        for i in 0..EACH {
-                            together.wait();
-                            let url = format!("https://h/{client}/{i}/f.bin");
-                            let p = json!({ "url": url, "scheduled_at": later });
-                            let job = s.handle("submit", p).unwrap();
-                            outputs.push(job["job"]["output"].as_str().unwrap().to_string());
-                        }
-                        outputs
-                    })
-                })
+                .map(|client| scope.spawn(move || submit(client)))
                 .collect();
-            clients
-                .into_iter()
-                .flat_map(|c| c.join().unwrap())
-                .collect()
+            clients.into_iter().map(|c| c.join().unwrap()).collect()
         });
         outputs.sort();
         outputs.dedup();
-        assert_eq!(outputs.len(), CLIENTS * EACH, "two jobs share a file");
+        assert_eq!(outputs.len(), CLIENTS, "two jobs share a file: {outputs:?}");
     }
 
     #[test]

@@ -291,6 +291,21 @@ fn sftp_pause_cancel_and_resume_against_a_local_sshd() {
     assert!(kept > 0 && kept < SIZE as u64, "partial file kept: {kept}");
     assert!(!out.exists());
 
+    // A job paused before it started does not continue a `.part` that is
+    // already there: it is of another link.
+    let (j, out) = job("never-started.bin");
+    let id = m.submit_scheduled(j, Some(m.now() + 3600));
+    m.pause(id).unwrap();
+    let mut info = m.remove(id).unwrap();
+    info.scheduled_at = None;
+    let part = kget::download::part_path_for(&out);
+    std::fs::write(part, vec![b'T'; 100_000]).unwrap();
+    assert!(m.restore(info));
+    m.resume(id).unwrap();
+    let info = m.wait(id, Some(Duration::from_secs(60))).unwrap();
+    assert_eq!(info.state, DownloadState::Completed, "{:?}", info.error);
+    assert!(std::fs::read(&out).unwrap() == data, "another file's bytes");
+
     // `--sha256` is computed from the file, not taken on trust (KGE-105):
     // the right hash passes, a wrong one fails and removes the file.
     let real = kget::checksum::compute_checksum(&remote, &kget::ChecksumAlgorithm::Sha256).unwrap();

@@ -244,6 +244,58 @@ fn ftp_pause_stops_mid_file_and_resume_continues_at_the_offset() {
     );
 }
 
+/// Two servers have a `file.bin`. The first download is cancelled half way;
+/// the second is paused before it starts, and the daemon restarts.
+#[test]
+fn ftp_never_continues_the_partial_file_of_another_link() {
+    use kget::daemon::{PathPolicy, service::Service};
+    let theirs = FtpServer::start(Arc::new(vec![b'T'; SIZE]), None);
+    let mine = FtpServer::start(Arc::new(vec![b'M'; SIZE]), None);
+    // Whether the cancelled job is still in the list.
+    for listed in [true, false] {
+        let dir = TempDir::new().unwrap();
+        let m = manager();
+        let policy = PathPolicy::new(dir.path(), false).unwrap();
+        let s = Service::new(m.clone(), policy);
+        let submit = |url: String, at: Option<u64>| {
+            let p = serde_json::json!({ "url": url, "scheduled_at": at });
+            let job = s.handle("submit", p).unwrap();
+            let output = job["job"]["output"].as_str().unwrap();
+            (job["id"].as_u64().unwrap(), PathBuf::from(output))
+        };
+        let (first, first_out) = submit(theirs.url("file.bin"), None);
+        wait_for("256 KiB", Duration::from_secs(20), || {
+            part_len(&first_out) >= 256 * 1024
+        });
+        m.cancel(first).unwrap();
+        m.wait(first, Some(Duration::from_secs(20))).unwrap();
+        let kept = part_len(&first_out);
+        if !listed {
+            m.remove(first).unwrap();
+        }
+
+        let (second, out) = submit(mine.url("file.bin"), Some(m.now() + 3600));
+        assert_eq!(out != first_out, listed, "{out:?}");
+        m.pause(second).unwrap();
+        let mut info = m.remove(second).unwrap();
+        info.scheduled_at = None;
+        if listed {
+            // An older version gave both the same name.
+            info.job.output = Some(first_out.to_string_lossy().into_owned());
+        }
+        assert!(m.restore(info));
+        m.resume(second).unwrap();
+        let done = m.wait(second, Some(Duration::from_secs(30))).unwrap();
+        assert_eq!(done.state, DownloadState::Completed, "{:?}", done.error);
+        let got = std::fs::read(done.path.unwrap()).unwrap();
+        let foreign = got.iter().filter(|b| **b != b'M').count();
+        assert_eq!((got.len(), foreign), (SIZE, 0), "listed: {listed}");
+        if listed {
+            assert_eq!(part_len(&first_out), kept, "the first can go on");
+        }
+    }
+}
+
 #[test]
 fn ftp_cancel_stops_mid_file_and_keeps_the_partial_file() {
     let server = FtpServer::start(payload(), None);
