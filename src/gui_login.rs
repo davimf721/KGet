@@ -189,7 +189,7 @@ impl LoginDialog {
     pub fn show(&mut self, ctx: &egui::Context, c: &Colors) -> Option<LoginOutcome> {
         let mut open = true;
         let mut outcome = None;
-        egui::Window::new("Log in")
+        egui::Window::new("Log In")
             .collapsible(false)
             .resizable(false)
             .default_width(380.0)
@@ -206,7 +206,7 @@ impl LoginDialog {
                     .num_columns(2)
                     .spacing([10.0, 8.0])
                     .show(ui, |ui| {
-                        ui.label("User");
+                        ui.label("User name");
                         let user =
                             ui.add(egui::TextEdit::singleline(&mut self.user).desired_width(240.0));
                         if std::mem::take(&mut self.focus_pending) {
@@ -242,13 +242,16 @@ impl LoginDialog {
                     ui.label(egui::RichText::new(error.as_str()).color(c.error));
                 }
                 ui.add_space(10.0);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Log In").clicked() || enter {
-                        outcome = self.submit();
-                    }
-                    if ui.button("Cancel").clicked() {
-                        outcome = Some(LoginOutcome::Cancel);
-                    }
+                // In a row: alone, this layout takes all the height there is.
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Log In").clicked() || enter {
+                            outcome = self.submit();
+                        }
+                        if ui.button("Cancel").clicked() {
+                            outcome = Some(LoginOutcome::Cancel);
+                        }
+                    });
                 });
             });
         if !open {

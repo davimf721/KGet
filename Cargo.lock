@@ -6,6 +6,7 @@ version = 4
 name = "Kget"
 version = "1.9.3"
 dependencies = [
+ "ab_glyph",
  "apple-native-keyring-store",
  "arboard",
  "assert_cmd",

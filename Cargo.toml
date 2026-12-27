@@ -98,7 +98,7 @@ http3 = ["reqwest/http3"]
 # `kget tui`: full-screen terminal UI driven by the job manager. Pure Rust
 # (ratatui + crossterm, no system libraries), so it is on by default.
 tui = ["dep:ratatui"]
-gui = ["eframe", "egui", "rfd", "arboard", "image", "egui_extras", "torrent-native", "notify-rust", "tray-icon", "zbus"]
+gui = ["eframe", "dep:ab_glyph", "egui", "rfd", "arboard", "image", "egui_extras", "torrent-native", "notify-rust", "tray-icon", "zbus"]
 torrent-transmission = ["transmission-rpc"]
 torrent-native = ["librqbit"]
 
@@ -121,6 +121,11 @@ optional = true
 [dependencies.image]
 version = "0.25.9"
 features = ["png", "jpeg", "ico"]
+optional = true
+
+# Checks a font of the system before egui, which draws with it, takes it
+[dependencies.ab_glyph]
+version = "0.2"
 optional = true
 
 [dependencies.egui_extras]

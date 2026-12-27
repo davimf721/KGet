@@ -21,6 +21,14 @@ const SETTLE: Duration = Duration::from_millis(250);
 /// Height of one card, gap included. Every card has the same height so the
 /// list lays out only the visible ones ([`egui::ScrollArea::show_rows`]).
 const CARD_HEIGHT: f32 = 104.0;
+/// More of it in a card this narrow: its buttons go in a row of their own.
+const NARROW: f32 = 760.0;
+const BUTTON_ROW: f32 = 26.0;
+
+fn card_height(item_width: f32) -> f32 {
+    CARD_HEIGHT + if item_width < NARROW { BUTTON_ROW } else { 0.0 }
+}
+
 /// Space between two cards.
 const CARD_GAP: f32 = 6.0;
 
@@ -277,14 +285,13 @@ impl HistoryView {
         // Only the visible cards are laid out, so a long list costs nothing
         // per frame while a download repaints the window.
         let spacing = ui.spacing().item_spacing.y;
+        let height = card_height(item_width) - spacing;
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
-            .show_rows(ui, CARD_HEIGHT - spacing, self.rows.len(), |ui, range| {
+            .show_rows(ui, height, self.rows.len(), |ui, range| {
                 for row in &self.rows[range] {
-                    let (rect, _) = ui.allocate_exact_size(
-                        egui::vec2(item_width, CARD_HEIGHT - spacing),
-                        egui::Sense::hover(),
-                    );
+                    let (rect, _) = ui
+                        .allocate_exact_size(egui::vec2(item_width, height), egui::Sense::hover());
                     let card = rect.with_max_y(rect.max.y - CARD_GAP);
                     let click = ui
                         .scope_builder(egui::UiBuilder::new().max_rect(card), |ui| {
@@ -345,22 +352,27 @@ impl HistoryView {
     fn filter_bar(&mut self, ui: &mut egui::Ui, c: &Colors) {
         let mut typed = false;
         let mut picked = false;
-        ui.horizontal(|ui| {
-            typed |= ui
-                .add(
-                    egui::TextEdit::singleline(&mut self.filters.search)
-                        .hint_text("Search URL or file name")
-                        .desired_width(220.0),
-                )
-                .changed();
+        // As high as the boxes, so that everything is centered in the row.
+        let row =
+            ui.text_style_height(&egui::TextStyle::Button) + 2.0 * ui.spacing().button_padding.y;
+        let interact = std::mem::replace(&mut ui.spacing_mut().interact_size.y, row);
+        // The boxes do not go to the next row by themselves.
+        let narrow = ui.available_width() < 600.0;
+        if narrow {
+            typed |= search(ui, &mut self.filters.search, f32::INFINITY);
+        }
+        ui.horizontal_wrapped(|ui| {
+            if !narrow {
+                typed |= search(ui, &mut self.filters.search, 220.0);
+            }
             picked |= combo(ui, "history-status", &mut self.filters.status, &STATUSES);
             picked |= combo(ui, "history-sort", &mut self.filters.sort, &SORTS);
             let label = if self.more_filters {
-                "Fewer filters"
+                "Fewer Filters"
             } else if self.filters.has_more() {
-                "More filters (on)"
+                "More Filters (On)"
             } else {
-                "More filters"
+                "More Filters"
             };
             if ui.small_button(label).clicked() {
                 self.more_filters = !self.more_filters;
@@ -370,11 +382,13 @@ impl HistoryView {
                 picked = true;
             }
         });
+        ui.spacing_mut().interact_size.y = interact;
 
         if self.more_filters {
             ui.add_space(6.0);
+            // Two fields in a row, where they fit.
+            let one_by_one = ui.available_width() < 520.0;
             egui::Grid::new("history-filters")
-                .num_columns(4)
                 .spacing([10.0, 6.0])
                 .show(ui, |ui| {
                     let mut field =
@@ -385,10 +399,11 @@ impl HistoryView {
                                     .color(c.text_secondary),
                             );
                             typed |= ui
-                                .add(
-                                    egui::TextEdit::singleline(value)
-                                        .hint_text(hint)
-                                        .desired_width(160.0),
+                                // A grid gives a field the width that the column
+                                // already had, so ask for it.
+                                .add_sized(
+                                    [170.0, ui.spacing().interact_size.y],
+                                    egui::TextEdit::singleline(value).hint_text(hint),
                                 )
                                 .changed();
                         };
@@ -398,6 +413,9 @@ impl HistoryView {
                         &mut self.filters.file_type,
                         "video, archive or iso,zip",
                     );
+                    if one_by_one {
+                        ui.end_row();
+                    }
                     field(ui, "Domain", &mut self.filters.domain, "example.com");
                     ui.end_row();
                     field(
@@ -406,6 +424,9 @@ impl HistoryView {
                         &mut self.filters.protocol,
                         "http, ftp, torrent",
                     );
+                    if one_by_one {
+                        ui.end_row();
+                    }
                     field(ui, "Tags", &mut self.filters.tags, "work,linux");
                     ui.end_row();
                     field(
@@ -414,6 +435,9 @@ impl HistoryView {
                         &mut self.filters.since,
                         "7d, today, 2026-12-01",
                     );
+                    if one_by_one {
+                        ui.end_row();
+                    }
                     field(ui, "Until", &mut self.filters.until, "2026-12-31");
                     ui.end_row();
                 });
@@ -425,6 +449,13 @@ impl HistoryView {
             self.edited_at = None;
         }
     }
+}
+
+fn search(ui: &mut egui::Ui, text: &mut String, width: f32) -> bool {
+    let field = egui::TextEdit::singleline(text)
+        .hint_text("Search URL or file name")
+        .desired_width(width);
+    ui.add(field).changed()
 }
 
 /// A choice box over `(value, label)` pairs; true when the value changed.
@@ -478,71 +509,74 @@ fn entry_card(ui: &mut egui::Ui, c: &Colors, row: &Row, item_width: f32) -> Opti
         .show(ui, |ui| {
             ui.set_width(item_width - 28.0);
 
+            let narrow = item_width < NARROW;
+            // From the right.
+            let mut buttons = |ui: &mut egui::Ui| {
+                if ui
+                    .small_button("Remove")
+                    .on_hover_text("Remove from the history (the file stays)")
+                    .clicked()
+                {
+                    click = Some(Click::Remove);
+                }
+                if ui
+                    .small_button(egui::RichText::new("Download Again").color(c.accent))
+                    .on_hover_text(&entry.url)
+                    .clicked()
+                {
+                    click = Some(Click::Action(HistoryAction::Redownload(entry.url.clone())));
+                }
+                if ui.small_button("Copy URL").clicked() {
+                    click = Some(Click::Action(HistoryAction::CopyUrl(entry.url.clone())));
+                }
+                if let Some(path) = saved {
+                    if ui.small_button("Show in Folder").clicked() {
+                        click = Some(Click::Action(HistoryAction::ShowInFolder(path.clone())));
+                    }
+                    if ui.small_button("Open").clicked() {
+                        click = Some(Click::Action(HistoryAction::Open(path.clone())));
+                    }
+                }
+            };
+            let from_right = egui::Layout::right_to_left(egui::Align::Center);
+            // What is left of the right part, cut there.
+            let rest = |ui: &mut egui::Ui, text: egui::RichText, whole: &str| {
+                ui.add_space(8.0);
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.add(egui::Label::new(text).truncate())
+                        .on_hover_text(whole);
+                });
+            };
+
             ui.horizontal(|ui| {
                 let (dot, _) = ui.allocate_exact_size(egui::vec2(14.0, 8.0), egui::Sense::hover());
                 ui.painter_at(dot)
                     .circle_filled(dot.center(), 4.0, status_color);
-
-                let max_chars = ((item_width - 420.0) / 7.5).max(20.0) as usize;
-                let name = if entry.filename.is_empty() {
-                    &entry.url
-                } else {
-                    &entry.filename
-                };
-                ui.label(
-                    egui::RichText::new(shorten(name, max_chars))
-                        .size(13.0)
-                        .strong()
-                        .color(c.text_primary),
-                )
-                .on_hover_text(name);
-
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .small_button("Remove")
-                        .on_hover_text("Remove from the history (the file stays)")
-                        .clicked()
-                    {
-                        click = Some(Click::Remove);
+                ui.with_layout(from_right, |ui| {
+                    if !narrow {
+                        buttons(ui);
+                        ui.add_space(8.0);
                     }
-                    if ui
-                        .small_button(egui::RichText::new("Download again").color(c.accent))
-                        .on_hover_text(&entry.url)
-                        .clicked()
-                    {
-                        click = Some(Click::Action(HistoryAction::Redownload(entry.url.clone())));
-                    }
-                    if ui.small_button("Copy URL").clicked() {
-                        click = Some(Click::Action(HistoryAction::CopyUrl(entry.url.clone())));
-                    }
-                    if let Some(path) = saved {
-                        if ui.small_button("Show in folder").clicked() {
-                            click = Some(Click::Action(HistoryAction::ShowInFolder(path.clone())));
-                        }
-                        if ui.small_button("Open").clicked() {
-                            click = Some(Click::Action(HistoryAction::Open(path.clone())));
-                        }
-                    }
-                    ui.add_space(8.0);
                     ui.label(
                         egui::RichText::new(entry.status.to_string())
                             .size(11.0)
                             .color(status_color),
                     );
+                    let name = if entry.filename.is_empty() {
+                        &entry.url
+                    } else {
+                        &entry.filename
+                    };
+                    let text = egui::RichText::new(name).size(13.0).strong();
+                    rest(ui, text.color(c.text_primary), name);
                 });
             });
 
             ui.add_space(2.0);
             ui.horizontal(|ui| {
-                let url = ui.label(
-                    egui::RichText::new(shorten(&entry.url, 70))
-                        .size(10.0)
-                        .color(c.text_muted),
-                );
-                url.on_hover_text(&entry.url);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.with_layout(from_right, |ui| {
                     ui.label(
-                        egui::RichText::new(entry.created_at_display())
+                        egui::RichText::new(local_time(entry.created_at))
                             .size(10.0)
                             .color(c.text_muted),
                     );
@@ -554,7 +588,7 @@ fn entry_card(ui: &mut egui::Ui, c: &Colors, row: &Row, item_width: f32) -> Opti
                         details.push(protocol.clone());
                     }
                     if !entry.tags.is_empty() {
-                        details.push(entry.tags.join(", "));
+                        details.push(shorten(&entry.tags.join(", "), 30));
                     }
                     if !details.is_empty() {
                         ui.label(
@@ -562,8 +596,9 @@ fn entry_card(ui: &mut egui::Ui, c: &Colors, row: &Row, item_width: f32) -> Opti
                                 .size(10.0)
                                 .color(c.text_secondary),
                         );
-                        ui.add_space(8.0);
                     }
+                    let url = egui::RichText::new(&entry.url).size(10.0);
+                    rest(ui, url.color(c.text_muted), &entry.url);
                 });
             });
 
@@ -579,13 +614,37 @@ fn entry_card(ui: &mut egui::Ui, c: &Colors, row: &Row, item_width: f32) -> Opti
                 )
                 .on_hover_text(err);
             }
+
+            if narrow {
+                ui.add_space(2.0);
+                ui.horizontal(|ui| ui.with_layout(from_right, |ui| buttons(ui)));
+            }
         });
     click
 }
 
+/// Unix seconds as the clock of this computer has it: `2026-12-26 23:40`.
+fn local_time(at: u64) -> String {
+    use chrono::TimeZone;
+    chrono::Local
+        .timestamp_opt(at as i64, 0)
+        .single()
+        .map(|t| t.format("%Y-%m-%d %H:%M").to_string())
+        .unwrap_or_default()
+}
+
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
+
+    /// More Filters open, with values that leave every entry in.
+    pub fn type_filters(view: &mut HistoryView) {
+        view.more_filters = true;
+        view.filters.file_type = "zip,iso".into();
+        view.filters.protocol = "http".into();
+        view.filters.since = "2020-01-01".into();
+        view.invalidate();
+    }
 
     use super::super::TEST_CONFIG_DIR as CONFIG_DIR;
 
@@ -642,7 +701,6 @@ mod tests {
         // Measured with the window's own text sizes and spacing.
         let ctx = egui::Context::default();
         let _ = super::super::KGetGui::configure_context(&ctx);
-        let mut height = 0.0;
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 for c in [Colors::light(), Colors::dark()] {
@@ -652,14 +710,14 @@ mod tests {
                             ui.set_max_width(width);
                             entry_card(ui, &c, &row, width)
                         });
-                        height = f32::max(height, r.response.rect.height());
+                        let height = r.response.rect.height();
+                        assert!(height > 40.0, "measured {height}");
+                        let room = card_height(width) - CARD_GAP - ui.spacing().item_spacing.y;
+                        assert!(height <= room, "card is {height} px, row leaves {room} px");
                     }
                 }
             });
         });
-        assert!(height > 40.0, "measured {height}");
-        let room = CARD_HEIGHT - CARD_GAP - ctx.style().spacing.item_spacing.y;
-        assert!(height <= room, "card is {height} px, row leaves {room} px");
     }
 
     #[test]

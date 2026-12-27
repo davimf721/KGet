@@ -442,7 +442,7 @@ impl RulesView {
                 ui.add_space(10.0);
                 if self.form.is_some() {
                     changed |= self.rule_form(ui, c, &config);
-                } else if ui.button("Add rule").clicked() {
+                } else if ui.button("Add Rule").clicked() {
                     self.form = Some(RuleForm::default());
                     self.form_error = None;
                 }
@@ -655,7 +655,7 @@ impl RulesView {
                 ui.label(egui::RichText::new(e).size(12.0).color(c.error));
             }
             ui.horizontal(|ui| {
-                save = ui.button("Save rule").clicked();
+                save = ui.button("Save Rule").clicked();
                 close = ui.button("Cancel").clicked();
             });
         });
