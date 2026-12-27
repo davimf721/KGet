@@ -1388,6 +1388,9 @@ impl SavedList {
     }
 }
 
+/// Height the sections of the sidebar take when they are not brought closer.
+const SIDEBAR_SECTIONS: f32 = 420.0;
+
 // ============================================================================
 // Main GUI Application
 // ============================================================================
@@ -2506,12 +2509,12 @@ impl KGetGui {
 
     fn render_sidebar_item(
         ui: &mut egui::Ui,
+        height: f32,
         label: &str,
         count: usize,
         is_selected: bool,
         c: &Colors,
     ) -> bool {
-        let height = 30.0;
         let (rect, response) = ui.allocate_exact_size(
             egui::vec2(ui.available_width(), height),
             egui::Sense::click(),
@@ -2585,8 +2588,31 @@ impl KGetGui {
         response.clicked()
     }
 
+    /// The bottom part takes what it needs; the rest goes to the sections,
+    /// closer together in a short window, and scrolling if that is not enough.
     fn render_sidebar(&mut self, ui: &mut egui::Ui, c: &Colors) {
-        ui.add_space(16.0);
+        let full = ui.available_rect_before_wrap();
+        let mut bottom = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(full)
+                .layout(egui::Layout::bottom_up(egui::Align::LEFT)),
+        );
+        self.render_sidebar_bottom(&mut bottom, c);
+        let end = bottom.min_rect().min.y.max(full.min.y);
+        let sections = full.with_max_y(end);
+        ui.scope_builder(egui::UiBuilder::new().max_rect(sections), |ui| {
+            egui::ScrollArea::vertical()
+                .id_salt("sidebar_sections")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    self.render_sidebar_sections(ui, c, sections.height() < SIDEBAR_SECTIONS)
+                });
+        });
+    }
+
+    fn render_sidebar_sections(&mut self, ui: &mut egui::Ui, c: &Colors, short: bool) {
+        let (row, gap) = if short { (25.0, 0.5) } else { (30.0, 1.0) };
+        ui.add_space(16.0 * gap);
 
         // App branding
         ui.horizontal(|ui| {
@@ -2603,7 +2629,7 @@ impl KGetGui {
             );
         });
 
-        ui.add_space(20.0);
+        ui.add_space(20.0 * gap);
 
         // ---- LIBRARY section ----
         ui.horizontal(|ui| {
@@ -2626,13 +2652,13 @@ impl KGetGui {
         for filter in filters {
             let count = self.count_for_filter(filter);
             let is_selected = self.sidebar_tab == SidebarTab::Downloads && self.filter == filter;
-            if Self::render_sidebar_item(ui, filter.label(), count, is_selected, c) {
+            if Self::render_sidebar_item(ui, row, filter.label(), count, is_selected, c) {
                 self.filter = filter;
                 self.sidebar_tab = SidebarTab::Downloads;
             }
         }
 
-        ui.add_space(12.0);
+        ui.add_space(12.0 * gap);
 
         // ---- HISTORY section ----
         ui.horizontal(|ui| {
@@ -2648,13 +2674,13 @@ impl KGetGui {
 
         let history_count = self.history.all();
         let history_selected = self.sidebar_tab == SidebarTab::History;
-        if Self::render_sidebar_item(ui, "All Downloads", history_count, history_selected, c) {
+        if Self::render_sidebar_item(ui, row, "All Downloads", history_count, history_selected, c) {
             self.sidebar_tab = SidebarTab::History;
             // Pick up downloads other KGet processes recorded meanwhile.
             self.history.invalidate();
         }
 
-        ui.add_space(12.0);
+        ui.add_space(12.0 * gap);
         ui.horizontal(|ui| {
             ui.add_space(16.0);
             ui.label(
@@ -2667,69 +2693,69 @@ impl KGetGui {
         ui.add_space(4.0);
         let rules_count = self.rules.count();
         let rules_selected = self.sidebar_tab == SidebarTab::Rules;
-        if Self::render_sidebar_item(ui, "Rules & Tags", rules_count, rules_selected, c) {
+        if Self::render_sidebar_item(ui, row, "Rules & Tags", rules_count, rules_selected, c) {
             self.sidebar_tab = SidebarTab::Rules;
             // `kget --rules` may have changed them meanwhile.
             self.rules.invalidate();
         }
         let settings_selected = self.sidebar_tab == SidebarTab::Settings;
-        if Self::render_sidebar_item(ui, "Settings", 0, settings_selected, c) {
+        if Self::render_sidebar_item(ui, row, "Settings", 0, settings_selected, c) {
             if !settings_selected {
                 // `kget --save-config` may have changed them meanwhile.
                 self.settings.invalidate();
             }
             self.sidebar_tab = SidebarTab::Settings;
         }
+    }
 
-        // Bottom: theme toggle + version
-        ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                ui.add_space(14.0);
-                let version = env!("CARGO_PKG_VERSION");
-                ui.label(
-                    egui::RichText::new(format!("v{version}"))
-                        .size(10.0)
-                        .color(c.text_muted),
-                );
-            });
-            ui.add_space(4.0);
-            self.render_queue_status(ui, c);
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.add_space(14.0);
-                let mut on = self.clipboard_monitor;
-                let toggle = ui
-                    .checkbox(
-                        &mut on,
-                        egui::RichText::new("Suggest copied links")
-                            .size(11.0)
-                            .color(c.text_muted),
-                    )
-                    .on_hover_text(
-                        "Watch the clipboard while KGet is open and offer to download links you copy",
-                    );
-                if toggle.changed() {
-                    self.set_clipboard_monitor(on);
-                }
-            });
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.add_space(14.0);
-                let icon = if self.dark_mode {
-                    "☀ Light"
-                } else {
-                    "☾ Dark"
-                };
-                if ui
-                    .small_button(egui::RichText::new(icon).color(c.text_muted))
-                    .clicked()
-                {
-                    self.dark_mode = !self.dark_mode;
-                }
-            });
-            ui.add_space(6.0);
+    /// Theme, clipboard, queue and version, from the bottom up.
+    fn render_sidebar_bottom(&mut self, ui: &mut egui::Ui, c: &Colors) {
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            ui.add_space(14.0);
+            let version = env!("CARGO_PKG_VERSION");
+            ui.label(
+                egui::RichText::new(format!("v{version}"))
+                    .size(10.0)
+                    .color(c.text_muted),
+            );
         });
+        ui.add_space(4.0);
+        self.render_queue_status(ui, c);
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.add_space(14.0);
+            let mut on = self.clipboard_monitor;
+            let toggle = ui
+                .checkbox(
+                    &mut on,
+                    egui::RichText::new("Suggest copied links")
+                        .size(11.0)
+                        .color(c.text_muted),
+                )
+                .on_hover_text(
+                    "Watch the clipboard while KGet is open and offer to download links you copy",
+                );
+            if toggle.changed() {
+                self.set_clipboard_monitor(on);
+            }
+        });
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.add_space(14.0);
+            let icon = if self.dark_mode {
+                "☀ Light"
+            } else {
+                "☾ Dark"
+            };
+            if ui
+                .small_button(egui::RichText::new(icon).color(c.text_muted))
+                .clicked()
+            {
+                self.dark_mode = !self.dark_mode;
+            }
+        });
+        ui.add_space(6.0);
     }
 
     /// Where downloads run, the bandwidth in force and the metered switch.
@@ -5204,6 +5230,53 @@ mod tests {
             let found = [screen.too_wide(&out), screen.overlaps(&out)].concat();
             wrong.extend(found.iter().map(|w| format!("{at}: {w}")));
         });
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// Down to the smallest window (820 x 560 points), with every line the
+    /// bottom of the sidebar can have.
+    #[test]
+    fn nothing_in_the_sidebar_covers_anything_else() {
+        let _lock = TEST_CONFIG_DIR.lock().unwrap_or_else(|e| e.into_inner());
+        let mut wrong = Vec::new();
+        for scale in SCALES {
+            for (height, full) in [(560.0, false), (560.0, true), (600.0, true), (680.0, true)] {
+                let at = format!("{height} points at {scale}, all lines: {full}");
+                let mut screen = AppScreen::new([820.0 * scale, height * scale], scale);
+                let mut status = kget::jobs::BandwidthStatus {
+                    metered: Default::default(),
+                    limit: None,
+                    paused: false,
+                    profile: None,
+                    next_change_at: None,
+                };
+                if full {
+                    status.next_change_at = Some(unix_now() + 3600);
+                    screen.gui.daemon = Some("local".into());
+                    screen.gui.when_done = Some(kget::when_done::WhenDoneStatus::default());
+                }
+                screen.gui.bandwidth = Some(status);
+                let out = screen.settled();
+                wrong.extend(screen.overlaps(&out).iter().map(|w| format!("{at}: {w}")));
+                let seen = |name: &str| {
+                    out.shapes.iter().any(|s| match &s.shape {
+                        egui::Shape::Text(t) if t.galley.text() == name => {
+                            s.clip_rect.contains_rect(t.visual_bounding_rect())
+                        }
+                        _ => false,
+                    })
+                };
+                let mut names = vec!["All Downloads", "Suggest copied links", "Metered network"];
+                if !full || height > 600.0 {
+                    names.extend(["Rules & Tags", "Settings"]);
+                }
+                for name in names {
+                    if !seen(name) {
+                        wrong.push(format!("{at}: {name} is not in sight"));
+                    }
+                }
+            }
+        }
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
