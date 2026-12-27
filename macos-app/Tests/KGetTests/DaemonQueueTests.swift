@@ -1558,8 +1558,31 @@ final class DaemonQueueTests: XCTestCase {
         XCTAssertTrue(manager.startDownload(url: link("two"), outputPath: folder), manager.lastStartError ?? "")
         XCTAssertTrue(waitUntil { self.manager.downloads.count == 2 && self.manager.downloads.allSatisfy { $0.queueJobId != nil } })
         XCTAssertEqual(Set(manager.downloads.map(\.fullFilePath)).count, 2, "each has its own file")
-        XCTAssertEqual(try daemonJobs().count, 2)
         XCTAssertFalse(manager.startDownload(url: link("two"), outputPath: folder), "this one is surely the same")
+        XCTAssertEqual(try daemonJobs().count, 2)
+    }
+
+    /// The answer to `submit` may still have the name of another download.
+    func testARowTakesTheFileNameItStartsWith() {
+        func add(_ id: Int, _ kind: String, _ output: String) {
+            manager.showJob(["id": id, "state": "queued", "protocol": kind,
+                             "job": ["url": "https://h/\(id)/a.zip", "output": output]])
+        }
+        func start(_ id: Int, _ output: String) {
+            manager.queue.onEvent?(["id": id, "type": "download", "event": ["event": "started", "output": output]])
+        }
+        add(1, "http", "/d/a.zip")
+        start(1, "/d/a (1).zip")
+        XCTAssertEqual(manager.downloads[0].fullFilePath, "/d/a (1).zip")
+        XCTAssertEqual(manager.downloads[0].filename, "a (1).zip")
+        for output in ["", "/d/"] { // a folder is not the file
+            start(1, output)
+            XCTAssertEqual(manager.downloads[0].fullFilePath, "/d/a (1).zip")
+        }
+        add(2, "torrent", "/d/")
+        let before = manager.downloads[0].fullFilePath
+        start(2, "/d/x")
+        XCTAssertEqual(manager.downloads[0].fullFilePath, before, "a torrent has a folder")
     }
 
     func testTheAppShowsNoSecretBeforeTheEngineHidesIt() {
