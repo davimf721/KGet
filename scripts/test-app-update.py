@@ -9,20 +9,22 @@ the browser keeps a `kget native-host` of the installation running. <folder> has
 kget-gui (.exe), and the .AppImage, .deb or .msi with them. The update goes to
 the latest GitHub release.
 
-Each round installs the old version, opens the app and does what the app does
-when someone clicks Update: it runs the update with --wait-pid, writes
-"install" and quits. Then the new version has to be in place and the app open
-again. Before that, in the same installation, the updates that must fail: a
-wrong SHA-256, no permission, and an app that does not quit. After each one
-the old version still has to work.
+Each round installs the old version, opens the app and clicks Update and then
+"Restart to update", through the accessibility tree that screen readers use.
+Then the new version has to be in place and the app open again. Before that,
+in the same installation, the updates that must fail: a wrong SHA-256, no
+permission, and an app that does not quit. After each one the old version
+still has to work. Those that end before the app quits talk to the update
+process as the app does, to read its error code.
 
 It installs and removes programs: it runs only on CI. On Linux run it as a
-normal user with sudo and no password, in a session with X and D-Bus. On
+normal user with sudo and no password, in a session with X and D-Bus, with
+at-spi2-core, gir1.2-atspi-2.0, python3-gi and gdbus. On
 Windows it needs an elevated shell, and --mesa with the folder of a software
 OpenGL (the runners have no GPU).
 
-Not covered: the buttons (the test writes to the engine itself), closing the
-password or permission window (there is no window on CI), and a daemon in use.
+Not covered: closing the password or permission window (there is no window on
+CI), and a daemon in use.
 """
 
 import argparse
@@ -133,6 +135,77 @@ def has_window(pid):
 def end_process(pid):
     with contextlib.suppress(OSError):
         os.kill(pid, signal.SIGTERM)  # on Windows it ends the process
+
+
+# Both print the name of everything on the screen of the app. With a name to
+# click, they click the button that has it and print CLICKED. Each look is a
+# new process: AT-SPI clients keep a copy of the tree, which gets old.
+CLICKED = "clicked: "
+LOOK_WINDOWS = """
+Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+$window = (Get-Process -Id @PID@).MainWindowHandle
+$root = [Windows.Automation.AutomationElement]::FromHandle($window)
+$all = $root.FindAll('Descendants', [Windows.Automation.Condition]::TrueCondition)
+foreach ($e in $all) {
+    $e.Current.Name
+    if ($e.Current.Name -ceq '@NAME@' -and $e.Current.IsEnabled -and
+        $e.Current.ControlType -eq [Windows.Automation.ControlType]::Button) {
+        $e.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+        '@CLICKED@@NAME@'
+        break
+    }
+}
+"""
+LOOK_LINUX = """
+import sys, gi
+gi.require_version("Atspi", "2.0")
+from gi.repository import Atspi
+def walk(node):
+    yield node
+    for i in range(node.get_child_count()):
+        if child := node.get_child_at_index(i):
+            yield from walk(child)
+wanted, clicked = sys.argv[1:]
+for node in walk(Atspi.get_desktop(0)):
+    print(node.get_name())
+    if wanted and node.get_name() == wanted and node.get_state_set().contains(Atspi.StateType.ENABLED):
+        action = node.get_action_iface()
+        if action and action.get_n_actions() and action.do_action(0):
+            print(clicked + wanted)
+            break
+"""
+
+
+class Screen:
+    """What the window of the app shows, and clicks on its buttons."""
+
+    def __init__(self, pid):
+        self.pid = pid
+        self.last = None
+
+    def look(self, click=""):
+        if WINDOWS:
+            script = LOOK_WINDOWS.replace("@PID@", str(self.pid)).replace("@CLICKED@", CLICKED)
+            r = powershell(script.replace("@NAME@", click), ok=False)
+        else:
+            # Only one app is open at a time.
+            r = run(sys.executable, "-c", LOOK_LINUX, click, CLICKED, ok=False)
+        # A tree that changes under the look is an error; the next one works.
+        self.last = r
+        return r.stdout.splitlines()
+
+    def click(self, name, seconds=60):
+        done = wait_until(lambda: CLICKED + name in self.look(name), seconds, 1)
+        return check(done, f"clicked {name}") or self.tell()
+
+    def says(self, text, seconds=60):
+        seen = wait_until(lambda: any(line.startswith(text) for line in self.look()), seconds, 1)
+        return check(seen, f"the window says: {text}") or self.tell()
+
+    def tell(self):
+        for line in (self.last.stdout + self.last.stderr).splitlines():
+            print(f"    | {line}", flush=True)
+        return False
 
 
 class Releases:
@@ -248,8 +321,16 @@ class Extension:
             creationflags=subprocess.CREATE_NO_WINDOW if WINDOWS else 0,
         )
 
-    def answers(self):
+    def answers(self, seconds=20):
         """It is not only open: it answers the extension."""
+        got = queue.Queue()
+        threading.Thread(target=lambda: got.put(self._ping()), daemon=True).start()
+        try:
+            return got.get(timeout=seconds)
+        except queue.Empty:
+            return False
+
+    def _ping(self):
         message = json.dumps({"id": 1, "type": "ping"}).encode()
         try:
             self.process.stdin.write(struct.pack("=I", len(message)) + message)
@@ -279,6 +360,8 @@ class Round:
     tries_open_app = False
     alone = False
     own_folder = True  # the update must leave no other file in it
+    may_need_restart = False  # of Windows, to finish the update
+    closes_extension = False  # the installer ends the kget of the browser
     browser = False
     browser_refused = None  # the code, if it cannot update with the extension on
 
@@ -362,9 +445,13 @@ class Round:
         names = ", ".join(p.name for p in self.programs())
         check(all(v == version for v in found), f"{names}: {', '.join(found)} (expected {version})")
 
-    def open_app(self):
+    def open_app(self, answer="right"):
+        """With `answer` as the latest release, asked again each time."""
+        for name in ("update-check.json", "update-result.json", "update.log"):
+            (self.config / name).unlink(missing_ok=True)
         log = open(self.work / "gui.log", "ab")
-        self.app = subprocess.Popen([str(self.gui)], env=self.env, cwd=self.folder, stdout=log, stderr=log)
+        env = self.update_env(answer)
+        self.app = subprocess.Popen([str(self.gui)], env=env, cwd=self.folder, stdout=log, stderr=log)
         pid = self.wait_for_app()
         if pid is None:
             raise RuntimeError(f"the app did not open\n{(self.work / 'gui.log').read_text(errors='replace')}")
@@ -380,13 +467,24 @@ class Round:
             time.sleep(0.5)
         return None
 
-    def quit_app(self, pid):
-        end_process(pid)
+    def app_quits(self, pid):
         # Until this process collects it, Linux says that it is running.
         with contextlib.suppress(subprocess.TimeoutExpired):
             self.app.wait(20)
         if not wait_until(lambda: pid not in apps(), 20):
             raise RuntimeError("the app did not quit")
+
+    def click_update(self, pid):
+        """The two clicks, until the app is gone."""
+        screen = Screen(pid)
+        if not screen.click("Update") or not screen.says("Restart to update", 300):
+            return False
+        self.is_at(self.old)
+        check(self.result(0)[0] is None and pid in apps(), "nothing is installed before the second click")
+        if not screen.click("Restart to update"):
+            return False
+        self.app_quits(pid)
+        return True
 
     def close_all(self):
         for pid in apps():
@@ -396,11 +494,11 @@ class Round:
         if not wait_until(lambda: not apps(), 20):
             raise RuntimeError(f"still open: {apps()}")
 
+    def update_env(self, answer):
+        return self.env | {"KGET_UPDATE_URL": f"{self.releases.url}/{answer}"}
+
     def start_update(self, pid, answer):
-        for name in ("update-result.json", "update.log"):
-            (self.config / name).unlink(missing_ok=True)
-        env = self.env | {"KGET_UPDATE_URL": f"{self.releases.url}/{answer}"}
-        return Engine(self.engine_command(pid), env, self.folder)
+        return Engine(self.engine_command(pid), self.update_env(answer), self.folder)
 
     def result(self, seconds):
         """(updated, code). The app that opens next removes the result once it
@@ -432,6 +530,20 @@ class Round:
         if check(pid is not None, "the app opened again, with its window"):
             found = version_of(apps().get(pid, "gone"))
             check(found == version, f"the open app is {found} (expected {version})")
+        return pid
+
+    def says_why(self, pid, code):
+        """The window of the old version, open again after a failed update."""
+        title = {
+            "update_scoop_behind": f"Scoop does not have KGet {self.new} yet.",
+            "update_in_use": "KGet is in use, so it was not updated.",
+        }.get(code, "KGet was not updated.")
+        if pid is not None:
+            Screen(pid).says(title)
+
+    def check_updated(self, updated, code):
+        good = updated is True and code in ((None, "update_restart") if self.may_need_restart else (None,))
+        check(good, f"updated: {updated}, {code} (expected True, no code)")
 
     def nothing_left(self, before):
         if not self.own_folder:
@@ -439,7 +551,33 @@ class Round:
         same = wait_until(lambda: self.listing() == before, 15)
         check(same, f"no other file in the folder of the app ({', '.join(self.listing())})")
 
+    def fails_after_clicks(self, what, answer, code):
+        print(f"-- {what}", flush=True)
+        before = self.listing()
+        pid = self.open_app(answer)
+        if self.click_update(pid):
+            updated, got = self.result(300)
+            check(updated is False and got == code, f"not updated: {got} (expected {code})")
+            self.says_why(self.reopened(self.old), code)
+        self.is_at(self.old)
+        self.nothing_left(before)
+        self.close_all()
+
+    def refused_in_the_window(self):
+        print("-- a wrong SHA-256, after a click on Update", flush=True)
+        before = self.listing()
+        pid = self.open_app("wrong")
+        screen = Screen(pid)
+        if screen.click("Update"):
+            screen.says("KGet was not updated.", 300)
+        check(pid in apps() and has_window(pid), "the app is still open")
+        self.is_at(self.old)
+        self.nothing_left(before)
+        self.close_all()
+
     def fails(self, what, answer, code, early, quits=True):
+        if not early and quits:
+            return self.fails_after_clicks(what, answer, code)
         print(f"-- {what}", flush=True)
         before = self.listing()
         pid = self.open_app()
@@ -450,14 +588,9 @@ class Round:
             check(pid in apps() and has_window(pid), "the app is still open")
         elif check(event["event"] == "update_ready", "ready to install"):
             engine.install()
-            if quits:
-                self.quit_app(pid)
             updated, got = self.result(300)
             check(updated is False and got == code, f"not updated: {got} (expected {code})")
-            if quits:
-                self.reopened(self.old)
-            else:
-                check(list(apps()) == [pid] and has_window(pid), "the same app is still open")
+            check(list(apps()) == [pid] and has_window(pid), "the same app is still open")
         engine.close()
         self.is_at(self.old)
         self.nothing_left(before)
@@ -467,18 +600,9 @@ class Round:
         print("-- the update", flush=True)
         before = self.listing()
         pid = self.open_app()
-        engine = self.start_update(pid, "right")
-        event = engine.last_event()
-        if check(event["event"] == "update_ready", "ready to install"):
-            self.is_at(self.old)
-            engine.install()
-            time.sleep(2)
-            check(self.result(0)[0] is None and pid in apps(), "it waits for the app to quit")
-            self.quit_app(pid)
-            updated, code = self.result(300)
-            check(updated is True, f"updated ({code or 'no error'})")
+        if self.click_update(pid):
+            self.check_updated(*self.result(300))
             self.reopened(self.new)
-        engine.close()
         self.is_at(self.new)
         self.nothing_left(before)
         self.close_all()
@@ -489,22 +613,23 @@ class Round:
         try:
             check(extension.answers(), "kget native-host answers")
             pid = self.open_app()
-            engine = self.start_update(pid, "right")
-            if check(engine.last_event()["event"] == "update_ready", "ready to install"):
-                engine.install()
-                self.quit_app(pid)
+            if self.click_update(pid):
                 updated, code = self.result(300)
-                print(f"    kget native-host still answers: {extension.answers()}", flush=True)
+                answers = extension.answers()
+                if self.closes_extension:
+                    print(f"    kget native-host still answers: {answers}", flush=True)
+                else:
+                    check(answers, "kget native-host still answers")
                 if self.browser_refused:
                     good = updated is False and code == self.browser_refused
                     check(good, f"updated: {updated}, {code} (expected False, {self.browser_refused})")
                 else:
-                    good = updated is True and code in (None, "update_restart")
-                    check(good, f"updated: {updated}, {code} (expected True)")
+                    self.check_updated(updated, code)
                 version = self.new if updated else self.old
-                self.reopened(version)
+                pid = self.reopened(version)
+                if not updated:
+                    self.says_why(pid, code)
                 self.is_at(version)
-            engine.close()
         finally:
             extension.close()
         self.close_all()
@@ -528,6 +653,7 @@ class Round:
                     else:
                         self.fails("no permission", "right", "update_no_permission", self.refused_early)
                 if self.tries_open_app:
+                    self.refused_in_the_window()
                     self.fails("an app that does not quit", "right", "update_app_open", False, quits=False)
             if not self.browser or self.browser_refused:
                 self.updates()
@@ -619,6 +745,8 @@ class Deb(Round):
 class Msi(Round):
     title = "Windows installer"
     refused_early = False
+    may_need_restart = True
+    closes_extension = True
 
     def __init__(self, *args):
         super().__init__(*args)
@@ -773,6 +901,10 @@ def main():
     if number(releases.version) <= number(options.old_version):
         sys.exit(f"the latest release, {releases.version}, is not newer than {options.old_version}")
     print(f"Updating {options.old_version} to {releases.version}")
+    if not WINDOWS:
+        # As when a screen reader starts: programs then publish their tree.
+        run("gdbus", "call", "--session", "--dest", "org.a11y.Bus", "--object-path", "/org/a11y/bus",
+            "--method", "org.freedesktop.DBus.Properties.Set", "org.a11y.Status", "IsEnabled", "<true>")
     for name in options.rounds:
         # A short path: on Linux a socket goes in there.
         with tempfile.TemporaryDirectory(prefix="ku", ignore_cleanup_errors=True) as work:

@@ -179,7 +179,7 @@ jobs:
           # HEAD is the merge of the pull request into its base.
           git diff --name-only "$BASE" HEAD > changed.txt
           cat changed.txt
-          if grep -E '^(src/(app_update|self_update|update|cli|main|http|credentials|system_open|single_instance|bin/kget-gui)\.rs|scripts/(test-windows-update|build-windows-installer)\.ps1|scripts/(test-app-update\.py|build-linux-packages\.sh)|Cargo\.lock|\.github/workflows/ci\.yml)$|^packaging/(windows|linux|scoop)/' changed.txt > /dev/null; then
+          if grep -E '^(src/(app_update|self_update|update|cli|main|http|credentials|system_open|single_instance|gui|gui_update|bin/kget-gui)\.rs|scripts/(test-windows-update|build-windows-installer)\.ps1|scripts/(test-app-update\.py|build-linux-packages\.sh)|Cargo\.lock|\.github/workflows/ci\.yml)$|^(src/daemon|packaging/(windows|linux|scoop))/' changed.txt > /dev/null; then
             echo "changed=true" >> "$GITHUB_OUTPUT"
           else
             echo "changed=false" >> "$GITHUB_OUTPUT"
@@ -382,7 +382,8 @@ jobs:
           apt-get update
           apt-get install -y --no-install-recommends python3 ca-certificates sudo fuse3 policykit-1 dbus \
             xvfb xauth x11-utils libgl1 libegl1 libgl1-mesa-dri libegl-mesa0 libx11-xcb1 libxcursor1 \
-            libxrandr2 libxi6 libxkbcommon-x11-0 libwayland-client0 libwayland-cursor0 libwayland-egl1
+            libxrandr2 libxi6 libxkbcommon-x11-0 libwayland-client0 libwayland-cursor0 libwayland-egl1 \
+            at-spi2-core gir1.2-atspi-2.0 python3-gi libglib2.0-bin
           useradd --create-home --shell /bin/bash ana
           echo 'ana ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/ana
           mkdir -p /run/dbus
