@@ -284,6 +284,10 @@ Selection, `--list-files` and `--seed-time` need the native client (`--features 
 Transmission backend supports `--select` and `--seed-ratio`. With `--jsonl`, `torrent_stats` events report peers,
 seeders, speeds, ratio and trackers.
 
+For a magnet link, KGet asks the peers for the file list up to four times and gives up after 5 minutes without an
+answer. It accepts peers on the first free port from 6881 to 6889 (then any free one), so several torrents run at the
+same time; a port set in the config is the only one used. Both were contributed by [Zaick99](https://github.com/Zaick99).
+
 With the built-in client, a file you did not select can still appear in the download folder, sometimes with its full
 size: a torrent's pieces cross file boundaries, so the piece shared with a selected file is written into its neighbor
 too. Only that piece takes disk space on file systems with sparse files (APFS, ext4, Btrfs, NTFS). On exFAT, FAT32

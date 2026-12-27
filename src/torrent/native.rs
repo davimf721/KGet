@@ -12,8 +12,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use librqbit::{
-    AddTorrent, AddTorrentOptions, AddTorrentResponse, DhtSessionConfig, ListenerOptions, Session,
-    SessionOptions,
+    AddTorrent, AddTorrentOptions, AddTorrentResponse, DhtSessionConfig, ListOnlyResponse,
+    ListenerOptions, Session, SessionOptions,
 };
 
 use crate::config::{ProxyConfig, TorrentConfig};
@@ -32,6 +32,22 @@ type BoxError = Box<dyn Error + Send + Sync>;
 type FileInfoList = Vec<(String, u64)>;
 
 const METADATA_TIMEOUT_SECS: u64 = 120;
+/// Ports tried, in order, when the user did not pick one. Every torrent has a
+/// session of its own (and the macOS app a process per download), so the first
+/// port is often taken by another download.
+const DEFAULT_PORTS: std::ops::RangeInclusive<u16> = 6881..=6889;
+
+/// The search for the file list of a magnet link starts again after each of
+/// these. librqbit asks every peer only once per search, so one that was busy
+/// or out of reach the first time would never be asked again, and it has no
+/// time limit of its own: the download would stay at 0% for good.
+const METADATA_ROUNDS: [Duration; 4] = [
+    Duration::from_secs(30),
+    Duration::from_secs(60),
+    Duration::from_secs(90),
+    Duration::from_secs(120),
+];
+
 const PROGRESS_UPDATE_INTERVAL_MS: u64 = 1000;
 const PROGRESS_EMIT_THRESHOLD: f32 = 5.0;
 /// Status while librqbit checks what is already on disk.
@@ -45,6 +61,45 @@ fn dht_options(enabled: bool, port: Option<u16>) -> Option<DhtSessionConfig> {
         port,
         persistence: None,
         ..Default::default()
+    })
+}
+
+/// Ports to try for incoming peers; 0 lets the system choose.
+fn candidate_ports(configured: Option<u16>) -> Vec<u16> {
+    match configured {
+        Some(port) => vec![port],
+        None => DEFAULT_PORTS.chain([0]).collect(),
+    }
+}
+
+/// Whether both TCP (peers) and UDP (DHT) can use `port` right now.
+fn port_is_free(port: u16) -> bool {
+    let addr = (std::net::Ipv4Addr::UNSPECIFIED, port);
+    std::net::TcpListener::bind(addr).is_ok() && std::net::UdpSocket::bind(addr).is_ok()
+}
+
+/// A session on the first of `ports` that works, with the options `opts` gives
+/// for it.
+async fn session_on_free_port(
+    dir: &std::path::Path,
+    ports: &[u16],
+    opts: impl Fn(u16) -> SessionOptions,
+) -> Result<Arc<Session>, BoxError> {
+    let mut last_error = None;
+    for (i, &port) in ports.iter().enumerate() {
+        // Another download may take the port between this check and the start
+        // of the session, so a failure there also moves on to the next one.
+        if i + 1 < ports.len() && !port_is_free(port) {
+            continue;
+        }
+        match Session::new_with_opts(dir.to_path_buf(), opts(port)).await {
+            Ok(session) => return Ok(session),
+            Err(e) => last_error = Some(e),
+        }
+    }
+    Err(match last_error {
+        Some(e) => format!("Failed to create torrent session: {e:#}").into(),
+        None => "Failed to create torrent session: no port to listen on".into(),
     })
 }
 
@@ -206,11 +261,59 @@ async fn cancellable<T>(
     }
 }
 
+fn is_magnet(source: &str) -> bool {
+    source.to_ascii_lowercase().starts_with("magnet:")
+}
+
+/// The torrent behind `source`, without downloading its files. A magnet link
+/// asks the peers once in each of `rounds`; a `.torrent` has all that time for
+/// its only try.
+async fn fetch_torrent(
+    session: &Arc<Session>,
+    source: &str,
+    rounds: &[Duration],
+    cancel: &AtomicBool,
+) -> Result<ListOnlyResponse, BoxError> {
+    let total: Duration = rounds.iter().sum();
+    let magnet = is_magnet(source);
+    let whole = [total];
+    for round in if magnet { rounds } else { &whole } {
+        let add = add_source(source)?;
+        let listed = cancellable(cancel, async {
+            session
+                .add_torrent(
+                    add,
+                    Some(AddTorrentOptions {
+                        list_only: true,
+                        ..Default::default()
+                    }),
+                )
+                .await
+                .map_err(|e| BoxError::from(format!("Failed to read torrent: {e}")))
+        });
+        match tokio::time::timeout(*round, listed).await {
+            Ok(Ok(AddTorrentResponse::ListOnly(resp))) => return Ok(resp),
+            Ok(Ok(_)) => return Err("Torrent metadata was not returned".into()),
+            Ok(Err(e)) => return Err(e),
+            Err(_) => {}
+        }
+    }
+    let secs = total.as_secs();
+    Err(if magnet {
+        format!(
+            "No peer sent the file list of this magnet link in {secs} seconds. \
+             Try again later or use another link."
+        )
+    } else {
+        format!("The torrent file was not received in {secs} seconds.")
+    }
+    .into())
+}
+
 /// `AddTorrent` for a magnet link, `http(s)://…/.torrent` URL or local file.
 fn add_source(source: &str) -> Result<AddTorrent<'static>, BoxError> {
     let lower = source.to_ascii_lowercase();
-    if lower.starts_with("magnet:") || lower.starts_with("http://") || lower.starts_with("https://")
-    {
+    if is_magnet(source) || lower.starts_with("http://") || lower.starts_with("https://") {
         Ok(AddTorrent::from_url(source.to_string()))
     } else {
         let bytes = std::fs::read(source)
@@ -220,7 +323,7 @@ fn add_source(source: &str) -> Result<AddTorrent<'static>, BoxError> {
 }
 
 /// File names and sizes of a `list_only` response, in torrent order.
-fn listed_files(resp: &librqbit::ListOnlyResponse) -> Result<FileInfoList, BoxError> {
+fn listed_files(resp: &ListOnlyResponse) -> Result<FileInfoList, BoxError> {
     let files = resp
         .info
         .iter_file_details()
@@ -403,7 +506,13 @@ impl NativeTorrentDownloader {
 
         let output_path = self.ensure_output_dir()?;
         let session = self.create_session(&output_path).await?;
-        let handle = self.add_torrent(&session).await?;
+        let handle = match self.add_torrent(&session).await {
+            Ok(handle) => handle,
+            Err(e) => {
+                session.stop().await;
+                return Err(e);
+            }
+        };
 
         if let Err(e) = self.wait_for_metadata(&handle).await {
             session.stop().await;
@@ -486,23 +595,20 @@ impl NativeTorrentDownloader {
     ) -> Result<Arc<Session>, BoxError> {
         self.emit_status("Initializing BitTorrent session...");
 
-        let port = self.config.port.unwrap_or(6881);
-        let opts = SessionOptions {
-            dht: dht_options(self.config.dht_enabled, Some(port)),
-            persistence: None,
-            // Only map ports automatically when the user did not pick one.
-            listen: Some(ListenerOptions {
-                listen_addr: ([0, 0, 0, 0], port).into(),
-                enable_upnp_port_forwarding: self.config.port.is_none(),
+        session_on_free_port(output_path, &candidate_ports(self.config.port), |port| {
+            SessionOptions {
+                dht: dht_options(self.config.dht_enabled, Some(port)),
+                persistence: None,
+                // Only map ports automatically when the user did not pick one.
+                listen: Some(ListenerOptions {
+                    listen_addr: ([0, 0, 0, 0], port).into(),
+                    enable_upnp_port_forwarding: self.config.port.is_none(),
+                    ..Default::default()
+                }),
                 ..Default::default()
-            }),
-            ..Default::default()
-        };
-
-        let session = Session::new_with_opts(output_path.to_path_buf(), opts)
-            .await
-            .map_err(|e| format!("Failed to create torrent session: {}", e))?;
-        Ok(session)
+            }
+        })
+        .await
     }
 
     async fn add_torrent(
@@ -517,7 +623,7 @@ impl NativeTorrentDownloader {
         };
         let mut add = add_source(&self.magnet)?;
 
-        if !self.selection.is_empty() {
+        if is_magnet(&self.magnet) || !self.selection.is_empty() {
             // Fetch the file list first (the peers seen while resolving a
             // magnet are reused), then add the torrent with only the chosen
             // files, so only they are downloaded. librqbit (9.0.1 and 9.1.0
@@ -526,28 +632,19 @@ impl NativeTorrentDownloader {
             // It is sparse where the file system allows it (KGE-111; see the
             // README and docs/DESKTOP.md).
             self.emit_status("Fetching torrent metadata from peers...");
-            let listed = cancellable(&self.cancel, async {
-                session
-                    .add_torrent(
-                        add,
-                        Some(AddTorrentOptions {
-                            list_only: true,
-                            ..Default::default()
-                        }),
-                    )
-                    .await
-                    .map_err(|e| BoxError::from(format!("Failed to add torrent: {e}")))
-            })
-            .await?;
-            let AddTorrentResponse::ListOnly(resp) = listed else {
-                return Err("Torrent metadata was not returned".into());
-            };
-            let names: Vec<String> = listed_files(&resp)?.into_iter().map(|f| f.0).collect();
-            let only = self.selection.resolve(&names)?;
-            if let Some(only) = &only {
-                self.emit_status(format!("Selected {} of {} files", only.len(), names.len()));
+            let resp = fetch_torrent(session, &self.magnet, &METADATA_ROUNDS, &self.cancel).await?;
+            if self.selection.is_empty() {
+                // A magnet may name its files (`so=`, BEP 53); that is not in
+                // the torrent's bytes.
+                opts.only_files = resp.only_files.clone();
+            } else {
+                let names: Vec<String> = listed_files(&resp)?.into_iter().map(|f| f.0).collect();
+                let only = self.selection.resolve(&names)?;
+                if let Some(only) = &only {
+                    self.emit_status(format!("Selected {} of {} files", only.len(), names.len()));
+                }
+                opts.only_files = only;
             }
-            opts.only_files = only;
             opts.initial_peers = Some(resp.seen_peers);
             add = AddTorrent::from_bytes(resp.torrent_bytes);
         }
@@ -905,30 +1002,9 @@ pub fn list_files_native(
         let session = Session::new_with_opts(std::env::temp_dir(), opts)
             .await
             .map_err(|e| format!("Failed to create torrent session: {}", e))?;
-        let add = add_source(source)?;
-        let listed = tokio::time::timeout(
-            Duration::from_secs(METADATA_TIMEOUT_SECS),
-            cancellable(&cancel, async {
-                session
-                    .add_torrent(
-                        add,
-                        Some(AddTorrentOptions {
-                            list_only: true,
-                            ..Default::default()
-                        }),
-                    )
-                    .await
-                    .map_err(|e| BoxError::from(format!("Failed to read torrent: {e}")))
-            }),
-        )
-        .await;
+        let listed = fetch_torrent(&session, source, &METADATA_ROUNDS, &cancel).await;
         session.stop().await;
-        match listed {
-            Ok(Ok(AddTorrentResponse::ListOnly(resp))) => listed_files(&resp),
-            Ok(Ok(_)) => Err("Torrent metadata was not returned".into()),
-            Ok(Err(e)) => Err(e),
-            Err(_) => Err("Timeout waiting for torrent metadata. No peers found.".into()),
-        }
+        listed_files(&listed?)
     })
 }
 
@@ -948,6 +1024,234 @@ mod tests {
             finished,
             live: None,
         }
+    }
+
+    #[test]
+    fn a_configured_port_is_the_only_one_tried() {
+        assert_eq!(candidate_ports(Some(51413)), [51413]);
+        assert_eq!(candidate_ports(Some(0)), [0]);
+    }
+
+    #[test]
+    fn default_ports_end_with_one_chosen_by_the_system() {
+        let ports = candidate_ports(None);
+        assert_eq!(ports.first(), Some(&6881));
+        assert_eq!(ports.get(8), Some(&6889));
+        assert_eq!(ports.last(), Some(&0));
+    }
+
+    #[test]
+    fn a_port_in_use_is_not_free() {
+        let any = (std::net::Ipv4Addr::UNSPECIFIED, 0);
+        let tcp = std::net::TcpListener::bind(any).unwrap();
+        assert!(!port_is_free(tcp.local_addr().unwrap().port()));
+        let udp = std::net::UdpSocket::bind(any).unwrap();
+        assert!(!port_is_free(udp.local_addr().unwrap().port()));
+    }
+
+    /// Only this machine: no DHT, no UPnP, no local discovery.
+    fn local_options(port: u16) -> SessionOptions {
+        SessionOptions {
+            dht: None,
+            persistence: None,
+            disable_local_service_discovery: true,
+            listen: Some(ListenerOptions {
+                listen_addr: ([127, 0, 0, 1], port).into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    async fn local_session(dir: &std::path::Path) -> Arc<Session> {
+        session_on_free_port(dir, &[0], local_options)
+            .await
+            .unwrap()
+    }
+
+    fn port_of(session: &Session) -> u16 {
+        session.listen_addr().unwrap().port()
+    }
+
+    /// Two torrents at once: the second must start while the first one holds
+    /// its port, also when the port was taken after the check.
+    #[tokio::test]
+    async fn a_second_session_takes_the_next_port() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = local_session(dir.path()).await;
+        let taken = port_of(&first);
+        let second = session_on_free_port(dir.path(), &[taken, 0], local_options)
+            .await
+            .unwrap();
+        assert_ne!(port_of(&second), taken);
+        // The port the user picked is not replaced by another.
+        let error = session_on_free_port(dir.path(), &[taken], local_options)
+            .await
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("torrent session"), "{error}");
+        first.stop().await;
+        second.stop().await;
+    }
+
+    /// A tracker that answers every announce with one peer on this machine.
+    async fn tracker(port: u16) -> wiremock::MockServer {
+        let mut body = b"d8:intervali1800e5:peers6:".to_vec();
+        body.extend([127, 0, 0, 1]);
+        body.extend(port.to_be_bytes());
+        body.push(b'e');
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::any())
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_bytes(body))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    /// A session that seeds two files, and the info hash of their torrent.
+    async fn seeder(dir: &std::path::Path) -> (Arc<Session>, String) {
+        let files = dir.join("free");
+        std::fs::create_dir(&files).unwrap();
+        std::fs::write(files.join("a.bin"), vec![7u8; 100_000]).unwrap();
+        std::fs::write(files.join("b.bin"), vec![8u8; 50_000]).unwrap();
+        let torrent = librqbit::create_torrent(
+            &files,
+            Default::default(),
+            &librqbit::spawn_utils::BlockingSpawner::new(1),
+        )
+        .await
+        .unwrap();
+        let session = local_session(dir).await;
+        let opts = AddTorrentOptions {
+            overwrite: true,
+            output_folder: Some(files.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        session
+            .add_torrent(
+                AddTorrent::from_bytes(torrent.as_bytes().unwrap()),
+                Some(opts),
+            )
+            .await
+            .unwrap()
+            .into_handle()
+            .unwrap()
+            .wait_until_completed()
+            .await
+            .unwrap();
+        (session, torrent.info_hash().as_string())
+    }
+
+    /// The files a magnet names (`so=`) are the only ones downloaded, and
+    /// `--select` has the last word.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_magnet_keeps_its_own_choice_of_files() {
+        let shared = tempfile::tempdir().unwrap();
+        let (seeder, hash) = seeder(shared.path()).await;
+        let tracker = tracker(port_of(&seeder)).await;
+        let link = format!("magnet:?xt=urn:btih:{hash}&tr={}/announce", tracker.uri());
+        let first_file = FileSelection {
+            indices: vec![0],
+            ..Default::default()
+        };
+        for (magnet, select, expected) in [
+            (
+                format!("{link}&so=1"),
+                FileSelection::default(),
+                Some(vec![1]),
+            ),
+            (format!("{link}&so=1"), first_file, Some(vec![0])),
+            (link.clone(), FileSelection::default(), None),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let session = local_session(dir.path()).await;
+            let mut downloader = NativeTorrentDownloader::new(
+                magnet.clone(),
+                dir.path().to_string_lossy().into_owned(),
+                true,
+                ProxyConfig::default(),
+                Optimizer::new(),
+            );
+            downloader.set_selection(select);
+            let handle = downloader.add_torrent(&session).await.unwrap();
+            assert_eq!(handle.only_files(), expected, "{magnet}");
+            session.stop().await;
+        }
+        seeder.stop().await;
+    }
+
+    /// The only peer is busy when it is asked first. librqbit alone never asks
+    /// again, and the download stayed at 0%.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_magnet_asks_a_busy_peer_again() {
+        let shared = tempfile::tempdir().unwrap();
+        let (seeder, hash) = seeder(shared.path()).await;
+
+        // In front of the seeder: closes the first connection.
+        let door = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tracker = tracker(door.local_addr().unwrap().port()).await;
+        let behind = port_of(&seeder);
+        tokio::spawn(async move {
+            drop(door.accept().await.unwrap());
+            loop {
+                let (mut peer, _) = door.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let mut seeder = tokio::net::TcpStream::connect(("127.0.0.1", behind))
+                        .await
+                        .unwrap();
+                    let _ = tokio::io::copy_bidirectional(&mut peer, &mut seeder).await;
+                });
+            }
+        });
+        let magnet = format!("magnet:?xt=urn:btih:{hash}&tr={}/announce", tracker.uri());
+
+        let dir = tempfile::tempdir().unwrap();
+        let session = local_session(dir.path()).await;
+        let rounds = [Duration::from_secs(2), Duration::from_secs(30)];
+        let found = fetch_torrent(&session, &magnet, &rounds, &AtomicBool::new(false))
+            .await
+            .unwrap();
+        let mut files = listed_files(&found).unwrap();
+        files.sort();
+        assert_eq!(
+            files,
+            [
+                ("a.bin".to_string(), 100_000),
+                ("b.bin".to_string(), 50_000)
+            ]
+        );
+        session.stop().await;
+        seeder.stop().await;
+    }
+
+    /// With nobody to ask, a magnet ends with an error instead of staying at
+    /// 0% for good, after asking the tracker once per round.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_magnet_without_peers_gives_up_after_the_last_round() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = local_session(dir.path()).await;
+        // Takes the connection and never says a word.
+        let mute = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let tracker = tracker(mute.local_addr().unwrap().port()).await;
+        let magnet = format!(
+            "magnet:?xt=urn:btih:{}&tr={}/announce",
+            "0".repeat(40),
+            tracker.uri()
+        );
+        let rounds = [Duration::from_secs(1); 2];
+        let error = fetch_torrent(&session, &magnet, &rounds, &AtomicBool::new(false))
+            .await
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("in 2 seconds"), "{error}");
+        assert_eq!(tracker.received_requests().await.unwrap().len(), 2);
+
+        let cancelled = fetch_torrent(&session, &magnet, &rounds, &AtomicBool::new(true)).await;
+        assert!(matches!(
+            cancelled.err().unwrap().downcast_ref(),
+            Some(crate::KgetError::Cancelled)
+        ));
+        session.stop().await;
     }
 
     /// KGE-119: the moment librqbit has checked every byte on disk but is

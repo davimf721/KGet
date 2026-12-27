@@ -8,7 +8,12 @@ KGet is better because of the people below. Thank you!
 
 ## Contributors
 
-Everyone else with a merged pull request, most recent first.
+Everyone else whose work is in KGet, most recent first.
+
+### Zaick99 ([Zaick99](https://github.com/Zaick99))
+
+- Magnet links that no longer stay at 0%, and several torrents at the same time, from
+  [their fork](https://github.com/Zaick99/KGet)
 
 ### Yehia Amer ([yehia2amer](https://github.com/yehia2amer))
 
