@@ -203,6 +203,12 @@ pub struct JobInfo {
     /// metered mode off resumes it
     #[serde(default)]
     pub metered_pause: bool,
+    /// The queue no longer has the whole link of this completed job: a secret
+    /// in it was not kept (see [`crate::privacy`]), so it cannot be repeated.
+    /// `false` while the link is whole, also when `job.url` is shown with
+    /// `***` in it.
+    #[serde(default)]
+    pub link_secret_removed: bool,
 }
 
 impl JobInfo {
@@ -746,6 +752,7 @@ impl JobManager {
             handed_off: false,
             scheduled_at: at,
             metered_pause: false,
+            link_secret_removed: false,
             kept_existing: None,
         };
         {

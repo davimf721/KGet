@@ -327,6 +327,26 @@ impl DaemonConfig {
     }
 }
 
+/// What KGet shows and records about downloads.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PrivacyConfig {
+    /// Hide the secrets in the query of a link (`?token=...`,
+    /// `?X-Amz-Signature=...`) in messages, events, logs and the history; see
+    /// [`crate::privacy`]. A link saved without its secret cannot be
+    /// downloaded again from the history. On by default. The user name and
+    /// password of a URL are left out with either value.
+    pub hide_link_secrets: bool,
+}
+
+impl Default for PrivacyConfig {
+    fn default() -> Self {
+        Self {
+            hide_link_secrets: true,
+        }
+    }
+}
+
 /// Main configuration structure containing all KGet settings.
 ///
 /// This is the top-level configuration object that aggregates
@@ -384,6 +404,8 @@ pub struct Config {
     pub bandwidth: crate::bandwidth::BandwidthConfig,
     /// Desktop app (egui) settings
     pub gui: GuiConfig,
+    /// What is hidden in messages and in the history
+    pub privacy: PrivacyConfig,
 }
 
 impl Default for Config {
@@ -402,6 +424,7 @@ impl Default for Config {
             daemon: DaemonConfig::default(),
             bandwidth: Default::default(),
             gui: GuiConfig::default(),
+            privacy: PrivacyConfig::default(),
         }
     }
 }
@@ -542,7 +565,14 @@ impl Config {
     /// Returns `Config::default()` if the file doesn't exist. Missing fields use
     /// their defaults. A file that cannot be parsed is copied to
     /// `config.json.bak`, a warning is printed to stderr, and defaults are used.
+    ///
+    /// The process then follows its `privacy` section, as after
+    /// [`load_strict`](Self::load_strict) and [`save`](Self::save).
     pub fn load() -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        Self::read().inspect(Self::apply_privacy)
+    }
+
+    fn read() -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let config_path = Self::path()?;
         let Ok(config_str) = fs::read_to_string(&config_path) else {
             return Ok(Self::default());
@@ -571,6 +601,15 @@ impl Config {
     /// and for commands that save the file: a half-edited file (an editor
     /// truncates it before writing) must not wipe the rules.
     pub fn load_strict() -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        Self::read_strict().inspect(Self::apply_privacy)
+    }
+
+    /// Make [`crate::privacy`] follow this configuration in this process.
+    pub fn apply_privacy(&self) {
+        crate::privacy::set_hide_link_secrets(self.privacy.hide_link_secrets);
+    }
+
+    fn read_strict() -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let config_path = Self::path()?;
         let config_str = match fs::read_to_string(&config_path) {
             Ok(s) => s,
@@ -601,6 +640,7 @@ impl Config {
         let config_path = Self::path()?;
         let config_str = serde_json::to_string_pretty(self)?;
         write_atomic(&config_path, config_str.as_bytes(), true)?;
+        self.apply_privacy();
         Ok(())
     }
 
@@ -626,7 +666,7 @@ impl Config {
         keys: &[&str],
         value: serde_json::Value,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        set_values_in(&Self::path()?, &[(keys, value)])
+        Self::set_values(&[(keys, value)])
     }
 
     /// [`set_value`](Self::set_value) for several settings in one write:
@@ -634,7 +674,14 @@ impl Config {
     pub fn set_values(
         changes: &[(&[&str], serde_json::Value)],
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        set_values_in(&Self::path()?, changes)
+        set_values_in(&Self::path()?, changes)?;
+        if changes
+            .iter()
+            .any(|(keys, _)| keys.first() == Some(&"privacy"))
+        {
+            Self::read_strict()?.apply_privacy();
+        }
+        Ok(())
     }
 
     /// The folder the desktop app starts in: `gui.download_dir`, else the

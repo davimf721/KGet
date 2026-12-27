@@ -11,7 +11,8 @@
 //! by KGet ≤ 1.7 is imported automatically and kept as `history.json.bak`; a
 //! database that cannot be read is moved aside to `history.db.corrupt`
 //! instead of being overwritten. Credentials embedded in URLs are never
-//! stored. The history keeps the most recent [`MAX_ENTRIES`] entries.
+//! stored, nor are secrets in their query unless the user asks for it (see
+//! [`crate::privacy`]). The history keeps the most recent [`MAX_ENTRIES`] entries.
 //!
 //! **File locations**
 //! - macOS:   `~/Library/Application Support/kget/history.db`
@@ -47,11 +48,12 @@
 //! }
 //! ```
 
+use crate::privacy::{hide_link_secrets, link_secret_removed, mask_link, mask_text};
 use crate::utils::get_filename_from_url_or_default;
 use rusqlite::types::Value;
 use rusqlite::{Connection, ErrorCode, OptionalExtension, Row, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -123,11 +125,12 @@ impl FromStr for EntryStatus {
 }
 
 /// A single record in the download history.
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct HistoryEntry {
     /// Unique hex identifier (timestamp in nanoseconds + process counter).
     pub id: String,
-    /// Source URL or magnet link (user name and password removed).
+    /// Source URL or magnet link (user name and password removed, and the
+    /// secrets in its query hidden).
     pub url: String,
     /// Filename extracted from the URL or Content-Disposition.
     pub filename: String,
@@ -163,6 +166,10 @@ pub struct HistoryEntry {
     /// Tags from `--tag` and the matching smart rule (lowercase).
     #[serde(default)]
     pub tags: Vec<String>,
+    /// `url` lost a secret it needs (`?token=***`): it cannot be downloaded
+    /// again from here (see [`crate::privacy::link_secret_removed`]).
+    #[serde(default)]
+    pub link_secret_removed: bool,
 }
 
 impl HistoryEntry {
@@ -182,9 +189,11 @@ impl HistoryEntry {
             (seq ^ std::process::id() as u64) & 0xffff
         );
         let filename = get_filename_from_url_or_default(url, "download");
+        let clean = redact_url(url);
         Self {
             id,
-            url: redact_url(url),
+            link_secret_removed: link_secret_removed(&clean),
+            url: clean,
             filename,
             output_dir: output_dir.to_string(),
             status: EntryStatus::Completed,
@@ -222,6 +231,17 @@ impl HistoryEntry {
     pub fn set_elapsed(&mut self, elapsed: Duration) {
         self.duration_ms = Some(elapsed.as_millis().min(u64::MAX as u128) as u64);
         self.created_at = unix_now().saturating_sub(elapsed.as_secs());
+    }
+
+    /// The entry to show or hand to another program: as [`redact_url`] and
+    /// [`redact_urls_in_text`] leave it. An entry saved with
+    /// `privacy.hide_link_secrets` off, or by KGet 1.9 and older, may still
+    /// have a whole link.
+    pub fn redacted(mut self) -> Self {
+        self.url = redact_url(&self.url);
+        self.error = self.error.as_deref().map(redact_urls_in_text);
+        self.link_secret_removed = link_secret_removed(&self.url);
+        self
     }
 
     /// Lowercase host of the URL without a leading `www.` (`None` for magnet
@@ -919,9 +939,9 @@ impl HistoryStore {
         };
         for mut e in entries {
             // Older versions could have stored credentials; never keep them.
-            e.url = redact_url(&e.url);
-            e.error = e.error.as_deref().map(redact_urls_in_text);
-            insert_row(&tx, &e, true)?;
+            e.url = strip_userinfo(&e.url);
+            e.error = e.error.as_deref().map(strip_userinfo_in_text);
+            insert_row(&tx, &e, &e.url, true)?;
         }
         prune(&tx)?;
         tx.commit()?;
@@ -942,7 +962,7 @@ impl HistoryStore {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        insert_row(&tx, entry, false)?;
+        insert_row(&tx, entry, &redact_url(&entry.url), false)?;
         prune(&tx)?;
         tx.commit()?;
         Ok(())
@@ -1032,17 +1052,18 @@ impl HistoryStore {
             let rows = stmt.query_map([], row_to_entry)?;
             rows.collect::<Result<Vec<_>, _>>()?
         };
-        let before: HashSet<String> = entries.iter().map(|e| e.id.clone()).collect();
+        let before: HashMap<String, HistoryEntry> =
+            entries.iter().map(|e| (e.id.clone(), e.clone())).collect();
         f(&mut entries);
         let after: HashSet<&str> = entries.iter().map(|e| e.id.as_str()).collect();
         {
             let mut del = tx.prepare("DELETE FROM history WHERE id = ?1")?;
-            for id in before.iter().filter(|id| !after.contains(id.as_str())) {
+            for id in before.keys().filter(|id| !after.contains(id.as_str())) {
                 del.execute([id])?;
             }
         }
-        for e in &entries {
-            insert_row(&tx, e, false)?;
+        for e in entries.iter().filter(|e| before.get(&e.id) != Some(e)) {
+            insert_row(&tx, e, &redact_url(&e.url), false)?;
         }
         prune(&tx)?;
         tx.commit()?;
@@ -1056,7 +1077,7 @@ impl HistoryStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute("DELETE FROM history", [])?;
         for e in entries {
-            insert_row(&tx, e, false)?;
+            insert_row(&tx, e, &redact_url(&e.url), false)?;
         }
         prune(&tx)?;
         tx.commit()?;
@@ -1100,7 +1121,10 @@ fn remove_credentials(conn: &Connection) -> rusqlite::Result<()> {
     while let Some(row) = rows.next()? {
         let (seq, url, error): (i64, String, Option<String>) =
             (row.get(0)?, row.get(1)?, row.get(2)?);
-        let clean = (redact_url(&url), error.as_deref().map(redact_urls_in_text));
+        let clean = (
+            strip_userinfo(&url),
+            error.as_deref().map(strip_userinfo_in_text),
+        );
         if (&clean.0, &clean.1) != (&url, &error) {
             update.execute(params![seq, clean.0, clean.1])?;
         }
@@ -1116,16 +1140,21 @@ fn clean_old_json(json: &Path) {
         let Ok(text) = std::fs::read_to_string(&path) else {
             continue;
         };
-        let clean = redact_urls_in_text(&text);
+        let clean = strip_userinfo_in_text(&text);
         if clean != text {
             let _ = crate::config::write_atomic(&path, clean.as_bytes(), true);
         }
     }
 }
 
-/// Insert `e`; on an id clash, update it in place (or keep the stored row
+/// Insert `e` with `url` as its link; on an id clash, update it in place (or keep the stored row
 /// when `ignore_existing`).
-fn insert_row(conn: &Connection, e: &HistoryEntry, ignore_existing: bool) -> rusqlite::Result<()> {
+fn insert_row(
+    conn: &Connection,
+    e: &HistoryEntry,
+    url: &str,
+    ignore_existing: bool,
+) -> rusqlite::Result<()> {
     let conflict = if ignore_existing {
         "DO NOTHING"
     } else {
@@ -1144,7 +1173,7 @@ fn insert_row(conn: &Connection, e: &HistoryEntry, ignore_existing: bool) -> rus
     ))?
     .execute(params![
         e.id,
-        redact_url(&e.url),
+        url,
         e.filename,
         e.output_dir,
         e.status.as_str(),
@@ -1167,9 +1196,11 @@ fn insert_row(conn: &Connection, e: &HistoryEntry, ignore_existing: bool) -> rus
 fn row_to_entry(r: &Row<'_>) -> rusqlite::Result<HistoryEntry> {
     let u = |v: Option<i64>| v.map(|n| n.max(0) as u64);
     let status: String = r.get(4)?;
+    let url: String = r.get(1)?;
     Ok(HistoryEntry {
         id: r.get(0)?,
-        url: r.get(1)?,
+        link_secret_removed: link_secret_removed(&url),
+        url,
         filename: r.get(2)?,
         output_dir: r.get(3)?,
         status: status.parse().unwrap_or(EntryStatus::Failed),
@@ -1271,7 +1302,8 @@ fn to_i64(v: u64) -> i64 {
     v.min(i64::MAX as u64) as i64
 }
 
-/// Remove the user name and password from a URL before storing it.
+/// A URL to show or store: without its user name and password, and with
+/// `***` for the secrets in its query while [`hide_link_secrets`] is on.
 ///
 /// ```rust
 /// use kget::queue::redact_url;
@@ -1280,8 +1312,20 @@ fn to_i64(v: u64) -> i64 {
 /// assert_eq!(redact_url("https://example.com/a"), "https://example.com/a");
 /// // Not a valid URL, but the password is one all the same.
 /// assert_eq!(redact_url("http://me:secret@host:99999/f"), "http://host:99999/f");
+/// assert_eq!(redact_url("https://host/f?token=abc&v=2"), "https://host/f?token=***&v=2");
 /// ```
 pub fn redact_url(raw: &str) -> String {
+    let url = strip_userinfo(raw);
+    if hide_link_secrets() {
+        mask_link(&url)
+    } else {
+        url
+    }
+}
+
+/// `raw` without its user name and password. The secrets in its query stay:
+/// for comparing links, not for showing or storing one.
+pub(crate) fn strip_userinfo(raw: &str) -> String {
     match url::Url::parse(raw) {
         Ok(mut u) if u.password().is_some() || !u.username().is_empty() => {
             let _ = u.set_password(None);
@@ -1295,8 +1339,8 @@ pub fn redact_url(raw: &str) -> String {
     }
 }
 
-/// `text` (an error or status message) without the user name and password of
-/// any URL in it.
+/// `text` (an error or status message) with every URL in it as [`redact_url`]
+/// leaves it.
 ///
 /// ```rust
 /// use kget::queue::redact_urls_in_text;
@@ -1308,6 +1352,15 @@ pub fn redact_url(raw: &str) -> String {
 /// assert_eq!(redact_urls_in_text("mail me@host at 10:30"), "mail me@host at 10:30");
 /// ```
 pub fn redact_urls_in_text(text: &str) -> String {
+    let text = strip_userinfo_in_text(text);
+    if hide_link_secrets() {
+        mask_text(&text)
+    } else {
+        text
+    }
+}
+
+fn strip_userinfo_in_text(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(i) = rest.find("://") {

@@ -144,6 +144,13 @@ impl Default for DownloadJob {
 }
 
 impl DownloadJob {
+    /// A link of the job lost a secret when it was saved, so it cannot run
+    /// (see [`crate::privacy::link_secret_removed`]).
+    pub fn lost_link_secret(&self) -> bool {
+        let lost = crate::privacy::link_secret_removed;
+        lost(&self.url) || self.checksum_url.as_deref().is_some_and(lost)
+    }
+
     /// A job for `url` with default options.
     pub fn new(url: impl Into<String>) -> Self {
         Self {
@@ -414,6 +421,16 @@ pub(crate) fn run_job_with(
     }
     let job = &job;
     let ctx = &ruled_ctx;
+    if job.lost_link_secret() {
+        // Nothing is asked of the server, or added to the history.
+        let e = KgetError::LinkSecretRemoved;
+        reporter.emit(&JsonEvent::Error {
+            code: e.code(),
+            message: e.to_string(),
+            retryable: false,
+        });
+        return Err(e.into());
+    }
     reporter.emit(&JsonEvent::Started {
         url: redact_url(&job.url),
         protocol: proto.as_str().to_string(),

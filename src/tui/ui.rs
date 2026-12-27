@@ -499,7 +499,7 @@ fn render_history_detail(f: &mut Frame, app: &App, area: Rect) {
 
 fn history_lines(e: &HistoryEntry) -> Vec<Line<'static>> {
     let mut lines = vec![
-        kv("URL", &e.url),
+        kv("URL", &kget::queue::redact_url(&e.url)),
         kv(
             "Saved",
             &std::path::Path::new(&e.output_dir)
@@ -530,7 +530,10 @@ fn history_lines(e: &HistoryEntry) -> Vec<Line<'static>> {
     if let Some(err) = &e.error {
         lines.push(Line::from(vec![
             Span::styled("Error ", bold()),
-            Span::styled(err.clone(), Style::new().fg(Color::Red)),
+            Span::styled(
+                kget::queue::redact_urls_in_text(err),
+                Style::new().fg(Color::Red),
+            ),
         ]));
     }
     lines

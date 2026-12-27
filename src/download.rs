@@ -34,8 +34,8 @@ use crate::config::ProxyConfig;
 use crate::error::KgetError;
 use crate::http::{self, ClientOptions};
 use crate::optimization::Optimizer;
+use crate::privacy::{is_saved_link, saved_link};
 use crate::progress::{Throttle, create_progress_bar};
-use crate::queue::redact_url;
 use crate::utils::{self, print};
 use crate::{DownloadOptions, OverwritePolicy};
 use humansize::{DECIMAL, format_size};
@@ -244,7 +244,7 @@ pub(crate) fn download_to_path_with(
         match state {
             // No state: a `.part` from an older version, resumed as is.
             Ok(None) => {}
-            Ok(Some(s)) if redact_url(&s.url) == redact_url(target) => {
+            Ok(Some(s)) if is_saved_link(&s.url, s.url_mark.as_deref(), target) => {
                 if let Some(prefix) = s.trusted_prefix() {
                     // Interrupted turbo download: the preallocated `.part`
                     // has holes, only its completed prefix is usable.
@@ -658,6 +658,9 @@ pub(crate) fn state_path_for(final_path: &Path) -> PathBuf {
 pub(crate) struct SingleStreamState {
     #[serde(default)]
     pub(crate) url: String,
+    /// See [`saved_link`]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) url_mark: Option<String>,
     #[serde(default)]
     pub(crate) total_size: Option<u64>,
     #[serde(default)]
@@ -708,8 +711,10 @@ impl SingleStreamState {
             .as_deref()
             .and_then(parse_content_range_total)
             .or_else(|| resp.content_length().map(|l| l + offset));
+        let (url, url_mark) = saved_link(url);
         Self {
-            url: redact_url(url),
+            url,
+            url_mark,
             total_size,
             etag: header(reqwest::header::ETAG),
             last_modified: header(reqwest::header::LAST_MODIFIED),

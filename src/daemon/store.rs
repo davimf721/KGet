@@ -7,7 +7,9 @@
 //! paused/cancelled/failed/completed ones keep their state until removed.
 //!
 //! The file is private to the owner (`0600`): snapshots contain the full job,
-//! including URL credentials and HTTP headers needed to resume it. The schema
+//! including URL credentials and HTTP headers needed to resume it. Once a job
+//! is completed, the credentials and secrets of its links are removed (see
+//! [`crate::privacy`]). The schema
 //! is versioned with `PRAGMA user_version` like `history.db`.
 //!
 //! Daemon settings that must survive a restart (metered mode) live in the
@@ -18,7 +20,8 @@
 //! the upcoming scheduled jobs, without parsing JSON.
 
 use crate::jobs::{DownloadState, JobId, JobInfo};
-use crate::queue::redact_url;
+use crate::privacy::{hide_link_secrets, mask_link};
+use crate::queue::strip_userinfo;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -87,7 +90,7 @@ impl JobStore {
         // Completed jobs saved by KGet 1.9.2 or older, and what is left in the
         // file of jobs it deleted. Only a starting daemon opens the queue.
         for info in store.load_all()? {
-            if without_credentials(&info).is_some() {
+            if without_credentials(&info, false).is_some() {
                 store.save(&info)?;
             }
         }
@@ -118,9 +121,10 @@ impl JobStore {
     }
 
     /// Insert or replace the snapshot of a job. The credentials in the URLs
-    /// of a completed one are not saved.
+    /// of a completed one are not saved, nor the secrets in their query while
+    /// [`hide_link_secrets`] is on.
     pub fn save(&self, info: &JobInfo) -> Result<(), BoxError> {
-        let clean = without_credentials(info);
+        let clean = without_credentials(info, hide_link_secrets());
         let info = clean.as_ref().unwrap_or(info);
         self.conn.execute(
             "INSERT INTO jobs (id, state, info, updated_at, scheduled_at)
@@ -145,7 +149,7 @@ impl JobStore {
     pub fn delete(&self, id: JobId) -> Result<(), BoxError> {
         let had_credentials = self.get(id)?.is_some_and(|mut info| {
             info.state = DownloadState::Completed;
-            without_credentials(&info).is_some()
+            without_credentials(&info, true).is_some()
         });
         self.conn
             .execute("DELETE FROM jobs WHERE id = ?1", params![id as i64])?;
@@ -231,14 +235,20 @@ impl JobStore {
 }
 
 /// `info` without the credentials in its URLs, if it is completed and has
-/// any. The other jobs may start again and need them.
-fn without_credentials(info: &JobInfo) -> Option<JobInfo> {
+/// any; with `hide`, without the secrets in their query too. The other jobs
+/// may start again and need them.
+fn without_credentials(info: &JobInfo, hide: bool) -> Option<JobInfo> {
     if info.state != DownloadState::Completed {
         return None;
     }
     let mut clean = info.clone();
-    clean.job.url = redact_url(&info.job.url);
-    clean.job.checksum_url = info.job.checksum_url.as_deref().map(redact_url);
+    let clean_url = |url: &str| {
+        let url = strip_userinfo(url);
+        if hide { mask_link(&url) } else { url }
+    };
+    clean.job.url = clean_url(&info.job.url);
+    clean.job.checksum_url = info.job.checksum_url.as_deref().map(clean_url);
+    clean.link_secret_removed = clean.job.lost_link_secret();
     (clean.job.url != info.job.url || clean.job.checksum_url != info.job.checksum_url)
         .then_some(clean)
 }
@@ -264,6 +274,7 @@ mod tests {
             handed_off: false,
             scheduled_at: None,
             metered_pause: false,
+            link_secret_removed: false,
             kept_existing: None,
         }
     }

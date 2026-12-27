@@ -5,7 +5,7 @@
 //! arguments and launches modes.
 
 use crate::config::{Config, ProxyType};
-use crate::queue::{DownloadHistory, EntryStatus, HistoryQuery};
+use crate::queue::{DownloadHistory, EntryStatus, HistoryEntry, HistoryQuery};
 use crate::utils;
 use crate::ytdlp::ytdlp_binary;
 
@@ -774,7 +774,9 @@ impl HistoryFilter {
 /// Print the history entries matching `query` (`kget --history`): a table,
 /// or with `json` a JSON array (one object per line when `jsonl` is also set).
 pub fn print_history(query: &HistoryQuery, json: bool, jsonl: bool) -> Result<(), BoxError> {
-    let entries = DownloadHistory::query(query)?;
+    let entries: Vec<_> = (DownloadHistory::query(query)?.into_iter())
+        .map(HistoryEntry::redacted)
+        .collect();
     if json && jsonl {
         for e in &entries {
             println!("{}", serde_json::to_string(e)?);
