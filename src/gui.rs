@@ -28,6 +28,8 @@ mod rules_tab;
 mod settings_tab;
 #[path = "gui_torrent.rs"]
 mod torrents;
+#[path = "gui_update.rs"]
+mod updater;
 
 #[path = "gui_when_done.rs"]
 mod when_done;
@@ -449,6 +451,10 @@ impl eframe::App for Window {
         }
         self.guard.check_close(ctx, uses_daemon);
         eframe::App::update(gui, ctx, frame);
+        if std::mem::take(&mut gui.quit_to_update) {
+            // Its window already said that the downloads stop.
+            self.guard.quit_now(ctx);
+        }
         self.guard.show(ctx, uses_daemon);
     }
 }
@@ -1471,6 +1477,9 @@ pub struct KGetGui {
     update_rx: Option<mpsc::Receiver<kget::update::UpdateInfo>>,
     /// A newer KGet, until the notice is dismissed
     update: Option<kget::update::UpdateInfo>,
+    updater: updater::Updater,
+    /// The new version is put in place once the app is gone
+    quit_to_update: bool,
     /// The app's list of unfinished local downloads ([`saved`])
     saved: SavedList,
 
@@ -1495,6 +1504,10 @@ impl KGetGui {
         if clipboard_monitor {
             // Only links copied from now on are suggested.
             app.last_clipboard_text = Self::clipboard_text().unwrap_or_default();
+        }
+        app.updater.app_opened();
+        if let Some(news) = app.updater.take_news() {
+            app.status_text = news;
         }
         app.update_rx = Some(spawn_update_check(cc.egui_ctx.clone()));
         app.saved = SavedList::new(saved::default_path());
@@ -1551,6 +1564,8 @@ impl KGetGui {
             when_done_alerted: false,
             update_rx: None,
             update: None,
+            updater: updater::Updater::new(),
+            quit_to_update: false,
             saved: SavedList::new(None),
             logo_texture,
             download_tx,
@@ -1977,8 +1992,8 @@ impl KGetGui {
         let _ = open(Action::Open, path.as_ref());
     }
 
-    /// "KGet 1.9.1 is available" in the status bar, with its release page
-    /// and a button that hides it until the next start.
+    /// "KGet 1.9.1 is available" in the status bar, with its release page,
+    /// Update, and a button that hides it until the next start.
     fn render_update_notice(&mut self, ui: &mut egui::Ui, c: &Colors) {
         let Some(info) = &self.update else {
             return;
@@ -1989,6 +2004,7 @@ impl KGetGui {
             .small_button(egui::RichText::new("×").color(c.text_muted))
             .on_hover_text("Hide until KGet starts again (Settings turns the check off)")
             .clicked();
+        self.updater.button(ui, &info.latest);
         let open = ui
             .link(
                 egui::RichText::new(format!("KGet {} is available", info.latest))
@@ -3747,14 +3763,6 @@ impl KGetGui {
                     c.text_muted
                 }),
         );
-
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.label(
-                egui::RichText::new(&self.status_text)
-                    .size(11.0)
-                    .color(c.text_muted),
-            );
-        });
     }
 }
 
@@ -3840,8 +3848,11 @@ impl eframe::App for KGetGui {
         if let Some(rx) = &self.update_rx {
             match rx.try_recv() {
                 Ok(info) => {
-                    self.update = Some(info);
                     self.update_rx = None;
+                    if self.updater.offers(&info.latest) {
+                        self.update = Some(info);
+                        self.updater.found(ctx);
+                    }
                 }
                 Err(mpsc::TryRecvError::Disconnected) => self.update_rx = None,
                 Err(mpsc::TryRecvError::Empty) => {}
@@ -3901,6 +3912,22 @@ impl eframe::App for KGetGui {
                 Some(torrents::PickerOutcome::Closed) => self.file_picker = None,
                 None => {}
             }
+        }
+
+        // "Update KGet" window
+        let stopping = match self.daemon {
+            Some(_) => 0,
+            None => self
+                .downloads
+                .iter()
+                .filter(|d| d.status.is_active())
+                .count(),
+        };
+        if self.updater.show(ctx, &c, stopping) == updater::Ask::Quit {
+            self.quit_to_update = true;
+        }
+        if let Some(news) = self.updater.take_news() {
+            self.status_text = news;
         }
 
         // "Files in the ZIP" window
@@ -3967,6 +3994,11 @@ impl eframe::App for KGetGui {
                             self.clear_completed();
                         }
                         self.render_update_notice(ui, &c);
+                        // In the space the others leave; whole when pointed at.
+                        let status = egui::RichText::new(&self.status_text)
+                            .size(11.0)
+                            .color(c.text_muted);
+                        ui.add(egui::Label::new(status).truncate());
                     });
                 });
             });
@@ -4905,6 +4937,75 @@ mod tests {
         assert!(!commands(&out).contains(&egui::ViewportCommand::CancelClose));
     }
 
+    /// From the click on "Restart to update" to the app that ends, by the
+    /// names that a screen reader (and the CI's update test) reads.
+    #[test]
+    fn restart_to_update_orders_the_installation_and_quits() {
+        let _lock = TEST_CONFIG_DIR.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let mut screen = Screen::new();
+        let (to_worker, _commands) = mpsc::channel();
+        let (_to_app, from_worker) = mpsc::channel();
+        let folder = dir.path().to_string_lossy().into_owned();
+        let mut gui = KGetGui::with_context(&screen.ctx, to_worker, from_worker, folder);
+        gui.update = Some(new_version());
+        let (updater, say, orders) = updater::tests::played();
+        gui.updater = updater;
+        let mut one = DownloadItem::new(
+            1,
+            "https://e.com/a.iso".into(),
+            "/tmp/a.iso".into(),
+            false,
+            false,
+            None,
+        );
+        one.status = DownloadStatus::Downloading;
+        gui.downloads.push(one);
+        let (_to_window, actions) = mpsc::channel();
+        let mut window = Window {
+            gui: Rc::new(RefCell::new(Some(gui))),
+            actions: Rc::new(actions),
+            // A tray that would keep the app, and a download running.
+            guard: guard(1, true),
+        };
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut draw = |screen: &mut Screen| {
+            screen.frame(|ctx| eframe::App::update(&mut window, ctx, &mut frame))
+        };
+
+        draw(&mut screen);
+        let out = draw(&mut screen);
+        // The button of the notice, off while the update runs.
+        assert!(Screen::shows(&out, "Update") && !Screen::shows(&out, "Restart to update"));
+        say.send(updater::tests::READY).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let out = loop {
+            draw(&mut screen);
+            let out = draw(&mut screen);
+            if Screen::shows(&out, "Restart to update") {
+                break out;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(orders.text().as_deref(), Some(""));
+        screen.click(&out, "Restart to update");
+        let closes = |out: &egui::FullOutput| commands(out).contains(&egui::ViewportCommand::Close);
+        let closed = (0..3).any(|_| closes(&draw(&mut screen)));
+        assert!(closed, "the window did not close");
+        assert_eq!(orders.text().as_deref(), Some("install\n"));
+        assert!(window.guard.quit.get() && !window.guard.asking);
+    }
+
+    fn new_version() -> kget::update::UpdateInfo {
+        kget::update::UpdateInfo {
+            current: "1.9.3".into(),
+            latest: "1.10.0".into(),
+            newer: true,
+            url: String::new(),
+        }
+    }
+
     #[test]
     fn closing_asks_nothing_when_no_local_download_would_stop() {
         let closes_at_once = |running: usize, tray_holds: bool, uses_daemon: bool| {
@@ -5219,6 +5320,82 @@ mod tests {
                     "the row of kinds",
                     egui::Rangef::new(first.center(), last.center()),
                 );
+            }
+        });
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// The notice with its button, and the window with a long message.
+    #[test]
+    fn the_update_and_its_whole_message_fit_the_window() {
+        let mut wrong = Vec::new();
+        let last = "and then try once more.";
+        let message = format!(
+            "Scoop does not update KGet while a kget runs, such as the one of the browser \
+             extension. {}Close the browser {last}",
+            "C:/a/long/path/without/spaces/".repeat(6)
+        );
+        at_every_size(|screen, at| {
+            screen.size.y = 560.0;
+            screen.gui.update = Some(new_version());
+            screen.gui.status_text = "Error: a long reason ".repeat(20);
+            for status in [
+                DownloadStatus::Downloading,
+                DownloadStatus::Pending,
+                DownloadStatus::Completed,
+            ] {
+                let url = "https://e.com/a.iso".to_string();
+                let mut d = DownloadItem::new(1, url, "/tmp/a.iso".into(), false, false, None);
+                d.status = status;
+                screen.gui.downloads.push(d);
+            }
+            let by_hand = kget::app_update::Support::Command {
+                command: Some("yay -Syu kget-bin".into()),
+                message: String::new(),
+            };
+            for (support, name) in [
+                (kget::app_update::Support::Button, "Update"),
+                (by_hand, "How to update"),
+            ] {
+                updater::tests::support(&mut screen.gui.updater, support);
+                let out = screen.settled();
+                wrong.extend(screen.too_wide(&out).iter().map(|w| format!("{at}: {w}")));
+                for text in [name, "KGet 1.10.0 is available"] {
+                    if !screen.widgets(&out).iter().any(|(t, _)| t == text) {
+                        wrong.push(format!("{at}: no {text}"));
+                    }
+                }
+                // The smallest window is 820 points wide.
+                let mut bar: Vec<_> = (out.shapes.iter())
+                    .filter_map(|s| match &s.shape {
+                        egui::Shape::Text(t) => Some((t.galley.text(), t.visual_bounding_rect())),
+                        _ => None,
+                    })
+                    .filter(|(_, r)| screen.size.x >= 820.0 && r.min.y > screen.size.y - 28.0)
+                    .collect();
+                bar.sort_by(|a, b| a.1.min.x.total_cmp(&b.1.min.x));
+                for pair in bar.windows(2) {
+                    if pair[0].1.max.x > pair[1].1.min.x {
+                        wrong.push(format!("{at}: {:?} over {:?}", pair[0].0, pair[1].0));
+                    }
+                }
+            }
+            updater::tests::end(&mut screen.gui.updater, false, "update_in_use", &message);
+            let out = screen.settled();
+            let all = egui::Rect::from_min_size(egui::Pos2::ZERO, screen.size);
+            for text in ["Update KGet", "KGet is in use", message.as_str(), "Close"] {
+                let whole = out.shapes.iter().any(|s| match &s.shape {
+                    egui::Shape::Text(t) => {
+                        t.galley.text().starts_with(text)
+                            && !t.galley.elided
+                            && s.clip_rect.contains_rect(t.visual_bounding_rect())
+                            && all.contains_rect(t.visual_bounding_rect())
+                    }
+                    _ => false,
+                });
+                if !whole {
+                    wrong.push(format!("{at}: not whole: {text}"));
+                }
             }
         });
         assert!(wrong.is_empty(), "{wrong:#?}");
