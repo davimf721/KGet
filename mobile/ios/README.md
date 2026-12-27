@@ -4,7 +4,28 @@ The smallest iOS app that downloads a file with the KGet engine, through
 [`crates/kget-ffi`](../../crates/kget-ffi): one URL, one button, the progress. It proves the
 bindings; it is not the KGet app for iPhone.
 
-## Run it
+## On your iPhone
+
+You need a Mac with Apple silicon, Xcode, Rust, the iPhone with a cable, and an Apple ID (a free one is enough).
+Run this and do what it says; it speaks Portuguese:
+
+```bash
+mobile/ios/run-device.sh
+```
+
+It builds the engine and the app, signs, installs and opens it. When something is missing (the Apple ID in Xcode, the
+iPhone that does not trust the Mac, Developer Mode, the profile not trusted) it says where to turn it on. The script
+never asks for the Apple ID or its password: that is between you and Xcode.
+
+The app starts with a public test link of 10 MB; any other link that the iPhone reaches works, but not one of
+`127.0.0.1` on the Mac. The files are in the Files app, under KGetMini. With a free Apple ID the app stops opening
+after 7 days: run the script again.
+
+`KGetMini.xcodeproj` also opens in Xcode, after the script has built the engine once. Run the script again
+after a change in the engine. `--build-only` builds for iPhone without signing, and `test-run-device.sh` checks
+the messages of the script; neither needs an iPhone.
+
+## In the simulator
 
 You need a Mac with Apple silicon, Xcode with an iOS simulator runtime, and the Rust target:
 
@@ -22,8 +43,6 @@ Set `KGET_SIM_SET` to a folder to keep the simulated devices on another disk.
 If you set `CARGO_TARGET_DIR`, do not use `/tmp`: the simulator does not write the log of the app
 there, and the script fails. Write the path with the same upper and lower case as on the disk, or the
 app does not open ("No such process").
-
-There is no Xcode project: the app is one Swift file. A real device needs signing, so it needs one.
 
 Tested on 2026-12-26 in the iOS 27.3 simulator (Xcode's arm64 runtime): 20 MB downloaded, with
 progress events, and the saved file equal to the one served.
@@ -64,5 +83,5 @@ Found while writing this app and by reading the engine. An app for users needs t
 
 ## Not done
 
-- A real iPhone.
+- A run on a real iPhone: signing, installing and opening were only tested with stand-ins for the tools of Apple.
 - Android.

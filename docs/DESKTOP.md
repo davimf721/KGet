@@ -74,17 +74,19 @@ The status bar at the bottom counts the running, queued and completed downloads.
 has **Clear Completed**, which takes every finished card off the list: completed, failed and cancelled (the history
 keeps them).
 
-When a newer KGet is out, the status bar also says "KGet 1.9.1 is available": click it to open the release page in
-the browser, or **×** to hide it until the next start. The app asks GitHub at most once a day, through the proxy in
-[Settings](#settings), and remembers the answer in `update-check.json` in the config folder; nothing is downloaded
-before you click **Update**. **Updates** in Settings turns the check off (`gui.check_updates`); `kget --check-update`
-asks from the command line.
+When a newer KGet is out, the status bar also shows a notice, "KGet 1.10.0 is available", with two buttons:
 
-**Update** downloads the new version and checks it while you go on using KGet; **Cancel** leaves nothing behind.
-**Restart to update** closes KGet, puts the new version in place and opens it again. Windows or Linux may ask for
-permission or your password. Downloads that run in the app stop, and **Resume** continues them; a daemon is started
-again with its queue. If the update fails, the old version opens and says why. When something else has to update KGet,
-such as the AUR or `cargo install`, the button is **How to update** and shows the command.
+- **Update** downloads the new version and checks it while you go on using KGet; **Cancel** leaves nothing behind.
+  **Restart to update** then closes KGet, puts the new version in place and opens it again. Windows or Linux may ask
+  for permission or your password. Downloads that run in the app stop, and **Resume** continues them; a daemon is
+  started again with its queue. If the update fails, the old version opens and says why. When something else has to
+  update KGet, such as the AUR or `cargo install`, the button is **How to update** and shows the command.
+- **×** hides the notice until the next start.
+
+The text of the notice is a link to the release page, with what is new. Nothing is downloaded before you click
+**Update**. The app asks GitHub at most once a day, through the proxy in [Settings](#settings), and remembers the answer
+in `update-check.json` in the config folder. **Updates** in Settings turns the check off (`gui.check_updates`);
+`kget --check-update` asks from the command line.
 
 KGet runs once: opening it again (or opening a `kget://` link, or a file you open with it) brings the open window to
 the front, shows the Downloads tab and puts the link in its URL field.
