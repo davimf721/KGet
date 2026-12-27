@@ -14,6 +14,7 @@ Everyone else whose work is in KGet, most recent first.
 
 - Magnet links that no longer stay at 0%, and several torrents at the same time, from
   [their fork](https://github.com/Zaick99/KGet)
+- The diagnosis of torrents that stop and never go on, and of two limits of the built-in torrent client
 
 ### Yehia Amer ([yehia2amer](https://github.com/yehia2amer))
 

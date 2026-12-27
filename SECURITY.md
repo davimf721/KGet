@@ -7,8 +7,8 @@ its newest release.
 
 | Version         | Supported |
 | --------------- | --------- |
-| 1.9.x           | Yes       |
-| 1.8.x and older | No        |
+| 1.10.x          | Yes       |
+| 1.9.x and older | No        |
 
 ## Secrets in links
 
@@ -85,8 +85,8 @@ program stop reading from the bus. Current versions of both common buses,
 support for screen readers of that running KGet then stop working until it is
 started again. It gives no access to files, passwords or downloads. KGet uses
 only the buses of the user's own session, where the sender is a program of the
-same user, and never the system bus. The `kget` command, macOS and Windows are
-not affected.
+same user, and never the system bus. The `kget` command without the `gui`
+feature, macOS and Windows are not affected.
 
 The fix is only in `zbus` 6.9.0, and there is no fixed 5.x. The newest
 `tray-icon` (0.29.0) and `egui` (0.38.1, through `accesskit_unix` 0.24.2) still

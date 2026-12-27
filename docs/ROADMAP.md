@@ -5,15 +5,6 @@ the [CHANGELOG](../CHANGELOG.md) has the full list of changes per version.
 
 ## Next
 
-### v1.10.0: next release
-Done and waiting for the release:
-- The macOS app and the desktop app for Windows and Linux update themselves from their own window.
-- The macOS app puts its downloads in the daemon's queue: they go on with the window closed, and the menu bar panel
-  pauses, resumes and cancels them.
-- Links with a pattern (`f[01-10].zip`, `{us,eu}`) in the queue, the terminal UI and both apps.
-- See what is inside a ZIP before downloading it, in both apps, the terminal UI and the MCP server.
-- A speed limit for the whole queue, and `kget config set`.
-
 ### v2.0: later
 Candidates, not commitments:
 - Browser extension in the browser stores (today it is loaded from `browser-extension/`).
@@ -29,6 +20,16 @@ Not planned for a version yet:
 - iPhone and iPad app: shared SwiftUI code on top of the UniFFI bindings, share sheet, Files integration.
 
 ## Shipped
+
+### v1.10.0
+- The macOS app and the desktop app for Windows and Linux update themselves from their own window.
+- The macOS app puts its downloads in the daemon's queue: they go on with the window closed, and the menu bar panel
+  pauses, resumes and cancels them.
+- Links with a pattern (`f[01-10].zip`, `{us,eu}`) in the queue, the terminal UI and both apps.
+- See what is inside a ZIP before downloading it, in both apps, the terminal UI and the MCP server.
+- A speed limit for the whole queue, and `kget config set`.
+- Secrets in links (`?token=...`) are hidden on screen, in logs and in the history.
+- Torrents: several at the same time, magnet links that no longer stay at 0%, and the reason when one stands still.
 
 ### v1.9.1 to v1.9.3
 - `kget update` updates KGet the way it was installed.
