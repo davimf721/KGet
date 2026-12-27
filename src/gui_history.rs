@@ -12,7 +12,7 @@ use eframe::egui;
 use kget::cli::HistoryFilter;
 use kget::queue::{DownloadHistory, EntryStatus, HistoryEntry, HistoryQuery};
 
-use super::{Colors, format_bytes};
+use super::{Colors, format_bytes, privacy};
 
 /// Most entries listed at once; the header says when more match.
 const PAGE: usize = 500;
@@ -52,6 +52,8 @@ const SORTS: [(&str, &str); 6] = [
 /// What the rest of the app does for a click in the history list.
 pub(super) enum HistoryAction {
     Redownload(String),
+    /// The file of this name needs its link again.
+    NeedsLink(String),
     Open(PathBuf),
     ShowInFolder(PathBuf),
     CopyUrl(String),
@@ -218,6 +220,7 @@ impl HistoryView {
             Ok((entries, matching, all)) => {
                 self.rows = entries
                     .into_iter()
+                    .map(HistoryEntry::redacted)
                     .map(|entry| Row {
                         saved: saved_path(&entry),
                         entry,
@@ -519,14 +522,33 @@ fn entry_card(ui: &mut egui::Ui, c: &Colors, row: &Row, item_width: f32) -> Opti
                 {
                     click = Some(Click::Remove);
                 }
+                let no_secret = entry.link_secret_removed;
+                let name = if entry.filename.is_empty() {
+                    "This file"
+                } else {
+                    &entry.filename
+                };
+                let hint = if no_secret {
+                    privacy::why_not_again(name)
+                } else {
+                    entry.url.clone()
+                };
                 if ui
                     .small_button(egui::RichText::new("Download Again").color(c.accent))
-                    .on_hover_text(&entry.url)
+                    .on_hover_text(hint)
                     .clicked()
                 {
-                    click = Some(Click::Action(HistoryAction::Redownload(entry.url.clone())));
+                    click = Some(Click::Action(if no_secret {
+                        HistoryAction::NeedsLink(name.to_string())
+                    } else {
+                        HistoryAction::Redownload(entry.url.clone())
+                    }));
                 }
-                if ui.small_button("Copy URL").clicked() {
+                let mut copy = ui.small_button("Copy URL");
+                if no_secret {
+                    copy = copy.on_hover_text(privacy::COPY_HINT);
+                }
+                if copy.clicked() {
                     click = Some(Click::Action(HistoryAction::CopyUrl(entry.url.clone())));
                 }
                 if let Some(path) = saved {
@@ -589,6 +611,14 @@ fn entry_card(ui: &mut egui::Ui, c: &Colors, row: &Row, item_width: f32) -> Opti
                     }
                     if !entry.tags.is_empty() {
                         details.push(shorten(&entry.tags.join(", "), 30));
+                    }
+                    if entry.link_secret_removed {
+                        ui.label(
+                            egui::RichText::new("link saved without its secret")
+                                .size(10.0)
+                                .color(c.warning),
+                        )
+                        .on_hover_text(privacy::COPY_HINT);
                     }
                     if !details.is_empty() {
                         ui.label(
@@ -694,6 +724,7 @@ pub(super) mod tests {
         entry.bytes_total = Some(1 << 30);
         entry.protocol = Some("http".into());
         entry.tags = vec!["work".into()];
+        entry.link_secret_removed = true;
         let row = Row {
             entry,
             saved: Some(PathBuf::from("f.iso")),

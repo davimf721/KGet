@@ -83,7 +83,7 @@ final class DaemonQueueTests: XCTestCase {
     /// The preferences are those of the test runner, not of the app.
     private func forgetSettings() {
         SharedSetting.allCases.forEach { $0.sync = nil }
-        for key in ["defaultDownloadPath", "speedLimitKBPerSecond", "ytdlpPath", "autoReferer"] {
+        for key in ["defaultDownloadPath", "speedLimitKBPerSecond", "ytdlpPath", "autoReferer", "hideLinkSecrets"] {
             UserDefaults.standard.removeObject(forKey: key)
         }
     }
@@ -1477,6 +1477,173 @@ final class DaemonQueueTests: XCTestCase {
         XCTAssertTrue(isSaved(.referer))
         _ = try add("fast-again.bin", until: .completed)
         XCTAssertEqual(referers("fast-again.bin"), ["http://127.0.0.1:\(port)/"])
+    }
+
+    func testALinkIsTheSameWithItsSecretHidden() {
+        for (sent, job) in [
+            ("https://h/a?token=x&v=2", "https://h/a?token=***&v=2"),
+            ("https://u:p@H:443/a?v=2&sig=ab%2Bc==", "https://h/a?v=2&sig=***"),
+            ("https://h/a?q=eyJhbGci.x.y", "https://h/a?q=eyJ***"),
+            ("https://h/a?token=x#top", "https://h/a?token=***#top"),
+            ("https://h/a#access_token=x&v=1", "https://h/a#access_token=***&v=1"),
+            ("https://h/a?next=%2Fd%3Ftoken%3Dx&v=1", "https://h/a?next=%2Fd%3Ftoken%3D***&v=1"),
+            ("https://h/a?token=x%26y%3Bz&v=1", "https://h/a?token=***&v=1"),
+            ("https://h/a (1).zip?token=x", "https://h/a%20(1).zip?token=***"),
+        ] { XCTAssertTrue(DownloadManager.sameLink(sent, job), sent) }
+        for (sent, job) in [
+            ("https://h/a?token=x&v=3", "https://h/a?token=***&v=2"),
+            ("https://h/b?token=x", "https://h/a?token=***"),
+            ("https://h/a?key=x", "https://h/a?key=y"),
+            ("https://h/a?key=x&v=1", "https://h/a?key=***"),
+            ("https://h/a?key=x&v=1&v=2", "https://h/a?key=***&v=2"),
+        ] { XCTAssertFalse(DownloadManager.sameLink(sent, job), sent) }
+    }
+
+    /// Took 12 s with a regular expression, on the main thread.
+    func testALinkMadeToBeSlowIsComparedAtOnce() {
+        let value = String(repeating: "x%26token%3D", count: 25)
+        for count in [5, 40] {
+            let parameters = Array(repeating: "token=\(value)", count: count).joined(separator: "&")
+            let hidden = Array(repeating: "token=***", count: count).joined(separator: "&")
+            let nested = Array(repeating: "***", count: 40).joined(separator: "%26token%3D")
+            let start = Date()
+            XCTAssertTrue(DownloadManager.sameLink("https://h/a?\(parameters)&v=1", "https://h/a?\(hidden)&v=1"))
+            XCTAssertFalse(DownloadManager.sameLink("https://h/a?\(parameters)&v=1", "https://h/a?\(hidden)&v=2"))
+            XCTAssertFalse(DownloadManager.sameLink("https://h/a?u=\(value)\(value)!", "https://h/a?u=\(nested)?"))
+            XCTAssertLessThan(Date().timeIntervalSince(start), 0.5, "\(count) parameters")
+        }
+    }
+
+    func testTheSecretsOfOneParameterAreComparedInOrder() {
+        for (sent, same) in [("x-y-z", true), ("x--y-z", true), ("x-y-", false), ("-y-z", false), ("x-z", false),
+                             ("x-y-y-z", true)] {
+            XCTAssertEqual(DownloadManager.sameLink("https://h/a?q=\(sent)", "https://h/a?q=***-y-***"), same, sent)
+        }
+        XCTAssertTrue(DownloadManager.sameLink("https://h/a?q=ab", "https://h/a?q=******"))
+        XCTAssertFalse(DownloadManager.sameLink("https://h/a?q=a", "https://h/a?q=******"))
+        XCTAssertFalse(DownloadManager.sameLink("https://h/a?q=", "https://h/a?q=***"))
+    }
+
+    /// After the app opens again, only *** is known of the secret: another one
+    /// may be another file.
+    func testAnotherSecretIsNotTakenForADownloadInTheList() throws {
+        try useRealDaemon()
+        connect()
+        func link(_ key: String) -> String { "http://127.0.0.1:\(port)/slow1.bin?key=\(key)" }
+        let folder = dir.appendingPathComponent("dl").path
+        XCTAssertTrue(manager.startDownload(url: link("one"), outputPath: folder))
+        XCTAssertTrue(waitUntil { self.manager.downloads.first?.queueJobId != nil })
+        XCTAssertFalse(manager.startDownload(url: link("one"), outputPath: folder), "the app still knows the whole link")
+        manager.pauseDownload(manager.downloads[0])
+        XCTAssertTrue(waitUntil { self.manager.downloads.first?.status == .paused })
+
+        // The app opens again.
+        manager.queue.disconnect()
+        manager = DownloadManager()
+        manager.showNotifications = false
+        manager.kgetBinaryPath = { [binary] in binary }
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        manager.pasteboard = board
+        connect()
+        XCTAssertTrue(waitUntil { self.manager.downloads.first?.status == .paused })
+        XCTAssertNil(manager.downloads[0].wholeURL)
+        XCTAssertTrue(manager.downloads[0].url.hasSuffix("?key=***"), manager.downloads[0].url)
+
+        board.clearContents()
+        board.setString(link("two"), forType: .string)
+        manager.checkClipboard()
+        XCTAssertTrue(waitUntil { self.manager.clipboardDetectedURL == link("two") })
+
+        XCTAssertTrue(manager.startDownload(url: link("two"), outputPath: folder), manager.lastStartError ?? "")
+        XCTAssertTrue(waitUntil { self.manager.downloads.count == 2 && self.manager.downloads.allSatisfy { $0.queueJobId != nil } })
+        XCTAssertEqual(Set(manager.downloads.map(\.fullFilePath)).count, 2, "each has its own file")
+        XCTAssertEqual(try daemonJobs().count, 2)
+        XCTAssertFalse(manager.startDownload(url: link("two"), outputPath: folder), "this one is surely the same")
+    }
+
+    func testTheAppShowsNoSecretBeforeTheEngineHidesIt() {
+        LinkSecrets.areHidden = true
+        defer { LinkSecrets.areHidden = true }
+        XCTAssertEqual(LinkSecrets.shown("https://u:p@h/a.zip?token=abc&v=1"), "https://h/a.zip?…")
+        XCTAssertEqual(LinkSecrets.shown("https://h/a.zip#access_token=abc"), "https://h/a.zip#…")
+        for link in ["https://h/a.zip", "https://h/a?1", "magnet:?xt=urn:btih:abc"] {
+            XCTAssertEqual(LinkSecrets.shown(link), link)
+        }
+        let links = (1...3).map { "https://h/a?page=\($0)&token=abc" }
+        XCTAssertEqual(LinkSecrets.shown(links[1], among: links), "https://h/a?page=2&token=…")
+        LinkSecrets.areHidden = false
+        XCTAssertEqual(LinkSecrets.shown("https://h/a.zip?token=abc"), "https://h/a.zip?token=abc")
+    }
+
+    func testALinkWithASecretRunsOnceAndAsksForTheLinkToRunAgain() throws {
+        try useRealDaemon()
+        connect()
+        manager.pasteboard = NSPasteboard(name: NSPasteboard.Name("kget-test-\(UUID().uuidString)"))
+        defer { manager.pasteboard.releaseGlobally() }
+        let link = "http://127.0.0.1:\(port)/slow.bin?token=abc&v=1"
+        let folder = dir.appendingPathComponent("dl").path
+        XCTAssertTrue(manager.startDownload(url: link, outputPath: folder))
+        XCTAssertTrue(waitUntil { self.manager.downloads.first?.status == .downloading })
+        XCTAssertEqual(manager.downloads.count, 1)
+        XCTAssertTrue(manager.downloads[0].shownURL.hasSuffix("slow.bin?token=***&v=1"), manager.downloads[0].shownURL)
+        manager.copyURL(manager.downloads[0])
+        XCTAssertEqual(manager.pasteboard.string(forType: .string), link, "still whole here")
+        XCTAssertFalse(manager.downloads[0].linkSecretRemoved)
+        // Another secret may be another file.
+        XCTAssertFalse(manager.startDownload(url: link, outputPath: folder))
+        XCTAssertTrue(manager.startDownload(url: link.replacingOccurrences(of: "abc", with: "xyz"), outputPath: folder))
+        XCTAssertTrue(waitUntil(60) { self.manager.downloads.filter { $0.status == .completed }.count == 2 }, "\(manager.downloads)")
+        // The daemon that ran them still has the links; the next one does not.
+        XCTAssertFalse(manager.downloads.contains(where: \.linkSecretRemoved))
+        manager.restartQueue(useFolder: false)
+        XCTAssertTrue(waitUntil(30) { self.manager.downloads.allSatisfy(\.linkSecretRemoved) }, "\(manager.downloads)")
+        XCTAssertTrue(waitUntil(30) { self.manager.queueState == .connected })
+
+        manager.repeatDownload(manager.downloads[0])
+        XCTAssertEqual(manager.needsLinkFor, manager.downloads[0].filename)
+        manager.needsLinkFor = nil
+        manager.retryDownload(manager.downloads[1])
+        XCTAssertEqual(manager.needsLinkFor, manager.downloads[1].filename)
+        XCTAssertEqual(try daemonJobs().count, 2)
+        manager.pasteboard.clearContents()
+        manager.pasteboard.setString(link, forType: .string)
+        manager.pasteMissingLink()
+        XCTAssertEqual(manager.incomingLink, link)
+        XCTAssertNil(manager.needsLinkFor)
+
+        manager.loadHistory()
+        XCTAssertTrue(waitUntil { self.manager.historyEntries.count == 2 })
+        XCTAssertTrue(manager.historyEntries.allSatisfy { $0.linkSecretRemoved == true && $0.url.contains("token=***") })
+    }
+
+    func testTurningOnTheHidingOfSecretsCleansAndSaysHowMany() throws {
+        try useRealDaemon()
+        try write(config: ["daemon": ["download_dir": dir.appendingPathComponent("dl").path],
+                           "privacy": ["hide_link_secrets": false]])
+        connect()
+        XCTAssertFalse(manager.hideLinkSecrets)
+        XCTAssertTrue(manager.startDownload(url: "http://127.0.0.1:\(port)/fast.bin?token=abc",
+                                            outputPath: dir.appendingPathComponent("dl").path))
+        XCTAssertTrue(waitUntil { self.manager.downloads.first?.status == .completed })
+        let row = manager.downloads[0]
+        XCTAssertTrue(row.shownURL.hasSuffix("token=abc") && !row.linkSecretRemoved)
+
+        manager.hideLinkSecrets = true
+        manager.sharedSettingChanged(.hideSecrets)
+        XCTAssertTrue(isSaved(.hideSecrets))
+        XCTAssertTrue(waitUntil { self.manager.cleanedLinks > 0 })
+        XCTAssertTrue(manager.cleanedLinksText.contains("1 old link"), manager.cleanedLinksText)
+        XCTAssertTrue(waitUntil { self.manager.historyEntries.first?.linkSecretRemoved == true })
+        manager.refreshJob(try XCTUnwrap(row.queueJobId))
+        XCTAssertTrue(waitUntil { self.manager.downloads[0].shownURL.hasSuffix("token=***") })
+        XCTAssertEqual(manager.downloads.map(\.id), [row.id], "the same row")
+
+        manager.cleanedLinksSeen()
+        manager.countCleanedLinks()
+        manager.settingWrites.sync {}
+        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+        XCTAssertEqual(manager.cleanedLinks, 0, "told once")
     }
 
     func testTheRefererSetElsewhereIsTakenOver() throws {

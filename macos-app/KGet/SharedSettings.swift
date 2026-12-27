@@ -14,6 +14,7 @@ enum SharedSetting: String, CaseIterable {
     case ytdlp = "ytdlp_path"
     case limit = "bandwidth.limit"
     case referer = "optimization.auto_referer"
+    case hideSecrets = "privacy.hide_link_secrets"
 
     /// What the app knows about the value in config.json.
     enum Sync: String {
@@ -44,11 +45,13 @@ extension DownloadManager {
         case .ytdlp: return ytdlpPath.trimmingCharacters(in: .whitespacesAndNewlines)
         case .limit: return speedLimitBytesPerSecond().map(String.init) ?? ""
         case .referer: return String(autoReferer)
+        case .hideSecrets: return String(hideLinkSecrets)
         }
     }
 
     private func isDefault(_ setting: SharedSetting) -> Bool {
         if setting == .referer { return autoReferer }
+        if setting == .hideSecrets { return hideLinkSecrets }
         guard setting == .folder else { return value(of: setting).isEmpty }
         let downloads = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
         return defaultDownloadPath.path == downloads?.path
@@ -71,6 +74,8 @@ extension DownloadManager {
             if path != value(of: .ytdlp) { ytdlpPath = path }
         case .referer:
             autoReferer = stored as? Bool ?? true
+        case .hideSecrets:
+            hideLinkSecrets = stored as? Bool ?? true
         case .limit:
             let bytes = (stored as? NSNumber).map { Int(clamping: $0.uint64Value) } ?? 0
             if bytes != speedLimitBytesPerSecond() ?? 0 {
@@ -142,6 +147,11 @@ extension DownloadManager {
                 guard let self, self.settingEdits[setting] == edit else { return } // a newer change follows
                 if answer?.event == "config" { setting.sync = .saved }
                 self.settingNotices[setting] = Self.notice(for: answer)
+                // Turned on, it cleaned the history.
+                if setting == .hideSecrets {
+                    self.loadHistory()
+                    self.countCleanedLinks()
+                }
             }
         }
     }

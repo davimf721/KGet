@@ -218,6 +218,11 @@ Cada entrada tiene **Download Again** (la empieza de nuevo en la carpeta actual)
 **Open** cuando el archivo está, y **Remove**, que la quita del historial y deja el archivo. **Reload** vuelve a leer
 el historial; también aparecen las descargas de la línea de comandos.
 
+Un elemento marcado con **link saved without its secret** tenía un token, clave o contraseña en el enlace, que KGet no
+guarda, por seguridad. **Download Again** pide entonces el enlace: cópialo otra vez del sitio y pulsa **Paste Link**.
+**Copy URL** lo copia con `***`, y esa copia no descarga. Tras una actualización que limpió enlaces antiguos, la app
+dice una vez cuántos fueron. La opción está en [Settings](#settings), **Privacy**.
+
 ## Torrents
 
 Los torrents se descargan en la propia app (el cliente BitTorrent integrado). Para un enlace magnet o un archivo
@@ -281,11 +286,16 @@ comando.
   llavero del sistema, nunca a `config.json`.
 - **Speed**: el límite de velocidad de cada descarga (`500K`, `2MB`, `1.5G`; vacío para ninguno) y las conexiones de
   una descarga turbo (de 1 a 32).
-- **Torrent**: el puerto de escucha.
+- **Torrent**: el puerto de escucha. Vacío es automático: el primero libre de 6881 a 6889 y, después, cualquiera libre.
+  Un puerto definido aquí es el único usado, así que los torrents van de uno en uno.
 - **Downloads folder**, con **Browse…**: la carpeta de **Save to** de la app (`gui.download_dir`, que
   `--save-config` no guarda).
 - **Privacy**: **Send Referer automatically** (`optimization.auto_referer`, activado por defecto). Le dice al sitio que
   la descarga viene de su propia dirección; algunos sitios rechazan las descargas sin eso.
+  **Hide secrets in links** (`privacy.hide_link_secrets`, activado por defecto) muestra y guarda `***` en lugar de un
+  token, clave o contraseña del enlace. El coste: un archivo así no se puede volver a descargar desde el historial.
+  Activar la opción pide confirmación, porque también limpia los enlaces ya guardados, en el momento y sin vuelta
+  atrás. Desactivarla conserva enteros los enlaces nuevos y no recupera los antiguos.
 - **Updates**: **Look for a new version of KGet once a day** (`gui.check_updates`, activado por defecto), para el
   aviso en la [barra de estado](#la-ventana-principal).
 
@@ -299,7 +309,7 @@ Cuando un servidor rechaza el inicio de sesión (o pide uno), la descarga falla 
 escribe usuario y contraseña y pulsa **Log In**, y la descarga vuelve a empezar con ellos. El botón **Log In** de la
 tarjeta abre la ventana otra vez.
 
-<!-- SCREENSHOT: desktop-login.png: the Log in window with a user name filled in and the keychain box -->
+<!-- SCREENSHOT: desktop-login.png: the Log In window with a user name filled in and the keychain box -->
 
 - **Save the password in the system keychain** guarda la contraseña (en el Administrador de credenciales de Windows,
   o en el Secret Service en Linux) cuando el servidor la acepta. Usa la misma entrada que `kget --credentials add`,

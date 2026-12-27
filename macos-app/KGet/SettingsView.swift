@@ -19,6 +19,7 @@ struct SettingsView: View {
     @State private var verifyISOIntegrity: Bool = true
     @State private var autoExtract: Bool = false
     @State private var autoReferer = true
+    @State private var asksToClean = false
     @State private var videoQuality: String = "best"
     @State private var ytdlpPath: String = ""
     private let videoQualities = ["best", "1080p", "720p", "480p", "360p", "audio"]
@@ -71,6 +72,11 @@ struct SettingsView: View {
             downloadManager.autoReferer = v
             downloadManager.sharedSettingChanged(.referer)
         }
+    }
+
+    private func hideSecrets(_ on: Bool) {
+        downloadManager.hideLinkSecrets = on
+        downloadManager.sharedSettingChanged(.hideSecrets)
     }
 
     // MARK: - General Tab
@@ -178,6 +184,28 @@ struct SettingsView: View {
                         Toggle("Send Referer automatically", isOn: $autoReferer).labelsHidden()
                     }
                     SettingNoticeRow(notice: downloadManager.settingNotices[.referer])
+                    GlassRow(
+                        icon: "lock.shield.fill",
+                        iconColor: .green,
+                        title: "Hide secrets in links",
+                        subtitle: "Shows and saves *** in place of a token, key or password in a link. The cost: such a "
+                            + "file cannot be downloaded again from the history; you copy its link from the site again. "
+                            + "Turning it off does not bring back old links."
+                    ) {
+                        Toggle("Hide secrets in links", isOn: Binding(
+                            get: { downloadManager.hideLinkSecrets },
+                            // There is no way back from the cleaning.
+                            set: { if $0 { asksToClean = true } else { hideSecrets(false) } }
+                        )).labelsHidden()
+                    }
+                    .alert("Hide secrets in links?", isPresented: $asksToClean) {
+                        Button("Hide and Clean", role: .destructive) { hideSecrets(true) }
+                        Button("Cancel", role: .cancel) {}
+                    } message: {
+                        Text("This also removes the secrets from the links already in the history, now. It cannot be "
+                            + "undone: to download one of those files again, you need its link from the site.")
+                    }
+                    SettingNoticeRow(notice: downloadManager.settingNotices[.hideSecrets])
                 }
 
                 // Video section
