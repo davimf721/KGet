@@ -5,24 +5,35 @@ the [CHANGELOG](../CHANGELOG.md) has the full list of changes per version.
 
 ## Next
 
+### v1.10.0: next release
+Done and waiting for the release:
+- The macOS app and the desktop app for Windows and Linux update themselves from their own window.
+- The macOS app puts its downloads in the daemon's queue: they go on with the window closed, and the menu bar panel
+  pauses, resumes and cancels them.
+- Links with a pattern (`f[01-10].zip`, `{us,eu}`) in the queue, the terminal UI and both apps.
+- See what is inside a ZIP before downloading it, in both apps, the terminal UI and the MCP server.
+- A speed limit for the whole queue, and `kget config set`.
+
 ### v2.0: later
 Candidates, not commitments:
 - Browser extension in the browser stores (today it is loaded from `browser-extension/`).
-- Packages for winget and Flathub.
-- Updates inside the Linux and Windows desktop app (KGE-59). The macOS app has them, and since 1.9.1 `kget update`
-  updates KGet from the terminal.
+- Packages for winget (in review) and Flathub.
 
 ## Ideas
 
 Not planned for a version yet:
 
 - File priorities for torrents.
-- Queue controls (pause, resume, cancel) in the macOS menu bar panel.
 - Safari version of the browser extension.
 - A protocol trait shared by the HTTP, FTP, SFTP, WebDAV and torrent adapters.
 - iPhone and iPad app: shared SwiftUI code on top of the UniFFI bindings, share sheet, Files integration.
 
 ## Shipped
+
+### v1.9.1 to v1.9.3
+- `kget update` updates KGet the way it was installed.
+- Scoop bucket for Windows, updated by every release.
+- URL patterns (`--glob`), ZIP preview (`--preview-zip`) and an automatic `Referer` in the command line.
 
 ### v1.9.0
 - Desktop app (`kget-gui`) for Linux and Windows, with a tray icon, notifications, history, settings, rules and tags.

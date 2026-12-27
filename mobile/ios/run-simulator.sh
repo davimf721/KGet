@@ -34,6 +34,9 @@ echo "==> Building the app"
 rm -rf "$WORK"
 mkdir -p "$APP"
 cp "$HERE/Info.plist" "$APP/"
+# What Xcode fills in for a real iPhone.
+plutil -replace CFBundleIdentifier -string "$APP_ID" "$APP/Info.plist"
+plutil -insert CFBundleSupportedPlatforms -json '["iPhoneSimulator"]' "$APP/Info.plist"
 xcrun --sdk iphonesimulator swiftc -O -parse-as-library \
     -target "arm64-apple-ios$MIN_IOS-simulator" \
     -module-name KGetMini \

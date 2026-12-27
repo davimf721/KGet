@@ -64,22 +64,30 @@ A barra lateral, à esquerda, tem:
 - **Library**: All Downloads, Active, Completed e Failed, cada um com a contagem. Filtram os cards de download,
   inclusive os [guardados da sessão anterior](#downloads-inacabados-depois-de-reiniciar) e os jobs do daemon. Active
   também conta os downloads na fila e pausados; Failed também conta os cancelados.
-- **History**: All Downloads, o [histórico](#histórico) de todos os downloads que o KGet registrou, pelo app ou
+  **History** é o [histórico](#histórico) de todos os downloads que o KGet registrou, pelo app ou
   pela linha de comando.
 - **Organize**: [Rules & Tags](#regras-e-tags) e [Settings](#settings).
-- Embaixo: onde os downloads rodam ("Downloads run in this app" ou "Downloads run in the KGet daemon"), o limite de
+- Embaixo: onde os downloads rodam ("Downloads run in this app" ou "Downloads run in the daemon"), o limite de
   velocidade em vigor (veja [Agendamento e banda](#agendamento-e-banda)), a chave **Metered network**, com o
   daemon [o que acontece quando a fila terminar](#quando-a-fila-terminar), **Suggest copied links** e o botão de
   tema Light/Dark.
 
-A barra de status, no rodapé, conta os downloads em andamento e os concluídos. Depois que um download termina, ela
-também tem **Clear Completed**, que tira da lista todos os cards terminados: concluídos, com falha e cancelados (o
+A barra de status, no rodapé, conta os downloads em andamento, na fila e concluídos. Depois que um download termina,
+ela também tem **Clear Completed**, que tira da lista todos os cards terminados: concluídos, com falha e cancelados (o
 histórico os mantém).
 
-Quando sai um KGet mais novo, a barra de status também diz "KGet 1.9.1 is available": clique para abrir a página da
-release no navegador, ou em **×** para escondê-lo até o próximo início. O app pergunta ao GitHub no máximo uma vez
-por dia, pelo proxy de [Settings](#settings), e lembra a resposta no `update-check.json` da pasta de configuração;
-nada é baixado nem instalado. **Updates**, em Settings, desliga a consulta (`gui.check_updates`); o
+Quando sai um KGet mais novo, a barra de status também mostra um aviso, "KGet 1.10.0 is available", com dois botões:
+
+- **Update** baixa a versão nova e a confere enquanto você continua usando o KGet; **Cancel** não deixa nada para trás.
+  Depois, **Restart to Update** fecha o KGet, põe a versão nova no lugar e o abre de novo. O Windows ou o Linux pode
+  pedir permissão ou a sua senha. Os downloads que rodam no app param, e **Resume** os continua; um daemon é iniciado
+  de novo com a fila dele. Se a atualização falhar, a versão antiga abre e diz o motivo. Quando a atualização vem de
+  outro lugar, como o AUR ou o `cargo install`, o botão é **How to Update** e mostra o comando.
+- **×** esconde o aviso até o próximo início.
+
+O texto do aviso é um link para a página da versão, com as novidades. Nada é baixado antes de você clicar em
+**Update**. O app pergunta ao GitHub no máximo uma vez por dia, pelo proxy de [Settings](#settings), e lembra a resposta
+no `update-check.json` da pasta de configuração. **Updates**, em Settings, desliga a consulta (`gui.check_updates`); o
 `kget --check-update` pergunta pela linha de comando.
 
 O KGet abre uma vez só: abrir de novo (ou abrir um link `kget://`, ou um arquivo que você abre com ele) traz a janela
@@ -117,7 +125,24 @@ A linha abaixo do campo define o download:
 - **Start**: vazio começa agora; `03:00` começa na próxima vez que o relógio marcar 03:00; `2026-12-20 03:00` nesse
   dia (veja [Agendamento](#agendamento-e-banda)).
 - **Tags**: separadas por vírgula, gravadas no histórico como o `--tag`.
-- Para um torrent, **Choose files...** (veja [Torrents](#torrents)).
+- Para um torrent, **Choose Files…** (veja [Torrents](#torrents)).
+- Para um link `http` ou `https` de um `.zip`, **Show Files…** lista o que há dentro, com o tamanho de cada arquivo e
+  o total, sem baixar o arquivo inteiro. **Cancel** interrompe a leitura. A prévia foi contribuição de
+  [yehia2amer](https://github.com/yehia2amer) ([#16](https://github.com/davimf721/KGet/pull/16)).
+
+### Links com padrão
+
+Um link como `https://example.com/f[01-10].zip` ou `https://example.com/{us,eu}/f.zip` vale por vários arquivos (os
+padrões do `kget --glob`: `[01-10]`, `[a-z]`, `[1-9:2]`, `{us,eu}`, até 10.000 arquivos). O formulário diz quantos são
+e os lista antes de começar, e **Download** adiciona todos, cada um com o seu arquivo. **Start** e **Tags** valem para
+todos; **SHA256** é para um arquivo só. Um padrão que não pode ser usado diz o motivo. Marque **Download the link
+exactly as written** quando os colchetes ou as chaves fazem parte do nome.
+
+Sem o daemon, o app roda 8 downloads por vez e os outros esperam como Queued. Com ele, vale o limite do daemon
+(`daemon.max_concurrent`), e os arquivos têm de ir para dentro da pasta dele.
+
+Os padrões foram contribuição de [yehia2amer](https://github.com/yehia2amer)
+([#14](https://github.com/davimf721/KGet/pull/14)).
 
 ## Os cards de download
 
@@ -131,11 +156,11 @@ botões dependem do estado:
 |--------|--------|
 | Downloading, Verifying | Cancel |
 | Queued | Remove |
-| Completed | Open, Folder, Remove; Copy SHA256 quando foi verificado |
+| Completed | Open, Show in Folder, Remove; Copy SHA256 quando foi verificado |
 | Failed, Cancelled | Retry, Remove (Log In no lugar de Retry quando o servidor recusou o login) |
 | Paused | Resume, Remove |
 
-Todo card tem **Copy URL**. Um card com falha mostra o erro, com **Copy error** para copiar o texto inteiro.
+Todo card tem **Copy URL**. Um card com falha mostra o erro, com **Copy Error** para copiar o texto inteiro.
 Quando o [comando de uma regra](#regras-e-tags) rodou depois do download, o card diz isso ("Rule 'Notify' ran
 notify-send") ou, em cor de aviso, por que ele falhou; passar o mouse sobre a linha mostra o fim do que ele imprimiu.
 
@@ -178,23 +203,23 @@ O app mostra uma notificação do sistema quando um download termina ou falha.
 
 ## Histórico
 
-<!-- SCREENSHOT: desktop-history.png: the history with the search field and More filters open -->
+<!-- SCREENSHOT: desktop-history.png: the history with the search field and More Filters open -->
 
-**History > All Downloads** lista os downloads registrados, do mais novo ao mais antigo, com os filtros do
+**History**, na barra lateral, lista os downloads registrados, do mais novo ao mais antigo, com os filtros do
 `kget --history`. Mostra no máximo 500 de cada vez e avisa "(first 500 shown)" quando há mais.
 
 - um campo de busca (URL ou nome do arquivo) e o estado (Completed, Failed, Cancelled, Handed off);
 - a ordem: mais novos, mais antigos, maiores, menores, nome, mais rápidos;
-- **More filters**: tipo (`video`, `iso,zip`...), domínio, protocolo, tags e desde/até (`7d`, uma data...).
+- **More Filters**: tipo (`video`, `iso,zip`...), domínio, protocolo, tags e desde/até (`7d`, uma data...).
 
-Cada item tem **Download again** (começa de novo na pasta atual), **Copy URL**, **Show in folder** e **Open** quando
+Cada item tem **Download Again** (começa de novo na pasta atual), **Copy URL**, **Show in Folder** e **Open** quando
 o arquivo está lá, e **Remove**, que o tira do histórico e deixa o arquivo. **Reload** lê o histórico de novo; os
 downloads da linha de comando também aparecem.
 
 ## Torrents
 
 Os torrents baixam no próprio app (o cliente BitTorrent embutido). Para um link magnet ou um arquivo `.torrent`,
-**Choose files...** lê a lista de arquivos (do swarm, no caso de um magnet) e deixa marcar os arquivos a baixar, como
+**Choose Files…** lê a lista de arquivos (do swarm, no caso de um magnet) e deixa marcar os arquivos a baixar, como
 o `--select`; **All** e **None** marcam tudo ou nada.
 
 Com o cliente embutido, um arquivo que você não escolheu ainda pode aparecer na pasta do download, às vezes com o
@@ -205,10 +230,10 @@ arquivo ocupa o tamanho cheio, então escolha uma pasta em outro sistema de arqu
 não escolhidos podem ser apagados quando o download e o compartilhamento terminarem: a peça dividida é necessária para
 semear ou conferir o torrent de novo.
 
-<!-- SCREENSHOT: desktop-torrent-files.png: the Choose files window with some files ticked -->
+<!-- SCREENSHOT: desktop-torrent-files.png: the Choose Files window with some files ticked -->
 
 O card de um torrent em andamento mostra os peers, a velocidade de envio e a proporção. **Swarm** abre os detalhes
-(**Hide swarm** os fecha): peers, seeders e leechers, velocidades, baixado e enviado, proporção, tempo semeando,
+(**Hide Swarm** os fecha): peers, seeders e leechers, velocidades, baixado e enviado, proporção, tempo semeando,
 arquivos e tracker.
 
 ## Regras e tags
@@ -220,7 +245,7 @@ põem tags por domínio, extensão, categoria, protocolo, tipo MIME, padrão de 
 
 - **Organize downloads** liga ou desliga as regras; **Built-in rules** liga as regras que vêm com o KGet, listadas
   abaixo das suas e aplicadas depois delas.
-- **Add rule** abre o formulário: **When** (domínios, extensões, categorias, protocolos, tipos MIME, glob ou regex de
+- **Add Rule** abre o formulário: **When** (domínios, extensões, categorias, protocolos, tipos MIME, glob ou regex de
   URL, tamanho mínimo e máximo) e **Then** (pasta, como `ISOs/{domain}/{date:%Y-%m}`, tags, conexões, limite de
   velocidade, extrair, recusar sem checksum, um comando a rodar).
 - Cada regra pode ser desligada, editada, movida para cima ou para baixo (vale a primeira que bater) ou apagada.
@@ -255,6 +280,8 @@ marcador no lugar do programa, um tempo limite sem comando.
 - **Torrent**: a porta de escuta.
 - **Downloads folder**, com **Browse…**: a pasta do **Save to** do app (`gui.download_dir`, que o `--save-config`
   não grava).
+- **Privacy**: **Send Referer automatically** (`optimization.auto_referer`, ligado por padrão). Diz ao site que o
+  download vem do próprio endereço dele; alguns sites recusam downloads sem isso.
 - **Updates**: **Look for a new version of KGet once a day** (`gui.check_updates`, ligado por padrão), para o aviso
   na [barra de status](#a-janela-principal).
 
@@ -264,7 +291,7 @@ configurações; com o daemon, veja [Usar o app com o daemon](#usar-o-app-com-o-
 
 ## Login em servidores FTP, SFTP, WebDAV e HTTP
 
-Quando um servidor recusa o login (ou pede um), o download falha e abre a janela **Log in**: digite usuário e senha
+Quando um servidor recusa o login (ou pede um), o download falha e abre a janela **Log In**: digite usuário e senha
 e aperte **Log In**, e o download começa de novo com eles. O botão **Log In** do card abre a janela de novo.
 
 <!-- SCREENSHOT: desktop-login.png: the Log in window with a user name filled in and the keychain box -->
@@ -297,7 +324,7 @@ Linux). Ela não guarda senhas. Os downloads do daemon não ficam nela; o daemon
 ## Usar o app com o daemon
 
 Se o `kget daemon` estiver rodando quando o app abre, os downloads vão para a fila do daemon: a barra lateral diz
-"Downloads run in the KGet daemon", e os downloads continuam com a janela e o app fechados. Os jobs do daemon na
+"Downloads run in the daemon", e os downloads continuam com a janela e o app fechados. Os jobs do daemon na
 fila, em andamento e terminados aparecem como cards, inclusive os adicionados por outros clientes, como o
 `kget queue add`.
 
@@ -344,6 +371,9 @@ O instalador do Windows e o `.deb` registram o esquema `kget://`, então links c
 
 ## Limites conhecidos
 
+- **Nomes em outras escritas**: nomes de arquivo em chinês, japonês, coreano, árabe, hebraico, tailandês e hindi são
+  desenhados com uma fonte do sistema. No Linux, instale uma se aparecerem como quadrados (como `fonts-noto-cjk`). As
+  letras árabes e hebraicas aparecem da esquerda para a direita e sem ligação; as do hindi também ficam sem ligação.
 - **Bandeja no Linux**: o ícone precisa de um desktop com bandeja do sistema (KDE, Xfce, Cinnamon, MATE, o GNOME do
   Ubuntu). O GNOME padrão precisa da extensão AppIndicator. Sem bandeja, fechar a janela encerra o KGet.
 - **Arrastar links do navegador**: a janela só recebe arquivos. Arrastar um link de uma página não faz nada, e no

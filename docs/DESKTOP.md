@@ -73,17 +73,19 @@ The status bar at the bottom counts the running, queued and completed downloads.
 has **Clear Completed**, which takes every finished card off the list: completed, failed and cancelled (the history
 keeps them).
 
-When a newer KGet is out, the status bar also says "KGet 1.9.1 is available": click it to open the release page in
-the browser, or **×** to hide it until the next start. The app asks GitHub at most once a day, through the proxy in
-[Settings](#settings), and remembers the answer in `update-check.json` in the config folder; nothing is downloaded
-before you click **Update**. **Updates** in Settings turns the check off (`gui.check_updates`); `kget --check-update`
-asks from the command line.
+When a newer KGet is out, the status bar also shows a notice, "KGet 1.10.0 is available", with two buttons:
 
-**Update** downloads the new version and checks it while you go on using KGet; **Cancel** leaves nothing behind.
-**Restart to Update** closes KGet, puts the new version in place and opens it again. Windows or Linux may ask for
-permission or your password. Downloads that run in the app stop, and **Resume** continues them; a daemon is started
-again with its queue. If the update fails, the old version opens and says why. When something else has to update KGet,
-such as the AUR or `cargo install`, the button is **How to Update** and shows the command.
+- **Update** downloads the new version and checks it while you go on using KGet; **Cancel** leaves nothing behind.
+  **Restart to Update** then closes KGet, puts the new version in place and opens it again. Windows or Linux may ask
+  for permission or your password. Downloads that run in the app stop, and **Resume** continues them; a daemon is
+  started again with its queue. If the update fails, the old version opens and says why. When something else has to
+  update KGet, such as the AUR or `cargo install`, the button is **How to Update** and shows the command.
+- **×** hides the notice until the next start.
+
+The text of the notice is a link to the release page, with what is new. Nothing is downloaded before you click
+**Update**. The app asks GitHub at most once a day, through the proxy in [Settings](#settings), and remembers the answer
+in `update-check.json` in the config folder. **Updates** in Settings turns the check off (`gui.check_updates`);
+`kget --check-update` asks from the command line.
 
 KGet runs once: opening it again (or opening a `kget://` link, or a file you open with it) brings the open window to
 the front, shows the Downloads tab and puts the link in its URL field.
@@ -197,7 +199,7 @@ The app shows a system notification when a download completes or fails.
 
 ## History
 
-<!-- SCREENSHOT: desktop-history.png: the history with the search field and More filters open -->
+<!-- SCREENSHOT: desktop-history.png: the history with the search field and More Filters open -->
 
 **History**, in the sidebar, lists the recorded downloads, newest first, with the filters of `kget --history`. Times
 are those of your computer's clock. It shows at most 500 at once and says "(first 500 shown)" when more match.
@@ -223,7 +225,7 @@ too. Only that piece takes disk space on file systems with sparse files (APFS, e
 on another file system or make room for it. You can delete the files you did not select once the download and any
 seeding are done: that shared piece is needed to seed or check the torrent again.
 
-<!-- SCREENSHOT: desktop-torrent-files.png: the Choose files window with some files ticked -->
+<!-- SCREENSHOT: desktop-torrent-files.png: the Choose Files window with some files ticked -->
 
 A running torrent's card shows its peers, upload speed and ratio. **Swarm** opens the details (**Hide Swarm**
 closes them): peers, seeders and leechers, speeds, downloaded and uploaded, ratio, seeding time, files and tracker.
@@ -237,7 +239,7 @@ tag them by domain, extension, category, protocol, MIME type, URL pattern or siz
 
 - **Organize downloads** turns the rules on or off; **Built-in rules** turns on the rules that come with KGet,
   which are listed under yours and apply after them.
-- **Add rule** opens the form: **When** (domains, extensions, categories, protocols, MIME types, URL glob or regex,
+- **Add Rule** opens the form: **When** (domains, extensions, categories, protocols, MIME types, URL glob or regex,
   minimum and maximum size) and **Then** (folder, such as `ISOs/{domain}/{date:%Y-%m}`, tags, connections, speed
   limit, extract, refuse without a checksum, a command to run).
 - Each rule can be turned off, edited, moved up or down (the first match wins) or deleted.
@@ -284,7 +286,7 @@ settings; with the daemon, see [Using the app with the daemon](#using-the-app-wi
 
 ## Logging in to FTP, SFTP, WebDAV and HTTP servers
 
-When a server refuses the login (or asks for one), the download fails and a **Log in** window opens: type the user
+When a server refuses the login (or asks for one), the download fails and a **Log In** window opens: type the user
 name and password and press **Log In**, and the download starts again with them. The card's **Log In** button opens
 the window again.
 
@@ -318,7 +320,7 @@ Linux). It holds no passwords. Downloads of the daemon are not kept there; the d
 ## Using the app with the daemon
 
 If `kget daemon` is running when the app opens, downloads go to the daemon's queue: the sidebar says "Downloads run
-in the KGet daemon", and downloads continue when the window and the app are closed. The daemon's queued, running
+in the daemon", and downloads continue when the window and the app are closed. The daemon's queued, running
 and finished jobs show up as cards, including the ones added by other clients, such as `kget queue add`.
 
 - The app never starts the daemon. Start it with `kget daemon` before opening the app (see the
