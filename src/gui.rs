@@ -20,6 +20,8 @@ mod saved;
 /// rules) hold this lock so they never see each other's files.
 #[cfg(test)]
 static TEST_CONFIG_DIR: std::sync::Mutex<()> = std::sync::Mutex::new(());
+#[path = "gui_pattern.rs"]
+mod pattern;
 #[path = "gui_rules.rs"]
 mod rules_tab;
 #[path = "gui_settings.rs"]
@@ -1256,11 +1258,20 @@ struct SavedList {
     written: Option<Vec<saved::SavedDownload>>,
     /// When it was last written
     written_at: Option<Instant>,
+    /// How long that took
+    took: Duration,
+    /// A list slow to write, being written on its own thread
+    writing: Option<std::thread::JoinHandle<(std::io::Result<()>, Duration)>>,
 }
 
 /// A change of progress alone is written at most this often (each write
 /// is flushed to disk); other changes are written at once.
 const SAVED_PROGRESS_EVERY: Duration = Duration::from_secs(5);
+
+/// Writing a list of thousands takes long enough to stop the window: when
+/// it took more than this, the next writes go to another thread, and no
+/// change is written at once.
+const SAVED_SLOW: Duration = Duration::from_millis(30);
 
 /// The two lists differ only in their percentages.
 fn same_but_progress(a: &[saved::SavedDownload], b: &[saved::SavedDownload]) -> bool {
@@ -1281,7 +1292,31 @@ impl SavedList {
             broken: false,
             written: None,
             written_at: None,
+            took: Duration::ZERO,
+            writing: None,
         }
+    }
+
+    /// Whether nothing would be written now, whatever changed.
+    fn waits(&self) -> bool {
+        self.took > SAVED_SLOW
+            && (self.writing.as_ref().is_some_and(|w| !w.is_finished())
+                || self
+                    .written_at
+                    .is_some_and(|at| at.elapsed() < SAVED_PROGRESS_EVERY))
+    }
+
+    /// The end of a write on another thread, waiting for it if needed;
+    /// returns its error.
+    fn finish_writing(&mut self) -> Option<String> {
+        let path = self.path.as_ref()?;
+        let (result, took) = match self.writing.take()?.join() {
+            Ok(done) => done,
+            Err(_) => return Some(format!("{}: writing stopped", path.display())),
+        };
+        self.took = took;
+        self.written_at = Some(Instant::now());
+        result.err().map(|e| format!("{}: {e}", path.display()))
     }
 
     /// The kept downloads, the first time only (later calls get none).
@@ -1306,30 +1341,50 @@ impl SavedList {
 
     /// Write `now` if it differs from the file: at once when a download
     /// was added, removed or changed state, else (progress only) at most
-    /// every [`SAVED_PROGRESS_EVERY`]; with `always`, whenever it differs.
+    /// every [`SAVED_PROGRESS_EVERY`], as every change of a list slow to
+    /// write; with `always`, whenever it differs.
     /// Returns the error, if writing failed.
     fn update(&mut self, now: Vec<saved::SavedDownload>, always: bool) -> Option<String> {
+        if !always && self.waits() {
+            return None;
+        }
+        let failed = self.finish_writing();
         let path = self.path.as_ref()?;
         if !self.loaded || self.broken || self.written.as_ref() == Some(&now) {
-            return None;
+            return failed;
         }
         let recent = self
             .written_at
             .is_some_and(|at| at.elapsed() < SAVED_PROGRESS_EVERY);
         if !always
             && recent
-            && self
-                .written
-                .as_deref()
-                .is_some_and(|old| same_but_progress(old, &now))
+            && (self.took > SAVED_SLOW
+                || self
+                    .written
+                    .as_deref()
+                    .is_some_and(|old| same_but_progress(old, &now)))
         {
-            return None;
+            return failed;
         }
-        self.written_at = Some(Instant::now());
-        let result = saved::save(path, &now);
         // Not tried again every frame: only when the list changes again.
-        self.written = Some(now);
-        result.err().map(|e| format!("{}: {e}", path.display()))
+        self.written = Some(now.clone());
+        self.written_at = Some(Instant::now());
+        let file = path.clone();
+        let write = move || {
+            let started = Instant::now();
+            (saved::save(&file, &now), started.elapsed())
+        };
+        // When the window closes, it is written before the app goes on.
+        if !always && self.took > SAVED_SLOW {
+            self.writing = Some(std::thread::spawn(write));
+            return failed;
+        }
+        let (result, took) = write();
+        self.took = took;
+        result
+            .err()
+            .map(|e| format!("{}: {e}", path.display()))
+            .or(failed)
     }
 }
 
@@ -1348,11 +1403,16 @@ pub struct KGetGui {
     start_at: String,
     /// "Tags" field: comma-separated, recorded in the history
     tags: String,
+    /// What the link in the URL field stands for
+    pattern: pattern::Pattern,
     /// Files chosen for the torrent in the URL field
     chosen_files: Option<torrents::Chosen>,
     /// The "Choose files" window, while open
     file_picker: Option<torrents::FilePicker>,
     filter: DownloadFilter,
+    /// Height of each card when last drawn: those out of sight only take
+    /// their space (a pattern can add thousands)
+    card_heights: HashMap<u64, f32>,
     /// Where downloads run: `Some(label)` with the daemon, `None` here
     daemon: Option<String>,
     /// The only folder the daemon saves into, when it refuses others
@@ -1453,9 +1513,11 @@ impl KGetGui {
             expected_sha256: String::new(),
             start_at: String::new(),
             tags: String::new(),
+            pattern: pattern::Pattern::new(),
             chosen_files: None,
             file_picker: None,
             filter: DownloadFilter::All,
+            card_heights: HashMap::new(),
             daemon: None,
             daemon_dir: None,
             folder_check: None,
@@ -1572,6 +1634,7 @@ impl KGetGui {
                 }
                 WorkerToGuiMessage::Removed { id } => {
                     self.downloads.retain(|d| d.id != id);
+                    self.card_heights.remove(&id);
                     continue;
                 }
                 WorkerToGuiMessage::Forgotten { id } => {
@@ -1980,6 +2043,76 @@ impl KGetGui {
         ));
     }
 
+    /// Start the files a pattern stands for, the first one first.
+    fn start_many(
+        &mut self,
+        links: Vec<String>,
+        scheduled_at: Option<u64>,
+        options: kget::app::StartOptions,
+    ) -> Result<(), String> {
+        self.validate_input()?;
+        if !self.expected_sha256.trim().is_empty() {
+            return Err("A checksum is for one file: clear SHA256 to download several".into());
+        }
+        if let Some(dir) = self.daemon_dir.clone()
+            && self.folder_outside_daemon_dir(dir.clone())
+        {
+            return Err(kget::source::folder_refused(&dir, ""));
+        }
+        let outputs = pattern::outputs(&links, &self.output_path);
+        let count = links.len();
+        let mut cards = Vec::with_capacity(count);
+        for (url, output_path) in links.into_iter().zip(outputs) {
+            let id = self.next_download_id;
+            self.next_download_id += 1;
+            let mut card = DownloadItem::new(
+                id,
+                url.clone(),
+                output_path.clone(),
+                self.is_advanced,
+                self.verify_iso,
+                None,
+            );
+            card.options = options.clone();
+            card.local = self.daemon.is_none();
+            card.scheduled_at = scheduled_at;
+            cards.push(card);
+            self.download_tx
+                .send(DownloadCommand::Start {
+                    id,
+                    url,
+                    output_path,
+                    is_advanced: self.is_advanced,
+                    verify_iso: self.verify_iso,
+                    expected_sha256: None,
+                    scheduled_at,
+                    options: options.clone(),
+                })
+                .ok();
+        }
+        self.downloads.splice(0..0, cards);
+        self.status_text = match scheduled_at {
+            Some(at) => format!(
+                "{count} downloads scheduled for {}",
+                local_clock(at, unix_now())
+            ),
+            None => format!("{count} downloads added"),
+        };
+        self.clear_form();
+        Ok(())
+    }
+
+    /// The form after its download started.
+    fn clear_form(&mut self) {
+        self.url.clear();
+        self.expected_sha256.clear();
+        self.start_at.clear();
+        self.tags.clear();
+        self.chosen_files = None;
+        // Switch to Downloads tab when a download starts.
+        self.sidebar_tab = SidebarTab::Downloads;
+    }
+
     fn start_download(&mut self) {
         // The form takes a link with spaces around it; the card, the history
         // and the rules get it without them.
@@ -1987,6 +2120,20 @@ impl KGetGui {
         if url.len() != self.url.len() {
             self.url = url.to_string();
         }
+        self.pattern.sync(&self.url);
+        // The field keeps what was typed until the download starts: without its
+        // escapes, a link could be a pattern on the next click.
+        let mut link = self.url.clone();
+        let several = match self.pattern.found() {
+            pattern::Found::Plain => None,
+            pattern::Found::One(one) => {
+                link = one.clone();
+                None
+            }
+            pattern::Found::Many(links) => Some(links.clone()),
+            // The form shows what is wrong.
+            pattern::Found::Invalid(_) => return,
+        };
         let scheduled_at = match self.start_at.trim() {
             "" => None,
             spec => match kget::runner::parse_start_time(spec) {
@@ -2004,12 +2151,16 @@ impl KGetGui {
                 return;
             }
         };
+        if let Some(links) = several {
+            self.validation_error = self.start_many(links, scheduled_at, options).err();
+            return;
+        }
         match self.validate_input() {
             Ok(()) => {
                 self.validation_error = None;
                 // Torrents, Metalink, videos and AI models save into the folder itself.
                 let is_magnet = matches!(
-                    kget::protocol::detect(&self.url),
+                    kget::protocol::detect(&link),
                     kget::Protocol::Torrent
                         | kget::Protocol::Metalink
                         | kget::Protocol::HuggingFace
@@ -2026,13 +2177,13 @@ impl KGetGui {
                 } else {
                     kget::utils::resolve_output_path(
                         Some(self.output_path.clone()),
-                        &self.url,
+                        &link,
                         "downloaded_file",
                     )
                 };
                 let download = DownloadItem::new(
                     self.next_download_id,
-                    self.url.clone(),
+                    link.clone(),
                     final_output_path.clone(),
                     self.is_advanced,
                     self.verify_iso || expected_sha256.is_some(),
@@ -2054,7 +2205,7 @@ impl KGetGui {
                 self.download_tx
                     .send(DownloadCommand::Start {
                         id,
-                        url: self.url.clone(),
+                        url: link,
                         output_path: final_output_path,
                         is_advanced: self.is_advanced,
                         verify_iso: self.verify_iso || expected_sha256.is_some(),
@@ -2063,13 +2214,7 @@ impl KGetGui {
                         options,
                     })
                     .ok();
-                self.url.clear();
-                self.expected_sha256.clear();
-                self.start_at.clear();
-                self.tags.clear();
-                self.chosen_files = None;
-                // Switch to Downloads tab when a download starts.
-                self.sidebar_tab = SidebarTab::Downloads;
+                self.clear_form();
             }
             Err(e) => {
                 self.validation_error = Some(e);
@@ -2090,6 +2235,7 @@ impl KGetGui {
     /// too). A queued or running one is cancelled first.
     fn remove_download(&mut self, id: u64) {
         self.downloads.retain(|d| d.id != id);
+        self.card_heights.remove(&id);
         self.download_tx.send(DownloadCommand::Remove { id }).ok();
     }
 
@@ -2233,6 +2379,9 @@ impl KGetGui {
     /// `always` also writes a change of progress alone (when the window
     /// closes).
     fn persist_saved(&mut self, always: bool) {
+        if !always && self.saved.waits() {
+            return;
+        }
         let now = self
             .downloads
             .iter()
@@ -2703,9 +2852,16 @@ impl KGetGui {
                         .fill(c.accent)
                         .min_size(egui::vec2(80.0, 22.0));
                         if ui.add(dl_btn).clicked() {
-                            self.url = banner_url.clone();
                             self.clipboard_banner = None;
-                            self.start_download();
+                            self.take_link(banner_url.clone());
+                            self.pattern.sync(&banner_url);
+                            // The files of a pattern are seen before they start.
+                            if matches!(
+                                self.pattern.found(),
+                                pattern::Found::Plain | pattern::Found::One(_)
+                            ) {
+                                self.start_download();
+                            }
                         }
                     });
                 });
@@ -2726,6 +2882,7 @@ impl KGetGui {
 
     fn render_url_bar(&mut self, ui: &mut egui::Ui, c: &Colors) {
         let available_width = ui.available_width();
+        self.pattern.sync(&self.url);
 
         egui::Frame::new()
             .fill(c.card)
@@ -2782,10 +2939,14 @@ impl KGetGui {
                     .fill(c.accent)
                     .min_size(egui::vec2(90.0, 26.0));
 
-                    if ui.add_enabled(!self.url.is_empty(), dl_btn).clicked() {
+                    let usable = !self.url.is_empty()
+                        && !matches!(self.pattern.found(), pattern::Found::Invalid(_));
+                    if ui.add_enabled(usable, dl_btn).clicked() {
                         self.start_download();
                     }
                 });
+
+                self.pattern.show(ui, c);
 
                 ui.add_space(10.0);
 
@@ -2884,8 +3045,9 @@ impl KGetGui {
                     });
                 }
 
-                // SHA256 row
-                if self.verify_iso || !self.expected_sha256.is_empty() {
+                // SHA256 row: of one file, so not offered for several
+                let one = !matches!(self.pattern.found(), pattern::Found::Many(_));
+                if (self.verify_iso && one) || !self.expected_sha256.is_empty() {
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
                         ui.label(egui::RichText::new("SHA256").size(11.0).color(c.text_muted));
@@ -3084,6 +3246,33 @@ impl KGetGui {
         }
     }
 
+    /// The card, or only its space while it is scrolled out of sight.
+    fn card_in_list(
+        &mut self,
+        ui: &mut egui::Ui,
+        download: &DownloadItem,
+        c: &Colors,
+    ) -> Option<(u64, &'static str)> {
+        let known = self.card_heights.get(&download.id).copied();
+        // One not drawn yet is taken to be as tall as another.
+        let height = known.or_else(|| self.card_heights.values().next().copied());
+        let top = ui.cursor().min.y;
+        let seen = ui.clip_rect().y_range();
+        ui.push_id(download.id, |ui| match height {
+            Some(h) if top > seen.max || top + h < seen.min => {
+                ui.allocate_space(egui::vec2(ui.available_width(), h));
+                None
+            }
+            _ => {
+                let action = self.render_download_card(ui, download, c);
+                self.card_heights
+                    .insert(download.id, ui.min_rect().height());
+                action
+            }
+        })
+        .inner
+    }
+
     fn render_download_card(
         &mut self,
         ui: &mut egui::Ui,
@@ -3106,7 +3295,9 @@ impl KGetGui {
                 color: egui::Color32::from_black_alpha(if c.is_dark { 35 } else { 10 }),
             })
             .show(ui, |ui| {
-                ui.set_width(item_width - 28.0);
+                // Without the margins and the border: a card wider than the
+                // list would make the next one wider still.
+                ui.set_width(item_width - 29.0);
 
                 // Header row: status dot + filename + badges + actions
                 ui.horizontal(|ui| {
@@ -3473,24 +3664,25 @@ impl KGetGui {
     // ========================================================================
 
     fn render_status_bar(&self, ui: &mut egui::Ui, c: &Colors) {
-        let active = self
-            .downloads
-            .iter()
-            .filter(|d| d.status.is_active())
-            .count();
-        let completed = self
-            .downloads
-            .iter()
-            .filter(|d| d.status == DownloadStatus::Completed)
-            .count();
+        let count = |wanted: fn(&DownloadStatus) -> bool| {
+            self.downloads.iter().filter(|d| wanted(&d.status)).count()
+        };
+        let queued = count(|s| *s == DownloadStatus::Pending);
+        let active = count(DownloadStatus::is_active) - queued;
+        let completed = count(|s| *s == DownloadStatus::Completed);
 
-        if active > 0 {
-            ui.label(
-                egui::RichText::new(format!("{active} downloading"))
-                    .size(11.0)
-                    .color(c.accent),
-            );
-            ui.label(egui::RichText::new("·").size(11.0).color(c.text_muted));
+        for (n, what, color) in [
+            (active, "downloading", c.accent),
+            (queued, "queued", c.text_muted),
+        ] {
+            if n > 0 {
+                ui.label(
+                    egui::RichText::new(format!("{n} {what}"))
+                        .size(11.0)
+                        .color(color),
+                );
+                ui.label(egui::RichText::new("·").size(11.0).color(c.text_muted));
+            }
         }
         ui.label(
             egui::RichText::new(format!("{completed} completed"))
@@ -3774,7 +3966,7 @@ impl eframe::App for KGetGui {
                                 let mut actions: Vec<(u64, &str)> = Vec::new();
 
                                 for download in &filtered {
-                                    if let Some(act) = self.render_download_card(ui, download, &c) {
+                                    if let Some(act) = self.card_in_list(ui, download, &c) {
                                         actions.push(act);
                                     }
                                     ui.add_space(8.0);
@@ -4324,7 +4516,18 @@ mod tests {
         assert_eq!(saved::load(&path).unwrap(), further);
         // A change of state is written at once.
         further[0].state = saved::SavedState::Failed;
+        // Unless the list is slow to write.
+        list.took = SAVED_SLOW * 2;
+        assert!(list.waits());
         assert_eq!(list.update(further.clone(), false), None);
+        assert_ne!(saved::load(&path).unwrap(), further);
+        // Later, on another thread; closing the window waits for it.
+        list.written_at = None;
+        assert!(!list.waits());
+        assert_eq!(list.update(further.clone(), false), None);
+        assert!(list.writing.is_some());
+        assert_eq!(list.update(further.clone(), true), None);
+        assert!(list.writing.is_none());
         assert_eq!(saved::load(&path).unwrap(), further);
         saved::save(&path, &[]).unwrap();
 
@@ -5002,5 +5205,174 @@ mod tests {
             wrong.extend(found.iter().map(|w| format!("{at}: {w}")));
         });
         assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// The rows of a pattern, in the form at every size.
+    #[test]
+    fn the_files_of_a_pattern_are_listed_and_fit_the_window() {
+        let mut wrong = Vec::new();
+        at_every_size(|screen, at| {
+            let folders = "long-folder/".repeat(12);
+            for (link, expected) in [
+                (
+                    format!("https://me:secret@example.com/{folders}f[001-120].zip"),
+                    "This link stands for 120 files",
+                ),
+                (
+                    "https://example.com/f[a-Z].zip".to_string(),
+                    "This pattern cannot be used: range 'a-Z' mixes upper and lower case",
+                ),
+            ] {
+                screen.gui.url = link.clone();
+                let out = screen.settled();
+                // The URL field scrolls a long link: its text is cut there.
+                let field = format!("{link:?}");
+                let found = [screen.too_wide(&out), screen.overlaps(&out)].concat();
+                let found = found.iter().filter(|w| !w.starts_with(&field));
+                wrong.extend(found.map(|w| format!("{at}: {w}")));
+                let mut texts: Vec<_> = screen.widgets(&out).into_iter().map(|(t, _)| t).collect();
+                texts.retain(|t| *t != link);
+                if texts.iter().any(|t| t.contains("secret")) {
+                    wrong.push(format!("{at}: the password is shown"));
+                }
+                for name in [expected, "Download the link exactly as written"] {
+                    if !texts.iter().any(|t| t == name) {
+                        wrong.push(format!("{at}: {name} is not there"));
+                    }
+                }
+                let listed = texts
+                    .iter()
+                    .filter(|t| t.starts_with("https://example.com/long"));
+                let rows = if expected.contains("120") {
+                    5..=7
+                } else {
+                    0..=0
+                };
+                if expected.contains("120") && !texts.iter().any(|t| t == "and 115 more") {
+                    wrong.push(format!("{at}: the rest is not counted: {texts:?}"));
+                }
+                if !rows.contains(&listed.count()) {
+                    wrong.push(format!("{at}: the list is wrong: {texts:?}"));
+                }
+            }
+        });
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// A screen whose worker is the test, saving into `folder`.
+    fn screen_with_worker(
+        folder: &std::path::Path,
+    ) -> (AppScreen, mpsc::Receiver<DownloadCommand>) {
+        let mut screen = AppScreen::new([1280.0, 800.0], 1.0);
+        let (to_worker, commands) = mpsc::channel();
+        screen.gui.download_tx = to_worker;
+        screen.gui.output_path = folder.to_string_lossy().into_owned();
+        (screen, commands)
+    }
+
+    fn started(commands: &mpsc::Receiver<DownloadCommand>) -> Vec<(String, String)> {
+        commands
+            .try_iter()
+            .map(|command| match command {
+                DownloadCommand::Start {
+                    url, output_path, ..
+                } => (url, output_path),
+                other => panic!("{other:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn download_starts_every_file_of_a_pattern() {
+        let _lock = TEST_CONFIG_DIR.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let (mut screen, commands) = screen_with_worker(dir.path());
+        let gui = &mut screen.gui;
+        let inside = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+
+        // One checksum cannot be that of several files.
+        gui.url = " https://{a,b}.example/f.zip ".into();
+        gui.expected_sha256 = "0".repeat(64);
+        gui.start_download();
+        assert!(gui.validation_error.as_ref().unwrap().contains("SHA256"));
+        assert!(started(&commands).is_empty() && gui.downloads.is_empty());
+
+        gui.expected_sha256.clear();
+        gui.tags = "work".into();
+        gui.start_download();
+        assert_eq!(gui.validation_error, None);
+        assert_eq!(
+            started(&commands),
+            [
+                ("https://a.example/f.zip".to_string(), inside("f.zip")),
+                ("https://b.example/f.zip".to_string(), inside("f (1).zip")),
+            ]
+        );
+        let cards: Vec<_> = gui.downloads.iter().map(|d| (d.id, &*d.url)).collect();
+        assert_eq!(
+            cards,
+            [
+                (1, "https://a.example/f.zip"),
+                (2, "https://b.example/f.zip")
+            ]
+        );
+        assert!(gui.downloads.iter().all(|d| d.options.tags == ["work"]));
+        assert!(gui.url.is_empty() && gui.tags.is_empty());
+
+        // An escaped link is one file, also after another field was refused.
+        gui.url = r"https://a.example/f\[1-2\].zip".into();
+        gui.start_at = "nonsense".into();
+        gui.start_download();
+        assert!(gui.validation_error.is_some() && started(&commands).is_empty());
+        assert_eq!(gui.url, r"https://a.example/f\[1-2\].zip");
+        gui.start_at.clear();
+        gui.start_download();
+        let one = started(&commands);
+        assert_eq!(one.len(), 1, "{one:?}");
+        assert_eq!(one[0].0, "https://a.example/f[1-2].zip");
+        assert!(gui.url.is_empty());
+
+        // A pattern the engine refuses starts nothing.
+        gui.url = "https://a.example/[1-9:0].zip".into();
+        gui.start_download();
+        assert!(started(&commands).is_empty());
+
+        // The daemon saves only in its own folder.
+        gui.daemon_dir = Some(tempfile::tempdir().unwrap().path().to_path_buf());
+        gui.url = "https://a.example/[1-2].zip".into();
+        gui.start_download();
+        assert!(started(&commands).is_empty() && gui.validation_error.is_some());
+    }
+
+    /// 10,000 files is the most a pattern gives: only the cards in sight are
+    /// drawn, and the list is as long as with all of them.
+    #[test]
+    fn only_the_cards_in_sight_are_drawn() {
+        let _lock = TEST_CONFIG_DIR.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let (mut screen, commands) = screen_with_worker(dir.path());
+        screen.gui.url = "https://a.example/f[00001-10000].zip".into();
+        screen.gui.start_download();
+        assert_eq!(started(&commands).len(), 10_000);
+        let out = screen.settled();
+        let texts = screen.widgets(&out);
+        assert!(texts.iter().any(|(t, _)| t == "10000 queued"), "{texts:?}");
+        assert!(!texts.iter().any(|(t, _)| t.ends_with(" downloading")));
+        let names: Vec<_> = (screen.widgets(&out).into_iter())
+            .map(|(text, _)| text)
+            .filter(|t| t.starts_with('f') && t.ends_with(".zip"))
+            .collect();
+        assert_eq!(names[0], "f00001.zip");
+        assert!((3..30).contains(&names.len()), "{names:?}");
+        assert!(screen.gui.card_heights.len() < 30);
+        // Each as wide as the one before it.
+        let buttons = screen.widgets(&out).into_iter();
+        let ends: Vec<_> = (buttons.filter(|(text, _)| text == "Remove"))
+            .map(|(_, x)| x.max)
+            .collect();
+        assert!(
+            ends.len() > 2 && ends.iter().all(|x| *x == ends[0]),
+            "{ends:?}"
+        );
     }
 }
