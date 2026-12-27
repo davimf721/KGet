@@ -427,7 +427,7 @@ fn every_event_and_field_of_the_source_is_in_the_contract() {
             "TrackerStatus" => Some("tracker"),
             "TorrentStats" => Some("torrent_stats"),
             // Text values, listed where they are used.
-            "Phase" | "DaemonApply" => continue,
+            "Phase" | "DaemonApply" | "TorrentStall" => continue,
             _ => None,
         };
         for (variant, fields) in &ty.variants {

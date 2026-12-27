@@ -243,6 +243,21 @@ Num link magnet, o KGet pede a lista de arquivos aos peers até quatro vezes e d
 Ele aceita peers na primeira porta livre de 6881 a 6889 (depois, em qualquer uma livre), então vários torrents rodam ao
 mesmo tempo; uma porta definida na configuração é a única usada. As duas coisas são contribuição de [Zaick99](https://github.com/Zaick99).
 
+Se um torrent não recebe nada por 15 segundos, o KGet diz por quê: nenhum peer encontrado, nenhum peer ao alcance, ou
+conectado, mas esperando um peer enviar. Com `--jsonl`, o motivo é o campo `stall` de `torrent_stats`. Um peer que fica
+1 minuto em silêncio é desconectado e tentado de novo mais tarde. Quando não chega nada de ninguém, o KGet também pode
+refazer todas as conexões, mas só se der para achar os peers sem o tracker (pela DHT ou pelo link magnet), e nunca em
+torrent privado. A maioria dos torrents tem trackers: esses recomeçam uma vez depois de 90 segundos de silêncio e,
+depois disso, no máximo uma vez a cada 30 minutos, porque cada recomeço também avisa os trackers. Sem trackers, o
+recomeço vem depois de 20 segundos se os peers estavam enviando, depois de 1 minuto se nunca enviaram, e então cada vez
+mais raro. Um peer que só estava baixando de você também é desconectado e precisa voltar.
+
+Dois limites do cliente embutido vêm do motor BitTorrent dele (librqbit); os dois foram diagnosticados por
+[Zaick99](https://github.com/Zaick99). Ele não tem conexão criptografada (MSE/PE), então não usa peers que só aceitam
+essa, e uma rede que reconhece o BitTorrent pode bloqueá-lo. E quando um peer para de enviar enquanto outros continuam,
+as partes pedidas a ele podem demorar a ser pedidas de novo, e o download pode ficar mais lento que em outros clientes.
+O Transmission (`KGET_TORRENT_BACKEND=transmission`) tem conexão criptografada.
+
 Com o cliente embutido, um arquivo que você não escolheu ainda pode aparecer na pasta do download, às vezes com o
 tamanho cheio: as peças de um torrent atravessam a fronteira entre arquivos, então a peça que ele divide com um arquivo
 escolhido também é gravada nele. Só essa peça ocupa espaço em sistemas de arquivos com arquivos esparsos (APFS, ext4,

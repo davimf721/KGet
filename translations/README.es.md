@@ -244,6 +244,21 @@ respuesta. Acepta peers en el primer puerto libre de 6881 a 6889 (después, en c
 funcionan a la vez; un puerto definido en la configuración es el único usado. Ambas cosas son contribución de
 [Zaick99](https://github.com/Zaick99).
 
+Si un torrent no recibe nada durante 15 segundos, KGet dice por qué: ningún peer encontrado, ningún peer al alcance, o
+conectado, pero esperando a que un peer envíe. Con `--jsonl`, el motivo es el campo `stall` de `torrent_stats`. Un peer
+que pasa 1 minuto en silencio se desconecta y se prueba de nuevo más tarde. Cuando no llega nada de nadie, KGet también
+puede rehacer todas las conexiones, pero solo si puede encontrar los peers sin el tracker (por la DHT o por el enlace
+magnet), y nunca en un torrent privado. La mayoría de los torrents tiene trackers: esos se reinician una vez tras 90
+segundos de silencio y, después, como máximo una vez cada 30 minutos, porque cada reinicio también avisa a los trackers.
+Sin trackers, el reinicio llega tras 20 segundos si los peers estaban enviando, tras 1 minuto si nunca enviaron, y luego
+cada vez con menos frecuencia. Un peer que solo descargaba de ti también se desconecta y tiene que volver.
+
+Dos límites del cliente integrado vienen de su motor BitTorrent (librqbit); ambos los diagnosticó
+[Zaick99](https://github.com/Zaick99). No tiene conexiones cifradas (MSE/PE), así que no puede usar peers que solo
+aceptan esas, y una red que reconoce BitTorrent puede bloquearlo. Y cuando un peer deja de enviar mientras otros
+siguen, las partes que se le pidieron pueden tardar en pedirse de nuevo, y la descarga puede ir más lenta que en otros
+clientes. Transmission (`KGET_TORRENT_BACKEND=transmission`) tiene conexiones cifradas.
+
 Con el cliente integrado, un archivo que no elegiste puede aparecer igual en la carpeta de la descarga, a veces con su
 tamaño completo: las piezas de un torrent cruzan el límite entre archivos, así que la pieza que comparte con un archivo
 elegido también se escribe en él. Solo esa pieza ocupa espacio en sistemas de archivos con archivos dispersos (APFS,

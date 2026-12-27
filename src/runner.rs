@@ -1318,7 +1318,9 @@ fn dispatch(
                 let have_stats = have_stats.clone();
                 Arc::new(move |stats: crate::events::TorrentStats| {
                     have_stats.store(true, Ordering::Relaxed);
-                    if !stats.seeding {
+                    // Before the file list comes there is nothing to measure.
+                    let measured = stats.stall != Some(crate::events::TorrentStall::Metadata);
+                    if !stats.seeding && measured {
                         sink(&torrent_progress(&stats));
                     }
                     sink(&JsonEvent::TorrentStats(Box::new(stats)));
