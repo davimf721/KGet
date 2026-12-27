@@ -1775,6 +1775,86 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "theirs");
     }
 
+    /// A rule chooses the folder when the job starts, and `f.zip` is already
+    /// there. Turbo does not look for a free name by itself. A job that fails
+    /// gets no right to that file, and neither does its second try.
+    #[test]
+    fn an_organized_job_keeps_the_file_that_is_there() {
+        use wiremock::matchers::path;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let body = "mine".repeat(1_000);
+        let sum = hex::encode(&<sha2::Sha256 as sha2::Digest>::digest(body.as_bytes())[..]);
+        let bad = "0".repeat(64);
+        for advanced in [false, true] {
+            // The answers for the checksum: none asked for, 503 or a wrong one.
+            for first in [None, Some((503, &bad)), Some((200, &bad))] {
+                let case = format!("advanced {advanced}, first try {first:?}");
+                let server = rt.block_on(async {
+                    let server = MockServer::start().await;
+                    let mut answers = vec![("/f.zip", 200, body.clone(), u64::MAX)];
+                    if let Some((status, sum)) = first {
+                        answers.push(("/sum", status, format!("{sum}  f.zip\n"), 1));
+                    }
+                    answers.push(("/sum", 200, format!("{sum}  f.zip\n"), u64::MAX));
+                    for (at, status, text, times) in answers {
+                        Mock::given(path(at))
+                            .respond_with(ResponseTemplate::new(status).set_body_string(text))
+                            .up_to_n_times(times)
+                            .mount(&server)
+                            .await;
+                    }
+                    server
+                });
+                let (s, _dir) = service();
+                let rule = json!({
+                    "name": "zips",
+                    "match": { "extensions": ["zip"] },
+                    "action": { "folder": "Zips" }
+                });
+                s.inner.manager.set_config(crate::Config {
+                    rules_enabled: true,
+                    rules: vec![serde_json::from_value(rule).unwrap()],
+                    ..Default::default()
+                });
+                let file = s.inner.policy.root().join("Zips/f.zip");
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                std::fs::write(&file, "theirs").unwrap();
+                let mut p = json!({
+                    "url": format!("{}/f.zip", server.uri()),
+                    "advanced": advanced,
+                    "retries": 1,
+                });
+                if first.is_some() {
+                    p["checksum_url"] = format!("{}/sum", server.uri()).into();
+                }
+                let id = s.handle("submit", p).unwrap()["id"].as_u64().unwrap();
+                let m = &s.inner.manager;
+                let mut done = m.wait(id, Some(Duration::from_secs(20))).unwrap();
+                if first.is_some() {
+                    assert_eq!(done.state, DownloadState::Failed, "{case}");
+                    assert_eq!(std::fs::read_to_string(&file).unwrap(), "theirs", "{case}");
+                    let own = done
+                        .replaces
+                        .is_some_and(|m| Some(m) == crate::jobs::file_mark(&file));
+                    assert!(!own, "{case}: it may not replace that file");
+                    m.resume(id).unwrap();
+                    done = m.wait(id, Some(Duration::from_secs(20))).unwrap();
+                }
+                assert_eq!(
+                    done.state,
+                    DownloadState::Completed,
+                    "{case}: {:?}",
+                    done.error
+                );
+                let mine = std::fs::read_to_string(done.path.unwrap()).unwrap();
+                assert_eq!(mine, body, "{case}");
+                assert_eq!(std::fs::read_to_string(&file).unwrap(), "theirs", "{case}");
+            }
+        }
+    }
+
     /// `overwrite` with a checksum that fails: the first file comes back, and
     /// the resumed job still replaces it.
     #[test]

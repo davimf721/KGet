@@ -233,6 +233,7 @@ fn sftp_pause_cancel_and_resume_against_a_local_sshd() {
 
     let mut config = kget::Config::default();
     config.sftp.key_path = Some(sshd_dir.join("user_key").to_string_lossy().into_owned());
+    let sftp_config = config.clone();
     let m = JobManager::with_concurrency(config, 1);
     m.set_record_history(false);
     let job = |name: &str| -> (DownloadJob, PathBuf) {
@@ -305,6 +306,22 @@ fn sftp_pause_cancel_and_resume_against_a_local_sshd() {
     let info = m.wait(id, Some(Duration::from_secs(60))).unwrap();
     assert_eq!(info.state, DownloadState::Completed, "{:?}", info.error);
     assert!(std::fs::read(&out).unwrap() == data, "another file's bytes");
+
+    // `Rename`: the file that is there is kept, in the queue and without it.
+    let (mut j, out) = job("there.bin");
+    std::fs::write(&out, "theirs").unwrap();
+    j.overwrite = kget::OverwritePolicy::Rename;
+    let info = m.wait(m.submit(j.clone()), Some(Duration::from_secs(60)));
+    let info = info.unwrap();
+    assert_eq!(info.state, DownloadState::Completed, "{:?}", info.error);
+    let mut ctx = kget::runner::RunContext::new(sftp_config);
+    ctx.record_history = false;
+    let quiet = kget::runner::Reporter::quiet();
+    kget::runner::run_job(&j, &ctx, &quiet).unwrap();
+    assert_eq!(std::fs::read(&out).unwrap(), b"theirs");
+    for free in ["there (1).bin", "there (2).bin"] {
+        assert!(std::fs::read(dl.join(free)).unwrap() == data, "{free}");
+    }
 
     // `--sha256` is computed from the file, not taken on trust (KGE-105):
     // the right hash passes, a wrong one fails and removes the file.

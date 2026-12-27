@@ -393,18 +393,19 @@ pub fn run_job(
     ctx: &RunContext,
     reporter: &Reporter,
 ) -> Result<Outcome, BoxError> {
-    run_job_with(job, ctx, reporter, &|_| {}, &|_| {})
+    run_job_with(job, ctx, reporter, &|_| false, &|_| {})
 }
 
 /// [`run_job`], with `place` called once the smart rules chose the folder and
-/// before anything is written: it may change the job's output. `named` is
+/// before anything is written: it may change the job's output, and returns
+/// whether it made sure that the file there may be replaced. `named` is
 /// called when a file this job downloaded has its final name, before its
 /// checksum is known.
 pub(crate) fn run_job_with(
     job: &DownloadJob,
     ctx: &RunContext,
     reporter: &Reporter,
-    place: &dyn Fn(&mut DownloadJob),
+    place: &dyn Fn(&mut DownloadJob) -> bool,
     named: &dyn Fn(&Path),
 ) -> Result<Outcome, BoxError> {
     let proto = job.protocol();
@@ -419,8 +420,13 @@ pub(crate) fn run_job_with(
             Ok((tags, run)) => (tags, run, Ok(())),
             Err(e) => (job.tags.clone(), None, Err(e)),
         };
-    if rule_check.is_ok() {
-        place(&mut job);
+    if rule_check.is_ok()
+        && !place(&mut job)
+        && needs_free_name(&job)
+        && let Some(file) = target_file(&job).filter(|file| file.exists())
+    {
+        let free = utils::numbered_path(&file, Path::exists);
+        job.output = Some(free.to_string_lossy().into_owned());
     }
     let job = &job;
     let ctx = &ruled_ctx;
@@ -1496,6 +1502,18 @@ fn history_url(job: &DownloadJob, proto: Protocol) -> String {
     } else {
         job.url.clone()
     }
+}
+
+/// The name of a job with [`OverwritePolicy::Rename`] must be free before the
+/// download starts. Only plain HTTP and WebDAV find a free one by themselves,
+/// and not when they continue a `.part`.
+pub(crate) fn needs_free_name(job: &DownloadJob) -> bool {
+    let engine_renames = match job.protocol() {
+        Protocol::Http => !job.advanced,
+        Protocol::WebDav => true,
+        _ => false,
+    };
+    job.overwrite == OverwritePolicy::Rename && (job.resume || !engine_renames)
 }
 
 /// The file `job` writes to, as far as its output and URL tell. `None` for the

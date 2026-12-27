@@ -507,8 +507,8 @@ impl State {
     ///
     /// The file on the disk (`there`, its [`file_mark`]) is also left alone,
     /// unless the job is to replace that very file ([`JobInfo::replaces`]):
-    /// its own partial data is in a `.part`. The owner may be gone from the list, or no job at all, and
-    /// older versions gave two jobs the same name.
+    /// its own partial data is in a `.part`. The owner may be gone from the
+    /// list, or no job at all, and older versions gave two jobs the same name.
     ///
     /// `folder` is the [`utils::real_folder`] of that file.
     fn place(&mut self, id: JobId, job: &mut DownloadJob, folder: &Path, there: Option<&str>) {
@@ -519,8 +519,7 @@ impl State {
         let foreign = there.is_some_and(|mark| !is_marked(mark, entry.info.replaces.as_deref()))
             && match job.overwrite {
                 crate::OverwritePolicy::Overwrite => true,
-                // The engine chooses a free name, except to continue.
-                crate::OverwritePolicy::Rename => job.resume,
+                crate::OverwritePolicy::Rename => runner::needs_free_name(job),
                 crate::OverwritePolicy::Skip => false,
             };
         let Some(file) = runner::target_file(job) else {
@@ -556,6 +555,18 @@ impl State {
         }
         if free.is_some() {
             job.output = free.clone();
+        }
+        // The name is settled. FTP and SFTP continue any `.part` unless the
+        // policy is `Overwrite`, and only `resume` says that it is the job's.
+        let settled = match job.overwrite {
+            crate::OverwritePolicy::Overwrite => false,
+            crate::OverwritePolicy::Rename => runner::needs_free_name(job),
+            crate::OverwritePolicy::Skip => {
+                there.is_none() && matches!(job.protocol(), Protocol::Ftp | Protocol::Sftp)
+            }
+        };
+        if settled {
+            job.overwrite = crate::OverwritePolicy::Overwrite;
         }
         self.rename(id, key, free);
     }
@@ -1353,26 +1364,28 @@ impl Inner {
             tests::inject_panic(&job);
             let organized = is_organized(&job);
             let place = |job: &mut DownloadJob| {
+                let Some(file) = runner::target_file(job) else {
+                    return false;
+                };
                 // Not under the lock: the disk may be slow.
-                if let Some(file) = runner::target_file(job) {
-                    let folder = utils::real_folder(&file);
-                    let there = file_mark(&file);
-                    let mut st = self.lock();
-                    if first
-                        && organized
-                        && job.overwrite == crate::OverwritePolicy::Overwrite
-                        && let Some(entry) = st.jobs.get_mut(&id)
-                    {
-                        // Asked to replace what is in the folder of the rule.
-                        entry.info.replaces = there.clone();
-                    }
-                    st.place(id, job, &folder, there.as_deref());
-                    // Only what the job may replace is given back to it.
-                    let own = (st.jobs.get(&id).and_then(|e| e.info.replaces.clone()))
-                        .filter(|own| there.as_deref().is_some_and(|m| is_marked(m, Some(own))));
-                    drop(st);
-                    before.replace(runner::target_file(job).map(|file| (file, own)));
+                let folder = utils::real_folder(&file);
+                let there = file_mark(&file);
+                let mut st = self.lock();
+                if first
+                    && organized
+                    && job.overwrite == crate::OverwritePolicy::Overwrite
+                    && let Some(entry) = st.jobs.get_mut(&id)
+                {
+                    // Asked to replace what is in the folder of the rule.
+                    entry.info.replaces = there.clone();
                 }
+                st.place(id, job, &folder, there.as_deref());
+                // Only what the job may replace is given back to it.
+                let own = (st.jobs.get(&id).and_then(|e| e.info.replaces.clone()))
+                    .filter(|own| there.as_deref().is_some_and(|m| is_marked(m, Some(own))));
+                drop(st);
+                before.replace(runner::target_file(job).map(|file| (file, own)));
+                true
             };
             let named = |path: &Path| {
                 let name = path.file_name().unwrap_or_default();
