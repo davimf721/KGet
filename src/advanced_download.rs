@@ -70,6 +70,7 @@ use crate::error::KgetError;
 use crate::guard;
 use crate::http::{self, ClientOptions, HttpVersion};
 use crate::optimization::Optimizer;
+use crate::privacy::{is_saved_link, saved_link};
 use crate::queue::{redact_url, redact_urls_in_text};
 use indicatif::{ProgressBar, ProgressStyle};
 use reqwest::Client;
@@ -190,6 +191,9 @@ struct ChunkState {
 pub(crate) struct ResumeState {
     version: u32,
     url: String,
+    /// See [`saved_link`]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    url_mark: Option<String>,
     pub(crate) total_size: u64,
     etag: Option<String>,
     last_modified: Option<String>,
@@ -216,7 +220,7 @@ impl ResumeState {
     /// is saved without its credentials (KGet 1.9.2 and older kept them).
     fn matches(&self, url: &str, remote: &RemoteInfo) -> bool {
         self.version == STATE_VERSION
-            && redact_url(&self.url) == redact_url(url)
+            && is_saved_link(&self.url, self.url_mark.as_deref(), url)
             && Some(self.total_size) == remote.size
             && (self.etag.is_none() || self.etag == remote.etag)
             && (self.last_modified.is_none() || self.last_modified == remote.last_modified)
@@ -772,7 +776,8 @@ impl AdvancedDownloader {
                 let single = self.mirrors.is_empty();
                 ResumeState {
                     version: STATE_VERSION,
-                    url: redact_url(&self.url),
+                    url: String::new(),
+                    url_mark: None,
                     total_size,
                     etag: remote.etag.clone().filter(|_| single),
                     last_modified: remote.last_modified.clone().filter(|_| single),
@@ -788,7 +793,7 @@ impl AdvancedDownloader {
                 }
             }
         };
-        state.url = redact_url(&state.url);
+        (state.url, state.url_mark) = saved_link(&self.url);
         state.save(&state_path)?;
 
         let file = File::options().read(true).write(true).open(&part)?;
@@ -1712,6 +1717,7 @@ mod tests {
         ResumeState {
             version: STATE_VERSION,
             url: "u".into(),
+            url_mark: None,
             total_size: total,
             etag: None,
             last_modified: None,

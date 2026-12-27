@@ -425,7 +425,8 @@ pub fn organize_root(config: &crate::Config) -> PathBuf {
 /// What is known about a download when the rules are evaluated.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Facts {
-    /// The URL (credentials removed)
+    /// The URL without its user name and password. It may have secrets in its
+    /// query, for the rules to match: do not show it as it is.
     pub url: String,
     /// Lowercase host without `www.`
     pub domain: Option<String>,
@@ -453,7 +454,7 @@ pub struct RemoteInfo {
 impl Facts {
     /// Facts derived from the URL alone.
     pub fn from_url(url: &str, protocol: Protocol) -> Self {
-        let url = crate::queue::redact_url(url);
+        let url = crate::queue::strip_userinfo(url);
         let domain = url::Url::parse(&url)
             .ok()
             .and_then(|u| u.host_str().map(normalise_domain))
@@ -951,7 +952,7 @@ pub fn test_text(config: &crate::Config, url: &str, probe: bool) -> Result<Strin
         .facts
         .clone()
         .unwrap_or_else(|| Facts::from_url(url, proto));
-    let mut out = format!("URL:       {}\n", facts.url);
+    let mut out = format!("URL:       {}\n", crate::queue::redact_url(&facts.url));
     let mut known = vec![
         format!("protocol={}", facts.protocol),
         format!("domain={}", facts.domain.as_deref().unwrap_or("-")),

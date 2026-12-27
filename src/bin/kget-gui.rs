@@ -54,6 +54,7 @@ struct Args {
 
 fn main() {
     kget::app_update::this_is_the_app();
+    kget::privacy::follow_config();
     let args = match Args::try_parse() {
         Ok(args) => args,
         // --help and --version print to the terminal and exit 0.

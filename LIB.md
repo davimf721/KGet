@@ -561,7 +561,13 @@ for e in DownloadHistory::load().recent(10) {
 `HistoryStore::open(path)` gives direct access to a database file (`insert`,
 `query`, `count`, `get`, `delete`). Entries record protocol, duration, average
 speed, checksum result and tags. User names and passwords are stripped from
-stored URLs, the database keeps the last 10,000 entries, and a corrupt database
+stored URLs, and the secrets in their query become `***` (`kget::privacy`;
+`HistoryEntry::link_secret_removed` marks a link that no longer works, and
+`run_job` answers it with `KgetError::LinkSecretRemoved`). This follows
+`privacy.hide_link_secrets` of `config.json` once `Config::load` was called;
+`kget::privacy::set_hide_link_secrets(false)` turns it off for the process.
+Links saved whole by KGet 1.9 are cleaned when the database is opened, unless
+that setting is off in `config.json`; `link_secrets_cleaned()` counts them. The database keeps the last 10,000 entries, and a corrupt database
 is moved to `history.db.corrupt`. A `history.json` from KGet ≤ 1.7 is imported
 once and kept as `history.json.bak`. Set `KGET_CONFIG_DIR` (or call
 `kget::config::set_config_dir_override`) to store `config.json` and

@@ -17,7 +17,7 @@ use crate::bandwidth::MeteredState;
 use crate::dedupe::DuplicatePolicy;
 use crate::jobs::{DownloadState, JobError, JobEvent, JobId, JobInfo, JobManager};
 use crate::protocol::Protocol;
-use crate::queue::{DownloadHistory, redact_url};
+use crate::queue::{DownloadHistory, HistoryEntry, redact_url};
 use crate::runner::{self, DownloadJob};
 use crate::utils;
 use crate::when_done::{LastRun, WhenDone, WhenDoneAction};
@@ -362,7 +362,11 @@ impl Service {
                     .filter()
                     .query()
                     .map_err(|e| RpcError::invalid_params(e.to_string()))?;
-                let entries = DownloadHistory::query(&query).map_err(RpcError::internal)?;
+                let entries: Vec<_> = DownloadHistory::query(&query)
+                    .map_err(RpcError::internal)?
+                    .into_iter()
+                    .map(HistoryEntry::redacted)
+                    .collect();
                 let total = DownloadHistory::count(&query).map_err(RpcError::internal)?;
                 Ok(json!({ "entries": entries, "total": total }))
             }
@@ -680,6 +684,10 @@ impl Service {
     pub fn build_job(&self, p: SubmitParams) -> Result<DownloadJob, RpcError> {
         let url = p.url.trim().to_string();
         validate_source(&url)?;
+        let lost = crate::privacy::link_secret_removed;
+        if lost(&url) || p.checksum_url.as_deref().is_some_and(lost) {
+            return Err(RpcError::link_secret_removed());
+        }
         let mut job = DownloadJob::new(url);
         job.protocol = p.protocol;
         job.advanced = p.advanced;
@@ -870,6 +878,9 @@ impl Service {
             .submit_lock
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        if info.link_secret_removed || info.job.lost_link_secret() {
+            return Err(RpcError::link_secret_removed());
+        }
         let job = self.repeat_job(&info, p.replace)?;
         Ok(m.submit(job))
     }

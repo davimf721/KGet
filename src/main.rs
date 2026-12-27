@@ -483,11 +483,20 @@ enum ConfigAction {
     /// Save one setting; an empty value goes back to the default
     Set {
         /// daemon.download_dir, ytdlp_path, bandwidth.limit (whole queue, bytes per second or 500K, 2M)
-        /// or optimization.auto_referer (true or false)
+        /// optimization.auto_referer or privacy.hide_link_secrets (true or false)
         key: String,
         /// New value ("" = the default)
         #[arg(allow_hyphen_values = true)]
         value: String,
+        /// Print one JSON line
+        #[arg(long = "json")]
+        json: bool,
+    },
+    /// Whether secrets in links are hidden, and how many old links lost theirs
+    Privacy {
+        /// The user was told about this many cleaned links: do not count them again
+        #[arg(long = "seen", value_name = "COUNT")]
+        seen: Option<u64>,
         /// Print one JSON line
         #[arg(long = "json")]
         json: bool,
@@ -828,6 +837,9 @@ fn run_command(cmd: &Command) -> Result<i32, BoxError> {
         Command::Config {
             action: ConfigAction::Set { key, value, json },
         } => Ok(kget::config_set::command(key, value, *json)),
+        Command::Config {
+            action: ConfigAction::Privacy { seen, json },
+        } => cli::privacy(*seen, *json).map(|()| 0),
         Command::Daemon(d) => match &d.action {
             Some(DaemonAction::Status { json }) => daemon_cli::status(*json),
             Some(DaemonAction::Stop) => daemon_cli::stop(),
@@ -1208,6 +1220,7 @@ fn quit_quietly_on_a_closed_stdout() {
 }
 
 fn real_main() -> Result<i32, BoxError> {
+    kget::privacy::follow_config();
     let args = on_parse_stack(Args::try_parse)?.unwrap_or_else(|e| {
         // It repeats what was typed, a URL with its password included.
         let text = e.render().to_string();
@@ -1286,6 +1299,13 @@ fn real_main() -> Result<i32, BoxError> {
             daemon_cli::notify_config_changed();
         }
         return Ok(0);
+    }
+
+    // Not when a window opens: it tells the user itself.
+    let in_terminal =
+        args.interactive || args.history || !args.url.is_empty() || args.batch.is_some();
+    if in_terminal && !args.jsonl && !args.history_json {
+        cli::tell_link_secrets_cleaned();
     }
 
     if args.interactive {

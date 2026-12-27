@@ -17,6 +17,7 @@ pub const KEYS: &[&str] = &[
     "ytdlp_path",
     "bandwidth.limit",
     "optimization.auto_referer",
+    "privacy.hide_link_secrets",
 ];
 
 /// Why [`set`] saved nothing.
@@ -76,7 +77,11 @@ fn parse(key: &str, value: &str) -> Result<Value, ConfigSetError> {
         ));
     }
     let value = value.trim();
-    if key == "optimization.auto_referer" {
+    // On by default, both.
+    if matches!(
+        key,
+        "optimization.auto_referer" | "privacy.hide_link_secrets"
+    ) {
         // Never `null`: `config.json` would not load with it.
         return match value {
             "true" | "" => Ok(true.into()),
@@ -260,17 +265,15 @@ mod tests {
             assert_eq!(parse(key, "").unwrap(), Value::Null);
             assert_eq!(parse(key, "a/b").unwrap_err().code, "config_invalid_value");
         }
-        let referer = |v| parse("optimization.auto_referer", v);
-        assert_eq!(referer("false").unwrap(), json!(false));
-        for on in ["true", "", " "] {
-            assert_eq!(referer(on).unwrap(), json!(true), "{on:?}");
-        }
-        for bad in ["yes", "1", "null"] {
-            assert_eq!(
-                referer(bad).unwrap_err().code,
-                "config_invalid_value",
-                "{bad}"
-            );
+        for key in ["optimization.auto_referer", "privacy.hide_link_secrets"] {
+            assert_eq!(parse(key, "false").unwrap(), json!(false));
+            for on in ["true", "", " "] {
+                assert_eq!(parse(key, on).unwrap(), json!(true), "{on:?}");
+            }
+            for bad in ["yes", "1", "null"] {
+                let error = parse(key, bad).unwrap_err();
+                assert_eq!(error.code, "config_invalid_value", "{bad}");
+            }
         }
         assert_eq!(
             parse("proxy.password", "x").unwrap_err().code,
