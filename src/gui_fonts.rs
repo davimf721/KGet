@@ -233,6 +233,8 @@ mod tests {
             ("gui_when_done.rs", include_str!("gui_when_done.rs")),
             ("gui_zip.rs", include_str!("gui_zip.rs")),
         ] {
+            // Git may check the files out with CRLF on Windows.
+            let code = code.replace("\r\n", "\n");
             let code = code.split("#[cfg(test)]\nmod tests").next().unwrap();
             for c in code.chars().filter(|c| !c.is_ascii()) {
                 if !draws(&ctx, &c.to_string()) {
