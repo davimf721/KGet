@@ -24,7 +24,7 @@ use crate::when_done::{LastRun, WhenDone, WhenDoneAction};
 use crate::ytdlp::VideoQuality;
 use crate::{OverwritePolicy, events::JsonEvent};
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
@@ -66,7 +66,9 @@ struct ServiceInner {
     transport: Mutex<String>,
     shutdown: Arc<AtomicBool>,
     /// Serializes `submit` so two jobs never reserve the same file name
-    submit_lock: Mutex<()>,
+    ///
+    /// For a path that many queued jobs share, the last number given to it.
+    submit_lock: Mutex<HashMap<PathBuf, u32>>,
     /// The configuration came from `config.json`, so `config.reload` may
     /// reread it. Off for a configuration handed in by an embedder.
     config_reload: AtomicBool,
@@ -114,7 +116,7 @@ impl Service {
                 started_at: super::unix_now(),
                 transport: Mutex::new("in-process".into()),
                 shutdown: Arc::new(AtomicBool::new(false)),
-                submit_lock: Mutex::new(()),
+                submit_lock: Mutex::default(),
                 config_reload: AtomicBool::new(false),
                 when_done: WhenDoneCell::default(),
             }),
@@ -429,9 +431,9 @@ impl Service {
     /// The queue has finished: no job is queued (scheduled ones included),
     /// running, verifying or paused.
     pub fn queue_idle(&self) -> bool {
-        self.inner.manager.list().iter().all(|j| {
+        self.inner.manager.all_states(|state| {
             matches!(
-                j.state,
+                state,
                 DownloadState::Completed | DownloadState::Failed | DownloadState::Cancelled
             )
         })
@@ -810,7 +812,7 @@ impl Service {
                     Some(n) => n.trim().to_string(),
                     None => utils::get_filename_from_url_or_default(&job.url, "download"),
                 };
-                let _guard = self
+                let mut numbers = self
                     .inner
                     .submit_lock
                     .lock()
@@ -819,7 +821,7 @@ impl Service {
                 if overwrite == OverwritePolicy::Rename && !job.resume {
                     // Pick the free name now, so the job resumes into the same
                     // file after a restart.
-                    path = free_path(&dir, &name, self.reserved_paths());
+                    path = self.numbered(dir.join(&name), None, &mut numbers);
                     job.overwrite = OverwritePolicy::Overwrite;
                 } else {
                     job.overwrite = overwrite;
@@ -955,12 +957,11 @@ impl Service {
     /// `path`, or the first `stem (1)ext` beside it that neither exists nor
     /// belongs to a job that is not finished.
     fn free_path(&self, path: PathBuf, stem: &str, ext: &str) -> PathBuf {
-        let reserved: HashSet<_> = self
-            .reserved_paths()
-            .iter()
-            .map(|p| utils::name_key(p))
-            .collect();
-        let taken = |p: &Path| p.exists() || reserved.contains(&utils::name_key(p));
+        let taken = |p: &Path| {
+            let key = utils::name_key(p);
+            let same = |other: &Path| utils::name_key(other) == key;
+            self.inner.manager.is_reserved(p, same) || p.exists()
+        };
         if !taken(&path) {
             return path;
         }
@@ -1001,17 +1002,13 @@ impl Service {
         job: &DownloadJob,
         dir: &std::path::Path,
     ) -> Result<Option<PathBuf>, RpcError> {
-        let name_of = |url: &str| utils::get_filename_from_url_or_default(url, "download");
-        let name = name_of(&job.url);
-        let _guard = self
+        let name = utils::get_filename_from_url_or_default(&job.url, "download");
+        let mut numbers = self
             .inner
             .submit_lock
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let same_name = self.inner.manager.list().into_iter().any(|j| {
-            !j.state.is_finished() && name_of(&j.job.url).to_lowercase() == name.to_lowercase()
-        });
-        if !same_name {
+        if !self.inner.manager.has_url_name(&job.url) {
             return Ok(None);
         }
         let folder = crate::organize::batch_dir(&job.url, job, &self.inner.manager.config(), dir);
@@ -1021,34 +1018,49 @@ impl Service {
             .resolve_file(Some(&folder.to_string_lossy()), &name)?;
         std::fs::create_dir_all(&folder)
             .map_err(|e| RpcError::internal(format!("Cannot create {}: {e}", folder.display())))?;
-        let mut taken = self.reserved_paths();
         // The other job may still be on its way to this name.
-        taken.insert(path);
-        Ok(Some(free_path(&folder, &name, taken)))
+        let path_in_folder = folder.join(&name);
+        Ok(Some(self.numbered(
+            path_in_folder,
+            Some(&path),
+            &mut numbers,
+        )))
     }
 
-    /// Output files of jobs that are not finished.
-    fn reserved_paths(&self) -> HashSet<PathBuf> {
-        self.inner
-            .manager
-            .list()
-            .into_iter()
-            .filter(|j| !j.state.is_finished())
-            .filter_map(|j| j.job.output.map(PathBuf::from))
-            .collect()
-    }
-}
-
-/// `name` in `dir`, numbered while it exists or is in `taken`. Names that
-/// differ only in case count as the same: on macOS and Windows they are.
-fn free_path(dir: &std::path::Path, name: &str, mut taken: HashSet<PathBuf>) -> PathBuf {
-    let folded = |p: &PathBuf| p.to_string_lossy().to_lowercase();
-    let reserved: HashSet<String> = taken.iter().map(folded).collect();
-    loop {
-        let path = utils::unique_path(dir, name, &mut taken);
-        if !reserved.contains(&folded(&path)) {
+    /// `path`, or the first number beside it that neither exists nor is the
+    /// output of an unfinished job nor `taken`. Names that differ only in
+    /// case count as the same: on macOS and Windows they are.
+    ///
+    /// `numbers` is `ServiceInner::submit_lock`: when thousands of queued jobs
+    /// have the same name, the search goes on where the last one ended.
+    fn numbered(
+        &self,
+        path: PathBuf,
+        taken: Option<&Path>,
+        numbers: &mut HashMap<PathBuf, u32>,
+    ) -> PathBuf {
+        /// Up to here it is always the first free one.
+        const SHORT: u32 = 100;
+        let queued = |p: &Path| self.inner.manager.is_reserved(p, |_| true);
+        let is_taken = |p: &Path| taken == Some(p) || queued(p) || p.exists();
+        if !is_taken(&path) {
             return path;
         }
+        let name = utils::file_name_or(&path, "download");
+        let (stem, ext) = utils::split_name(&name);
+        let number = |i: u32| path.with_file_name(format!("{stem} ({i}){ext}"));
+        // Only while that job waits: later the numbers before it may be free.
+        let last = numbers.get(&path).copied();
+        let from = last.filter(|n| queued(&number(*n))).unwrap_or(1);
+        let Some(free) = (from..).find(|i| !is_taken(&number(*i))) else {
+            return path;
+        };
+        if free > SHORT {
+            numbers.insert(path.clone(), free);
+        } else if last.is_some() {
+            numbers.remove(&path);
+        }
+        number(free)
     }
 }
 

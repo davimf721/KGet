@@ -56,7 +56,7 @@ use crate::protocol::Protocol;
 use crate::runner::{self, DownloadJob, Outcome, Reporter, RunContext};
 use crate::utils;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -355,11 +355,115 @@ struct State {
     metered: MeteredState,
     clock: Clock,
     jobs: BTreeMap<JobId, Entry>,
+    /// Jobs by [`Entry::file`]
+    files: Index<PathBuf>,
+    /// Jobs by their output path, see [`folded`]
+    outputs: Index<String>,
+    /// Jobs by the file name of their URL, see [`folded`]
+    url_names: Index<String>,
     /// Completed jobs so far
     completed: u64,
 }
 
+/// Which jobs have a name, so that a new job does not look at all of them:
+/// with thousands queued, that made each one slower than the last (KGE-163).
+/// [`State::insert`], [`State::take`] and [`State::rename`] keep it.
+struct Index<K>(HashMap<K, Vec<JobId>>);
+
+impl<K> Default for Index<K> {
+    fn default() -> Self {
+        Self(HashMap::new())
+    }
+}
+
+impl<K: Eq + std::hash::Hash> Index<K> {
+    fn add(&mut self, key: K, id: JobId) {
+        self.0.entry(key).or_default().push(id);
+    }
+
+    fn forget<Q>(&mut self, key: &Q, id: JobId)
+    where
+        K: std::borrow::Borrow<Q>,
+        Q: Eq + std::hash::Hash + ?Sized,
+    {
+        if let Some(ids) = self.0.get_mut(key) {
+            ids.retain(|other| *other != id);
+            if ids.is_empty() {
+                self.0.remove(key);
+            }
+        }
+    }
+
+    fn get<'a, Q>(
+        &'a self,
+        key: &Q,
+        jobs: &'a BTreeMap<JobId, Entry>,
+    ) -> impl Iterator<Item = &'a Entry>
+    where
+        K: std::borrow::Borrow<Q>,
+        Q: Eq + std::hash::Hash + ?Sized,
+    {
+        let ids = self.0.get(key).into_iter().flatten();
+        ids.filter_map(|id| jobs.get(id))
+    }
+}
+
+/// A name or path for comparing: names that differ only in case are one file
+/// on macOS and Windows.
+fn folded(name: &str) -> String {
+    name.to_lowercase()
+}
+
+fn url_name(url: &str) -> String {
+    folded(&utils::get_filename_from_url_or_default(url, "download"))
+}
+
 impl State {
+    fn insert(&mut self, id: JobId, entry: Entry) {
+        let job = &entry.info.job;
+        let output = job.output.as_deref().map(folded);
+        let (name, file) = (url_name(&job.url), entry.file.clone());
+        self.jobs.insert(id, entry);
+        self.url_names.add(name, id);
+        if let Some(output) = output {
+            self.outputs.add(output, id);
+        }
+        if let Some(file) = file {
+            self.files.add(file, id);
+        }
+    }
+
+    fn take(&mut self, id: JobId) -> Option<Entry> {
+        let entry = self.jobs.remove(&id)?;
+        let job = &entry.info.job;
+        self.url_names.forget(&url_name(&job.url), id);
+        if let Some(output) = &job.output {
+            self.outputs.forget(&folded(output), id);
+        }
+        if let Some(file) = &entry.file {
+            self.files.forget(file, id);
+        }
+        Some(entry)
+    }
+
+    /// Job `id` writes to `file`, and to `output` if it is a new one.
+    fn rename(&mut self, id: JobId, file: PathBuf, output: Option<String>) {
+        let Some(entry) = self.jobs.get_mut(&id) else {
+            return;
+        };
+        if let Some(old) = entry.file.replace(file.clone()) {
+            self.files.forget(&old, id);
+        }
+        self.files.add(file, id);
+        if let Some(output) = output {
+            let key = folded(&output);
+            if let Some(old) = entry.info.job.output.replace(output) {
+                self.outputs.forget(&folded(&old), id);
+            }
+            self.outputs.add(key, id);
+        }
+    }
+
     /// Put a queued job in the run queue, or in the schedule when its time
     /// (`at`) is still in the future. Returns `true` when it was scheduled.
     fn enqueue(&mut self, id: JobId, at: Option<u64>) -> bool {
@@ -393,40 +497,31 @@ impl State {
         };
         let key_of = |p: &Path| utils::name_key(&folder.join(p.file_name().unwrap_or_default()));
         let mut key = key_of(&file);
-        let others = || {
-            self.jobs
-                .values()
-                .filter(|e| {
-                    let same_url = e.info.job.url == job.url;
-                    e.info.id != id
-                        && match e.info.state {
-                            DownloadState::Paused => !same_url,
-                            DownloadState::Completed => {
-                                !same_url
-                                    && job.overwrite != crate::OverwritePolicy::Skip
-                                    && e.completed.is_some_and(|n| n > waited_from)
-                            }
-                            state => !state.is_finished(),
+        let taken = |key: &PathBuf| {
+            self.files.get(key, &self.jobs).any(|e| {
+                let same_url = e.info.job.url == job.url;
+                e.info.id != id
+                    && match e.info.state {
+                        DownloadState::Paused => !same_url,
+                        DownloadState::Completed => {
+                            !same_url
+                                && job.overwrite != crate::OverwritePolicy::Skip
+                                && e.completed.is_some_and(|n| n > waited_from)
                         }
-                })
-                .filter_map(|e| e.file.as_ref())
+                        state => !state.is_finished(),
+                    }
+            })
         };
         let mut free = None;
-        if others().any(|f| *f == key) {
-            let taken: HashSet<_> = others().collect();
-            let path = utils::numbered_path(&file, |p| taken.contains(&key_of(p)) || p.exists());
+        if taken(&key) {
+            let path = utils::numbered_path(&file, |p| taken(&key_of(p)) || p.exists());
             key = key_of(&path);
             free = Some(path.to_string_lossy().into_owned());
         }
         if free.is_some() {
             job.output = free.clone();
         }
-        if let Some(entry) = self.jobs.get_mut(&id) {
-            if free.is_some() {
-                entry.info.job.output = free;
-            }
-            entry.file = Some(key);
-        }
+        self.rename(id, key, free);
     }
 
     /// Take `id` out of the run queue and the schedule.
@@ -471,6 +566,9 @@ impl JobManager {
                 metered: MeteredState::default(),
                 clock: Arc::new(unix_now),
                 jobs: BTreeMap::new(),
+                files: Index::default(),
+                outputs: Index::default(),
+                url_names: Index::default(),
                 completed: 0,
             }),
             changed: Condvar::new(),
@@ -648,7 +746,7 @@ impl JobManager {
         {
             let mut st = self.inner.lock();
             let waited_from = st.completed;
-            st.jobs.insert(
+            st.insert(
                 id,
                 Entry {
                     info,
@@ -704,7 +802,7 @@ impl JobManager {
             }
             let waited_from = st.completed;
             self.inner.next_id.fetch_max(id + 1, Ordering::Relaxed);
-            st.jobs.insert(
+            st.insert(
                 id,
                 Entry {
                     info,
@@ -788,7 +886,7 @@ impl JobManager {
                     action: "remove",
                 });
             }
-            let info = st.jobs.remove(&id).map(|e| e.info);
+            let info = st.take(id).map(|e| e.info);
             self.inner.broadcast(JobEvent::Removed { id });
             info
         }
@@ -824,6 +922,31 @@ impl JobManager {
             .values()
             .map(|e| e.info.clone())
             .collect()
+    }
+
+    /// Is `path` the output of a job that is not finished? `same` compares
+    /// paths that differ at most in case.
+    pub(crate) fn is_reserved(&self, path: &Path, same: impl Fn(&Path) -> bool) -> bool {
+        let st = self.inner.lock();
+        st.outputs
+            .get(&folded(&path.to_string_lossy()), &st.jobs)
+            .any(|e| {
+                !e.info.state.is_finished()
+                    && e.info.job.output.as_ref().is_some_and(|o| same(o.as_ref()))
+            })
+    }
+
+    /// Has a job that is not finished the file name of `url`?
+    pub(crate) fn has_url_name(&self, url: &str) -> bool {
+        let st = self.inner.lock();
+        st.url_names
+            .get(&url_name(url), &st.jobs)
+            .any(|e| !e.info.state.is_finished())
+    }
+
+    /// Is every job in a state that `ok` accepts?
+    pub(crate) fn all_states(&self, ok: impl Fn(DownloadState) -> bool) -> bool {
+        self.inner.lock().jobs.values().all(|e| ok(e.info.state))
     }
 
     /// Number of jobs currently running.
