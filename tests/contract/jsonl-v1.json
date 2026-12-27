@@ -15,7 +15,8 @@
       "ratio": "number", "seeding": "bool", "seeding_secs": "int|null",
       "seed_ratio_limit": "number|null", "seed_time_limit_secs": "int|null",
       "files_selected": "int|null", "files_total": "int|null",
-      "trackers": ["@tracker"]
+      "trackers": ["@tracker"],
+      "stall": "=metadata|no_peers|unreachable|waiting|null", "stalled_secs": "int|null"
     },
     "zip_entry": {
       "name": "string", "uncompressed_size": "int", "compressed_size": "int",

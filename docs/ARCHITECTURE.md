@@ -156,7 +156,7 @@ event also has the `url` it belongs to.
 | `files` / `file_progress` | `files` | Torrent contents and per-file progress |
 | `zip_preview` | `files`, `size`, `compressed_size`, `entries` | The one line of `--preview-zip` |
 | `url_list` | `count`, `urls`, `outputs` (same order as `urls`) | The one line of `--expand-url`; a bad pattern is an `error` with code `invalid_url_pattern` or `too_many_urls`, and `-O` naming an existing file (with several URLs) one with `output_is_a_file` |
-| `torrent_stats` | peers, speeds, `ratio`, `seeding`, trackers | Swarm statistics, about once per second (one event only while the files on disk are checked) |
+| `torrent_stats` | peers, speeds, `ratio`, `seeding`, trackers, `stall` and `stalled_secs` (why nothing comes) | Swarm statistics, about once per second (one event only while the files on disk are checked) |
 | `rule` | `name`, `output`, `tags` | A smart rule matched (before `started`) |
 | `duplicate` | `kind` (`url` \| `content`), `action`, `path`, `existing_id`, `sha256` | The download duplicates an earlier one |
 | `phase` | `phase` (`verifying` \| `extracting`), `algorithm` (verifying only) | Post-transfer phase started |

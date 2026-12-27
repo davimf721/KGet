@@ -371,6 +371,12 @@ fn render_detail(f: &mut Frame, app: &App, area: Rect) {
             }));
         }
         lines.push(Line::from(swarm));
+        if let (Some(stall), Some(secs @ 15..)) = (t.stall, t.stalled_secs) {
+            lines.push(Line::from(Span::styled(
+                format!("{} ({}). KGet keeps trying.", stall.text(), eta(secs)),
+                Style::new().fg(Color::Yellow),
+            )));
+        }
         for tr in &t.trackers {
             lines.push(Line::from(format!(
                 "  tracker {} [{}] {}",
@@ -919,10 +925,16 @@ mod tests {
                 upload_bps: 1024,
                 ratio: 0.5,
                 seed_ratio_limit: Some(1.5),
+                stall: Some(kget::events::TorrentStall::Waiting),
+                stalled_secs: Some(75),
                 ..Default::default()
             })),
         });
         let all = screen(&app, 100, 30).join("\n");
+        assert!(
+            all.contains("Connected, waiting for a peer to send data (1m 15s)"),
+            "{all}"
+        );
         assert!(
             all.contains("Peers 12 (+3 connecting, 40 known)  Seeders –"),
             "{all}"

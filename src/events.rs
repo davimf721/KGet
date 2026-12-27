@@ -117,6 +117,39 @@ pub struct TrackerStatus {
     pub message: Option<String>,
 }
 
+/// Why a torrent receives nothing (`stall` of a `torrent_stats` event). KGet
+/// keeps trying by itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TorrentStall {
+    /// Nobody sent the file list of the magnet link yet
+    Metadata,
+    /// No tracker, DHT node or peer named a peer
+    NoPeers,
+    /// Peers are known, but none is connected
+    Unreachable,
+    /// Peers are connected, but none sends data
+    Waiting,
+    /// A reason of a newer KGet
+    #[serde(other)]
+    Unknown,
+}
+
+impl TorrentStall {
+    /// One line in English for a person.
+    pub fn text(self) -> &'static str {
+        match self {
+            Self::Metadata => "Looking for peers that have this torrent",
+            Self::NoPeers => "No peers found yet",
+            Self::Unreachable => {
+                "No peer can be reached; this network may block BitTorrent, or the peers are offline"
+            }
+            Self::Waiting => "Connected, waiting for a peer to send data",
+            Self::Unknown => "Waiting for data",
+        }
+    }
+}
+
 /// Swarm statistics of a torrent (`torrent_stats` event, about once per
 /// second while downloading and seeding).
 ///
@@ -161,6 +194,14 @@ pub struct TorrentStats {
     pub files_total: Option<usize>,
     /// Tracker states (empty when the backend does not report them)
     pub trackers: Vec<TrackerStatus>,
+    /// Why nothing comes: from the start while the file list of a magnet link
+    /// is missing ([`TorrentStall::Metadata`]), otherwise after 15 seconds
+    /// without data. `null` when data comes, while the files on disk are
+    /// checked, while seeding, and when the backend cannot tell.
+    pub stall: Option<TorrentStall>,
+    /// Seconds without data, counted across reconnections (`null` when
+    /// `stall` is)
+    pub stalled_secs: Option<u64>,
 }
 
 /// Progress of one file inside a torrent (`file_progress` event).

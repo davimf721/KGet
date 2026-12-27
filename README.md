@@ -294,6 +294,17 @@ For a magnet link, KGet asks the peers for the file list up to four times and gi
 answer. It accepts peers on the first free port from 6881 to 6889 (then any free one), so several torrents run at the
 same time; a port set in the config is the only one used. Both were contributed by [Zaick99](https://github.com/Zaick99).
 
+If a torrent receives nothing for 15 seconds, KGet says why: no peers found, no peer can be reached, or connected but
+waiting for a peer to send. It keeps trying by itself. When a peer stops sending in the middle, KGet connects again
+after 20 seconds; when nobody ever sent anything, after 1 minute, and then less and less often, up to every 10 minutes.
+With `--jsonl` the reason is `stall` in `torrent_stats`.
+
+Two limits of the built-in client come from its BitTorrent engine (librqbit); both were diagnosed by
+[Zaick99](https://github.com/Zaick99). It has no encrypted connections (MSE/PE), so it cannot use peers that accept
+only those, and a network that recognizes BitTorrent can block it. And when one peer stops sending while others go on,
+the parts asked of that peer can take a while to be asked again, so the download may be slower than in other clients.
+Transmission (`KGET_TORRENT_BACKEND=transmission`) has encrypted connections.
+
 With the built-in client, a file you did not select can still appear in the download folder, sometimes with its full
 size: a torrent's pieces cross file boundaries, so the piece shared with a selected file is written into its neighbor
 too. Only that piece takes disk space on file systems with sparse files (APFS, ext4, Btrfs, NTFS). On exFAT, FAT32

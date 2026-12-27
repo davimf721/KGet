@@ -55,6 +55,8 @@ use crate::optimization::Optimizer;
 mod external;
 pub mod selection;
 mod settings;
+#[cfg(feature = "torrent-native")]
+mod stall;
 
 pub use selection::{
     FileSelection, SeedLimits, SeedStop, TorrentJobOptions, glob_match, parse_select,

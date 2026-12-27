@@ -13,14 +13,15 @@ use std::time::{Duration, Instant};
 
 use librqbit::{
     AddTorrent, AddTorrentOptions, AddTorrentResponse, DhtSessionConfig, ListOnlyResponse,
-    ListenerOptions, Session, SessionOptions,
+    ListenerOptions, PeerConnectionOptions, Session, SessionOptions,
 };
 
 use crate::config::{ProxyConfig, TorrentConfig};
-use crate::events::TorrentStats;
+use crate::events::{TorrentStall, TorrentStats};
 use crate::optimization::Optimizer;
 use crate::progress::create_progress_bar;
 use crate::torrent::selection::{self, FileSelection, SeedLimits, SeedStop};
+use crate::torrent::stall::{Limits, PEER_SILENCE, Reading, Watch};
 use crate::torrent::{FileProgressCb, FilesCb, StatsCb, TorrentCallbacks, TorrentOptions};
 use crate::utils::print;
 
@@ -389,6 +390,7 @@ pub struct NativeTorrentDownloader {
     progress_cb: Option<Arc<dyn Fn(f32) + Send + Sync>>,
     selection: FileSelection,
     seed: SeedLimits,
+    stall_limits: Limits,
 }
 
 /// What the progress and seeding loops need to know about the torrent.
@@ -412,6 +414,8 @@ struct Reported {
     status_pct: f32,
     /// [`CHECKING_STATUS`] is the current status
     checking: bool,
+    /// Why nothing comes, and for how many seconds
+    stall: Option<(TorrentStall, u64)>,
 }
 
 impl NativeTorrentDownloader {
@@ -437,6 +441,7 @@ impl NativeTorrentDownloader {
             progress_cb: None,
             selection: FileSelection::default(),
             seed: SeedLimits::default(),
+            stall_limits: Limits::default(),
         }
     }
 
@@ -561,7 +566,7 @@ impl NativeTorrentDownloader {
             selected: selected.as_ref(),
             progress_bar: &progress_bar,
         };
-        if let Err(e) = self.run_download_loop(&handle, &ctx).await {
+        if let Err(e) = self.run_download_loop(&session, &handle, &ctx).await {
             drop(handle);
             session.stop().await;
             return Err(e);
@@ -619,6 +624,10 @@ impl NativeTorrentDownloader {
 
         let mut opts = AddTorrentOptions {
             overwrite: true,
+            peer_opts: Some(PeerConnectionOptions {
+                read_write_timeout: Some(PEER_SILENCE),
+                ..Default::default()
+            }),
             ..Default::default()
         };
         let mut add = add_source(&self.magnet)?;
@@ -632,7 +641,11 @@ impl NativeTorrentDownloader {
             // It is sparse where the file system allows it (KGE-111; see the
             // README and docs/DESKTOP.md).
             self.emit_status("Fetching torrent metadata from peers...");
-            let resp = fetch_torrent(session, &self.magnet, &METADATA_ROUNDS, &self.cancel).await?;
+            let fetch = fetch_torrent(session, &self.magnet, &METADATA_ROUNDS, &self.cancel);
+            let resp = tokio::select! {
+                resp = fetch => resp?,
+                never = self.tell_search() => match never {},
+            };
             if self.selection.is_empty() {
                 // A magnet may name its files (`so=`, BEP 53); that is not in
                 // the torrent's bytes.
@@ -666,6 +679,22 @@ impl NativeTorrentDownloader {
                 Err("Torrent was added in list-only mode".into())
             }
             Err(e) => Err(e),
+        }
+    }
+
+    /// Say once per second that the file list is still missing. librqbit does
+    /// not tell how many peers it asks.
+    async fn tell_search(&self) -> std::convert::Infallible {
+        let start = Instant::now();
+        loop {
+            if let Some(cb) = &self.stats_cb {
+                cb(self.with_limits(TorrentStats {
+                    stall: Some(TorrentStall::Metadata),
+                    stalled_secs: Some(start.elapsed().as_secs()),
+                    ..Default::default()
+                }));
+            }
+            tokio::time::sleep(Duration::from_millis(PROGRESS_UPDATE_INTERVAL_MS)).await;
         }
     }
 
@@ -713,10 +742,12 @@ impl NativeTorrentDownloader {
 
     async fn run_download_loop(
         &self,
+        session: &Arc<Session>,
         handle: &Arc<librqbit::ManagedTorrent>,
         ctx: &LoopCtx<'_>,
     ) -> Result<(), BoxError> {
         let mut reported = Reported::default();
+        let mut watch = Watch::new(self.stall_limits, Instant::now());
 
         loop {
             if self.is_cancelled() {
@@ -724,9 +755,23 @@ impl NativeTorrentDownloader {
                 return Err(Box::new(crate::KgetError::Cancelled));
             }
             let stats = handle.stats();
+            let finished = download_finished(&stats, ctx.file_infos, ctx.selected);
+            let mut connect_again = false;
+            if is_checking(&stats) {
+                watch = Watch::new(self.stall_limits, Instant::now());
+            } else if let Some(live) = &stats.live {
+                let peers = &live.snapshot.peer_stats;
+                let reading = Reading {
+                    fetched: live.snapshot.fetched_bytes,
+                    live: peers.live.into(),
+                    known: peers.seen.into(),
+                };
+                connect_again = watch.read(reading, Instant::now()) && !finished;
+            }
+            reported.stall = watch.stall(Instant::now()).filter(|_| !finished);
             self.report(&stats, ctx, &mut reported);
 
-            if download_finished(&stats, ctx.file_infos, ctx.selected) {
+            if finished {
                 break;
             }
 
@@ -734,6 +779,16 @@ impl NativeTorrentDownloader {
                 ctx.progress_bar
                     .abandon_with_message(format!("Error: {}", error));
                 return Err(format!("Download failed: {}", error).into());
+            }
+
+            // The pause fails if the torrent stopped by itself meanwhile: the
+            // next reading tells why.
+            if connect_again && session.pause(handle).await.is_ok() {
+                session
+                    .unpause(handle)
+                    .await
+                    .map_err(|e| format!("Failed to resume the torrent: {e:#}"))?;
+                watch.restarted(Instant::now());
             }
 
             tokio::time::sleep(Duration::from_millis(PROGRESS_UPDATE_INTERVAL_MS)).await;
@@ -763,6 +818,8 @@ impl NativeTorrentDownloader {
         progress_bar.set_position(download_stats.downloaded);
         progress_bar.set_message(if checking {
             format!("{name} - {CHECKING_STATUS}")
+        } else if let Some((stall, secs)) = reported.stall {
+            format!("{msg} - {} ({})", stall.text(), format_eta(secs as f64))
         } else {
             msg.clone()
         });
@@ -772,12 +829,14 @@ impl NativeTorrentDownloader {
         if !(checking && reported.checking) {
             self.emit_progress(download_stats.progress_pct / 100.0);
             if let Some(cb) = &self.stats_cb {
-                cb(self.with_limits(swarm_stats(
+                let mut s = self.with_limits(swarm_stats(
                     stats,
                     download_stats.downloaded,
                     download_stats.total,
                     (selected.map(|s| s.len()), file_infos.len()),
-                )));
+                ));
+                (s.stall, s.stalled_secs) = reported.stall.unzip();
+                cb(s);
             }
         }
         if let Some(cb) = &self.file_progress_cb
@@ -1222,6 +1281,89 @@ mod tests {
         );
         session.stop().await;
         seeder.stop().await;
+    }
+
+    /// The only peer sends a part and goes silent without closing. librqbit
+    /// waits for it; KGet connects again and says so meanwhile.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_peer_that_goes_silent_is_connected_to_again() {
+        use std::sync::Mutex;
+        use tokio::io::AsyncReadExt;
+        let shared = tempfile::tempdir().unwrap();
+        let (seeder, hash) = seeder(shared.path()).await;
+
+        // In front of the seeder: the first connection that gets 60 kB, so not
+        // the one that asks for the file list, goes silent there.
+        let door = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tracker = tracker(door.local_addr().unwrap().port()).await;
+        let behind = port_of(&seeder);
+        let silenced = Arc::new(AtomicBool::new(false));
+        let done = silenced.clone();
+        tokio::spawn(async move {
+            loop {
+                let (peer, _) = door.accept().await.unwrap();
+                let done = done.clone();
+                tokio::spawn(async move {
+                    let seeder = tokio::net::TcpStream::connect(("127.0.0.1", behind))
+                        .await
+                        .unwrap();
+                    let (mut from_peer, mut to_peer) = peer.into_split();
+                    let (from_seeder, mut to_seeder) = seeder.into_split();
+                    tokio::spawn(async move {
+                        let _ = tokio::io::copy(&mut from_peer, &mut to_seeder).await;
+                    });
+                    let mut part = from_seeder.take(60_000);
+                    let sent = tokio::io::copy(&mut part, &mut to_peer).await;
+                    if sent.is_ok_and(|n| n == 60_000) && !done.swap(true, Ordering::Relaxed) {
+                        std::future::pending::<()>().await;
+                    }
+                    let _ = tokio::io::copy(&mut part.into_inner(), &mut to_peer).await;
+                });
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let session = local_session(dir.path()).await;
+        let mut downloader = NativeTorrentDownloader::new(
+            format!("magnet:?xt=urn:btih:{hash}&tr={}/announce", tracker.uri()),
+            dir.path().to_string_lossy().into_owned(),
+            true,
+            ProxyConfig::default(),
+            Optimizer::new(),
+        );
+        // Longer than TELL_AFTER, to see what is told.
+        downloader.stall_limits.lost = Duration::from_secs(17);
+        let told: Arc<Mutex<Vec<TorrentStats>>> = Arc::default();
+        let log = told.clone();
+        downloader.stats_cb = Some(Arc::new(move |s| log.lock().unwrap().push(s)));
+
+        let handle = downloader.add_torrent(&session).await.unwrap();
+        downloader.wait_for_metadata(&handle).await.unwrap();
+        let ctx = LoopCtx {
+            name: "t",
+            file_infos: &downloader.extract_file_infos(&handle),
+            selected: None,
+            progress_bar: &indicatif::ProgressBar::hidden(),
+        };
+        let download = downloader.run_download_loop(&session, &handle, &ctx);
+        tokio::time::timeout(Duration::from_secs(40), download)
+            .await
+            .expect("the download stayed stalled")
+            .unwrap();
+        assert!(silenced.load(Ordering::Relaxed));
+
+        session.stop().await;
+        seeder.stop().await;
+
+        let told = told.lock().unwrap();
+        assert_eq!(told[0].stall, Some(TorrentStall::Metadata));
+        let waiting: Vec<_> = (told.iter())
+            .filter(|s| s.stall == Some(TorrentStall::Waiting))
+            .collect();
+        assert!(!waiting.is_empty() && waiting[0].stalled_secs >= Some(15));
+        let last = told.last().unwrap();
+        assert_eq!((last.stall, last.stalled_secs), (None, None));
+        assert_eq!(last.downloaded, 150_000);
     }
 
     /// With nobody to ask, a magnet ends with an error instead of staying at
