@@ -5,8 +5,10 @@
 //! the upload slot back (`choke`): the peer stays connected and nothing comes.
 //! It also waits longer and longer (10 s, 1 min, 6 min, up to 1 h) before it
 //! returns to a peer that it lost. Pausing and resuming the torrent clears
-//! both, but it also gives up the place in the peers' queues and announces to
-//! the trackers again, so it must be rare.
+//! both, but it also gives up the place in the peers' queues, forgets every
+//! peer and announces to the trackers again. So it must be rare, and it is only
+//! for a torrent whose peers come back without a tracker: one that finds the
+//! announce too early names no peers, and the download would be dead.
 
 use std::time::{Duration, Instant};
 
@@ -21,6 +23,10 @@ pub(super) const TELL_AFTER: Duration = Duration::from_secs(15);
 /// peer that dropped our requests is silent too.
 pub(super) const PEER_SILENCE: Duration = Duration::from_secs(60);
 
+/// A tracker asks to be left alone for this long between announces: 30 minutes
+/// is the usual value. librqbit does not tell the one of each tracker.
+const TRACKER_INTERVAL: Duration = Duration::from_secs(1800);
+
 /// When [`Watch`] connects again.
 #[derive(Clone, Copy)]
 pub(super) struct Limits {
@@ -31,8 +37,12 @@ pub(super) struct Limits {
     pub first: Duration,
     /// Longest wait
     pub max: Duration,
-    /// Shortest time between two restarts, for the sake of the trackers.
+    /// Shortest time between two restarts
     pub apart: Duration,
+    /// Shortest time between two announces, see [`TRACKER_INTERVAL`]
+    pub tracker: Duration,
+    /// Silence of one peer, see [`PEER_SILENCE`]
+    pub peer: Duration,
 }
 
 impl Default for Limits {
@@ -42,6 +52,8 @@ impl Default for Limits {
             first: PEER_SILENCE,
             max: Duration::from_secs(600),
             apart: Duration::from_secs(60),
+            tracker: TRACKER_INTERVAL,
+            peer: PEER_SILENCE,
         }
     }
 }
@@ -64,20 +76,25 @@ pub(super) struct Watch {
     last_byte: Instant,
     /// When the current connections began
     connected: Instant,
-    restarted: bool,
+    /// No restart before this
+    not_before: Option<Instant>,
     /// Restarts in a row that brought nothing
     in_vain: u32,
     reason: Option<TorrentStall>,
 }
 
 impl Watch {
-    pub fn new(limits: Limits, now: Instant) -> Self {
+    /// `trackers`: the torrent has some, and they were asked just now.
+    pub fn new(mut limits: Limits, trackers: bool, now: Instant) -> Self {
+        if trackers {
+            limits.apart = limits.apart.max(limits.tracker);
+        }
         Self {
             limits,
             fetched: 0,
             last_byte: now,
             connected: now,
-            restarted: false,
+            not_before: trackers.then(|| now + limits.tracker),
             in_vain: 0,
             reason: None,
         }
@@ -102,7 +119,7 @@ impl Watch {
             });
         }
         // With nobody to connect to, the trackers and the DHT keep looking.
-        if r.known == 0 || (self.restarted && now - self.connected < self.limits.apart) {
+        if r.known == 0 || self.not_before.is_some_and(|t| now < t) {
             return false;
         }
         let limit = if self.fetched > 0 {
@@ -121,7 +138,12 @@ impl Watch {
         }
         self.fetched = 0;
         self.connected = now;
-        self.restarted = true;
+        self.not_before = Some(now + self.limits.apart);
+    }
+
+    /// The peers would not come back now: ask again later.
+    pub fn postpone(&mut self, now: Instant) {
+        self.not_before = Some(now + Duration::from_secs(60));
     }
 
     /// Why nothing comes and for how many seconds, once it is worth telling.
@@ -166,7 +188,7 @@ mod tests {
     #[test]
     fn a_torrent_without_peers_is_never_restarted() {
         let start = Instant::now();
-        let mut watch = Watch::new(Limits::default(), start);
+        let mut watch = Watch::new(Limits::default(), false, start);
         assert!(run(&mut watch, start, (0, 86_400), |_| peers(0, 0, 0)).is_empty());
         let end = start + Duration::from_secs(86_400);
         assert_eq!(watch.stall(end), Some((TorrentStall::NoPeers, 86_400)));
@@ -176,7 +198,7 @@ mod tests {
     fn restarts_that_bring_nothing_become_rare() {
         for live in [0, 3] {
             let start = Instant::now();
-            let mut watch = Watch::new(Limits::default(), start);
+            let mut watch = Watch::new(Limits::default(), false, start);
             let restarts = run(&mut watch, start, (0, 7_200), |_| peers(0, live, 9));
             assert_eq!(restarts[..5], [60, 180, 420, 900, 1500]);
             // Then every ten minutes.
@@ -187,7 +209,7 @@ mod tests {
     #[test]
     fn lost_requests_are_noticed_sooner_but_not_all_the_time() {
         let start = Instant::now();
-        let mut watch = Watch::new(Limits::default(), start);
+        let mut watch = Watch::new(Limits::default(), false, start);
         // The connection sends for 5 s and stops.
         let first = run(&mut watch, start, (0, 40), |s| peers(1 + s.min(5), 1, 1));
         assert_eq!(first, [25]);
@@ -196,10 +218,39 @@ mod tests {
         assert_eq!(next[0], 85);
     }
 
+    /// Not even once, nor when every restart brings a little.
+    #[test]
+    fn a_tracker_is_not_asked_more_often_than_it_wants() {
+        let start = Instant::now();
+        let mut watch = Watch::new(Limits::default(), true, start);
+        let (mut restarts, mut since) = (Vec::new(), 0);
+        for s in 0..7_200 {
+            let now = start + Duration::from_secs(s);
+            // Every connection sends for 5 s and stops.
+            if watch.read(peers(1 + (s - since).min(5), 1, 1), now) {
+                watch.restarted(now);
+                restarts.push(s);
+                since = s;
+            }
+        }
+        assert_eq!(restarts, [1800, 3600, 5400]);
+    }
+
+    #[test]
+    fn a_postponed_restart_comes_a_minute_later() {
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        let mut watch = Watch::new(Limits::default(), false, start);
+        assert!(watch.read(peers(0, 1, 1), at(60)));
+        watch.postpone(at(60));
+        assert!(!watch.read(peers(0, 1, 1), at(119)));
+        assert!(watch.read(peers(0, 1, 1), at(120)));
+    }
+
     #[test]
     fn a_slow_torrent_is_not_a_stalled_one() {
         let start = Instant::now();
-        let mut watch = Watch::new(Limits::default(), start);
+        let mut watch = Watch::new(Limits::default(), false, start);
         // One block every 14 seconds.
         for s in 0..3_600 {
             let now = start + Duration::from_secs(s);
@@ -212,7 +263,7 @@ mod tests {
     fn the_silence_is_counted_from_the_last_byte_across_restarts() {
         let start = Instant::now();
         let at = |s| start + Duration::from_secs(s);
-        let mut watch = Watch::new(Limits::default(), start);
+        let mut watch = Watch::new(Limits::default(), false, start);
         run(&mut watch, start, (0, 11), |s| peers(1 + s, 2, 5));
         assert!(run(&mut watch, start, (11, 25), |_| peers(11, 2, 5)).is_empty());
         assert_eq!(watch.stall(at(24)), None);

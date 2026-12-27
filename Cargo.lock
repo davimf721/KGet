@@ -19,6 +19,7 @@ dependencies = [
  "egui",
  "egui_extras",
  "fs2",
+ "futures-util",
  "getrandom 0.3.4",
  "hex 0.4.3",
  "humansize",
