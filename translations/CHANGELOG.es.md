@@ -250,8 +250,9 @@ los torrents ya no se quedan en 0% sin explicación.
   limpió. **Las descargas que fallaron o se cancelaron también se limpian**, si solo están en el historial: termínalas
   antes de actualizar, o copia sus enlaces. Los enlaces sin secreto y las descargas que siguen en una cola no cambian.
 - **Para conservar los enlaces antiguos, desactiva la opción antes de actualizar.** Cierra KGet, detén el daemon
-  (`kget daemon stop`) y pon `"privacy": {"hide_link_secrets": false}` dentro de las llaves de fuera de `config.json`.
-  El archivo es `~/Library/Application Support/kget/config.json` en macOS, `~/.config/kget/config.json` en Linux y
+  (`kget daemon stop`) y pon `"privacy": {"hide_link_secrets": false}` dentro de las llaves de fuera de `config.json`,
+  con una coma antes de la siguiente opción (sin ella, KGet ignora el archivo entero). El archivo es
+  `~/Library/Application Support/kget/config.json` en macOS, `~/.config/kget/config.json` en Linux y
   `%APPDATA%\kget\config.json` en Windows; si no existe, créalo con `{"privacy": {"hide_link_secrets": false}}`. Copia
   los nombres exactamente; si KGet encuentra un nombre parecido, o este en otro lugar, no limpia nada hasta que lo
   corrijas. Actualiza enseguida: KGet 1.9 no conoce esta opción, y `--save-config` o el `config set` del modo
@@ -259,13 +260,16 @@ los torrents ya no se quedan en 0% sin explicación.
   hace lo mismo, pero solo para los enlaces nuevos.
 - **Reglas que ejecutan un comando:** `{url}` lleva ahora `***` en lugar del secreto del enlace. Un script que lo
   usaba para descargar el archivo otra vez necesita el enlace de otro lugar, o la opción desactivada.
-- **App de macOS:** la 1.9.3 todavía no se actualiza sola. Instala esta versión a mano una vez: descarga el DMG y
-  arrastra KGet a Aplicaciones. Las próximas versiones llegan por KGet > Check for Updates.
+- **Apps de escritorio:** la 1.9.3 todavía no se actualiza desde su propia ventana, así que instala esta versión a mano
+  una vez. En macOS, descarga el DMG y arrastra KGet a Aplicaciones. En Windows y Linux, descarga el archivo de tu
+  sistema o ejecuta `kget update`. Las próximas versiones llegan desde la ventana de la app.
 - **Daemon:** si usas `kget daemon`, reinícialo después de actualizar: `kget daemon stop` y luego `kget daemon`. Un
   daemon que sigue con la 1.9 continúa guardando enlaces completos en el historial.
-- **Biblioteca (rompe código):** `Config`, `TorrentConfig`, `BandwidthConfig`, `TorrentStats`, `JobInfo` y
-  `HistoryEntry` tienen campos públicos nuevos, y `JsonEvent::Saved` también (`kept_existing`). El código que crea uno
-  de ellos campo por campo, o que usa `Saved` en un `match` sin `..`, ya no compila.
+- **Biblioteca (rompe código):** `Config`, `TorrentConfig`, `BandwidthConfig`, `TorrentStats`, `JobInfo`, `HistoryEntry`
+  y `cli::DoctorBandwidth` tienen campos públicos nuevos, y `JsonEvent::Saved` también (`kept_existing`). El código que
+  crea uno de ellos campo por campo, o que usa `Saved` en un `match` sin `..`, ya no compila. `KgetError` tiene una
+  variante nueva, `LinkSecretRemoved`, y `UpdateEvent` también, `UpdateReady`: un `match` sobre ellos sin una rama `_`
+  tampoco compila ya.
 
 ## [1.9.3] - 2026-12-26
 
