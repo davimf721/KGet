@@ -604,6 +604,13 @@ impl Config {
         Self::read_strict().inspect(Self::apply_privacy)
     }
 
+    /// `privacy.hide_link_secrets` as `config.json` has it now, `None` if the
+    /// file cannot be read. Writes nothing and prints nothing.
+    pub(crate) fn saved_hide_link_secrets() -> Option<bool> {
+        let config = Self::read_strict().ok()?;
+        Some(config.privacy.hide_link_secrets)
+    }
+
     /// Make [`crate::privacy`] follow this configuration in this process.
     pub fn apply_privacy(&self) {
         crate::privacy::set_hide_link_secrets(self.privacy.hide_link_secrets);

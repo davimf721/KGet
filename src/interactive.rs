@@ -1446,6 +1446,7 @@ pub fn interactive_mode() {
         .ok()
         .map(|d| d.join("repl_history.txt"));
     if let Some(f) = &history_file {
+        kget::privacy::clean_text_file(f);
         let _ = rl.load_history(f);
     }
 
@@ -1490,6 +1491,7 @@ pub fn interactive_mode() {
             let _ = std::fs::create_dir_all(dir);
         }
         let _ = rl.save_history(f);
+        kget::privacy::clean_text_file(f);
     }
     println!("Goodbye!");
 }

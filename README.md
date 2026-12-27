@@ -87,7 +87,7 @@ Most download tools are either too simple (single-connection wget-clones) or too
 - **Diagnostics** (`--doctor`) — config path, yt-dlp location, extract tools, compiled features
 
 ### History & Persistence
-- **Download history** — every download recorded in a SQLite `history.db` (multi-process safe, credentials stripped; `history.json` is migrated); searchable with filters, tags and `--json`
+- **Download history** — every download recorded in a SQLite `history.db` (multi-process safe; credentials and [secrets in links](#secrets-in-links) left out; `history.json` is migrated); searchable with filters, tags and `--json`
 - **Smart rules** — auto-organize into folders, tag downloads, skip or hard-link duplicates
 - **Background daemon** — `kget daemon` + `kget queue …`: a persistent queue that survives restarts
 - **Configuration** — flags apply only to the current run; `--save-config` persists them (proxy passwords are never written). `KGET_CONFIG_DIR` overrides the config directory
@@ -388,7 +388,7 @@ over a rule's folder. `--rules suggest --ai` needs `ANTHROPIC_API_KEY` and sends
 confirm. Without `--duplicates`, KGet asks on a terminal and downloads again otherwise.
 
 A rule's `run` action (`"run": ["program", "arg", ...]` in `config.json`) runs a command once the file is in place,
-with `{path}`, `{name}`, `{url}` (without the user name and password) and `{size}` replaced in its arguments. It runs
+with `{path}`, `{name}`, `{url}` (without the user name and password, and with `***` for [secrets](#secrets-in-links)) and `{size}` replaced in its arguments. It runs
 with no shell, no stdin and a time limit (`run_timeout`, 600 seconds by default), for a file the job saved: not for a
 failed download or a file `--no-clobber` kept. A non-zero exit is a warning (and a `rule_command` event in `--jsonl`,
 and a line in the daemon's log); the download still succeeds. Only `config.json` sets it: jobs sent through the MCP
@@ -411,6 +411,56 @@ Passwords go to the macOS Keychain, Windows Credential Manager or Secret Service
 `scheme://user@host[:port]` (sftp, ftp, webdav, webdavs, or a proxy URL), `ssh-key:///path/to/key` for a key
 passphrase, or `hf://token@huggingface.co`. `--save-config` also puts the proxy password there. Set
 `KGET_KEYCHAIN=off` to disable it.
+
+### Secrets in links
+
+Some links carry a secret after the `?`: `?token=...`, `?key=...`, `?password=...`, `?X-Amz-Signature=...`. Whoever has
+such a link can download the file, so KGet shows and records `***` in place of the secret: in messages, `--jsonl`
+events, logs, titles, the history, and the commands typed in the interactive mode. The download itself uses the
+whole link.
+
+**A link saved without its secret cannot be downloaded again from the history.** KGet says so (error code
+`link_secret_removed`) instead of trying a link that does not work: copy the link from the site again. A download that
+has not finished, or a job the daemon still has in memory, keeps the whole link and resumes as usual. The daemon's
+queue (`jobs.db`) and the desktop app's list of unfinished downloads (`gui-downloads.json`) hold it on disk until the
+download completes; only your user can read these files.
+
+**Updating from KGet 1.9 or older cleans the links that are already saved.** The first time KGet 1.10 opens the
+history, it removes the secrets from the old links in `history.db`, in what is left of `history.json`
+(`history.json.bak`), in the daemon's completed downloads and in its log. **This cannot be undone**, and there is no
+copy, because the copy would have the secrets. KGet tells you once how many links it cleaned.
+
+To keep whole links, turn this off **before updating**. KGet 1.9 has no command for it:
+
+1. Quit KGet and stop the daemon (`kget daemon stop`).
+2. Open `config.json` (create it if there is none) and put `"privacy": {"hide_link_secrets": false}` in it:
+   - macOS: `~/Library/Application Support/kget/config.json`
+   - Linux: `~/.config/kget/config.json`
+   - Windows: `%APPDATA%\kget\config.json`
+
+   ```json
+   {
+     "privacy": {"hide_link_secrets": false}
+   }
+   ```
+
+   If the file already has settings, add only the `"privacy"` line inside the outer braces, with a comma between it and
+   the next setting.
+3. Update right away, before using KGet 1.9 again: it does not know this setting, and `--save-config` or `config set` in
+   its interactive mode write the file without it.
+
+With KGet 1.10 installed:
+
+```bash
+kget config set privacy.hide_link_secrets false   # keep whole links from now on
+kget config set privacy.hide_link_secrets true    # hide them again; also cleans the ones saved meanwhile
+kget config privacy                               # the setting, and how many old links were cleaned
+```
+
+User names and passwords in front of the host (`https://user:password@host/`) are never shown or kept in the history,
+with either setting. Secrets are recognized by the name of the parameter, so one in the path of a link or in a
+parameter with an unusual name is not hidden. A damaged history that KGet put aside (`history.db.corrupt`) is not
+cleaned.
 
 ### HTTP/2 and HTTP/3
 
@@ -682,7 +732,8 @@ Run `kget --help` for the full list.
 | Subcommand | Description |
 |------------|-------------|
 | `kget daemon [--foreground] [status\|stop]` | Background download daemon |
-| `kget config set KEY VALUE [--json]` | Save `daemon.download_dir`, `ytdlp_path`, `bandwidth.limit` (whole queue) or `optimization.auto_referer` (`true` or `false`) in `config.json` and tell the running daemon |
+| `kget config set KEY VALUE [--json]` | Save `daemon.download_dir`, `ytdlp_path`, `bandwidth.limit` (whole queue), `optimization.auto_referer` or `privacy.hide_link_secrets` (`true` or `false`) in `config.json` and tell the running daemon |
+| `kget config privacy [--seen COUNT] [--json]` | Whether [secrets in links](#secrets-in-links) are hidden, and how many old links lost theirs |
 | `kget queue add\|list\|status\|cancel\|pause\|resume\|rm\|watch` | Manage the daemon's queue |
 | `kget mcp [--root DIR]` | MCP server for AI agents (stdio) |
 | `kget tui [--daemon\|--local]` | Terminal UI |

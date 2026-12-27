@@ -469,6 +469,7 @@ fn the_source_is_read_as_serde_sees_it() {
         "DaemonJobEvent",
         "FileEntry",
         "FileProgressEntry",
+        "PrivacyEvent",
         "TorrentStats",
         "TrackerStatus",
         "UpdateEvent",
@@ -592,7 +593,9 @@ fn tagged(c: &Contract, tag: &str, name: &str, shape: &Value) -> Value {
 
 #[test]
 fn every_jsonl_event_keeps_its_fields() {
-    use kget::events::{ConfigEvent, DaemonJobEvent, JSONL_VERSION, UpdateEvent, UrlListEvent};
+    use kget::events::{
+        ConfigEvent, DaemonJobEvent, JSONL_VERSION, PrivacyEvent, UpdateEvent, UrlListEvent,
+    };
     let c = Contract::jsonl();
     assert_eq!(c.0["version"], JSONL_VERSION);
     for (name, shape) in c.map("events") {
@@ -609,6 +612,9 @@ fn every_jsonl_event_keeps_its_fields() {
     }
     for (name, shape) in c.map("config_events") {
         whole_type::<ConfigEvent>(&c, name, &tagged(&c, "event", name, shape));
+    }
+    for (name, shape) in c.map("privacy_events") {
+        whole_type::<PrivacyEvent>(&c, name, &tagged(&c, "event", name, shape));
     }
 }
 
@@ -640,6 +646,7 @@ fn error_codes_keep_their_names() {
         (E::from_status(503, s()), "http_503"),
         (E::SidecarError(s()), "sidecar"),
         (E::AuthFailed(s()), "auth_failed"),
+        (E::LinkSecretRemoved, "link_secret_removed"),
         (E::Other(s()), "error"),
     ] {
         assert_eq!(error.code(), code, "{error}");
@@ -658,6 +665,7 @@ fn error_codes_keep_their_names() {
         (codes::REQUEST_TOO_LARGE, -32005),
         (codes::SHUTTING_DOWN, -32006),
         (codes::VERSION_MISMATCH, -32007),
+        (codes::LINK_SECRET_REMOVED, -32009),
     ] {
         assert_eq!(code, number);
     }
@@ -982,6 +990,8 @@ fn the_command_line_prints_events_of_the_contract() {
     let set = ["config", "set", "bandwidth.limit", "1GB", "--json"];
     let events = dirs.lines(&c, &set, &mut seen);
     assert_eq!(events[0]["daemon"], "not_running", "{events:#?}");
+    let events = dirs.lines(&c, &["config", "privacy", "--json"], &mut seen);
+    assert_eq!(events[0]["hide_link_secrets"], true, "{events:#?}");
 
     let zip = zip.to_str().unwrap();
     let not_zip = dirs.downloads.join("list.txt");
@@ -1033,6 +1043,7 @@ fn the_command_line_prints_events_of_the_contract() {
         "doctor",
         "url_list",
         "config",
+        "privacy",
     ] {
         assert!(seen.contains(name), "no {name} event; got {seen:?}");
     }

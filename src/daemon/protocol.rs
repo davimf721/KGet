@@ -753,7 +753,7 @@ mod tests {
 
     #[test]
     fn redaction_hides_secrets() {
-        let mut job = DownloadJob::new("sftp://me:secret@host/f");
+        let mut job = DownloadJob::new("sftp://me:pa55w0rd@host/f?token=pa55w0rd");
         job.headers = vec![("Authorization".into(), "Bearer t0ken".into())];
         let info = JobInfo {
             id: 1,
@@ -773,7 +773,7 @@ mod tests {
             kept_existing: None,
         };
         let text = redact_info(&info).to_string();
-        assert!(!text.contains("secret"), "{text}");
+        assert!(!text.contains("pa55w0rd"), "{text}");
         assert!(!text.contains("t0ken"), "{text}");
         assert!(text.contains("Authorization"));
     }

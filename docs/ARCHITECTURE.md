@@ -168,7 +168,8 @@ event also has the `url` it belongs to.
 The `code` of `error` comes from `KgetError::code`: `network`, `io`,
 `checksum_mismatch`, `protocol`, `cancelled`, `http_<status>` (`http_404`,
 `http_401`…), `sidecar`, `auth_failed` (the FTP or SFTP server refused the
-login; HTTP and WebDAV use `http_401`) or `error`. New codes may be added, so
+login; HTTP and WebDAV use `http_401`), `link_secret_removed` (the link was
+saved without its secret, `?token=***`; see below) or `error`. New codes may be added, so
 treat an unknown one like `error`.
 
 `kget --via-daemon --jsonl` relays the daemon job's download events in the
@@ -192,7 +193,7 @@ started, removed from the queue) gets a final `error`: a cancel has code
 
 | Event | Fields | Meaning |
 |-------|--------|---------|
-| `config` | `key`, `value` (`null` = the default; always `true` or `false` for `optimization.auto_referer`), `daemon`, `daemon_message` (only with `failed`) | The setting was saved (exit 0) |
+| `config` | `key`, `value` (`null` = the default; always `true` or `false` for `optimization.auto_referer` and `privacy.hide_link_secrets`), `daemon`, `daemon_message` (only with `failed`) | The setting was saved (exit 0) |
 
 `daemon` is `reloaded` (it uses the setting now), `not_running`,
 `restart_required` (saved, used after a restart: always so for a new
@@ -200,6 +201,33 @@ started, removed from the queue) gets a final `error`: a cancel has code
 it did not answer, or it was started with `KGET_YTDLP_PATH`, which wins). When nothing was saved, the line is an `error` (exit 1) with the code
 `config_unreadable`, `config_unknown_key`, `config_invalid_value` or
 `config_write_failed`.
+
+`kget config privacy --json` prints one line, for the notice an app shows once
+after old links were cleaned:
+
+| Event | Fields | Meaning |
+|-------|--------|---------|
+| `privacy` | `hide_link_secrets`, `link_secrets_cleaned` | The setting, and how many saved links lost their secret and the user was not told about (0 = nothing to say). After telling, run `kget config privacy --seen <that number>` |
+
+### Secrets in links
+
+`src/privacy.rs` hides the values of parameters such as `token`, `key` or
+`X-Amz-Signature` (`redact_url` and `redact_urls_in_text` in `src/queue.rs` use
+it) while `privacy.hide_link_secrets` is on. The whole link stays only where a
+download needs it: in memory, and in `jobs.db` and `gui-downloads.json` until
+the download completes. `link_secret_removed` in a history entry or a job means
+that **the saved link** lost its secret; a job the daemon still has whole says
+`false` and can be repeated, although its `url` is shown with `***`. For a lost
+link, `submit` and `repeat` answer with the RPC error -32009 and
+`data.code = "link_secret_removed"`.
+
+The cleaning of links saved whole has no way back, so `history.db` and `jobs.db`
+read `config.json` again right before it and leave everything as it is when the
+file cannot be read. Any process that opens the history does it: the app, the
+CLI or the daemon. The `notes` table of `history.db` keeps the count and the last
+row that was looked at. A `.kget` file next to a partial download has the link
+with `***` and 32 bits of a hash of the whole one, so two links that look the
+same do not continue each other's data.
 
 Versioning: new event types and new fields are additive and keep `"v": 1`;
 consumers must ignore events and fields they do not know. `"v"` is bumped only

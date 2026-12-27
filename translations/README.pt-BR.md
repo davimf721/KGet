@@ -336,7 +336,7 @@ contagens agregadas, depois da sua confirmação. Sem `--duplicates`, o KGet per
 nos outros casos.
 
 A ação `run` de uma regra (`"run": ["programa", "arg", ...]` no `config.json`) roda um comando quando o arquivo já
-está no lugar, trocando `{path}`, `{name}`, `{url}` (sem usuário e senha) e `{size}` nos argumentos. Roda sem shell, sem
+está no lugar, trocando `{path}`, `{name}`, `{url}` (sem usuário e senha, e com `***` nos [segredos](#segredos-em-links)) e `{size}` nos argumentos. Roda sem shell, sem
 stdin e com tempo limite (`run_timeout`, 600 segundos por padrão), para um arquivo que o job salvou: não para um
 download que falhou nem para um arquivo mantido pelo `--no-clobber`. Um código de saída diferente de zero é um aviso
 (e um evento `rule_command` no `--jsonl`, e uma linha no log do daemon); o download continua bem-sucedido. Só o
@@ -360,6 +360,55 @@ As senhas vão para as Chaves do macOS, o Gerenciador de Credenciais do Windows 
 Os alvos são `esquema://usuario@host[:porta]` (sftp, ftp, webdav, webdavs ou uma URL de proxy),
 `ssh-key:///caminho/da/chave` para a frase da chave, ou `hf://token@huggingface.co`. `--save-config` também guarda
 ali a senha do proxy. Defina `KGET_KEYCHAIN=off` para desativar.
+
+### Segredos em links
+
+Alguns links levam um segredo depois do `?`: `?token=...`, `?key=...`, `?password=...`, `?X-Amz-Signature=...`. Quem tem
+o link consegue baixar o arquivo, então o KGet mostra e grava `***` no lugar do segredo: em mensagens, eventos
+`--jsonl`, logs, títulos, no histórico e nos comandos digitados no modo interativo. O download em si usa o link
+inteiro.
+
+**Um link guardado sem o segredo não pode ser baixado de novo pelo histórico.** O KGet avisa (código de erro
+`link_secret_removed`) em vez de tentar um link que não funciona: copie o link do site outra vez. Um download que não
+terminou, ou um que o daemon ainda tem na memória, mantém o link inteiro e continua normalmente. A fila do daemon
+(`jobs.db`) e a lista de downloads não terminados do app (`gui-downloads.json`) guardam o link em disco até o download
+terminar; só o seu usuário pode ler esses arquivos.
+
+**Atualizar do KGet 1.9 ou anterior limpa os links já guardados.** Na primeira vez que o KGet 1.10 abre o histórico,
+ele remove os segredos dos links antigos no `history.db`, no que sobrou do `history.json` (`history.json.bak`), nos
+downloads concluídos do daemon e no log dele. **Isso não tem volta**, e não fica cópia, porque a cópia teria os
+segredos. O KGet avisa uma vez quantos links limpou.
+
+Para manter os links inteiros, desligue a opção **antes de atualizar**. O KGet 1.9 não tem um comando para isso:
+
+1. Feche o KGet e pare o daemon (`kget daemon stop`).
+2. Abra o `config.json` (crie se não existir) e coloque `"privacy": {"hide_link_secrets": false}` nele:
+   - macOS: `~/Library/Application Support/kget/config.json`
+   - Linux: `~/.config/kget/config.json`
+   - Windows: `%APPDATA%\kget\config.json`
+
+   ```json
+   {
+     "privacy": {"hide_link_secrets": false}
+   }
+   ```
+
+   Se o arquivo já tiver configurações, acrescente só a linha `"privacy"` dentro das chaves de fora, com uma vírgula
+   entre ela e a próxima configuração.
+3. Atualize logo em seguida, sem usar o KGet 1.9 de novo: ele não conhece essa opção, e o `--save-config` ou o
+   `config set` do modo interativo regravam o arquivo sem ela.
+
+Com o KGet 1.10 instalado:
+
+```bash
+kget config set privacy.hide_link_secrets false   # guarda os links inteiros daqui em diante
+kget config set privacy.hide_link_secrets true    # volta a esconder; limpa também os guardados nesse meio-tempo
+kget config privacy                               # a opção e quantos links antigos foram limpos
+```
+
+Usuário e senha antes do host (`https://usuario:senha@host/`) nunca são mostrados nem ficam no histórico, com qualquer
+valor da opção. O segredo é reconhecido pelo nome do parâmetro: um que esteja no caminho do link, ou num parâmetro com
+nome incomum, não é escondido. Um histórico danificado que o KGet separou (`history.db.corrupt`) não é limpo.
 
 ### HTTP/2 e HTTP/3
 
@@ -549,7 +598,8 @@ Rode `kget --help` para a lista completa.
 | Subcomando | Descrição |
 |------------|-----------|
 | `kget daemon [--foreground] [status\|stop]` | Daemon de downloads em segundo plano |
-| `kget config set CHAVE VALOR [--json]` | Grava `daemon.download_dir`, `ytdlp_path` ou `bandwidth.limit` (a fila toda) no `config.json` e avisa o daemon em execução |
+| `kget config set CHAVE VALOR [--json]` | Grava `daemon.download_dir`, `ytdlp_path`, `bandwidth.limit` (a fila toda), `optimization.auto_referer` ou `privacy.hide_link_secrets` (`true` ou `false`) no `config.json` e avisa o daemon em execução |
+| `kget config privacy [--seen QUANTOS] [--json]` | Se os [segredos em links](#segredos-em-links) são escondidos, e quantos links antigos perderam o seu |
 | `kget queue add\|list\|status\|cancel\|pause\|resume\|rm\|watch` | Gerencia a fila do daemon |
 | `kget mcp [--root DIR]` | Servidor MCP para agentes de IA (stdio) |
 | `kget tui [--daemon\|--local]` | Interface de terminal |

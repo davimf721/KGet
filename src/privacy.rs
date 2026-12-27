@@ -81,6 +81,39 @@ pub fn set_hide_link_secrets(on: bool) {
     HIDE.store(on, Ordering::Relaxed);
 }
 
+/// Set [`hide_link_secrets`] from `config.json`, for a process that shows links
+/// without otherwise reading it. A file that cannot be read changes nothing.
+pub fn follow_config() {
+    if let Some(on) = crate::Config::saved_hide_link_secrets() {
+        set_hide_link_secrets(on);
+    }
+}
+
+/// Whether the secrets of links saved whole may be removed now. There is no way
+/// back, so the default is not enough: `config.json` is read again, and one
+/// that cannot be read may have the setting off.
+pub(crate) fn may_clean_links() -> bool {
+    hide_link_secrets() && crate::Config::saved_hide_link_secrets() == Some(true)
+}
+
+/// Rewrite a text file of KGet (a log, the commands typed in the interactive
+/// mode) without what [`redact_urls_in_text`](crate::queue::redact_urls_in_text)
+/// leaves out, if it has any. Best effort: a file that cannot be read or
+/// written stays as it is.
+pub fn clean_text_file(path: &std::path::Path) {
+    let Ok(bytes) = std::fs::read(path) else {
+        return;
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    let mut clean = crate::queue::strip_userinfo_in_text(&text);
+    if may_clean_links() {
+        clean = mask_text(&clean);
+    }
+    if clean != text {
+        let _ = crate::config::write_atomic(path, clean.as_bytes(), true);
+    }
+}
+
 /// Whether `url` is a link KGet saved or showed without a secret of its
 /// query, so that it cannot be downloaded. A fragment (`#...`) is not sent to
 /// the server and does not count.

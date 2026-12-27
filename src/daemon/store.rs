@@ -20,7 +20,7 @@
 //! the upcoming scheduled jobs, without parsing JSON.
 
 use crate::jobs::{DownloadState, JobId, JobInfo};
-use crate::privacy::{hide_link_secrets, mask_link};
+use crate::privacy::{hide_link_secrets, mask_link, may_clean_links};
 use crate::queue::strip_userinfo;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::path::{Path, PathBuf};
@@ -87,11 +87,13 @@ impl JobStore {
         conn.pragma_update(None, "secure_delete", "ON")?;
         let mut store = Self { conn, path };
         store.migrate()?;
-        // Completed jobs saved by KGet 1.9.2 or older, and what is left in the
-        // file of jobs it deleted. Only a starting daemon opens the queue.
+        // Completed jobs saved by KGet 1.9 or older (or with the setting off),
+        // and what is left in the file of jobs it deleted. Only a starting
+        // daemon opens the queue.
+        let hide = may_clean_links();
         for info in store.load_all()? {
-            if without_credentials(&info, false).is_some() {
-                store.save(&info)?;
+            if let Some(clean) = without_credentials(&info, hide) {
+                store.write(&clean)?;
             }
         }
         if let Err(e) = store.conn.execute_batch("VACUUM") {
@@ -125,7 +127,14 @@ impl JobStore {
     /// [`hide_link_secrets`] is on.
     pub fn save(&self, info: &JobInfo) -> Result<(), BoxError> {
         let clean = without_credentials(info, hide_link_secrets());
-        let info = clean.as_ref().unwrap_or(info);
+        self.write(clean.as_ref().unwrap_or(info))?;
+        if clean.is_some() {
+            self.empty_log();
+        }
+        Ok(())
+    }
+
+    fn write(&self, info: &JobInfo) -> Result<(), BoxError> {
         self.conn.execute(
             "INSERT INTO jobs (id, state, info, updated_at, scheduled_at)
              VALUES (?1, ?2, ?3, ?4, ?5)
@@ -139,9 +148,6 @@ impl JobStore {
                 info.scheduled_at.map(|t| t as i64)
             ],
         )?;
-        if clean.is_some() {
-            self.empty_log();
-        }
         Ok(())
     }
 
@@ -242,12 +248,12 @@ fn without_credentials(info: &JobInfo, hide: bool) -> Option<JobInfo> {
         return None;
     }
     let mut clean = info.clone();
-    let clean_url = |url: &str| {
-        let url = strip_userinfo(url);
-        if hide { mask_link(&url) } else { url }
-    };
-    clean.job.url = clean_url(&info.job.url);
-    clean.job.checksum_url = info.job.checksum_url.as_deref().map(clean_url);
+    for url in std::iter::once(&mut clean.job.url).chain(&mut clean.job.checksum_url) {
+        *url = strip_userinfo(url);
+        if hide {
+            *url = mask_link(url);
+        }
+    }
     clean.link_secret_removed = clean.job.lost_link_secret();
     (clean.job.url != info.job.url || clean.job.checksum_url != info.job.checksum_url)
         .then_some(clean)

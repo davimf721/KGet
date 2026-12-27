@@ -771,6 +771,57 @@ impl HistoryFilter {
     }
 }
 
+/// What to tell the user about links that lost their secret in a cleaning, once.
+pub fn link_secrets_notice(count: u64) -> Option<String> {
+    let links = match count {
+        0 => return None,
+        1 => "the secret of 1 old link was".to_string(),
+        n => format!("the secrets of {n} old links were"),
+    };
+    Some(format!(
+        "Notice: for your safety, {links} removed from the KGet history (a token, signature or \
+         password in the link). They cannot be brought back: to download one of those files \
+         again, copy its link from the site. `kget config set privacy.hide_link_secrets false` \
+         keeps whole links from now on."
+    ))
+}
+
+/// Print [`link_secrets_notice`] to a person at a terminal, the first time.
+pub fn tell_link_secrets_cleaned() {
+    use std::io::IsTerminal;
+    if !std::io::stderr().is_terminal() {
+        return;
+    }
+    let count = DownloadHistory::link_secrets_cleaned().unwrap_or(0);
+    if let Some(notice) = link_secrets_notice(count) {
+        eprintln!("{notice}\n");
+        let _ = DownloadHistory::link_secrets_cleaned_seen(count);
+    }
+}
+
+/// `kget config privacy`: the setting, and how many links the user was not
+/// told about yet. `seen`: that many were told.
+pub fn privacy(seen: Option<u64>, json: bool) -> Result<(), BoxError> {
+    let hide_link_secrets = crate::Config::load_strict()?.privacy.hide_link_secrets;
+    if let Some(count) = seen.filter(|n| *n > 0) {
+        DownloadHistory::link_secrets_cleaned_seen(count)?;
+    }
+    let link_secrets_cleaned = DownloadHistory::link_secrets_cleaned()?;
+    if json {
+        crate::events::PrivacyEvent::Privacy {
+            hide_link_secrets,
+            link_secrets_cleaned,
+        }
+        .emit();
+        return Ok(());
+    }
+    println!("privacy.hide_link_secrets = {hide_link_secrets}");
+    if let Some(notice) = link_secrets_notice(link_secrets_cleaned) {
+        println!("{notice}");
+    }
+    Ok(())
+}
+
 /// Print the history entries matching `query` (`kget --history`): a table,
 /// or with `json` a JSON array (one object per line when `jsonl` is also set).
 pub fn print_history(query: &HistoryQuery, json: bool, jsonl: bool) -> Result<(), BoxError> {
