@@ -18,9 +18,9 @@ enum LinkSecrets {
     /// For a link that did not go through the engine: without its query.
     static func shown(_ link: String) -> String {
         let link = UrlPattern.shown(link)
-        guard areHidden, !link.lowercased().hasPrefix("magnet:"), let query = link.firstIndex(of: "?"),
+        guard areHidden, !link.lowercased().hasPrefix("magnet:"), let query = link.firstIndex(where: { "?#".contains($0) }),
               link[query...].contains("=") else { return link }
-        return link[..<query] + "?…"
+        return link[...query] + "…"
     }
 
     /// The files of a pattern: also what tells one link from another, but
@@ -38,16 +38,15 @@ enum LinkSecrets {
         return parts[0][0] + "?" + query.joined(separator: "&")
     }
 
-    /// Whether `shown` is `link` with *** in place of its secrets.
+    /// Whether `shown` is `link` with *** in place of its secrets. They may be
+    /// after a `#` too, or in a link inside a parameter.
     static func matches(_ link: String, shown: String) -> Bool {
-        func pairs(_ link: String) -> [String] {
-            guard let query = link.firstIndex(of: "?") else { return [] }
-            return link[link.index(after: query)...].split(whereSeparator: { "&;".contains($0) })
-                .map { $0.removingPercentEncoding ?? String($0) }
-        }
-        let whole = pairs(link), hidden = pairs(shown)
-        return whole.count == hidden.count && hidden.contains { $0.hasSuffix("***") }
-            && zip(whole, hidden).allSatisfy { $0 == $1 || $1.hasSuffix("***") && $0.hasPrefix($1.dropLast(3)) }
+        func parameters(_ link: String) -> Int { link.filter { "&;".contains($0) }.count }
+        guard shown.contains("***"), parameters(link) == parameters(shown) else { return false }
+        let pattern = (shown.removingPercentEncoding ?? shown).components(separatedBy: "***")
+            .map(NSRegularExpression.escapedPattern).joined(separator: ".+")
+        return (link.removingPercentEncoding ?? link)
+            .range(of: "^(?:\(pattern))$", options: .regularExpression) != nil
     }
 }
 

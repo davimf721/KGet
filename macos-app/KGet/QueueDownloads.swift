@@ -237,9 +237,8 @@ extension DownloadManager {
     /// the standard form: `http://HOST:80` becomes `http://host/`. Secrets in
     /// the query are ***.
     static func sameLink(_ sent: String, _ job: String) -> Bool {
-        func file(_ link: String) -> String { bare(String(link.prefix { $0 != "?" })) }
-        return sent == job || bare(sent) == bare(job)
-            || job.contains("***") && LinkSecrets.matches(sent, shown: job) && file(sent) == file(job)
+        let sentBare = bare(sent), jobBare = bare(job)
+        return sent == job || sentBare == jobBare || LinkSecrets.matches(sentBare, shown: jobBare)
     }
 
     /// Only to compare. By hand, because macOS 13 does not read a link with a

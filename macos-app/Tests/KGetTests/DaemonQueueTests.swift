@@ -1484,12 +1484,17 @@ final class DaemonQueueTests: XCTestCase {
             ("https://h/a?token=x&v=2", "https://h/a?token=***&v=2"),
             ("https://u:p@H:443/a?v=2&sig=ab%2Bc==", "https://h/a?v=2&sig=***"),
             ("https://h/a?q=eyJhbGci.x.y", "https://h/a?q=eyJ***"),
+            ("https://h/a?token=x#top", "https://h/a?token=***#top"),
+            ("https://h/a#access_token=x&v=1", "https://h/a#access_token=***&v=1"),
+            ("https://h/a?next=%2Fd%3Ftoken%3Dx&v=1", "https://h/a?next=%2Fd%3Ftoken%3D***&v=1"),
+            ("https://h/a (1).zip?token=x", "https://h/a%20(1).zip?token=***"),
         ] { XCTAssertTrue(DownloadManager.sameLink(sent, job), sent) }
         for (sent, job) in [
             ("https://h/a?token=x&v=3", "https://h/a?token=***&v=2"),
             ("https://h/b?token=x", "https://h/a?token=***"),
             ("https://h/a?key=x", "https://h/a?key=y"),
             ("https://h/a?key=x&v=1", "https://h/a?key=***"),
+            ("https://h/a?key=x&v=1&v=2", "https://h/a?key=***&v=2"),
         ] { XCTAssertFalse(DownloadManager.sameLink(sent, job), sent) }
     }
 
@@ -1497,6 +1502,7 @@ final class DaemonQueueTests: XCTestCase {
         LinkSecrets.areHidden = true
         defer { LinkSecrets.areHidden = true }
         XCTAssertEqual(LinkSecrets.shown("https://u:p@h/a.zip?token=abc&v=1"), "https://h/a.zip?…")
+        XCTAssertEqual(LinkSecrets.shown("https://h/a.zip#access_token=abc"), "https://h/a.zip#…")
         for link in ["https://h/a.zip", "https://h/a?1", "magnet:?xt=urn:btih:abc"] {
             XCTAssertEqual(LinkSecrets.shown(link), link)
         }
