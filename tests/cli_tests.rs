@@ -1553,3 +1553,54 @@ async fn a_failed_checksum_brings_back_the_file_the_server_named() {
     run(&["--checksum", &good]).success();
     assert_eq!(files(), with("new"));
 }
+
+/// KGE-168: the file looks good in its folder, so the error must say more.
+#[test]
+fn an_unreadable_checksum_file_says_what_became_of_the_download() {
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let server = rt.block_on(async {
+        let server = MockServer::start().await;
+        for (at, body) in [("/f.bin", "new"), ("/other.sha256", "no checksums here")] {
+            Mock::given(path(at))
+                .respond_with(ResponseTemplate::new(200).set_body_string(body))
+                .mount(&server)
+                .await;
+        }
+        server
+    });
+    let config = tempfile::tempdir().unwrap();
+    for (sums, code) in [
+        (format!("{}/none", server.uri()), "sidecar"),
+        (format!("{}/other.sha256", server.uri()), "sidecar"),
+        ("http://127.0.0.1:9/none".to_string(), "network"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("f.bin");
+        let run = || {
+            let result = kget_in(config.path())
+                .arg(format!("{}/f.bin", server.uri()))
+                .args(["--jsonl", "--checksum-url", &sums, "-O"])
+                .arg(&out)
+                .assert()
+                .failure();
+            let text = String::from_utf8_lossy(&result.get_output().stdout).into_owned();
+            text.lines()
+                .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+                .find(|e| e["event"] == "error" || e["type"] == "error")
+                .unwrap_or_else(|| panic!("no error event: {text}"))
+        };
+        let error = run();
+        let message = error["message"].as_str().unwrap();
+        assert!(message.contains("kept, but NOT checked"), "{message}");
+        assert!(message.contains("f.bin"), "{message}");
+        assert_eq!(error["code"], code, "{message}");
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "new");
+
+        std::fs::write(&out, "first").unwrap();
+        let error = run();
+        let message = error["message"].as_str().unwrap();
+        assert!(message.contains("was there before is back"), "{message}");
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "first");
+    }
+}
