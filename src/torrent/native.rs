@@ -6,6 +6,7 @@
 use std::collections::BTreeSet;
 use std::error::Error;
 use std::future::Future;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -73,10 +74,33 @@ fn candidate_ports(configured: Option<u16>) -> Vec<u16> {
     }
 }
 
-/// Whether both TCP (peers) and UDP (DHT) can use `port` right now.
+/// Whether both TCP (peers) and UDP (DHT) can use `port` right now, over IPv4
+/// and, where there is one, IPv6.
 fn port_is_free(port: u16) -> bool {
-    let addr = (std::net::Ipv4Addr::UNSPECIFIED, port);
-    std::net::TcpListener::bind(addr).is_ok() && std::net::UdpSocket::bind(addr).is_ok()
+    let free = |addr: IpAddr| {
+        std::net::TcpListener::bind((addr, port)).is_ok()
+            && std::net::UdpSocket::bind((addr, port)).is_ok()
+    };
+    free(Ipv4Addr::UNSPECIFIED.into()) && (!has_ipv6() || free(Ipv6Addr::UNSPECIFIED.into()))
+}
+
+/// Whether this computer has IPv6: it can be turned off in the system.
+fn has_ipv6() -> bool {
+    std::net::TcpListener::bind((Ipv6Addr::UNSPECIFIED, 0)).is_ok()
+}
+
+/// Accept peers on `port` over IPv4 and IPv6 (one socket takes both).
+fn listener(port: u16, upnp: bool) -> ListenerOptions {
+    let any: IpAddr = if has_ipv6() {
+        Ipv6Addr::UNSPECIFIED.into()
+    } else {
+        Ipv4Addr::UNSPECIFIED.into()
+    };
+    ListenerOptions {
+        listen_addr: (any, port).into(),
+        enable_upnp_port_forwarding: upnp,
+        ..Default::default()
+    }
 }
 
 /// A session on the first of `ports` that works, with the options `opts` gives
@@ -605,15 +629,23 @@ impl NativeTorrentDownloader {
                 dht: dht_options(self.config.dht_enabled, Some(port)),
                 persistence: None,
                 // Only map ports automatically when the user did not pick one.
-                listen: Some(ListenerOptions {
-                    listen_addr: ([0, 0, 0, 0], port).into(),
-                    enable_upnp_port_forwarding: self.config.port.is_none(),
-                    ..Default::default()
-                }),
+                listen: Some(listener(port, self.config.port.is_none())),
                 ..Default::default()
             }
         })
         .await
+    }
+
+    fn torrent_options(&self) -> AddTorrentOptions {
+        AddTorrentOptions {
+            overwrite: true,
+            peer_limit: self.config.peer_limit(),
+            peer_opts: Some(PeerConnectionOptions {
+                read_write_timeout: Some(PEER_SILENCE),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
     }
 
     async fn add_torrent(
@@ -622,14 +654,7 @@ impl NativeTorrentDownloader {
     ) -> Result<Arc<librqbit::ManagedTorrent>, BoxError> {
         self.emit_status("Adding torrent...");
 
-        let mut opts = AddTorrentOptions {
-            overwrite: true,
-            peer_opts: Some(PeerConnectionOptions {
-                read_write_timeout: Some(PEER_SILENCE),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
+        let mut opts = self.torrent_options();
         let mut add = add_source(&self.magnet)?;
 
         if is_magnet(&self.magnet) || !self.selection.is_empty() {
@@ -1106,6 +1131,54 @@ mod tests {
         assert!(!port_is_free(tcp.local_addr().unwrap().port()));
         let udp = std::net::UdpSocket::bind(any).unwrap();
         assert!(!port_is_free(udp.local_addr().unwrap().port()));
+    }
+
+    #[test]
+    fn only_a_chosen_number_of_peers_is_a_limit() {
+        let limit = |config: &str| {
+            let mut dl = NativeTorrentDownloader::new(
+                "magnet:?".into(),
+                ".".into(),
+                true,
+                ProxyConfig::default(),
+                Optimizer::default(),
+            );
+            dl.set_config(serde_json::from_str(config).unwrap());
+            dl.torrent_options().peer_limit
+        };
+        // The 50 that KGet 1.9 saved for everyone is not a choice.
+        let old = serde_json::to_string(&TorrentConfig::default()).unwrap();
+        assert!(old.contains(r#""max_peers":50"#), "{old}");
+        assert_eq!(limit(&old), None);
+        // Written by hand.
+        assert_eq!(limit(&old.replace(":50", ":80")), Some(80));
+        // `--max-peers`, also with the same number.
+        for (chosen, expected) in [(50, 50), (7, 7), (0, 1)] {
+            let mut config = TorrentConfig::default();
+            config.set_peer_limit(chosen);
+            let saved = serde_json::to_string(&config).unwrap();
+            assert_eq!(limit(&saved), Some(expected));
+        }
+    }
+
+    #[tokio::test]
+    async fn peers_can_connect_over_ipv4_and_ipv6() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = session_on_free_port(dir.path(), &[0], |port| SessionOptions {
+            listen: Some(listener(port, false)),
+            ..local_options(port)
+        })
+        .await
+        .unwrap();
+        let port = port_of(&session);
+        let connect = |ip: IpAddr| std::net::TcpStream::connect((ip, port)).is_ok();
+        assert!(connect(Ipv4Addr::LOCALHOST.into()));
+        // Some CI machines and containers have no IPv6.
+        if std::net::TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).is_ok() {
+            assert!(connect(Ipv6Addr::LOCALHOST.into()));
+        }
+        assert!(!port_is_free(port));
+        session.stop().await;
     }
 
     /// Only this machine: no DHT, no UPnP, no local discovery.

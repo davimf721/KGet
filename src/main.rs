@@ -111,7 +111,7 @@ struct Args {
     #[arg(long = "no-cache", hide = true)]
     no_cache: bool,
 
-    /// Maximum number of peers for torrent download
+    /// Most peers one torrent connects to (default 128)
     #[arg(long = "max-peers")]
     max_peers: Option<usize>,
 

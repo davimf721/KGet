@@ -680,7 +680,7 @@ Run `kget --help` for the full list.
 | `--preview-zip` | List the files of a remote or local ZIP without downloading it (needs HTTP `Range` for files over 8 MiB; honours `-H`, proxy and `--timeout`; with `--jsonl`, one `zip_preview` event) |
 | `--select <list>`, `--select-glob <pattern>` | Torrent: download only some files (repeatable) |
 | `--seed-ratio <r>`, `--seed-time <d>` | Torrent: keep seeding until a ratio / for a duration (`30m`, `2h`) |
-| `--max-peers`, `--max-seeds`, `--torrent-port`, `--no-dht` | Torrent client settings |
+| `--max-peers`, `--max-seeds`, `--torrent-port`, `--no-dht` | Torrent client settings; `--max-peers` is per torrent (default 128) |
 | `--organize`, `--no-organize` | Apply (or skip) the smart rules for this download |
 | `--rules <action> …` | `list`, `test <url>`, `add key=value…`, `remove <name>`, `enable\|disable [name\|builtins]`, `suggest` (`--ai`, `--apply`) |
 | `--tag <tag>` | Tag recorded in the history (repeatable); with `--history`: filter by tag |

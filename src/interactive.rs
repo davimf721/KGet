@@ -992,7 +992,10 @@ fn show_config(config: &Config) {
         "  ytdlp-path    {}",
         config.ytdlp_path.as_deref().unwrap_or("auto-detect")
     );
-    println!("  max-peers     {}", config.torrent.max_peers);
+    match config.torrent.peer_limit() {
+        Some(limit) => println!("  max-peers     {limit}"),
+        None => println!("  max-peers     default"),
+    }
     println!("  max-seeds     {}", config.torrent.max_seeds);
     println!(
         "  torrent-port  {}",
@@ -1078,7 +1081,7 @@ fn cmd_config(parts: &[&str], config: &mut Config) -> Result<(), BoxError> {
                     }
                 }
                 "proxy-type" => config.proxy.proxy_type = ProxyType::parse(value),
-                "max-peers" => config.torrent.max_peers = parse_num(value, key)?,
+                "max-peers" => config.torrent.set_peer_limit(parse_num(value, key)?),
                 "max-seeds" => config.torrent.max_seeds = parse_num(value, key)?,
                 "torrent-port" => {
                     config.torrent.port = match value {
