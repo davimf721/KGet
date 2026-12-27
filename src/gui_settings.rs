@@ -761,39 +761,33 @@ impl SettingsView {
     }
 }
 
-/// Before hiding secrets is turned on; true to go on.
+/// Before hiding secrets is turned on; true to go on. Cancel, Escape or a
+/// click outside leave everything as it is; nothing behind it can be clicked.
 fn ask_to_clean(ctx: &egui::Context, c: &Colors) -> Option<bool> {
     let mut answer = None;
-    let mut open = true;
-    egui::Window::new("Hide Secrets in Links?")
-        .collapsible(false)
-        .resizable(false)
-        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-        .open(&mut open)
-        .show(ctx, |ui| {
-            ui.set_width(380.0);
-            ui.label(
-                egui::RichText::new(
-                    "This also removes the secrets from the links already in the history, now. \
-                     It cannot be undone: to download one of those files again, you need its \
-                     link from the site.",
-                )
-                .color(c.text_primary),
-            );
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                if ui.button("Hide and Clean").clicked() {
-                    answer = Some(true);
-                }
-                if ui.button("Cancel").clicked() {
-                    answer = Some(false);
-                }
-            });
+    let modal = egui::Modal::new(egui::Id::new("hide_link_secrets")).show(ctx, |ui| {
+        ui.set_max_width(380.0);
+        ui.heading("Hide Secrets in Links?");
+        ui.add_space(6.0);
+        ui.label(
+            egui::RichText::new(
+                "This also removes the secrets from the links already in the history, now. \
+                 It cannot be undone: to download one of those files again, you need its \
+                 link from the site.",
+            )
+            .color(c.text_primary),
+        );
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            if ui.button("Hide and Clean").clicked() {
+                answer = Some(true);
+            }
+            if ui.button("Cancel").clicked() {
+                answer = Some(false);
+            }
         });
-    if !open || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-        answer = answer.or(Some(false));
-    }
-    answer
+    });
+    answer.or(modal.should_close().then_some(false))
 }
 
 #[cfg(test)]
@@ -1076,6 +1070,14 @@ mod tests {
         assert!(click(&mut view, "Cancel").is_none());
         assert!(!Config::load().unwrap().privacy.hide_link_secrets);
         assert!(url().ends_with("token=abc"), "nothing is cleaned");
+
+        // What is behind the question does not take the click.
+        click(&mut view, "Save");
+        assert!(view.asks_to_clean);
+        assert!(click(&mut view, "Revert").is_none());
+        assert!(view.form.is_some(), "the change is still there");
+        assert!(!view.asks_to_clean, "a click outside is Cancel");
+        assert!(url().ends_with("token=abc"));
 
         click(&mut view, "Save");
         let applied = click(&mut view, "Hide and Clean").expect("saved");

@@ -237,13 +237,18 @@ extension DownloadManager {
     /// the standard form: `http://HOST:80` becomes `http://host/`. Secrets in
     /// the query are ***.
     static func sameLink(_ sent: String, _ job: String) -> Bool {
-        let sentBare = bare(sent), jobBare = bare(job)
-        return sent == job || sentBare == jobBare || LinkSecrets.matches(sentBare, shown: jobBare)
+        isSurelySameLink(sent, job) || LinkSecrets.matches(bare(sent, decoded: false), shown: bare(job, decoded: false))
+    }
+
+    /// Not when only the *** in `job` could tell: another secret may be
+    /// another file.
+    static func isSurelySameLink(_ sent: String, _ job: String) -> Bool {
+        sent == job || bare(sent) == bare(job)
     }
 
     /// Only to compare. By hand, because macOS 13 does not read a link with a
     /// space or a bracket.
-    private static func bare(_ link: String) -> String {
+    private static func bare(_ link: String, decoded: Bool = true) -> String {
         guard let scheme = link.range(of: "://") else { return link }
         let start = link[..<scheme.lowerBound].lowercased(), rest = link[scheme.upperBound...]
         let end = rest.firstIndex { "/?#".contains($0) } ?? rest.endIndex
@@ -256,7 +261,7 @@ extension DownloadManager {
         }
         var path = String(rest[end...])
         if !path.hasPrefix("/") { path = "/" + path }
-        return "\(start)://\(host)\(path.removingPercentEncoding ?? path)"
+        return "\(start)://\(host)\(decoded ? path.removingPercentEncoding ?? path : path)"
     }
 
     // MARK: Without the queue

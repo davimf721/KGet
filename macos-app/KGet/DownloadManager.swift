@@ -332,10 +332,11 @@ class DownloadManager: ObservableObject {
         }
 
         // Only an active download blocks a new one; finished items can be downloaded again.
-        // The queue gives links back without the user and password.
+        // The queue gives links back without the user and password. A row that
+        // only has *** may be another file: that one is downloaded.
         if let existing = downloads.first(where: {
             [.pending, .downloading, .verifying, .extracting, .paused].contains($0.status)
-                && Self.sameLink(normalizedURL, $0.wholeURL ?? $0.url)
+                && Self.isSurelySameLink(normalizedURL, $0.wholeURL ?? $0.url)
         }) {
             selectedDownloadId = existing.id
             lastStartError = "This download is already in the list."
@@ -708,7 +709,7 @@ class DownloadManager: ObservableObject {
         guard let string = pasteboard.string(forType: .string) else { return }
         let trimmed = string.trimmingCharacters(in: .whitespacesAndNewlines)
         guard isDownloadableURL(trimmed) else { return }
-        guard !downloads.contains(where: { Self.sameLink(trimmed, $0.url) }) else { return }
+        guard !downloads.contains(where: { Self.isSurelySameLink(trimmed, $0.wholeURL ?? $0.url) }) else { return }
         guard clipboardDetectedURL != trimmed else { return }
         DispatchQueue.main.async { self.clipboardDetectedURL = trimmed }
     }

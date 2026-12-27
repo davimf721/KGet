@@ -40,13 +40,32 @@ enum LinkSecrets {
 
     /// Whether `shown` is `link` with *** in place of its secrets. They may be
     /// after a `#` too, or in a link inside a parameter.
+    /// Compared parameter by parameter, in one pass: a regular expression with
+    /// several `.+` takes seconds on a link made for it.
     static func matches(_ link: String, shown: String) -> Bool {
-        func parameters(_ link: String) -> Int { link.filter { "&;".contains($0) }.count }
-        guard shown.contains("***"), parameters(link) == parameters(shown) else { return false }
-        let pattern = (shown.removingPercentEncoding ?? shown).components(separatedBy: "***")
-            .map(NSRegularExpression.escapedPattern).joined(separator: ".+")
-        return (link.removingPercentEncoding ?? link)
-            .range(of: "^(?:\(pattern))$", options: .regularExpression) != nil
+        func parameters(_ link: String) -> [String] {
+            link.split(omittingEmptySubsequences: false) { "&;".contains($0) }
+                .map { String($0).removingPercentEncoding ?? String($0) }
+        }
+        guard shown.contains("***") else { return false }
+        let whole = parameters(link), hidden = parameters(shown)
+        return whole.count == hidden.count && zip(whole, hidden).allSatisfy(fits)
+    }
+
+    /// `hidden` with something in place of each ***. Taking the first place
+    /// where the next piece fits never loses a match, so nothing is retried.
+    private static func fits(_ text: String, _ hidden: String) -> Bool {
+        let pieces = hidden.components(separatedBy: "***")
+        guard pieces.count > 1, let first = pieces.first, let last = pieces.last else { return text == hidden }
+        guard text.hasPrefix(first) else { return false }
+        var rest = text.dropFirst(first.count)
+        for piece in pieces.dropFirst().dropLast() where !rest.isEmpty {
+            let secret = rest.dropFirst()
+            if piece.isEmpty { rest = secret; continue }
+            guard let found = secret.range(of: piece, options: .literal) else { return false }
+            rest = rest[found.upperBound...]
+        }
+        return !rest.isEmpty && rest.dropFirst().hasSuffix(last)
     }
 }
 
