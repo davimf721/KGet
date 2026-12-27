@@ -65,7 +65,7 @@ impl ConfigOverrides {
             config.torrent.enabled = true;
         }
         if let Some(v) = self.max_peers {
-            config.torrent.max_peers = v;
+            config.torrent.set_peer_limit(v);
         }
         if let Some(v) = self.max_seeds {
             config.torrent.max_seeds = v;
@@ -1006,7 +1006,7 @@ mod tests {
         assert!(c.proxy.enabled);
         assert_eq!(c.proxy.proxy_type, ProxyType::Socks5);
         assert_eq!(c.optimization.speed_limit, None);
-        assert_eq!(c.torrent.max_peers, 7);
+        assert_eq!(c.torrent.peer_limit(), Some(7));
         assert!(!c.torrent.dht_enabled);
         // An empty override changes nothing.
         let same = ConfigOverrides::default().applied_to(&base);

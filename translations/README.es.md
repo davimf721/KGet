@@ -610,7 +610,7 @@ Ejecuta `kget --help` para la lista completa.
 | `--preview-zip` | Lista los archivos de un ZIP remoto o local sin descargarlo (requiere `Range` HTTP para archivos de más de 8 MiB; respeta `-H`, proxy y `--timeout`; con `--jsonl`, un evento `zip_preview`) |
 | `--select <lista>`, `--select-glob <patrón>` | Torrent: descarga solo algunos archivos (repetible) |
 | `--seed-ratio <r>`, `--seed-time <d>` | Torrent: sigue compartiendo hasta un ratio / durante un tiempo (`30m`, `2h`) |
-| `--max-peers`, `--max-seeds`, `--torrent-port`, `--no-dht` | Ajustes del cliente torrent |
+| `--max-peers`, `--max-seeds`, `--torrent-port`, `--no-dht` | Ajustes del cliente torrent; `--max-peers` vale por torrent (por defecto: 128). `--save-config` guarda el valor en `peer_limit`, que gana a un `max_peers` editado a mano |
 | `--organize`, `--no-organize` | Aplica (u omite) las reglas inteligentes en esta descarga |
 | `--rules <acción> …` | `list`, `test <url>`, `add clave=valor…`, `remove <nombre>`, `enable\|disable [nombre\|builtins]`, `suggest` (`--ai`, `--apply`) |
 | `--tag <etiqueta>` | Etiqueta guardada en el historial (repetible); con `--history`: filtra por etiqueta |

@@ -210,8 +210,12 @@ pub struct TorrentConfig {
     pub enabled: bool,
     /// Default download directory (None = use current directory)
     pub download_dir: Option<String>,
-    /// Maximum number of peers to connect to
+    /// Not read while it is 50: KGet 1.9 and older saved that number for
+    /// everyone and never used it. See [`Self::peer_limit`].
     pub max_peers: usize,
+    /// Most peers one torrent connects to (`--max-peers`; None = 128)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_limit: Option<usize>,
     /// Maximum number of seeds to upload to
     pub max_seeds: usize,
     /// Custom listen port for incoming connections (None = random)
@@ -230,12 +234,31 @@ pub struct TorrentConfig {
     pub seed_time_secs: Option<u64>,
 }
 
+/// `max_peers` of a KGet that did not use it.
+const OLD_MAX_PEERS: usize = 50;
+
+impl TorrentConfig {
+    /// Most peers one torrent connects to, if the user chose a number.
+    pub fn peer_limit(&self) -> Option<usize> {
+        let edited = Some(self.max_peers).filter(|n| *n != OLD_MAX_PEERS);
+        // With 0 nothing would ever come.
+        self.peer_limit.or(edited).map(|n| n.max(1))
+    }
+
+    /// Choose the most peers one torrent connects to.
+    pub fn set_peer_limit(&mut self, limit: usize) {
+        self.max_peers = limit;
+        self.peer_limit = Some(limit);
+    }
+}
+
 impl Default for TorrentConfig {
     fn default() -> Self {
         Self {
             enabled: false,
             download_dir: None,
-            max_peers: 50,
+            max_peers: OLD_MAX_PEERS,
+            peer_limit: None,
             max_seeds: 25,
             port: None,
             dht_enabled: true,
