@@ -165,7 +165,26 @@ kget -a https://releases.ubuntu.com/24.04/ubuntu-24.04-desktop-amd64.iso
 
 # Modo silencioso
 kget -q https://example.com/archivo.zip
+
+# ¿Hay un KGet más nuevo? (la app consulta una vez al día; gui.check_updates lo desactiva)
+kget --check-update
+
+# Actualizar KGet de la forma en que se instaló (--check muestra lo que haría)
+kget update
 ```
+
+`kget update` averigua cómo se instaló KGet y lo actualiza de esa forma: Homebrew, Scoop y `cargo install` ejecutan su
+propia actualización; winget se usa cuando tiene el paquete, si no el `.msi` se descarga y se abre; el `.deb` se instala
+con `sudo apt-get`; un AppImage, la app de macOS (DMG para Apple Silicon) y un binario copiado a mano se reemplazan en su
+lugar. Para un binario copiado a mano, KGet pregunta antes: `--yes` omite la pregunta y es necesario sin una terminal o
+con `--jsonl`. Todo archivo descargado se comprueba antes con el `SHA256SUMS` de la versión. Una instalación del AUR
+queda a cargo de tu helper del AUR, igual que todo lo que `kget update` no instaló (una compilación en `target/`, Nix, un
+paquete rpm, una instalación global de Scoop, un `kget` dentro del AppImage o la app de otro programa): dice qué ejecutar
+en su lugar. En Windows, el instalador o el gestor de paquetes se abre en su propia ventana y `kget` sale para que se
+pueda reemplazar. La app de macOS también se actualiza sola: busca una versión nueva una vez al día (Settings > General
+lo desactiva) o en KGet > Check for Updates..., y solo la descarga después de que haces clic en Update. La
+[app de escritorio para Windows y Linux](DESKTOP.es.md#la-ventana-principal) hace lo mismo desde su barra de estado.
+`cargo install` conserva las funciones (features de Cargo) con las que se instaló KGet.
 
 ### Protocolos
 
@@ -239,6 +258,13 @@ kget --ytdlp --quality audio https://www.youtube.com/watch?v=dQw4w9WgXcQ
 
 # Calidades: best, 1080p, 720p, 480p, 360p, audio
 ```
+
+yt-dlp se busca en `PATH` y después en `/opt/homebrew/bin`, `/usr/local/bin`, `/opt/local/bin` y `~/.local/bin` (así la
+app de macOS encuentra el de Homebrew cuando se abre desde el Dock). Define `KGET_YTDLP_PATH=/ruta/a/yt-dlp` para usar un
+binario específico. ffmpeg, que yt-dlp necesita para unir el video y el audio de los mejores formatos, se busca en
+`KGET_FFMPEG_PATH`, después en la carpeta de ese yt-dlp y después en los mismos lugares. Sin él, KGet descarga un formato
+que ya viene en un solo archivo, que puede tener menor calidad. El daemon y las apps buscan ffmpeg una sola vez, así que
+reinícialos después de instalarlo.
 
 ### Lote y programación
 

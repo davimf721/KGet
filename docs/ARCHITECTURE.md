@@ -235,7 +235,8 @@ careful use of background sessions, app groups, file providers, and share sheet
 handoff.
 
 For Windows and Linux, the desktop app is the egui GUI (`src/gui.rs`), released as
-the `kget-gui` executable; installers are planned for 1.9 (see the [roadmap](ROADMAP.md)).
+the `kget-gui` executable and, since 1.9, in the Windows `.msi`, the `.deb` and the AppImage
+(see [DESKTOP.md](DESKTOP.md#install)).
 
 ## Near-Term Refactor Order
 

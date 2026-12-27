@@ -72,14 +72,22 @@ A barra lateral, à esquerda, tem:
   daemon [o que acontece quando a fila terminar](#quando-a-fila-terminar), **Suggest copied links** e o botão de
   tema Light/Dark.
 
-A barra de status, no rodapé, conta os downloads em andamento e os concluídos. Depois que um download termina, ela
-também tem **Clear Completed**, que tira da lista todos os cards terminados: concluídos, com falha e cancelados (o
+A barra de status, no rodapé, conta os downloads em andamento, na fila e concluídos. Depois que um download termina,
+ela também tem **Clear Completed**, que tira da lista todos os cards terminados: concluídos, com falha e cancelados (o
 histórico os mantém).
 
-Quando sai um KGet mais novo, a barra de status também diz "KGet 1.9.1 is available": clique para abrir a página da
-release no navegador, ou em **×** para escondê-lo até o próximo início. O app pergunta ao GitHub no máximo uma vez
-por dia, pelo proxy de [Settings](#settings), e lembra a resposta no `update-check.json` da pasta de configuração;
-nada é baixado nem instalado. **Updates**, em Settings, desliga a consulta (`gui.check_updates`); o
+Quando sai um KGet mais novo, a barra de status também mostra um aviso, "KGet 1.10.0 is available", com dois botões:
+
+- **Update** baixa a versão nova e a confere enquanto você continua usando o KGet; **Cancel** não deixa nada para trás.
+  Depois, **Restart to update** fecha o KGet, põe a versão nova no lugar e o abre de novo. O Windows ou o Linux pode
+  pedir permissão ou a sua senha. Os downloads que rodam no app param, e **Resume** os continua; um daemon é iniciado
+  de novo com a fila dele. Se a atualização falhar, a versão antiga abre e diz o motivo. Quando a atualização vem de
+  outro lugar, como o AUR ou o `cargo install`, o botão é **How to update** e mostra o comando.
+- **×** esconde o aviso até o próximo início.
+
+O texto do aviso é um link para a página da versão, com as novidades. Nada é baixado antes de você clicar em
+**Update**. O app pergunta ao GitHub no máximo uma vez por dia, pelo proxy de [Settings](#settings), e lembra a resposta
+no `update-check.json` da pasta de configuração. **Updates**, em Settings, desliga a consulta (`gui.check_updates`); o
 `kget --check-update` pergunta pela linha de comando.
 
 O KGet abre uma vez só: abrir de novo (ou abrir um link `kget://`, ou um arquivo que você abre com ele) traz a janela
@@ -118,6 +126,23 @@ A linha abaixo do campo define o download:
   dia (veja [Agendamento](#agendamento-e-banda)).
 - **Tags**: separadas por vírgula, gravadas no histórico como o `--tag`.
 - Para um torrent, **Choose files...** (veja [Torrents](#torrents)).
+- Para um link `http` ou `https` de um `.zip`, **Show files...** lista o que há dentro, com o tamanho de cada arquivo e
+  o total, sem baixar o arquivo inteiro. **Cancel** interrompe a leitura. A prévia foi contribuição de
+  [yehia2amer](https://github.com/yehia2amer) ([#16](https://github.com/davimf721/KGet/pull/16)).
+
+### Links com padrão
+
+Um link como `https://example.com/f[01-10].zip` ou `https://example.com/{us,eu}/f.zip` vale por vários arquivos (os
+padrões do `kget --glob`: `[01-10]`, `[a-z]`, `[1-9:2]`, `{us,eu}`, até 10.000 arquivos). O formulário diz quantos são
+e os lista antes de começar, e **Download** adiciona todos, cada um com o seu arquivo. **Start** e **Tags** valem para
+todos; **SHA256** é para um arquivo só. Um padrão que não pode ser usado diz o motivo. Marque **Download the link
+exactly as written** quando os colchetes ou as chaves fazem parte do nome.
+
+Sem o daemon, o app roda 8 downloads por vez e os outros esperam como Queued. Com ele, vale o limite do daemon
+(`daemon.max_concurrent`), e os arquivos têm de ir para dentro da pasta dele.
+
+Os padrões foram contribuição de [yehia2amer](https://github.com/yehia2amer)
+([#14](https://github.com/davimf721/KGet/pull/14)).
 
 ## Os cards de download
 
@@ -255,6 +280,8 @@ marcador no lugar do programa, um tempo limite sem comando.
 - **Torrent**: a porta de escuta.
 - **Downloads folder**, com **Browse…**: a pasta do **Save to** do app (`gui.download_dir`, que o `--save-config`
   não grava).
+- **Privacy**: **Send Referer automatically** (`optimization.auto_referer`, ligado por padrão). Diz ao site que o
+  download vem do próprio endereço dele; alguns sites recusam downloads sem isso.
 - **Updates**: **Look for a new version of KGet once a day** (`gui.check_updates`, ligado por padrão), para o aviso
   na [barra de status](#a-janela-principal).
 
