@@ -635,7 +635,7 @@ impl SettingsView {
                 ui.add(
                     egui::TextEdit::singleline(&mut form.torrent_port)
                         .hint_text("6881 (default)")
-                        .desired_width(80.0),
+                        .desired_width(120.0),
                 );
                 ui.end_row();
             });

@@ -62,10 +62,9 @@ The sidebar on the left has:
 - **Library**: All Downloads, Active, Completed and Failed, each with its count. They filter the download cards,
   including the ones [kept from the last session](#unfinished-downloads-after-a-restart) and the daemon's jobs.
   Active also counts queued and paused downloads; Failed also counts cancelled ones.
-- **History**: All Downloads, the [history](#history) of every download KGet recorded, from the app or the command
-  line.
+  **History** is the [history](#history) of every download KGet recorded, from the app or the command line.
 - **Organize**: [Rules & Tags](#rules-and-tags) and [Settings](#settings).
-- At the bottom: where downloads run ("Downloads run in this app" or "Downloads run in the KGet daemon"), the speed
+- At the bottom: where downloads run ("Downloads run in this app" or "Downloads run in the daemon"), the speed
   limit in force (see [Scheduling and bandwidth](#scheduling-and-bandwidth)), the **Metered network** switch, with the
   daemon [what happens when the queue finishes](#when-the-queue-finishes), **Suggest copied links** and the
   Light/Dark theme button.
@@ -81,10 +80,10 @@ before you click **Update**. **Updates** in Settings turns the check off (`gui.c
 asks from the command line.
 
 **Update** downloads the new version and checks it while you go on using KGet; **Cancel** leaves nothing behind.
-**Restart to update** closes KGet, puts the new version in place and opens it again. Windows or Linux may ask for
+**Restart to Update** closes KGet, puts the new version in place and opens it again. Windows or Linux may ask for
 permission or your password. Downloads that run in the app stop, and **Resume** continues them; a daemon is started
 again with its queue. If the update fails, the old version opens and says why. When something else has to update KGet,
-such as the AUR or `cargo install`, the button is **How to update** and shows the command.
+such as the AUR or `cargo install`, the button is **How to Update** and shows the command.
 
 KGet runs once: opening it again (or opening a `kget://` link, or a file you open with it) brings the open window to
 the front, shows the Downloads tab and puts the link in its URL field.
@@ -121,8 +120,8 @@ The row under the field sets the download:
 - **Start**: empty starts now; `03:00` starts at the next 03:00; `2026-12-20 03:00` on that day (see
   [Scheduling](#scheduling-and-bandwidth)).
 - **Tags**: comma-separated, recorded in the history like `--tag`.
-- For a torrent, **Choose files...** (see [Torrents](#torrents)).
-- For an `http` or `https` link to a `.zip`, **Show files...** lists what is inside, with the size of each file and
+- For a torrent, **Choose Files…** (see [Torrents](#torrents)).
+- For an `http` or `https` link to a `.zip`, **Show Files…** lists what is inside, with the size of each file and
   the total, without downloading the archive. **Cancel** stops the reading. The preview was contributed by
   [yehia2amer](https://github.com/yehia2amer) ([#16](https://github.com/davimf721/KGet/pull/16)).
 
@@ -152,11 +151,11 @@ state:
 |-------|---------|
 | Downloading, Verifying | Cancel |
 | Queued | Remove |
-| Completed | Open, Folder, Remove; Copy SHA256 when it was verified |
+| Completed | Open, Show in Folder, Remove; Copy SHA256 when it was verified |
 | Failed, Cancelled | Retry, Remove (Log In instead of Retry when the server refused the login) |
 | Paused | Resume, Remove |
 
-Every card has **Copy URL**. A failed card shows its error, with **Copy error** for the whole text. When a
+Every card has **Copy URL**. A failed card shows its error, with **Copy Error** for the whole text. When a
 [rule's command](#rules-and-tags) ran after the download, the card says so ("Rule 'Notify' ran notify-send"), or,
 in a warning color, why it failed; pointing at the line shows the end of what it printed.
 
@@ -200,21 +199,21 @@ The app shows a system notification when a download completes or fails.
 
 <!-- SCREENSHOT: desktop-history.png: the history with the search field and More filters open -->
 
-**History > All Downloads** lists the recorded downloads, newest first, with the filters of `kget --history`. It
-shows at most 500 at once and says "(first 500 shown)" when more match.
+**History**, in the sidebar, lists the recorded downloads, newest first, with the filters of `kget --history`. Times
+are those of your computer's clock. It shows at most 500 at once and says "(first 500 shown)" when more match.
 
 - a search field (URL or file name) and the state (Completed, Failed, Cancelled, Handed off);
 - the order: newest, oldest, largest, smallest, name, fastest;
-- **More filters**: type (`video`, `iso,zip`...), domain, protocol, tags, and since/until (`7d`, a date...).
+- **More Filters**: type (`video`, `iso,zip`...), domain, protocol, tags, and since/until (`7d`, a date...).
 
-Each entry has **Download again** (starts it again into the current folder), **Copy URL**, **Show in folder** and
+Each entry has **Download Again** (starts it again into the current folder), **Copy URL**, **Show in Folder** and
 **Open** when the file is there, and **Remove**, which takes it out of the history and leaves the file. **Reload**
 reads the history again; downloads from the command line show up too.
 
 ## Torrents
 
 Torrents download in the app (the built-in BitTorrent client). For a magnet link or a `.torrent` file, **Choose
-files...** reads the file list (from the swarm, for a magnet) and lets you tick the files to download, like
+Files…** reads the file list (from the swarm, for a magnet) and lets you tick the files to download, like
 `--select`; **All** and **None** tick everything or nothing.
 
 With the built-in client, a file you did not select can still appear in the download folder, sometimes with its full
@@ -364,6 +363,9 @@ KGet with the link in the URL field. The download starts only when you press Dow
 
 ## Known limits
 
+- **Names in other scripts**: file names in Chinese, Japanese, Korean, Arabic, Hebrew, Thai and Hindi are drawn with a
+  font of the system. On Linux, install one if they show as squares (such as `fonts-noto-cjk`). Arabic and Hebrew
+  letters show from left to right and not joined; Hindi ones are not joined either.
 - **Tray on Linux**: the icon needs a desktop with a system tray (KDE, Xfce, Cinnamon, MATE, Ubuntu's GNOME). Stock
   GNOME needs the AppIndicator extension. Without a tray, closing the window quits KGet.
 - **Dragging links from a browser**: the window only receives files. Dragging a link from a web page does nothing,
