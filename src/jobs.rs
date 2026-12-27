@@ -1367,8 +1367,11 @@ impl Inner {
                         entry.info.replaces = there.clone();
                     }
                     st.place(id, job, &folder, there.as_deref());
+                    // Only what the job may replace is given back to it.
+                    let own = (st.jobs.get(&id).and_then(|e| e.info.replaces.clone()))
+                        .filter(|own| there.as_deref().is_some_and(|m| is_marked(m, Some(own))));
                     drop(st);
-                    before.replace(runner::target_file(job).map(|file| (file, there)));
+                    before.replace(runner::target_file(job).map(|file| (file, own)));
                 }
             };
             let named = |path: &Path| {
