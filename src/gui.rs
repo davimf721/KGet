@@ -3735,14 +3735,6 @@ impl KGetGui {
                     c.text_muted
                 }),
         );
-
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.label(
-                egui::RichText::new(&self.status_text)
-                    .size(11.0)
-                    .color(c.text_muted),
-            );
-        });
     }
 }
 
@@ -3969,6 +3961,11 @@ impl eframe::App for KGetGui {
                             self.clear_completed();
                         }
                         self.render_update_notice(ui, &c);
+                        // In the space the others leave; whole when pointed at.
+                        let status = egui::RichText::new(&self.status_text)
+                            .size(11.0)
+                            .color(c.text_muted);
+                        ui.add(egui::Label::new(status).truncate());
                     });
                 });
             });
@@ -5308,6 +5305,17 @@ mod tests {
         at_every_size(|screen, at| {
             screen.size.y = 560.0;
             screen.gui.update = Some(new_version());
+            screen.gui.status_text = "Error: a long reason ".repeat(20);
+            for status in [
+                DownloadStatus::Downloading,
+                DownloadStatus::Pending,
+                DownloadStatus::Completed,
+            ] {
+                let url = "https://e.com/a.iso".to_string();
+                let mut d = DownloadItem::new(1, url, "/tmp/a.iso".into(), false, false, None);
+                d.status = status;
+                screen.gui.downloads.push(d);
+            }
             let by_hand = kget::app_update::Support::Command {
                 command: Some("yay -Syu kget-bin".into()),
                 message: String::new(),
@@ -5322,6 +5330,20 @@ mod tests {
                 for text in [name, "KGet 1.10.0 is available"] {
                     if !screen.widgets(&out).iter().any(|(t, _)| t == text) {
                         wrong.push(format!("{at}: no {text}"));
+                    }
+                }
+                // The smallest window is 820 points wide.
+                let mut bar: Vec<_> = (out.shapes.iter())
+                    .filter_map(|s| match &s.shape {
+                        egui::Shape::Text(t) => Some((t.galley.text(), t.visual_bounding_rect())),
+                        _ => None,
+                    })
+                    .filter(|(_, r)| screen.size.x >= 820.0 && r.min.y > screen.size.y - 28.0)
+                    .collect();
+                bar.sort_by(|a, b| a.1.min.x.total_cmp(&b.1.min.x));
+                for pair in bar.windows(2) {
+                    if pair[0].1.max.x > pair[1].1.min.x {
+                        wrong.push(format!("{at}: {:?} over {:?}", pair[0].0, pair[1].0));
                     }
                 }
             }
