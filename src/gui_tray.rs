@@ -208,13 +208,13 @@ fn tray_host_running() -> bool {
 /// GNOME have one, stock GNOME needs the AppIndicator extension.
 #[cfg(target_os = "linux")]
 fn tray_host_running() -> bool {
-    let check = || -> zbus::Result<bool> {
-        let conn = zbus::blocking::Connection::session()?;
-        let dbus = zbus::blocking::fdo::DBusProxy::new(&conn)?;
+    let check = async {
+        let conn = zbus::Connection::session().await?;
+        let dbus = zbus::fdo::DBusProxy::new(&conn).await?;
         let name = zbus::names::BusName::try_from("org.kde.StatusNotifierWatcher")?;
-        Ok(dbus.name_has_owner(name)?)
+        Ok::<bool, zbus::Error>(dbus.name_has_owner(name).await?)
     };
-    check().unwrap_or(false)
+    zbus::block_on(check).unwrap_or(false)
 }
 
 #[cfg(test)]
