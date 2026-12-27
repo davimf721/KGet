@@ -298,11 +298,12 @@ same time; a port set in the config is the only one used. Both were contributed 
 
 If a torrent receives nothing for 15 seconds, KGet says why: no peers found, no peer can be reached, or connected but
 waiting for a peer to send. With `--jsonl` the reason is `stall` in `torrent_stats`. A peer that is silent for 1 minute
-is dropped and tried again later. When nothing comes from anybody, KGet can also start all connections again: after 20
-seconds if the peers had been sending, after 1 minute if they never did, and then less and less often. It does so only
-if the peers can be found again without the tracker (through the DHT, or from the magnet link), never for a private
-torrent, and at most every 30 minutes, counted from the start, if the torrent has trackers. A peer that was only
-downloading from you is disconnected too, and has to come back.
+is dropped and tried again later. When nothing comes from anybody, KGet can also start all connections again, but only
+if the peers can be found without the tracker (through the DHT, or from the magnet link), and never for a private
+torrent. Most torrents have trackers: they get one restart after 90 seconds of silence, and after it at most one every 30
+minutes, because each one also announces to the trackers. Without trackers it comes after 20 seconds if the peers had
+been sending, after 1 minute if they never did, and then less and less often. A peer that was only downloading from you
+is disconnected too, and has to come back.
 
 Two limits of the built-in client come from its BitTorrent engine (librqbit); both were diagnosed by
 [Zaick99](https://github.com/Zaick99). It has no encrypted connections (MSE/PE), so it cannot use peers that accept
