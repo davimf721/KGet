@@ -1794,6 +1794,10 @@ impl KGetGui {
                         info.push_str(" · seeding");
                     }
                     download.torrent_info = info;
+                    if torrents::stall_notice(&stats).is_some() {
+                        // Of the last data that came, minutes ago perhaps.
+                        download.speed.clear();
+                    }
                     download.torrent_stats = Some(stats);
                 }
                 WorkerToGuiMessage::Completed { path, .. } => {
@@ -1838,6 +1842,10 @@ impl KGetGui {
                 }
                 WorkerToGuiMessage::Paused { .. } => {
                     download.status = DownloadStatus::Paused;
+                    // Why it stood still before the pause says nothing after it.
+                    if let Some(stats) = &mut download.torrent_stats {
+                        (stats.stall, stats.stalled_secs) = (None, None);
+                    }
                     download.speed.clear();
                     download.eta.clear();
                     self.status_text = "Download paused".into();
@@ -3509,6 +3517,12 @@ impl KGetGui {
                     ui.label(url);
                 }
 
+                let stalled = download
+                    .torrent_stats
+                    .as_ref()
+                    .filter(|_| download.status == DownloadStatus::Downloading)
+                    .and_then(torrents::stall_notice);
+
                 // Active: progress bar + stats + sparkline
                 if matches!(
                     download.status,
@@ -3524,12 +3538,15 @@ impl KGetGui {
                     ui.add_space(6.0);
 
                     ui.horizontal(|ui| {
-                        ui.label(
-                            egui::RichText::new(format!("{:.1}%", download.progress * 100.0))
-                                .size(11.0)
-                                .strong()
-                                .color(status_color),
-                        );
+                        let stats = download.torrent_stats.as_ref();
+                        if !stats.is_some_and(torrents::waits_for_files) {
+                            ui.label(
+                                egui::RichText::new(format!("{:.1}%", download.progress * 100.0))
+                                    .size(11.0)
+                                    .strong()
+                                    .color(status_color),
+                            );
+                        }
 
                         // Sparkline (only when speed history available)
                         if download.speed_history.len() >= 2 {
@@ -3572,7 +3589,7 @@ impl KGetGui {
                                     }
                                     ui.add_space(10.0);
                                 }
-                                if !download.eta.is_empty() {
+                                if !download.eta.is_empty() && stalled.is_none() {
                                     ui.label(
                                         egui::RichText::new(format!("ETA {}", download.eta))
                                             .size(11.0)
@@ -3590,6 +3607,12 @@ impl KGetGui {
                             }
                         });
                     });
+                }
+
+                // A torrent that receives nothing says why
+                if let Some(notice) = stalled {
+                    ui.add_space(4.0);
+                    ui.label(egui::RichText::new(notice).size(11.0).color(c.warning));
                 }
 
                 // Completed: size + SHA256

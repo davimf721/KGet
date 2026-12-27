@@ -774,10 +774,12 @@ struct DownloadRowView: View {
                 LiquidProgressBar(progress: pv, color: pcolor).frame(height: 5)
 
                 HStack {
-                    Text("\(Int(pv * 100))%")
-                        .font(.system(.caption, design: .monospaced))
-                        .fontWeight(.semibold)
-                        .foregroundStyle(pcolor)
+                    if !download.waitsForFiles {
+                        Text("\(Int(pv * 100))%")
+                            .font(.system(.caption, design: .monospaced))
+                            .fontWeight(.semibold)
+                            .foregroundStyle(pcolor)
+                    }
                     Spacer()
                     if download.status == .verifying {
                         Label("Calculating \((download.verifyingAlgorithm ?? "sha256").uppercased())…", systemImage: "checkmark.shield")
@@ -793,6 +795,10 @@ struct DownloadRowView: View {
 
             if let startsAt = download.startsAt {
                 Label(startsAt, systemImage: "clock").font(.caption).foregroundStyle(.secondary)
+            }
+            if let notice = download.stallNotice {
+                Label(notice, systemImage: "hourglass").font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             if download.isTorrent && !download.torrentFiles.isEmpty { torrentFilesSection }
             if download.status == .completed { completedInfoRow }

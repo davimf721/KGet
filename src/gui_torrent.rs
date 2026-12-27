@@ -12,7 +12,7 @@ use std::sync::mpsc;
 
 use eframe::egui;
 use kget::config::TorrentConfig;
-use kget::events::TorrentStats;
+use kget::events::{TorrentStall, TorrentStats};
 
 use super::{Colors, format_bytes};
 
@@ -285,6 +285,26 @@ fn duration(secs: u64) -> String {
     }
 }
 
+/// Seconds without data before a card says so. Peers often take this long to
+/// answer, and the engine names a missing file list from the first second.
+const STALL_SHOWN_AFTER: u64 = 15;
+
+/// Why a torrent card stands still, for the person; `None` while data comes
+/// or it is too early to tell.
+pub(super) fn stall_notice(s: &TorrentStats) -> Option<String> {
+    let secs = s.stalled_secs.filter(|n| *n >= STALL_SHOWN_AFTER)?;
+    Some(format!(
+        "{} ({}). KGet keeps trying.",
+        s.stall?.text(),
+        duration(secs)
+    ))
+}
+
+/// The file list of a magnet link did not come yet: no size, no percent.
+pub(super) fn waits_for_files(s: &TorrentStats) -> bool {
+    s.stall == Some(TorrentStall::Metadata)
+}
+
 /// The swarm panel of a torrent card: every value of the `torrent_stats`
 /// event that the backend reports (unknown ones are left out).
 pub(super) fn swarm_rows(s: &TorrentStats) -> Vec<(&'static str, String)> {
@@ -311,10 +331,12 @@ pub(super) fn swarm_rows(s: &TorrentStats) -> Vec<(&'static str, String)> {
             format_bytes(s.upload_bps)
         ),
     ));
-    rows.push((
-        "Downloaded",
-        format!("{} of {}", format_bytes(s.downloaded), format_bytes(s.size)),
-    ));
+    if !waits_for_files(s) {
+        rows.push((
+            "Downloaded",
+            format!("{} of {}", format_bytes(s.downloaded), format_bytes(s.size)),
+        ));
+    }
     rows.push(("Uploaded", format_bytes(s.uploaded)));
     let mut ratio = format!("{:.2}", s.ratio);
     if let Some(limit) = s.seed_ratio_limit {
@@ -385,6 +407,36 @@ mod tests {
         // A list of another length (another torrent) starts with all.
         assert_eq!(ticks_for(2, Some(&chosen)), vec![true, true]);
         assert_eq!(ticks_for(2, None), vec![true, true]);
+    }
+
+    #[test]
+    fn a_torrent_that_stands_still_says_why() {
+        let still = |stall, secs| TorrentStats {
+            stall,
+            stalled_secs: secs,
+            ..Default::default()
+        };
+        assert_eq!(stall_notice(&TorrentStats::default()), None);
+        let early = still(Some(TorrentStall::Metadata), Some(14));
+        assert_eq!(stall_notice(&early), None, "a normal wait");
+        assert!(waits_for_files(&early), "but there is no size to show");
+        for stall in [
+            TorrentStall::Metadata,
+            TorrentStall::NoPeers,
+            TorrentStall::Unreachable,
+            TorrentStall::Waiting,
+            TorrentStall::Unknown,
+        ] {
+            let text = stall_notice(&still(Some(stall), Some(75))).unwrap();
+            assert_eq!(
+                text,
+                format!("{} (1m 15s). KGet keeps trying.", stall.text())
+            );
+        }
+        let rows = |s| swarm_rows(&still(Some(s), Some(20)));
+        let sized = |rows: Vec<(&str, String)>| rows.iter().any(|(k, _)| *k == "Downloaded");
+        assert!(!sized(rows(TorrentStall::Metadata)));
+        assert!(sized(rows(TorrentStall::Waiting)));
     }
 
     #[test]

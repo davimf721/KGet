@@ -235,6 +235,10 @@ seeding are done: that shared piece is needed to seed or check the torrent again
 A running torrent's card shows its peers, upload speed and ratio. **Swarm** opens the details (**Hide Swarm**
 closes them): peers, seeders and leechers, speeds, downloaded and uploaded, ratio, seeding time, files and tracker.
 
+When a torrent receives nothing for 15 seconds, its card says why and for how long: nobody sent the file list of the
+magnet link yet, no peers were found, no peer can be reached (the network may block BitTorrent, or the peers are
+offline), or a peer is connected but sends nothing. KGet connects again by itself; there is nothing to press.
+
 ## Rules and tags
 
 **Rules & Tags** shows and changes the smart rules, as `kget --rules` does. They sort downloads into folders and
