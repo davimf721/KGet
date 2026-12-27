@@ -10,6 +10,43 @@ final class DownloadControlsTests: XCTestCase {
                  speed: "", eta: "", isTorrent: torrent)
     }
 
+    func testNamesOfStartingAgain() {
+        XCTAssertEqual(download(.failed).restartTitle, "Retry")
+        XCTAssertEqual(download(.cancelled).restartTitle, "Retry")
+        XCTAssertEqual(download(.completed).restartTitle, "Download Again")
+    }
+
+    func testVerifyingShowsItsOwnProgress() {
+        var dl = download(.verifying)
+        dl.progress = 100
+        dl.verificationProgress = 40
+        XCTAssertEqual(dl.shownProgress, 40)
+        dl.status = .downloading
+        XCTAssertEqual(dl.shownProgress, 100)
+    }
+
+    func testSizesAndSpeedsHaveTheSameBase() {
+        let digits = { (text: String) in text.filter(\.isNumber).prefix(1) }
+        XCTAssertEqual(digits(Formatters.formatBytes(3 * 1024 * 1024)), "3")
+        XCTAssertEqual(digits(Formatters.formatSpeed(3 * 1024 * 1024)), "3")
+        XCTAssertTrue(Formatters.formatBytes(1_000_000).contains("KB"))
+        XCTAssertTrue(Formatters.formatSpeed(1_000_000).contains("KB"))
+    }
+
+    func testHistoryHasNoSizeForAFailureWithoutOne() throws {
+        let size = { (status: String, bytes: String) throws -> String? in
+            let json = """
+                {"id":"1","url":"https://example.com/a","filename":"a","output_dir":"/tmp",
+                 "status":"\(status)","bytes_total":\(bytes),"created_at":1}
+                """
+            return try JSONDecoder().decode(HistoryEntry.self, from: Data(json.utf8)).bytesFormatted
+        }
+        XCTAssertNil(try size("failed", "0"))
+        XCTAssertNil(try size("failed", "null"))
+        XCTAssertNotNil(try size("completed", "0"))
+        XCTAssertNotNil(try size("failed", "2048"))
+    }
+
     func testDownloadingCanPauseAndCancelButNotResume() {
         let dl = download(.downloading)
         XCTAssertTrue(dl.canPause)

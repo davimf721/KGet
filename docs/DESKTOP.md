@@ -6,7 +6,7 @@ The desktop app is a window for KGet's download engine: the same protocols, hist
 `kget` command line, which it shares `config.json` and `history.db` with. It runs on Linux and Windows. On macOS,
 use the native app (`KGet-<version>-macOS-Native.dmg`) instead.
 
-<!-- SCREENSHOT: desktop-main.png: the main window with a few downloads (one running, one completed) -->
+![The main window: the sidebar, the URL field and the download cards](images/desktop-main-light.png)
 
 - [Install](#install)
 - [The main window](#the-main-window)

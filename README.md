@@ -117,6 +117,12 @@ Most download tools are either too simple (single-connection wget-clones) or too
 |-----------|-----|-------------|
 | <img src="https://github.com/user-attachments/assets/d5603a9c-f1f7-46b9-bdc5-0072d21f96cb" width="400"/> | <img src="https://github.com/user-attachments/assets/084ed2b1-9663-429b-8719-890a16bd545c" width="400"/> |<img src="https://github.com/user-attachments/assets/b49bb298-fd53-41f0-99fc-f02ae811f348" width="400"/>|
 
+Desktop app for Windows and Linux, dark and light:
+
+| Dark | Light |
+|------|-------|
+| ![The desktop app with downloads in progress, dark theme](docs/images/desktop-main-dark.png) | ![The same window in the light theme](docs/images/desktop-main-light.png) |
+
 ---
 
 ## Installation
