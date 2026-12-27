@@ -24,6 +24,8 @@ mod saved;
 static TEST_CONFIG_DIR: std::sync::Mutex<()> = std::sync::Mutex::new(());
 #[path = "gui_pattern.rs"]
 mod pattern;
+#[path = "gui_privacy.rs"]
+mod privacy;
 #[path = "gui_rules.rs"]
 mod rules_tab;
 #[path = "gui_settings.rs"]
@@ -482,6 +484,9 @@ fn check_input(url: &str, output_path: &str) -> Result<(), String> {
     if url.trim().is_empty() {
         return Err("Enter a URL to download".into());
     }
+    if kget::privacy::link_secret_removed(url) {
+        return Err("This link has *** in place of its secret. Copy it from the site again".into());
+    }
     if output_path.is_empty() {
         return Err("Select a destination folder".into());
     }
@@ -489,6 +494,15 @@ fn check_input(url: &str, output_path: &str) -> Result<(), String> {
         return Err("Destination folder does not exist".into());
     }
     Ok(())
+}
+
+/// "Copy URL" of a card; says when the link has no secret to copy.
+fn copy_url_button(ui: &mut egui::Ui, url: &str) -> bool {
+    let mut button = ui.small_button("Copy URL");
+    if kget::privacy::link_secret_removed(url) {
+        button = button.on_hover_text(privacy::COPY_HINT);
+    }
+    button.clicked()
 }
 
 /// The error line of a card: cut to fit, the whole text on hover (servers
@@ -1449,6 +1463,8 @@ pub struct KGetGui {
     // UI state
     status_text: String,
     validation_error: Option<String>,
+    /// About links saved without their secret
+    link_notices: privacy::Notices,
     animation_phase: f32,
     dark_mode: bool,
     drag_over: bool,
@@ -1517,6 +1533,7 @@ impl KGetGui {
             app.status_text = news;
         }
         app.update_rx = Some(spawn_update_check(cc.egui_ctx.clone()));
+        app.link_notices.count_cleaned(cc.egui_ctx.clone());
         app.saved = SavedList::new(saved::default_path());
         app
     }
@@ -1554,6 +1571,7 @@ impl KGetGui {
             next_download_id: 1,
             status_text: "Ready".into(),
             validation_error: None,
+            link_notices: Default::default(),
             animation_phase: 0.0,
             dark_mode,
             drag_over: false,
@@ -1926,7 +1944,10 @@ impl KGetGui {
             // Check if it looks like a downloadable URL.
             if is_downloadable_url(&text) {
                 // Don't show banner if URL is already in the list.
-                let already_queued = self.downloads.iter().any(|d| d.url == text);
+                // The daemon shows its links without their secrets.
+                let shown = kget::queue::redact_url(&text);
+                let already_queued =
+                    (self.downloads.iter()).any(|d| d.url == text || d.url == shown);
                 if !already_queued {
                     self.clipboard_banner = Some(text);
                 }
@@ -1957,6 +1978,14 @@ impl KGetGui {
         self.validation_error = None;
         self.sidebar_tab = SidebarTab::Downloads;
         self.status_text = "Link added: check the folder and press Download".into();
+    }
+
+    /// The text of the clipboard goes in the URL field.
+    fn paste_link(&mut self) {
+        if let Some(text) = Self::clipboard_text() {
+            self.url = text;
+            self.clipboard_banner = None;
+        }
     }
 
     // ========================================================================
@@ -2259,6 +2288,7 @@ impl KGetGui {
                         options,
                     })
                     .ok();
+                self.link_notices.link_given();
                 self.clear_form();
             }
             Err(e) => {
@@ -2348,6 +2378,11 @@ impl KGetGui {
         let Some(download) = self.downloads.iter().find(|d| d.id == id).cloned() else {
             return;
         };
+        // A job of the daemon has the link it showed: the whole one is gone.
+        if kget::privacy::link_secret_removed(&download.url) {
+            self.link_notices.ask_for_link(&download.filename);
+            return;
+        }
         // A job from the daemon may have had no output of its own.
         let output_path = if download.output_path.is_empty() {
             kget::utils::resolve_output_path(
@@ -2997,11 +3032,8 @@ impl KGetGui {
                         .button("Paste")
                         .on_hover_text("Paste from clipboard")
                         .clicked()
-                        && let Ok(mut cb) = arboard::Clipboard::new()
-                        && let Ok(text) = cb.get_text()
                     {
-                        self.url = text.trim().to_string();
-                        self.clipboard_banner = None;
+                        self.paste_link();
                     }
 
                     let dl_btn = egui::Button::new(
@@ -3445,7 +3477,7 @@ impl KGetGui {
                             }
                         }
 
-                        if !narrow && ui.small_button("Copy URL").clicked() {
+                        if !narrow && copy_url_button(ui, &download.url) {
                             action = Some((download.id, "copy_url"));
                         }
                         ui.add_space(8.0);
@@ -3464,7 +3496,7 @@ impl KGetGui {
                 if narrow {
                     ui.horizontal(|ui| {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("Copy URL").clicked() {
+                            if copy_url_button(ui, &download.url) {
                                 action = Some((download.id, "copy_url"));
                             }
                             let left = egui::Layout::left_to_right(egui::Align::Center);
@@ -3633,6 +3665,11 @@ impl KGetGui {
                 self.url = url;
                 self.sidebar_tab = SidebarTab::Downloads;
                 self.start_download();
+            }
+            Some(history::HistoryAction::NeedsLink(name)) => {
+                self.url.clear();
+                self.sidebar_tab = SidebarTab::Downloads;
+                self.link_notices.ask_for_link(&name);
             }
             Some(history::HistoryAction::Open(path)) => {
                 self.open_download_file(&path.to_string_lossy());
@@ -4058,6 +4095,15 @@ impl eframe::App for KGetGui {
                     self.render_url_bar(ui, &c);
                     ui.add_space(8.0);
 
+                    match self.link_notices.show(ui, &c) {
+                        Some(privacy::Asked::Paste) => self.paste_link(),
+                        Some(privacy::Asked::Settings) => {
+                            self.settings.invalidate();
+                            self.sidebar_tab = SidebarTab::Settings;
+                        }
+                        None => {}
+                    }
+
                     // Clipboard banner
                     let banner = self.clipboard_banner.clone();
                     if banner.is_some() {
@@ -4159,6 +4205,10 @@ impl eframe::App for KGetGui {
                         self.output_path = applied.folder;
                         self.folder_check = None;
                         self.config_changed();
+                        if applied.cleans_links {
+                            self.history.invalidate();
+                            self.link_notices.count_cleaned(ctx.clone());
+                        }
                     }
                 } else {
                     // History tab
@@ -5569,6 +5619,95 @@ mod tests {
                     wrong.push(format!("{at}: {text} is not whole"));
                 }
             }
+        });
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// The two notices, the marks in the history, the setting and its question.
+    #[test]
+    fn a_link_the_queue_forgot_is_asked_for_again() {
+        at_every_size(|screen, at| {
+            let mut row = DownloadItem::new(
+                7,
+                "https://example.com/a.zip?token=***".into(),
+                String::new(),
+                false,
+                false,
+                None,
+            );
+            row.status = DownloadStatus::Failed;
+            screen.gui.downloads = vec![row];
+            screen.gui.restart_download(7);
+            assert_eq!(screen.gui.downloads[0].id, 7, "{at}: nothing started");
+            let out = screen.settled();
+            let asked = out.shapes.iter().any(|s| match &s.shape {
+                egui::Shape::Text(t) => t.galley.text().contains("a.zip cannot be downloaded"),
+                _ => false,
+            });
+            assert!(asked, "{at}");
+        });
+    }
+
+    #[test]
+    fn links_without_their_secret_are_explained_at_every_size() {
+        use kget::queue::{DownloadHistory, EntryStatus, HistoryEntry};
+        let mut wrong = Vec::new();
+        at_every_size(|screen, at| {
+            // One history for every size.
+            DownloadHistory::update(|entries| entries.clear()).unwrap();
+            kget::Config::set_value(&["privacy", "hide_link_secrets"], false.into()).unwrap();
+            let url = format!("https://example.com/{}/a.zip?token=abcdef", "x/".repeat(60));
+            let entry = HistoryEntry::new(&url, "/home/someone/Downloads", None);
+            DownloadHistory::append(entry, EntryStatus::Completed, None).unwrap();
+            let fits = |screen: &mut AppScreen, name: &str, wrong: &mut Vec<String>| {
+                let out = screen.settled();
+                let found = [screen.too_wide(&out), screen.overlaps(&out)].concat();
+                wrong.extend(found.iter().map(|w| format!("{at}, {name}: {w}")));
+                out
+            };
+            let has = |out: &egui::FullOutput, part: &str| {
+                out.shapes.iter().any(|s| match &s.shape {
+                    egui::Shape::Text(t) => {
+                        let text = t.galley.text();
+                        text.contains(part) && s.clip_rect.contains_rect(t.visual_bounding_rect())
+                    }
+                    _ => false,
+                })
+            };
+
+            // Off: a whole link, and nothing to say.
+            screen.gui.sidebar_tab = SidebarTab::History;
+            screen.gui.history.invalidate();
+            let out = fits(screen, "off", &mut wrong);
+            assert!(!has(&out, "saved without"), "{at}");
+            assert_eq!(DownloadHistory::link_secrets_cleaned().unwrap(), 0);
+
+            kget::Config::set_value(&["privacy", "hide_link_secrets"], true.into()).unwrap();
+            screen.gui.history.invalidate();
+            let out = fits(screen, "history", &mut wrong);
+            assert!(has(&out, "link saved without its secret"), "{at}");
+
+            screen.gui.sidebar_tab = SidebarTab::Downloads;
+            screen.gui.link_notices.count_cleaned(screen.ctx.clone());
+            screen.gui.link_notices.ask_for_link("a.zip");
+            let end = Instant::now() + std::time::Duration::from_secs(10);
+            let out = loop {
+                let out = fits(screen, "notices", &mut wrong);
+                if has(&out, "1 old link was") || Instant::now() > end {
+                    break out;
+                }
+            };
+            for text in [
+                "1 old link was",
+                "Settings, Privacy",
+                "a.zip cannot",
+                "Paste Link",
+            ] {
+                if !has(&out, text) {
+                    wrong.push(format!("{at}: {text} is not whole"));
+                }
+            }
+            DownloadHistory::link_secrets_cleaned_seen(1).unwrap();
         });
         assert!(wrong.is_empty(), "{wrong:#?}");
     }

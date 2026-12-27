@@ -181,7 +181,10 @@ extension DownloadManager {
         var download = downloads[index]
         download.queueJobId = job
         // The daemon gives links without user and password.
-        if let url = (snapshot["job"] as? [String: Any])?["url"] as? String { download.url = url }
+        if let url = (snapshot["job"] as? [String: Any])?["url"] as? String {
+            download.wholeURL = download.url
+            download.url = url
+        }
         downloads[index] = download
         if let other { downloads.remove(at: other) }
         showJob(snapshot)
@@ -231,9 +234,12 @@ extension DownloadManager {
     }
 
     /// The daemon's links have no user or password, and are then written in
-    /// the standard form: `http://HOST:80` becomes `http://host/`.
+    /// the standard form: `http://HOST:80` becomes `http://host/`. Secrets in
+    /// the query are ***.
     static func sameLink(_ sent: String, _ job: String) -> Bool {
-        sent == job || bare(sent) == bare(job)
+        func file(_ link: String) -> String { bare(String(link.prefix { $0 != "?" })) }
+        return sent == job || bare(sent) == bare(job)
+            || job.contains("***") && LinkSecrets.matches(sent, shown: job) && file(sent) == file(job)
     }
 
     /// Only to compare. By hand, because macOS 13 does not read a link with a

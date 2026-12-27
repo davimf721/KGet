@@ -116,7 +116,10 @@ struct ContentView: View {
         }
         .navigationSplitViewStyle(.balanced)
         .frame(minWidth: 720, minHeight: 500)
-        .onAppear { useAdvancedMode = downloadManager.useAdvancedByDefault }
+        .onAppear {
+            useAdvancedMode = downloadManager.useAdvancedByDefault
+            downloadManager.countCleanedLinks()
+        }
         .alert("Remove Download", isPresented: $showDeleteAlert, presenting: downloadToDelete) { dl in
             Button("Remove") { downloadManager.deleteDownload(dl, deleteFile: false) }
             Button("Remove and Delete File", role: .destructive) { downloadManager.deleteDownload(dl, deleteFile: true) }
@@ -287,7 +290,11 @@ struct ContentView: View {
                     LazyVStack(spacing: 8) {
                         ForEach(downloadManager.historyEntries) { entry in
                             HistoryRowView(entry: entry) {
-                                _ = downloadManager.startDownload(url: entry.url)
+                                if entry.linkSecretRemoved == true {
+                                    downloadManager.needsLinkFor = entry.filename
+                                } else {
+                                    _ = downloadManager.startDownload(url: entry.url)
+                                }
                                 selectedSidebar = .all
                             }
                         }
@@ -313,7 +320,7 @@ struct ContentView: View {
                 Text("Link detected in clipboard")
                     .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(.secondary)
-                Text(UrlPattern.shown(url))
+                Text(LinkSecrets.shown(url))
                     .font(.system(size: 12))
                     .lineLimit(1)
                     .foregroundStyle(.primary)
@@ -623,6 +630,12 @@ struct HistoryRowView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
+                if entry.linkSecretRemoved == true {
+                    Label("Link saved without its secret", systemImage: "lock.shield")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .help("For your safety. To download this file again, copy its link from the site.")
+                }
             }
 
             Spacer()
@@ -667,6 +680,7 @@ struct Notices: View {
 
     var body: some View {
         if updates.showsNotice(with: downloadManager.queueProblem) { UpdateNotice() }
+        LinkNotices()
         QueueNotice()
     }
 }
@@ -825,7 +839,7 @@ struct DownloadRowView: View {
         HStack(spacing: 4) {
             Button { downloadManager.copyURL(download) } label: {
                 Image(systemName: "link").foregroundStyle(.secondary)
-            }.buttonStyle(.plain).help("Copy URL")
+            }.buttonStyle(.plain).help(download.copiesWithoutSecret ? LinkSecrets.copyHint : "Copy URL")
 
             if download.canPause {
                 Button { downloadManager.pauseDownload(download) } label: {
@@ -965,7 +979,7 @@ struct DownloadRowView: View {
 
     @ViewBuilder
     private var contextMenuContent: some View {
-        Button("Copy URL") { downloadManager.copyURL(download) }
+        Button(download.copiesWithoutSecret ? "Copy URL Without Its Secret" : "Copy URL") { downloadManager.copyURL(download) }
         if download.status == .completed {
             Button("Open") { downloadManager.openFile(download) }
             Button("Show in Finder") { downloadManager.openFolder(download) }

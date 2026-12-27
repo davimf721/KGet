@@ -216,6 +216,11 @@ Cada item tem **Download Again** (começa de novo na pasta atual), **Copy URL**,
 o arquivo está lá, e **Remove**, que o tira do histórico e deixa o arquivo. **Reload** lê o histórico de novo; os
 downloads da linha de comando também aparecem.
 
+Um item marcado com **link saved without its secret** tinha um token, chave ou senha no link, que o KGet não guarda,
+por segurança. O **Download Again** então pede o link: copie-o do site outra vez e clique em **Paste Link**. O **Copy
+URL** o copia com `***`, e essa cópia não baixa. Depois de uma atualização que limpou links antigos, o app diz uma vez
+quantos foram. A opção fica em [Settings](#settings), **Privacy**.
+
 ## Torrents
 
 Os torrents baixam no próprio app (o cliente BitTorrent embutido). Para um link magnet ou um arquivo `.torrent`,
@@ -282,6 +287,10 @@ marcador no lugar do programa, um tempo limite sem comando.
   não grava).
 - **Privacy**: **Send Referer automatically** (`optimization.auto_referer`, ligado por padrão). Diz ao site que o
   download vem do próprio endereço dele; alguns sites recusam downloads sem isso.
+  **Hide secrets in links** (`privacy.hide_link_secrets`, ligado por padrão) mostra e grava `***` no lugar de um
+  token, chave ou senha do link. O custo: um arquivo assim não pode ser baixado de novo pelo histórico. Ligar a opção
+  pede confirmação, porque também limpa os links já guardados, na hora e sem volta. Desligar mantém inteiros os links
+  novos e não traz os antigos de volta.
 - **Updates**: **Look for a new version of KGet once a day** (`gui.check_updates`, ligado por padrão), para o aviso
   na [barra de status](#a-janela-principal).
 
@@ -294,7 +303,7 @@ configurações; com o daemon, veja [Usar o app com o daemon](#usar-o-app-com-o-
 Quando um servidor recusa o login (ou pede um), o download falha e abre a janela **Log In**: digite usuário e senha
 e aperte **Log In**, e o download começa de novo com eles. O botão **Log In** do card abre a janela de novo.
 
-<!-- SCREENSHOT: desktop-login.png: the Log in window with a user name filled in and the keychain box -->
+<!-- SCREENSHOT: desktop-login.png: the Log In window with a user name filled in and the keychain box -->
 
 - **Save the password in the system keychain** guarda a senha (no Gerenciador de Credenciais do Windows, ou no
   Secret Service no Linux) depois que o servidor a aceita. Usa a mesma entrada do `kget --credentials add`, como

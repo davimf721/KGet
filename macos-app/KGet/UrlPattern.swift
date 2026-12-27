@@ -118,7 +118,7 @@ extension DownloadManager {
             return false
         }
         let active = Set(downloads.filter { [.pending, .downloading, .verifying, .extracting, .paused].contains($0.status) }
-            .map { UrlPattern.shown($0.url) })
+            .map { UrlPattern.shown($0.wholeURL ?? $0.url) })
         let new = links.filter { !active.contains(UrlPattern.shown($0)) }
         guard !new.isEmpty else {
             lastStartError = "These downloads are already in the list."
@@ -177,7 +177,7 @@ struct UrlPatternRow: View {
     private var subtitle: String {
         if !isOn { return "Off: downloads the link exactly as written" }
         if case .links(let links) = pattern { return "Stands for \(links.count.formatted()) files" }
-        if case .one(let link) = pattern { return "Stands for one file: \(UrlPattern.shown(link))" }
+        if case .one(let link) = pattern { return "Stands for one file: \(LinkSecrets.shown(link))" }
         return "Such as file[01-10].zip or {a,b}.zip"
     }
 }
@@ -190,7 +190,7 @@ struct UrlPatternList: View {
         VStack(alignment: .leading, spacing: 12) {
             Text("\(links.count.formatted()) files").font(.headline)
             List(links.indices, id: \.self) { index in
-                let link = UrlPattern.shown(links[index])
+                let link = LinkSecrets.shown(links[index], among: links)
                 Text(link).font(.system(size: 12)).lineLimit(1).truncationMode(.middle).help(link)
             }
             HStack {

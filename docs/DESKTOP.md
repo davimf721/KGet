@@ -212,6 +212,11 @@ Each entry has **Download Again** (starts it again into the current folder), **C
 **Open** when the file is there, and **Remove**, which takes it out of the history and leaves the file. **Reload**
 reads the history again; downloads from the command line show up too.
 
+An entry marked **link saved without its secret** had a token, key or password in its link, which KGet does not keep,
+for your safety. **Download Again** then asks for the link: copy it from the site again and press **Paste Link**.
+**Copy URL** copies it with `***`, which does not download. After an update that cleaned old links, the app says once
+how many. The setting is in [Settings](#settings), **Privacy**.
+
 ## Torrents
 
 Torrents download in the app (the built-in BitTorrent client). For a magnet link or a `.torrent` file, **Choose
@@ -277,6 +282,10 @@ command.
   `--save-config` does not set).
 - **Privacy**: **Send Referer automatically** (`optimization.auto_referer`, on by default). It tells a site that the
   download comes from its own address; some sites refuse downloads without it.
+  **Hide secrets in links** (`privacy.hide_link_secrets`, on by default) shows and saves `***` in place of a token,
+  key or password in a link. The cost: such a file cannot be downloaded again from the history. Turning it on asks
+  first, because it also cleans the links already saved, right away and with no way back. Turning it off keeps new
+  links whole and does not bring back the old ones.
 - **Updates**: **Look for a new version of KGet once a day** (`gui.check_updates`, on by default), for the notice in
   the [status bar](#the-main-window).
 
@@ -290,7 +299,7 @@ When a server refuses the login (or asks for one), the download fails and a **Lo
 name and password and press **Log In**, and the download starts again with them. The card's **Log In** button opens
 the window again.
 
-<!-- SCREENSHOT: desktop-login.png: the Log in window with a user name filled in and the keychain box -->
+<!-- SCREENSHOT: desktop-login.png: the Log In window with a user name filled in and the keychain box -->
 
 - **Save the password in the system keychain** saves it (Windows Credential Manager, or the Secret Service on
   Linux) once the server accepts it. It uses the same entry as `kget --credentials add`, such as

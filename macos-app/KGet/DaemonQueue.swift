@@ -20,6 +20,7 @@ struct DaemonError: Error, Equatable {
     static let pathNotAllowed = -32003
     static let shuttingDown = -32006
     static let timeout = -32008
+    static let linkSecretRemoved = -32009
     /// Made here: there is no connection, or it ended before the answer.
     static let disconnected = -1
 
@@ -525,7 +526,8 @@ extension DownloadManager {
     func canRepeat(_ download: Download) -> Bool {
         download.isRepeatable && queueState == .connected && queue.hasRepeat && !downloads.contains {
             ($0.isInFlight || $0.queueJobId.map(repeatingJobs.contains) ?? false)
-                && ($0.url == download.url || $0.fullFilePath == download.fullFilePath)
+                // Two links may differ only in what *** stands for.
+                && ($0.url == download.url && !$0.url.contains("***") || $0.fullFilePath == download.fullFilePath)
         }
     }
 
@@ -547,6 +549,7 @@ extension DownloadManager {
     /// password of the link.
     func repeatDownload(_ download: Download) {
         guard let job = download.queueJobId, canRepeat(download) else { return }
+        guard !download.linkSecretRemoved else { return needsLinkFor = download.filename }
         repeatingJobs.insert(job)
         queueError = nil
         queue.call("repeat", ["id": job, "replace": Self.repeatReplacesFile]) { [weak self] result in
@@ -562,7 +565,9 @@ extension DownloadManager {
                 return
             case .failure(let failure): error = failure
             }
-            if error.code == DaemonError.pathNotAllowed {
+            if error.code == DaemonError.linkSecretRemoved {
+                self.needsLinkFor = download.filename
+            } else if error.code == DaemonError.pathNotAllowed {
                 self.queueError = "“\(download.filename)” was not downloaded again, because the download queue "
                     + "cannot save where the first one is. (\(error.message))"
             } else {
@@ -658,7 +663,8 @@ extension DownloadManager {
 
         if confirmUnknown(snapshot) { return }
         var index = downloads.firstIndex { $0.queueJobId == id }
-        if let found = index, downloads[found].url != url {
+        // Turning the hiding of secrets on or off changes the link of a job.
+        if let found = index, !Self.sameLink(downloads[found].url, url), !Self.sameLink(url, downloads[found].url) {
             // The daemon's database was replaced: the number is another job's.
             downloads.remove(at: found)
             index = nil
@@ -677,6 +683,8 @@ extension DownloadManager {
             isTorrent: isTorrent,
             isAdvanced: job["advanced"] as? Bool ?? false)
         row.queueJobId = id
+        row.url = url
+        row.linkSecretRemoved = snapshot["link_secret_removed"] as? Bool ?? false
         row.isSingleFile = ["http", "ftp", "sftp", "webdav"].contains(snapshot["protocol"] as? String)
         row.handedOff = snapshot["handed_off"] as? Bool ?? false
         if let saved {

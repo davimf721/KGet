@@ -254,6 +254,11 @@ class DownloadManager: ObservableObject {
     @Published var ytdlpPath = ""
     /// Send the address of the file's own site as `Referer`.
     @Published var autoReferer = true
+    @Published var hideLinkSecrets = true { didSet { LinkSecrets.areHidden = hideLinkSecrets } }
+    /// Links cleaned that the person was not told about.
+    @Published var cleanedLinks = 0
+    /// The file that needs its link again (see LinkSecrets.swift).
+    @Published var needsLinkFor: String?
     @Published var historyEntries: [HistoryEntry] = []
     @Published var clipboardDetectedURL: String?
     @Published var diagnostics = ""
@@ -330,7 +335,7 @@ class DownloadManager: ObservableObject {
         // The queue gives links back without the user and password.
         if let existing = downloads.first(where: {
             [.pending, .downloading, .verifying, .extracting, .paused].contains($0.status)
-                && Self.sameLink(normalizedURL, $0.url)
+                && Self.sameLink(normalizedURL, $0.wholeURL ?? $0.url)
         }) {
             selectedDownloadId = existing.id
             lastStartError = "This download is already in the list."
@@ -411,6 +416,7 @@ class DownloadManager: ObservableObject {
     }
 
     func retryDownload(_ download: Download) {
+        if download.linkSecretRemoved { return needsLinkFor = download.filename }
         if let job = download.queueJobId { return queueAction("resume", job) }
         DispatchQueue.main.async {
             // The daemon may still take it (cancelled before its answer).
@@ -484,7 +490,7 @@ class DownloadManager: ObservableObject {
     }
 
     /// Without the user and password: a copied link is often sent to others.
-    func copyURL(_ download: Download) { copyText(download.shownURL) }
+    func copyURL(_ download: Download) { copyText(UrlPattern.shown(download.wholeURL ?? download.url)) }
 
     func copyText(_ text: String) {
         pasteboard.clearContents()
@@ -517,7 +523,7 @@ class DownloadManager: ObservableObject {
     /// Load the history through `kget --history --json` (stored in SQLite
     /// since KGet 1.8), so the app never depends on the storage format.
     func loadHistory() {
-        guard let binaryPath = BinaryLocator.findKgetBinary() else {
+        guard let binaryPath = kgetBinaryPath() else {
             loadLegacyHistoryFile()
             return
         }
@@ -653,6 +659,7 @@ class DownloadManager: ObservableObject {
         UserDefaults.standard.set(videoQuality, forKey: "videoQuality")
         UserDefaults.standard.set(ytdlpPath, forKey: "ytdlpPath")
         UserDefaults.standard.set(autoReferer, forKey: "autoReferer")
+        UserDefaults.standard.set(hideLinkSecrets, forKey: "hideLinkSecrets")
     }
 
     /// Run `kget --doctor` with the same environment used for downloads.
@@ -775,6 +782,8 @@ class DownloadManager: ObservableObject {
         videoQuality = UserDefaults.standard.string(forKey: "videoQuality") ?? "best"
         ytdlpPath = UserDefaults.standard.string(forKey: "ytdlpPath") ?? ""
         autoReferer = UserDefaults.standard.object(forKey: "autoReferer") as? Bool ?? true
+        hideLinkSecrets = UserDefaults.standard.object(forKey: "hideLinkSecrets") as? Bool ?? true
+        LinkSecrets.areHidden = hideLinkSecrets
     }
     
     func verifyISOChecksum(_ download: Download) {
@@ -995,6 +1004,7 @@ class DownloadManager: ObservableObject {
     static func apply(_ ev: KEvent, to dl: inout Download) {
         switch ev.event {
         case "started":
+            dl.engineURL = ev.string("url")
             if dl.status == .pending { dl.status = .downloading }
         case "meta":
             if let total = ev.int64("total") {
@@ -1252,8 +1262,19 @@ struct Download: Identifiable {
     var savedFile: [String: Any]?    // the app's own `saved` event: `path`, `kept_existing`
     var scheduledAt: Date?           // the daemon starts it no earlier than this
 
-    /// For the screen and for copying; `url` may have a user and password.
-    var shownURL: String { UrlPattern.shown(url) }
+    /// The link as sent to the queue, whose `url` has *** in place of the
+    /// secrets. Only in memory.
+    var wholeURL: String?
+    var engineURL: String?           // from `started` events, without secrets
+    var linkSecretRemoved = false    // the queue no longer has the whole link
+
+    /// For the screen; `url` may have a user, a password and other secrets.
+    var shownURL: String {
+        if queueJobId != nil { return UrlPattern.shown(url) }
+        return engineURL ?? LinkSecrets.shown(url)
+    }
+
+    var copiesWithoutSecret: Bool { wholeURL == nil && queueJobId != nil && url.contains("***") }
 
     init(id: UUID, url: String, outputPath: String, fullFilePath: String, status: DownloadStatus,
          progress: Double, speed: String, eta: String, totalSize: String = "", downloadedSize: String = "",
@@ -1379,9 +1400,12 @@ struct HistoryEntry: Codable, Identifiable {
     let createdAt: UInt64
     let finishedAt: UInt64?
     let error: String?
+    /// Nil from a kget older than 1.10.
+    let linkSecretRemoved: Bool?
 
     enum CodingKeys: String, CodingKey {
         case id, url, filename, status, error, sha256
+        case linkSecretRemoved = "link_secret_removed"
         case outputDir = "output_dir"
         case bytesTotal = "bytes_total"
         case expectedSha256 = "expected_sha256"

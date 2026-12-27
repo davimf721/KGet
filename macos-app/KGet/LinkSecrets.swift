@@ -1,0 +1,129 @@
+//
+//  LinkSecrets.swift
+//  KGet
+//
+//  Links whose secret (`?token=...`) is not shown or saved. The engine alone
+//  knows which parameters are secrets (src/privacy.rs): it writes *** in their
+//  place. Until it gave its form of a link, the app shows none of the query.
+//
+
+import SwiftUI
+
+enum LinkSecrets {
+    /// `privacy.hide_link_secrets`. Main queue only.
+    static var areHidden = true
+
+    static let copyHint = "The link has *** in place of its secret, which KGet does not keep, for your safety: the copy does not download."
+
+    /// For a link that did not go through the engine: without its query.
+    static func shown(_ link: String) -> String {
+        let link = UrlPattern.shown(link)
+        guard areHidden, !link.lowercased().hasPrefix("magnet:"), let query = link.firstIndex(of: "?"),
+              link[query...].contains("=") else { return link }
+        return link[..<query] + "?…"
+    }
+
+    /// The files of a pattern: also what tells one link from another, but
+    /// not a value that they all have.
+    static func shown(_ link: String, among links: [String]) -> String {
+        guard areHidden, let first = links.first, let last = links.last else { return UrlPattern.shown(link) }
+        let parts = [link, first, last].map { UrlPattern.shown($0).split(separator: "?", maxSplits: 1).map(String.init) }
+        let queries = parts.map { ($0.count > 1 ? $0[1] : "").components(separatedBy: "&") }
+        guard parts[0].count > 1, queries.allSatisfy({ $0.count == queries[0].count }) else { return shown(link) }
+        let query = queries[0].indices.map { index -> String in
+            let pair = queries[0][index]
+            guard queries[1][index] == queries[2][index], let equals = pair.firstIndex(of: "=") else { return pair }
+            return pair[...equals] + "…"
+        }
+        return parts[0][0] + "?" + query.joined(separator: "&")
+    }
+
+    /// Whether `shown` is `link` with *** in place of its secrets.
+    static func matches(_ link: String, shown: String) -> Bool {
+        func pairs(_ link: String) -> [String] {
+            guard let query = link.firstIndex(of: "?") else { return [] }
+            return link[link.index(after: query)...].split(whereSeparator: { "&;".contains($0) })
+                .map { $0.removingPercentEncoding ?? String($0) }
+        }
+        let whole = pairs(link), hidden = pairs(shown)
+        return whole.count == hidden.count && hidden.contains { $0.hasSuffix("***") }
+            && zip(whole, hidden).allSatisfy { $0 == $1 || $1.hasSuffix("***") && $0.hasPrefix($1.dropLast(3)) }
+    }
+}
+
+extension DownloadManager {
+    /// Reads how many saved links lost their secret in a cleaning that the
+    /// person was not told about.
+    func countCleanedLinks() {
+        guard let binary = kgetBinaryPath() else { return }
+        let environment = buildEnvironment()
+        settingWrites.async { [weak self] in
+            let answer = Self.run(binary, ["config", "privacy", "--json"], environment, events: ["privacy"])
+            DispatchQueue.main.async { self?.cleanedLinks = Int(answer?.int64("link_secrets_cleaned") ?? 0) }
+        }
+    }
+
+    /// The person was told about those shown, not about any cleaned since.
+    func cleanedLinksSeen() {
+        let count = cleanedLinks
+        cleanedLinks = 0
+        guard count > 0, let binary = kgetBinaryPath() else { return }
+        let environment = buildEnvironment()
+        settingWrites.async {
+            _ = Self.run(binary, ["config", "privacy", "--seen", String(count), "--json"], environment, events: ["privacy"])
+        }
+    }
+
+    /// Opens New Download with the copied link, or empty.
+    func pasteMissingLink() {
+        needsLinkFor = nil
+        let copied = pasteboard.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if isDownloadableURL(copied) { offerInSheet(copied) } else { showNewDownloadSheet = true }
+    }
+
+    var cleanedLinksText: String {
+        let links = cleanedLinks == 1 ? "the secret of 1 old link was" : "the secrets of \(cleanedLinks) old links were"
+        return "For your safety, \(links) removed from the history (such as a token or a key). To download one of "
+            + "those files again, copy its link from the site. You can turn this off for new links in Settings, "
+            + "Downloads, Privacy."
+    }
+}
+
+/// Says that a file needs its link again, and, once, that links were cleaned.
+struct LinkNotices: View {
+    @EnvironmentObject var downloadManager: DownloadManager
+
+    var body: some View {
+        if let name = downloadManager.needsLinkFor {
+            notice("“\(name)” cannot be downloaded again from here: for your safety, its link was saved without its "
+                + "secret. Copy the link from the site again.") {
+                Button("Paste Link") { downloadManager.pasteMissingLink() }
+                Button("Dismiss") { downloadManager.needsLinkFor = nil }
+            }
+        }
+        if downloadManager.cleanedLinks > 0 {
+            notice(downloadManager.cleanedLinksText) {
+                Button("OK") { downloadManager.cleanedLinksSeen() }
+            }
+        }
+    }
+
+    private func notice<Actions: View>(_ text: String, @ViewBuilder actions: () -> Actions) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: "lock.shield.fill").foregroundStyle(Color.accentColor)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 6) {
+                Text(text)
+                    .font(.callout)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 8) { actions() }
+            }
+            Spacer(minLength: 0)
+        }
+        .controlSize(.small)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
+        .background(Color.accentColor.opacity(0.07))
+        .overlay(alignment: .bottom) { Divider().opacity(0.35) }
+    }
+}
