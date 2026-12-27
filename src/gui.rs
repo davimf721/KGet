@@ -2121,10 +2121,13 @@ impl KGetGui {
             self.url = url.to_string();
         }
         self.pattern.sync(&self.url);
+        // The field keeps what was typed until the download starts: without its
+        // escapes, a link could be a pattern on the next click.
+        let mut link = self.url.clone();
         let several = match self.pattern.found() {
             pattern::Found::Plain => None,
-            pattern::Found::One(link) => {
-                self.url = link.clone();
+            pattern::Found::One(one) => {
+                link = one.clone();
                 None
             }
             pattern::Found::Many(links) => Some(links.clone()),
@@ -2157,7 +2160,7 @@ impl KGetGui {
                 self.validation_error = None;
                 // Torrents, Metalink, videos and AI models save into the folder itself.
                 let is_magnet = matches!(
-                    kget::protocol::detect(&self.url),
+                    kget::protocol::detect(&link),
                     kget::Protocol::Torrent
                         | kget::Protocol::Metalink
                         | kget::Protocol::HuggingFace
@@ -2174,13 +2177,13 @@ impl KGetGui {
                 } else {
                     kget::utils::resolve_output_path(
                         Some(self.output_path.clone()),
-                        &self.url,
+                        &link,
                         "downloaded_file",
                     )
                 };
                 let download = DownloadItem::new(
                     self.next_download_id,
-                    self.url.clone(),
+                    link.clone(),
                     final_output_path.clone(),
                     self.is_advanced,
                     self.verify_iso || expected_sha256.is_some(),
@@ -2202,7 +2205,7 @@ impl KGetGui {
                 self.download_tx
                     .send(DownloadCommand::Start {
                         id,
-                        url: self.url.clone(),
+                        url: link,
                         output_path: final_output_path,
                         is_advanced: self.is_advanced,
                         verify_iso: self.verify_iso || expected_sha256.is_some(),
@@ -5245,6 +5248,9 @@ mod tests {
                 } else {
                     0..=0
                 };
+                if expected.contains("120") && !texts.iter().any(|t| t == "and 115 more") {
+                    wrong.push(format!("{at}: the rest is not counted: {texts:?}"));
+                }
                 if !rows.contains(&listed.count()) {
                     wrong.push(format!("{at}: the list is wrong: {texts:?}"));
                 }
@@ -5312,6 +5318,19 @@ mod tests {
         );
         assert!(gui.downloads.iter().all(|d| d.options.tags == ["work"]));
         assert!(gui.url.is_empty() && gui.tags.is_empty());
+
+        // An escaped link is one file, also after another field was refused.
+        gui.url = r"https://a.example/f\[1-2\].zip".into();
+        gui.start_at = "nonsense".into();
+        gui.start_download();
+        assert!(gui.validation_error.is_some() && started(&commands).is_empty());
+        assert_eq!(gui.url, r"https://a.example/f\[1-2\].zip");
+        gui.start_at.clear();
+        gui.start_download();
+        let one = started(&commands);
+        assert_eq!(one.len(), 1, "{one:?}");
+        assert_eq!(one[0].0, "https://a.example/f[1-2].zip");
+        assert!(gui.url.is_empty());
 
         // A pattern the engine refuses starts nothing.
         gui.url = "https://a.example/[1-9:0].zip".into();

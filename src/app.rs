@@ -272,6 +272,11 @@ impl fmt::Display for WorkerToGuiMessage {
 /// can add thousands, and each opens connections of its own.
 const LOCAL_CONCURRENCY: usize = 8;
 
+/// The queue of the desktop app without a daemon.
+fn local_queue(config: Config) -> JobManager {
+    JobManager::with_concurrency(config, LOCAL_CONCURRENCY)
+}
+
 /// Spawn the blocking download worker used by the desktop GUI.
 ///
 /// Uses the running daemon's queue if there is one (never starts a
@@ -281,7 +286,10 @@ pub fn spawn_download_worker(
     download_rx: MpscReceiver<DownloadCommand>,
     status_tx: MpscSender<WorkerToGuiMessage>,
 ) -> thread::JoinHandle<()> {
-    let source = crate::source::connect_or_local(config.clone(), LOCAL_CONCURRENCY);
+    let source: Box<dyn JobSource> = match crate::source::DaemonSource::connect(false) {
+        Ok(daemon) => Box::new(daemon),
+        Err(_) => Box::new(LocalSource::new(local_queue(config.clone()))),
+    };
     spawn_download_worker_with_source(source, config, download_rx, status_tx)
 }
 
@@ -852,8 +860,7 @@ impl Worker {
         for (job_id, tracked) in self.jobs.drain() {
             self.lost.insert(tracked.gui_id, (job_id, tracked));
         }
-        let manager = JobManager::with_concurrency(self.fallback.clone(), LOCAL_CONCURRENCY);
-        self.source = Box::new(LocalSource::new(manager));
+        self.source = Box::new(LocalSource::new(local_queue(self.fallback.clone())));
         self.send(WorkerToGuiMessage::Notice {
             text: "The KGet daemon stopped or does not answer; new downloads run in this app."
                 .into(),
@@ -1503,6 +1510,39 @@ mod tests {
         };
         let _worker = thread::spawn(move || worker.run(cmd_rx));
         (daemon, alive, cmd_tx, rx)
+    }
+
+    #[test]
+    fn without_a_daemon_only_some_downloads_run_at_a_time() {
+        let dir = tempfile::tempdir().unwrap();
+        // It takes connections and never answers.
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let link = format!("http://{}/f.iso", silent.local_addr().unwrap());
+        let manager = local_queue(Config::default());
+        manager.set_record_history(false);
+        let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
+        let (msg_tx, _rx) = std::sync::mpsc::channel();
+        let _ = spawn_download_worker_with_manager(manager.clone(), cmd_rx, msg_tx);
+        for id in 0..20 {
+            let mut command = start(id, dir.path(), None);
+            if let DownloadCommand::Start { url, .. } = &mut command {
+                *url = link.clone();
+            }
+            cmd_tx.send(command).unwrap();
+        }
+        let count = |state| manager.list().iter().filter(|j| j.state == state).count();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while manager.list().len() < 20 || count(DownloadState::Running) < LOCAL_CONCURRENCY {
+            assert!(Instant::now() < deadline, "the downloads did not start");
+            thread::sleep(Duration::from_millis(10));
+        }
+        // One too many would start by now.
+        thread::sleep(Duration::from_millis(200));
+        assert_eq!(count(DownloadState::Running), LOCAL_CONCURRENCY);
+        assert_eq!(count(DownloadState::Queued), 20 - LOCAL_CONCURRENCY);
+        for job in manager.list() {
+            let _ = manager.cancel(job.id);
+        }
     }
 
     #[test]

@@ -118,7 +118,7 @@ impl Pattern {
 fn list(ui: &mut egui::Ui, c: &Colors, links: &[String]) {
     let row = ui.text_style_height(&egui::TextStyle::Body);
     let gap = ui.spacing().item_spacing.y;
-    egui::ScrollArea::vertical()
+    let area = egui::ScrollArea::vertical()
         .id_salt("pattern_links")
         .max_height(VISIBLE_ROWS * (row + gap))
         .auto_shrink([false, true])
@@ -145,6 +145,18 @@ fn list(ui: &mut egui::Ui, c: &Colors, links: &[String]) {
                 });
             }
         });
+    if links.len() as f32 > VISIBLE_ROWS {
+        let seen = area.state.offset.y + area.inner_rect.height();
+        let below = links
+            .len()
+            .saturating_sub((seen / (row + gap)).round() as usize);
+        // The line stays at the end of the list, so nothing moves.
+        let text = match below {
+            0 => String::new(),
+            n => format!("and {n} more"),
+        };
+        ui.label(egui::RichText::new(text).size(11.0).color(c.text_muted));
+    }
 }
 
 /// Where the app saves each of `links` inside `folder`: every file under its
