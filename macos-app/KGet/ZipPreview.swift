@@ -209,7 +209,7 @@ struct ZipContentsView: View {
 
 extension ZipContents {
     static func format(_ bytes: Int64) -> String {
-        ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+        Formatters.formatBytes(bytes)
     }
 
     var summary: String {

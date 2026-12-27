@@ -56,7 +56,7 @@ final class UpdateManager: ObservableObject {
     }
     var quit: () -> Void = { NSApp.terminate(nil) }
 
-    /// The person already clicked Update, so Try Again may download.
+    /// The person already clicked Update, so Retry may download.
     private var wantsUpdate = false
     private var updater: Process?
     private var updaterInput: FileHandle?
@@ -373,6 +373,14 @@ struct UpdateNotice: View {
 }
 
 extension UpdateManager {
+    /// News that nobody asked for, against an update under way or that failed.
+    var canWait: Bool {
+        switch state {
+        case .idle, .checking, .upToDate, .available, .updated: return true
+        case .downloading, .ready, .restarting, .failed: return false
+        }
+    }
+
     /// What the notice says; nil when there is nothing to show.
     var noticeText: String? {
         switch state {
@@ -429,7 +437,7 @@ struct UpdateActions: View {
                 ?? updates.releasePage)
             if offersLater { Button("OK") { updates.putOff() } } else { check }
         case .failed:
-            Button("Try Again") { updates.tryAgain() }
+            Button("Retry") { updates.tryAgain() }
             Link("Open Release Page", destination: updates.releasePage)
             later
         }

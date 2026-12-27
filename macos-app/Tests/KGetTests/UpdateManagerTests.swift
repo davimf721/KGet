@@ -94,6 +94,7 @@ final class UpdateManagerTests: XCTestCase {
         downloads.queueError = nil
         updates.check() // there is no kget-bin
         XCTAssertNotNil(updates.noticeText)
+        XCTAssertFalse(updates.canWait, "a failure shows also with a queue problem")
         try check("update")
     }
 
@@ -108,11 +109,13 @@ final class UpdateManagerTests: XCTestCase {
         """)
         updates.check()
         waitFor(.available(version: "2.0.0"))
+        XCTAssertTrue(updates.canWait, "only news: a queue problem comes first")
         XCTAssertEqual(updates.releasePage.absoluteString, "https://example.com/v2")
         XCTAssertEqual(text("args"), "--check-update --jsonl\n")
 
         updates.update()
         waitFor(.downloading(version: "2.0.0", fraction: 0.5))
+        XCTAssertFalse(updates.canWait)
         FileManager.default.createFile(atPath: dir.appendingPathComponent("go").path, contents: nil)
         waitFor(.ready(version: "2.0.0"))
         XCTAssertTrue(text("args").contains("--wait-pid \(ProcessInfo.processInfo.processIdentifier)"))

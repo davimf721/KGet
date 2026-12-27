@@ -117,12 +117,13 @@ struct ContentView: View {
         .navigationSplitViewStyle(.balanced)
         .frame(minWidth: 720, minHeight: 500)
         .onAppear { useAdvancedMode = downloadManager.useAdvancedByDefault }
-        .alert("Delete Download", isPresented: $showDeleteAlert, presenting: downloadToDelete) { dl in
-            Button("Delete from List Only", role: .cancel) { downloadManager.deleteDownload(dl, deleteFile: false) }
-            Button("Delete File Also", role: .destructive) { downloadManager.deleteDownload(dl, deleteFile: true) }
+        .alert("Remove Download", isPresented: $showDeleteAlert, presenting: downloadToDelete) { dl in
+            Button("Remove") { downloadManager.deleteDownload(dl, deleteFile: false) }
+            Button("Remove and Delete File", role: .destructive) { downloadManager.deleteDownload(dl, deleteFile: true) }
+            // The only one with this role: it is what Esc presses.
             Button("Cancel", role: .cancel) {}
         } message: { dl in
-            Text("Delete '\(dl.filename)' from list, or also delete the downloaded file?"
+            Text("Remove '\(dl.filename)' from the list, or also delete the downloaded file?"
                  + (downloadManager.sharesFile(dl) ? " Another download in the list has this same file." : ""))
         }
         .background(hiddenShortcuts)
@@ -179,14 +180,6 @@ struct ContentView: View {
         // pushes the whole window content up, under the title bar.
         .frame(maxWidth: .infinity, minHeight: 0, maxHeight: .infinity, alignment: .top)
         .background(Color(NSColor.windowBackgroundColor))
-        .toolbar {
-            ToolbarItemGroup(placement: .primaryAction) {
-                if currentFilter != .history,
-                   downloadManager.downloads.filter({ $0.status == .completed }).count > 0 {
-                    Button("Clear Completed") { downloadManager.clearCompleted() }
-                }
-            }
-        }
         .sheet(isPresented: $downloadManager.showNewDownloadSheet) {
             NewDownloadSheet()
         }
@@ -225,8 +218,7 @@ struct ContentView: View {
                     .transition(.move(edge: .top).combined(with: .opacity))
             }
 
-            UpdateNotice()
-            QueueNotice()
+            Notices()
 
             urlInputBar
 
@@ -484,7 +476,7 @@ struct ContentView: View {
             }
 
             VStack(spacing: 7) {
-                Text(currentFilter == .all ? "No Downloads" : "No \(currentFilter.rawValue)")
+                Text(currentFilter == .all ? "No Downloads" : "No \(currentFilter.rawValue) Downloads")
                     .font(.title2)
                     .fontWeight(.semibold)
 
@@ -653,7 +645,7 @@ struct HistoryRowView: View {
                         .foregroundStyle(Color.accentColor)
                 }
                 .buttonStyle(.plain)
-                .help("Re-download")
+                .help("Download Again")
                 .transition(.opacity.combined(with: .scale))
             }
         }
@@ -661,6 +653,21 @@ struct HistoryRowView: View {
         .glassCard(cornerRadius: 10, isHovered: isHovered)
         .onHover { isHovered = $0 }
         .animation(.easeInOut(duration: 0.15), value: isHovered)
+    }
+}
+
+// MARK: - Notices
+
+/// The notices of the window and of the menu bar panel. A queue that does not
+/// work comes before the news of a version: with both, and a link to paste,
+/// little was left for the list in the smallest window.
+struct Notices: View {
+    @EnvironmentObject var updates: UpdateManager
+    @EnvironmentObject var downloadManager: DownloadManager
+
+    var body: some View {
+        if downloadManager.queueProblem == nil || !updates.canWait { UpdateNotice() }
+        QueueNotice()
     }
 }
 
@@ -746,7 +753,7 @@ struct DownloadRowView: View {
             }
 
             if download.status == .downloading || download.status == .verifying || download.status == .extracting {
-                let pv    = download.status == .verifying ? download.verificationProgress / 100.0 : download.progress / 100.0
+                let pv    = download.shownProgress / 100.0
                 let pcolor: Color = download.status == .verifying ? .purple
                     : download.status == .extracting ? .teal : .accentColor
 
@@ -779,8 +786,9 @@ struct DownloadRowView: View {
             if let error = download.error {
                 HStack(spacing: 4) {
                     Image(systemName: "exclamationmark.triangle.fill").font(.caption2)
-                    Text(error).font(.caption).lineLimit(2)
+                    Text(error).font(.caption).lineLimit(2).textSelection(.enabled)
                 }
+                .help(error)
                 .foregroundStyle(.red)
             }
         }
@@ -858,7 +866,7 @@ struct DownloadRowView: View {
             if download.status == .completed {
                 Button { downloadManager.openFile(download) } label: {
                     Image(systemName: "doc").foregroundStyle(.secondary)
-                }.buttonStyle(.plain).help("Open file")
+                }.buttonStyle(.plain).help("Open")
                 Button { downloadManager.openFolder(download) } label: {
                     Image(systemName: "folder").foregroundStyle(.secondary)
                 }.buttonStyle(.plain).help("Show in Finder")
@@ -866,7 +874,7 @@ struct DownloadRowView: View {
 
             Button { onDelete(download) } label: {
                 Image(systemName: "trash").foregroundStyle(.red.opacity(0.7))
-            }.buttonStyle(.plain).help("Delete")
+            }.buttonStyle(.plain).help("Remove")
         }
         .font(.system(size: 13))
     }
@@ -895,8 +903,8 @@ struct DownloadRowView: View {
             if download.isAdvanced && download.activeConnections > 1 {
                 HStack(spacing: 2) {
                     Image(systemName: "arrow.triangle.branch").font(.system(size: 9))
-                    Text("\(download.activeConnections)x").monospacedDigit()
-                }.foregroundStyle(.orange).help("Parallel connections")
+                    Text("\(download.activeConnections)").monospacedDigit()
+                }.foregroundStyle(.orange).help("\(download.activeConnections) connections")
             }
         }
         .font(.caption)
@@ -959,18 +967,21 @@ struct DownloadRowView: View {
     private var contextMenuContent: some View {
         Button("Copy URL") { downloadManager.copyURL(download) }
         if download.status == .completed {
-            Button("Open File")   { downloadManager.openFile(download) }
-            Button("Open Folder") { downloadManager.openFolder(download) }
+            Button("Open") { downloadManager.openFile(download) }
+            Button("Show in Finder") { downloadManager.openFolder(download) }
+        }
+        if let error = download.error {
+            Button("Copy Error") { downloadManager.copyText(error) }
         }
         if download.sha256Checksum != nil { Button("Copy SHA256") { downloadManager.copySHA256(download) } }
         if download.canRestart {
-            Button("Restart") { downloadManager.retryDownload(download) }
+            Button(download.restartTitle) { downloadManager.retryDownload(download) }
         }
         if downloadManager.canRepeat(download) {
             Button(DownloadManager.repeatTitle(download)) { downloadManager.repeatDownload(download) }
         }
         Divider()
-        Button("Remove", role: .destructive) { onDelete(download) }
+        Button("Remove…", role: .destructive) { onDelete(download) }
     }
 }
 
