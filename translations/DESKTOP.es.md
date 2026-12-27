@@ -8,11 +8,11 @@ Windows. En macOS, usa la app nativa (`KGet-<versión>-macOS-Native.dmg`).
 
 La app está en inglés; los nombres de botones y campos aparecen aquí como en la pantalla.
 
-<!-- SCREENSHOT: desktop-main.png: the main window with a few downloads (one running, one completed) -->
+![La ventana principal: la barra lateral, el campo de URL y las tarjetas de descarga](../docs/images/desktop-main-light.png)
 
 - [Instalación](#instalación)
 - [La ventana principal](#la-ventana-principal)
-- [Agregar una descarga](#agregar-una-descarga)
+- [Añadir una descarga](#añadir-una-descarga)
 - [Las tarjetas de descarga](#las-tarjetas-de-descarga)
 - [Programación y ancho de banda](#programación-y-ancho-de-banda)
 - [Bandeja y notificaciones](#bandeja-y-notificaciones)
@@ -93,7 +93,7 @@ consulta (`gui.check_updates`); `kget --check-update` pregunta desde la línea d
 KGet se abre una sola vez: abrirlo de nuevo (o abrir un enlace `kget://`, o un archivo que abres con él) trae al
 frente la ventana abierta, muestra la pestaña Downloads y pone el enlace en su campo de URL.
 
-## Agregar una descarga
+## Añadir una descarga
 
 Pon un enlace en el campo de URL, arriba, y pulsa **Download** (o Enter). El campo acepta enlaces `http://`,
 `https://`, `ftp://`, `sftp://`, `webdav://`, `webdavs://` y `magnet:`, páginas de video, modelos de Hugging Face y de
@@ -134,7 +134,7 @@ La fila bajo el campo define la descarga:
 
 Un enlace como `https://example.com/f[01-10].zip` o `https://example.com/{us,eu}/f.zip` vale por varios archivos (los
 patrones de `kget --glob`: `[01-10]`, `[a-z]`, `[1-9:2]`, `{us,eu}`, hasta 10.000 archivos). El formulario dice cuántos
-son y los lista antes de empezar, y **Download** los agrega todos, cada uno con su archivo. **Start** y **Tags** valen
+son y los lista antes de empezar, y **Download** los añade todos, cada uno con su archivo. **Start** y **Tags** valen
 para todos; **SHA256** es para un solo archivo. Un patrón que no se puede usar dice el motivo. Marca **Download the link
 exactly as written** cuando los corchetes o las llaves son parte del nombre.
 
@@ -170,7 +170,7 @@ estado `.kget` de una descarga turbo) en lugar de empezar de nuevo.
 
 ## Programación y ancho de banda
 
-**Start** en la fila de agregar retrasa una descarga: la tarjeta dice "Starts 03:00" (Queued) y la descarga espera en
+**Start** en la fila de añadir retrasa una descarga: la tarjeta dice "Starts 03:00" (Queued) y la descarga espera en
 la cola hasta esa hora. Una descarga programada que vuelve
 [después de reiniciar](#descargas-sin-terminar-después-de-reiniciar) aparece como Paused: Resume mantiene la hora si
 todavía no llegó.
@@ -255,7 +255,7 @@ les ponen etiquetas por dominio, extensión, categoría, protocolo, tipo MIME, p
   consulta al servidor, así que las reglas por tipo MIME o tamaño nunca coinciden en la prueba.
 
 Los cambios se guardan en `config.json` al momento. Si las reglas cambiaron fuera de la app desde que la pestaña las
-leyó, el cambio se rechaza y la pestaña las recarga. Las etiquetas escritas en la fila de agregar se guardan junto
+leyó, el cambio se rechaza y la pestaña las recarga. Las etiquetas escritas en la fila de añadir se guardan junto
 con las de la regla que coincida.
 
 **Run** ejecuta un programa cuando se guarda la descarga que coincide con la regla, como `run` en `kget --rules add`.
@@ -310,7 +310,7 @@ tarjeta abre la ventana otra vez.
   como en la línea de comandos. HTTP no lee el llavero por sí solo: la ventana se abre cuando el servidor responde
   401, con la contraseña guardada ofrecida.
 - SFTP también prueba el agente SSH y tus claves antes de pedir contraseña. La primera vez que te conectas a un
-  servidor, su clave se agrega a `~/.ssh/known_hosts`; una clave que cambie después se rechaza.
+  servidor, su clave se añade a `~/.ssh/known_hosts`; una clave que cambie después se rechaza.
 
 Una contraseña escrita sin guardar queda en memoria, para esa descarga (con el daemon, en el archivo de cola privado
 del daemon hasta que se quite el trabajo). Nunca va a la lista de
@@ -331,7 +331,7 @@ propia cola.
 
 Si `kget daemon` está en ejecución cuando se abre la app, las descargas van a la cola del daemon: la barra lateral
 dice "Downloads run in the daemon", y las descargas siguen con la ventana y la app cerradas. Los trabajos del
-daemon en cola, en curso y terminados aparecen como tarjetas, incluidos los agregados por otros clientes, como
+daemon en cola, en curso y terminados aparecen como tarjetas, incluidos los añadidos por otros clientes, como
 `kget queue add`.
 
 - La app nunca inicia el daemon. Inícialo con `kget daemon` antes de abrir la app (ver

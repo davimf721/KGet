@@ -8,7 +8,7 @@ no Windows. No macOS, use o app nativo (`KGet-<versão>-macOS-Native.dmg`).
 
 O app está em inglês; os nomes de botões e campos aparecem aqui como na tela.
 
-<!-- SCREENSHOT: desktop-main.png: the main window with a few downloads (one running, one completed) -->
+![A janela principal: a barra lateral, o campo de URL e os cards de download](../docs/images/desktop-main-light.png)
 
 - [Instalação](#instalação)
 - [A janela principal](#a-janela-principal)
