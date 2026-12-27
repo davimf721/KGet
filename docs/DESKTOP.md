@@ -116,6 +116,9 @@ The row under the field sets the download:
   [Scheduling](#scheduling-and-bandwidth)).
 - **Tags**: comma-separated, recorded in the history like `--tag`.
 - For a torrent, **Choose files...** (see [Torrents](#torrents)).
+- For an `http` or `https` link to a `.zip`, **Show files...** lists what is inside, with the size of each file and
+  the total, without downloading the archive. **Cancel** stops the reading. The preview was contributed by
+  [yehia2amer](https://github.com/yehia2amer) ([#16](https://github.com/davimf721/KGet/pull/16)).
 
 ### Links with a pattern
 

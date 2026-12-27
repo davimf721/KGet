@@ -31,6 +31,8 @@ mod torrents;
 
 #[path = "gui_when_done.rs"]
 mod when_done;
+#[path = "gui_zip.rs"]
+mod zip;
 
 /// Tray icon on Linux and Windows; elsewhere a stand-in that is never created.
 #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -1412,6 +1414,8 @@ pub struct KGetGui {
     chosen_files: Option<torrents::Chosen>,
     /// The "Choose files" window, while open
     file_picker: Option<torrents::FilePicker>,
+    /// The "Files in the ZIP" window, while open
+    zip_files: Option<zip::ZipFiles>,
     filter: DownloadFilter,
     /// Height of each card when last drawn: those out of sight only take
     /// their space (a pattern can add thousands)
@@ -1519,6 +1523,7 @@ impl KGetGui {
             pattern: pattern::Pattern::new(),
             chosen_files: None,
             file_picker: None,
+            zip_files: None,
             filter: DownloadFilter::All,
             card_heights: HashMap::new(),
             daemon: None,
@@ -2044,6 +2049,16 @@ impl KGetGui {
             config,
             self.chosen_files.as_ref(),
         ));
+    }
+
+    /// The one ZIP on the web that the URL field stands for, if it does.
+    fn zip_link(&self) -> Option<String> {
+        let link = match self.pattern.found() {
+            pattern::Found::Plain => self.url.trim(),
+            pattern::Found::One(link) => link,
+            pattern::Found::Many(_) | pattern::Found::Invalid(_) => return None,
+        };
+        zip::is_zip_link(link).then(|| link.to_string())
     }
 
     /// Start the files a pattern stands for, the first one first.
@@ -3071,6 +3086,19 @@ impl KGetGui {
                     });
                 }
 
+                // ZIP row
+                if let Some(link) = self.zip_link() {
+                    ui.add_space(8.0);
+                    if ui
+                        .button("Show files...")
+                        .on_hover_text("See what is inside the ZIP without downloading it")
+                        .clicked()
+                    {
+                        let config = kget::Config::load().unwrap_or_default();
+                        self.zip_files = Some(zip::ZipFiles::open(&link, config));
+                    }
+                }
+
                 // SHA256 row: of one file, so not offered for several
                 let one = !matches!(self.pattern.found(), pattern::Found::Many(_));
                 if (self.verify_iso && one) || !self.expected_sha256.is_empty() {
@@ -3873,6 +3901,11 @@ impl eframe::App for KGetGui {
                 Some(torrents::PickerOutcome::Closed) => self.file_picker = None,
                 None => {}
             }
+        }
+
+        // "Files in the ZIP" window
+        if self.zip_files.as_mut().is_some_and(|z| !z.show(ctx, &c)) {
+            self.zip_files = None;
         }
 
         // "When the queue finishes" window
@@ -5330,6 +5363,75 @@ mod tests {
             }
         });
         assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// The button of a ZIP, and its window with names longer than it.
+    #[test]
+    fn the_files_of_a_zip_fit_the_window_at_every_size() {
+        let mut wrong = Vec::new();
+        at_every_size(|screen, at| {
+            screen.gui.url = "https://example.com/a.zip".into();
+            let out = screen.settled();
+            wrong.extend(screen.too_wide(&out).iter().map(|w| format!("{at}: {w}")));
+            if !(screen.widgets(&out).iter()).any(|(t, _)| t == "Show files...") {
+                wrong.push(format!("{at}: no button"));
+            }
+            screen.size.y = 560.0;
+            let mut files = vec![zip::tests::entry(&"long-folder/".repeat(20), 1)];
+            files[0].is_directory = false;
+            files.extend((0..5000).map(|i| zip::tests::entry(&format!("f{i}.txt"), 1024)));
+            screen.gui.zip_files = Some(zip::tests::window_with(files));
+            let out = screen.settled();
+            let seen: Vec<_> = (out.shapes.iter())
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => {
+                        Some((t.galley.text().to_string(), t.visual_bounding_rect()))
+                    }
+                    _ => None,
+                })
+                .collect();
+            let find = |start: &str| seen.iter().find(|(t, _)| t.starts_with(start));
+            let screen_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, screen.size);
+            for text in [
+                "Files in the ZIP",
+                "long-folder/",
+                "f0.txt",
+                "5001 files",
+                "Close",
+            ] {
+                match find(text) {
+                    Some((_, r)) if screen_rect.contains_rect(*r) => {}
+                    other => wrong.push(format!("{at}: {text}: {other:?}")),
+                }
+            }
+            let name = find("long-folder/").unwrap().1;
+            let on_name = seen
+                .iter()
+                .filter(|(t, r)| *t == format_bytes(1) && r.y_range().contains(name.center().y));
+            if on_name.clone().count() != 1 || on_name.clone().any(|(_, r)| r.min.x < name.max.x) {
+                wrong.push(format!("{at}: the size is not beside the name"));
+            }
+            if seen.iter().filter(|(t, _)| t.ends_with(".txt")).count() > 40 {
+                wrong.push(format!("{at}: draws files out of sight"));
+            }
+        });
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
+    fn a_pattern_of_several_zips_has_no_list_of_files() {
+        let _lock = TEST_CONFIG_DIR.lock().unwrap_or_else(|e| e.into_inner());
+        let mut screen = AppScreen::new([1280.0, 800.0], 1.0);
+        let mut link = |url: &str| {
+            screen.gui.url = url.into();
+            screen.settled();
+            screen.gui.zip_link()
+        };
+        assert_eq!(link("https://e.com/f[1-3].zip"), None);
+        assert_eq!(link("https://e.com/a.iso"), None);
+        let escaped = link(r"https://e.com/f\[1\].zip");
+        assert_eq!(escaped.as_deref(), Some("https://e.com/f[1].zip"));
+        assert!(link(" https://e.com/a.zip ").is_some());
     }
 
     /// A screen whose worker is the test, saving into `folder`.
