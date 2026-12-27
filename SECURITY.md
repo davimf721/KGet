@@ -21,16 +21,17 @@ not reachable in KGet's dependency graph. The narrowly scoped `audit.toml`
 exception is intentional, and must be removed when librqbit updates its uTP
 dependency.
 
-On Linux, KGet talks to D-Bus through `zbus` 5.19.0, for which
+On Linux, the tray icon and the support for screen readers of the desktop app talk
+to D-Bus through `zbus` 5.19.0, for which
 [RUSTSEC-2026-0724](https://rustsec.org/advisories/RUSTSEC-2026-0724) (medium,
 5.5) is listed: a message with an unknown header field or flag makes the
 program stop reading from the bus. Current versions of both common buses,
-`dbus-daemon` and `dbus-broker`, let such messages through. The tray icon, the
-notifications, the saved passwords and the support for screen readers of that
-running KGet then stop working until it is started again. It gives no access to
-files, passwords or downloads. KGet uses only the buses of the user's own
-session, where the sender is a program of the same user, and never the system
-bus. macOS and Windows are not affected.
+`dbus-daemon` and `dbus-broker`, let such messages through. The tray icon and the
+support for screen readers of that running KGet then stop working until it is
+started again. It gives no access to files, passwords or downloads. KGet uses
+only the buses of the user's own session, where the sender is a program of the
+same user, and never the system bus. The `kget` command, macOS and Windows are
+not affected.
 
 The fix is only in `zbus` 6.9.0, and there is no fixed 5.x. The newest
 `tray-icon` (0.29.0) and `egui` (0.38.1, through `accesskit_unix` 0.24.2) still
