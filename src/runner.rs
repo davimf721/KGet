@@ -1568,6 +1568,8 @@ pub(crate) struct Placed {
     /// `overwrite` was asked for in the folder of a rule: that includes a
     /// file whose name only the server tells
     pub(crate) asked: bool,
+    /// Reserves a free name in the queue, next to the path it gets
+    pub(crate) free: Arc<dyn Fn(&Path) -> PathBuf + Send + Sync>,
 }
 
 /// Asked by the engines for the final path right before a complete file takes
@@ -1585,9 +1587,10 @@ pub(crate) struct FinalName {
 impl FinalName {
     pub(crate) fn choose(&self, path: &Path) -> PathBuf {
         let path = match crate::jobs::file_mark(path) {
-            Some(there) if !self.may_replace(path, &there) => {
-                utils::numbered_path(path, |p| p.exists() || crate::jobs::has_part(p))
-            }
+            Some(there) if !self.may_replace(path, &there) => match &self.placed {
+                Some(placed) => (placed.free)(path),
+                None => utils::numbered_path(path, |p| p.exists() || crate::jobs::has_part(p)),
+            },
             _ => path.to_path_buf(),
         };
         *self.chosen.lock().unwrap_or_else(|e| e.into_inner()) = Some(path.clone());

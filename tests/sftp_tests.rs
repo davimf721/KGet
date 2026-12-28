@@ -339,7 +339,8 @@ fn sftp_pause_cancel_and_resume_against_a_local_sshd() {
     for (id, want) in ids.into_iter().zip([&data, &reversed]) {
         let info = two.wait(id, Some(Duration::from_secs(90))).unwrap();
         assert_eq!(info.state, DownloadState::Completed, "{:?}", info.error);
-        assert!(std::fs::read(info.path.unwrap()).unwrap() == *want);
+        let path = info.path.unwrap();
+        assert!(std::fs::read(&path).unwrap() == *want, "{path}");
     }
     assert_eq!(std::fs::read(&out).unwrap(), b"theirs");
 

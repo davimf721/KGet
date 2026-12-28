@@ -632,6 +632,18 @@ impl State {
         path
     }
 
+    /// The complete file of job `id` may not take the name `path`: returns a
+    /// free one, which is now its own. Another job may have reserved a name
+    /// and not written yet, or finish at this moment.
+    fn reserve_free(&mut self, id: JobId, path: &Path, folder: &Path) -> PathBuf {
+        let Some(job) = self.jobs.get(&id).map(|e| e.info.job.clone()) else {
+            return path.to_path_buf();
+        };
+        let (key, free) = self.free_name(id, &job, path, folder, true);
+        self.rename(id, key, free.clone());
+        free.map_or(path.to_path_buf(), PathBuf::from)
+    }
+
     /// Take `id` out of the run queue and the schedule.
     fn dequeue(&mut self, id: JobId) {
         self.queue.retain(|q| *q != id);
@@ -676,7 +688,7 @@ fn is_organized(job: &DownloadJob) -> bool {
 }
 
 /// Tells the file at `path` from any other that is there later: its size, the
-/// time it was last written and, on Unix, its number on the disk. A rename
+/// time it was last written and its number on the disk. A rename
 /// keeps them. `None` when there is no file.
 pub(crate) fn file_mark(path: &Path) -> Option<String> {
     let meta = match std::fs::metadata(path) {
@@ -693,11 +705,38 @@ pub(crate) fn file_mark(path: &Path) -> Option<String> {
         use std::os::unix::fs::MetadataExt;
         format!("{}-{}", meta.dev(), meta.ino())
     };
-    #[cfg(not(unix))]
-    let number = (meta.created().ok())
-        .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
-        .map_or(0, |at| at.as_nanos());
+    #[cfg(windows)]
+    let Some(number) = file_number(path) else {
+        return Some(String::new());
+    };
+    #[cfg(not(any(unix, windows)))]
+    let number = 0;
     Some(format!("{}-{written}-{number}", meta.len()))
+}
+
+/// The volume and the number of a file. Not the creation date: Windows gives a
+/// file the date of the one that had its name moments before.
+#[cfg(windows)]
+fn file_number(path: &Path) -> Option<String> {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, GetFileInformationByHandle,
+    };
+    // No access asked for: it works while another program has the file open.
+    // The flag is for folders.
+    let file = std::fs::OpenOptions::new()
+        .access_mode(0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+        .ok()?;
+    // SAFETY: a plain C struct, valid when zeroed.
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: the handle is open and `info` is writable.
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
+    (ok != 0).then(|| {
+        let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+        format!("{}-{index}", info.dwVolumeSerialNumber)
+    })
 }
 
 /// Is the file with the mark `there` the one that `expected` marks?
@@ -1454,7 +1493,17 @@ impl Inner {
                 let own = (mark.clone())
                     .filter(|own| there.as_deref().is_some_and(|m| is_marked(m, Some(own))));
                 before.replace(Some((file.clone(), own)));
-                Some(runner::Placed { file, mark, asked })
+                let inner = self.clone();
+                let free = Arc::new(move |path: &Path| {
+                    let folder = utils::real_folder(path);
+                    inner.lock().reserve_free(id, path, &folder)
+                });
+                Some(runner::Placed {
+                    file,
+                    mark,
+                    asked,
+                    free,
+                })
             };
             let reserve = |path: &Path| {
                 let folder = utils::real_folder(path);
@@ -1641,6 +1690,31 @@ mod tests {
     use serde_json::{Value, json};
 
     fn assert_send_sync<T: Send + Sync>() {}
+
+    /// A file keeps its mark when it is renamed, also to the name of one that
+    /// was deleted a moment before, and no other file has it.
+    #[test]
+    fn a_mark_follows_the_file_and_only_that_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let [a, b, link] = ["a", "b", "link"].map(|n| dir.path().join(n));
+        std::fs::write(&a, "same").unwrap();
+        let mark = file_mark(&a).unwrap();
+        std::fs::hard_link(&a, &link).unwrap();
+        assert_eq!(file_mark(&link).as_ref(), Some(&mark));
+        // `a` is replaced by a copy with the same size and date.
+        let date = std::fs::metadata(&a).unwrap().modified().unwrap();
+        std::fs::write(&b, "same").unwrap();
+        let open = std::fs::File::options().write(true).open(&b).unwrap();
+        open.set_modified(date).unwrap();
+        drop(open);
+        std::fs::rename(&b, &a).unwrap();
+        assert_ne!(file_mark(&a).as_ref(), Some(&mark));
+        // The first file comes back.
+        std::fs::remove_file(&a).unwrap();
+        assert_eq!(file_mark(&a), None);
+        std::fs::rename(&link, &a).unwrap();
+        assert_eq!(file_mark(&a).as_ref(), Some(&mark));
+    }
 
     #[test]
     fn manager_is_send_sync() {

@@ -2147,6 +2147,60 @@ mod tests {
         }
     }
 
+    /// Another program takes the name of the first job, and the second one has
+    /// the next name but wrote nothing yet: that one is not free either.
+    #[test]
+    fn the_last_free_name_is_not_one_that_another_job_reserved() {
+        let (s, dir) = service();
+        let file = dir.path().join("f.bin");
+        let theirs = file.clone();
+        let wait = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let hold = wait.clone();
+        let u = site(
+            move |path| {
+                let second = path.starts_with("/b/");
+                for _ in 0..4_000 {
+                    if !second || !hold.load(std::sync::atomic::Ordering::SeqCst) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                (vec![path.as_bytes()[1]; 300_000], None)
+            },
+            move |path| {
+                if path.starts_with("/a/") {
+                    let part = crate::download::part_path_for(&theirs);
+                    until("the .part", || part.exists());
+                    until("the second job", || theirs.with_file_name("go").exists());
+                    std::fs::write(&theirs, "theirs").unwrap();
+                }
+            },
+        );
+        let m = &s.inner.manager;
+        let submit = |site: &str| {
+            let p = json!({ "url": format!("{u}/{site}/f.bin"), "retries": 1 });
+            s.handle("submit", p).unwrap()["id"].as_u64().unwrap()
+        };
+        let done = |id: u64, name: &str, byte: u8| {
+            let done = m.wait(id, Some(Duration::from_secs(20))).unwrap();
+            assert_eq!(done.state, DownloadState::Completed, "{:?}", done.error);
+            let path = PathBuf::from(done.path.unwrap());
+            assert_eq!(path.file_name().unwrap(), name);
+            assert!(std::fs::read(&path).unwrap() == vec![byte; 300_000]);
+        };
+        let first = submit("a");
+        until("it runs", || crate::download::part_path_for(&file).exists());
+        let second = submit("b");
+        until("it runs", || {
+            m.get(second).unwrap().state == DownloadState::Running
+        });
+        std::fs::write(dir.path().join("go"), "").unwrap();
+        done(first, "f (2).bin", b'a');
+        wait.store(false, std::sync::atomic::Ordering::SeqCst);
+        done(second, "f (1).bin", b'b');
+        assert_eq!(std::fs::read(&file).unwrap(), b"theirs");
+    }
+
     /// `overwrite` with a checksum, and another program puts a new file there
     /// during the download: the copy of the first file does not come back
     /// over it.
