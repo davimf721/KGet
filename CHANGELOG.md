@@ -15,6 +15,8 @@ from the links that are already saved there. **This cannot be undone.** To keep 
 are in the Upgrade notes below. KGet 1.9 has no command for this.
 Leia em português: [CHANGELOG.pt-BR](https://github.com/davimf721/KGet/blob/main/translations/CHANGELOG.pt-BR.md).
 Lee en español: [CHANGELOG.es](https://github.com/davimf721/KGet/blob/main/translations/CHANGELOG.es.md).
+**1.10.0 also fixes a loss of files that affects versions 1.8.0 to 1.9.3:** a download in the background queue could
+replace another file with the same name, or mix with it. The Upgrade notes say which files to check.
 Also new: the apps for macOS, Windows and Linux update themselves from their own window, downloads in the macOS app go
 on with the window closed, links with a pattern and the content of a ZIP are shown before the download, and torrents
 no longer stay at 0% in silence.
@@ -185,9 +187,36 @@ no longer stay at 0% in silence.
   the download could stay at 0 B/s. KGet now waits longer for a peer's turn, connects again when that is safe, and
   says why it is waiting (`stall` in the `torrent_stats` event of `--jsonl`, and in the terminal UI). Diagnosed by
   [Zaick99](https://github.com/Zaick99).
+- **macOS app, name of the file:** when a download starts with another file name, such as
+  `file (1).zip`, because its own is taken, the list shows the right file at once. It could
+  show the file of the other download until the new one paused or finished.
 - **macOS app:** Esc in the question about removing a download now only cancels; it could take the download off the
   list. A long error can be read whole (point at it), selected and copied (**Copy Error** in the menu), the menu bar
   panel shows the progress of a checksum, and a failed download in the history no longer says "Zero KB".
+- **A download could replace the file of another one, in versions 1.8.0 to 1.9.3 too:** it happened in the background
+  queue with two links that have the same file name: pause the first one, let the second finish, and resume the first,
+  which was written over the file of the second. If you did this, check those files. Now a paused download keeps its
+  name, two programs that add downloads at the same moment never get the same one, and an HTTP, FTP, SFTP or WebDAV
+  download leaves the file that is already there alone, unless it is its own or replacing it was asked for. In a queue
+  saved by an older version, a download that finds a file with its name on the disk gets a new name. A rare case is
+  left for 1.10.1: a file that another program creates with the same name almost at the instant KGet gives the
+  download its final name is still replaced. So may be one written there after the download started, if the background
+  service is killed while the download is still connecting.
+- **With a smart rule that chooses the folder, a turbo, FTP or SFTP download could replace a file that was already
+  there, in versions 1.8.0 to 1.9.3 too:** it happened in the background queue, with no pause or failure, when that
+  folder had a file with the same name. With a wrong checksum, the old file could be deleted. If you use rules that
+  choose the folder, check those files. Now the download gets a free name, such as `file (1).zip`, as a simple HTTP
+  download already did. The same goes for a duplicate saved as a link, and for library users who ask for
+  `OverwritePolicy::Rename`.
+- **Two downloads with the same file name at the same time could mix their data, in versions 1.8.0 to 1.9.3 too:** it
+  happened in the background queue, with a smart rule that chooses the folder and simple HTTP downloads: both wrote to
+  one partial file, so one ended as completed with the wrong content and the other failed. If you did this, download
+  those files again. Now the queue reserves the name before anything is written, also when the server gives it.
+- **An FTP or SFTP file could get data of another one, in versions 1.8.0 to 1.9.3 too:** when a download was cancelled
+  or failed half way, and one with the same file name from another server was paused before it started and then
+  resumed, it went on from the partial file of the first, and ended as completed with the wrong content. If you did
+  this, download that file again. A download that wrote nothing yet now always starts from the beginning, and a
+  cancelled or failed one keeps its name while its partial file is there.
 
 ### Security
 - **Hide secrets in links, in the apps:** a setting in **Privacy**, on by default. A download whose link was saved
@@ -246,6 +275,20 @@ no longer stay at 0% in silence.
   the wrong place, it cleans nothing until you correct it. Then update right away: KGet 1.9 does not know this setting,
   and `--save-config` or `config set` in its interactive mode write the file without it. After updating,
   `kget config set privacy.hide_link_secrets false` does the same, but only for new links.
+- **Check your files if you used the background queue in 1.8.0 to 1.9.3.** In the cases below, a file could be
+  lost or end with the wrong content, and KGet did not say so:
+  - **Rules that choose the folder:** a turbo, FTP or SFTP download could replace a file with the same name that was
+    already in that folder, even one that did not come from KGet. With a wrong checksum, the old file could be deleted.
+  - **Rules that choose the folder, two downloads at once:** two simple HTTP downloads with the same file name could mix
+    their data. One ended as completed with the wrong content, and the other failed.
+  - **A paused download:** when resumed, it could replace the finished file of another with the same file name.
+  - **A paused FTP or SFTP download:** when resumed, it could go on from the partial file of another with the same
+    file name that was cancelled or failed, and end as completed with the wrong content.
+
+  This version fixes all of them, but cannot bring back or repair those files: download them again, or restore them from
+  a backup. Two rare cases are left for 1.10.1. A file with the same name can still be replaced if another program
+  creates it almost at the instant KGet gives the download its final name, or if it is written there after the download
+  started and the background service is killed while the download is still connecting. The details are under Fixed.
 - **Rules that run a command:** `{url}` now has `***` in place of the secret of a link. A script that used it to
   download the file again needs the link from somewhere else, or this setting off.
 - **Desktop apps:** 1.9.3 cannot update itself from its own window yet, so install this version once by hand. On macOS,
@@ -254,8 +297,9 @@ no longer stay at 0% in silence.
 - **Daemon:** if you use `kget daemon`, restart it after updating: `kget daemon stop`, then `kget daemon`. A daemon that
   still runs 1.9 goes on saving whole links in the history.
 - **Library (breaking):** `Config`, `TorrentConfig`, `BandwidthConfig`, `TorrentStats`, `JobInfo`, `HistoryEntry` and
-  `cli::DoctorBandwidth` have new public fields, and so does `JsonEvent::Saved` (`kept_existing`). Code that builds one
-  of them field by field, or matches `Saved` without `..`, no longer compiles. `KgetError` has a new variant,
+  `cli::DoctorBandwidth` have new public fields, and so does `JsonEvent::Saved` (`kept_existing`). The one of `JobInfo`
+  that says which file a job may replace is `replaces`; use `None` when you build it by hand. Code that builds one of
+  them field by field, or matches `Saved` without `..`, no longer compiles. `KgetError` has a new variant,
   `LinkSecretRemoved`, and so does `UpdateEvent`, `UpdateReady`: a `match` on them without a `_` arm no longer compiles
   either.
 

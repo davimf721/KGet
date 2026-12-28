@@ -13,6 +13,9 @@ y este proyecto se adhiere al [Versionado Semántico](https://semver.org/spec/v2
 los enlaces que ya están guardados allí. **No se puede deshacer.** Para conservar esos enlaces, cierra KGet y pon la
 línea `"privacy": {"hide_link_secrets": false}` en `config.json` antes de actualizar; dónde está ese archivo, y los
 demás pasos, están en las Notas de actualización, más abajo. KGet 1.9 no tiene un comando para esto.
+**La 1.10.0 también corrige una pérdida de archivos que afecta a las versiones 1.8.0 a 1.9.3:** una descarga de la cola
+en segundo plano podía reemplazar otro archivo con el mismo nombre, o mezclarse con él. Las Notas de actualización dicen
+qué archivos revisar.
 También hay novedades: las apps de macOS, Windows y Linux se actualizan desde su propia ventana, las descargas de la app
 de macOS siguen con la ventana cerrada, los enlaces con patrón y el contenido de un ZIP se ven antes de la descarga, y
 los torrents ya no se quedan en 0% sin explicación.
@@ -194,9 +197,38 @@ los torrents ya no se quedan en 0% sin explicación.
   responder, la descarga podía quedarse en 0 B/s. Ahora KGet espera más su turno, se conecta otra vez cuando es seguro
   y dice por qué espera (`stall` en el evento `torrent_stats` de `--jsonl`, y en la interfaz de terminal).
   Diagnóstico de [Zaick99](https://github.com/Zaick99).
+- **App de macOS, nombre del archivo:** cuando una descarga empieza con otro nombre de archivo,
+  como `archivo (1).zip`, porque el suyo está ocupado, la lista muestra el archivo correcto al
+  momento. Podía mostrar el archivo de la otra descarga hasta que la nueva se pausaba o terminaba.
 - **App de macOS:** Esc en la pregunta sobre quitar una descarga ahora solo cancela; antes podía quitarla de la lista.
   Un error largo se puede leer entero (apunta a él), seleccionar y copiar (**Copy Error** en el menú), el panel de la
   barra de menús muestra el avance de un checksum, y una descarga fallida en el historial ya no dice "Zero KB".
+- **Una descarga podía reemplazar el archivo de otra, también en las versiones 1.8.0 a 1.9.3:** ocurría en la cola en
+  segundo plano, con dos enlaces que tienen el mismo nombre de archivo: pausar la primera, dejar que la segunda
+  termine y reanudar la primera, que se escribía sobre el archivo de la segunda. Si hiciste esto, revisa esos
+  archivos. Ahora una descarga en pausa conserva su nombre, dos programas que añaden descargas a la vez nunca reciben
+  el mismo, y una descarga HTTP, FTP, SFTP o WebDAV no toca el archivo que ya está allí, salvo que sea el suyo o que
+  se haya pedido reemplazarlo. En una cola guardada por una versión anterior, una descarga que encuentra en el disco
+  un archivo con su nombre recibe otro nombre. Queda un caso raro para la 1.10.1: un archivo que otro programa crea
+  con el mismo nombre casi en el instante en que KGet da a la descarga su nombre final todavía se reemplaza. También
+  puede reemplazarse uno escrito allí después de que la descarga empezara, si el servicio en segundo plano se mata
+  mientras la descarga todavía se está conectando.
+- **Con una regla inteligente que elige la carpeta, una descarga turbo, FTP o SFTP podía reemplazar un archivo que ya
+  estaba allí, también en las versiones 1.8.0 a 1.9.3:** ocurría en la cola en segundo plano, sin pausa ni fallo,
+  cuando la carpeta tenía un archivo con el mismo nombre. Con una suma de verificación incorrecta, el archivo antiguo
+  podía borrarse. Si usas reglas que eligen la carpeta, revisa esos archivos. Ahora la descarga recibe un nombre
+  libre, como `archivo (1).zip`, como ya hacía la descarga HTTP simple. Lo mismo vale para un duplicado guardado como
+  enlace y para quien usa la biblioteca con `OverwritePolicy::Rename`.
+- **Dos descargas con el mismo nombre de archivo a la vez podían mezclar sus datos, también en las versiones 1.8.0 a
+  1.9.3:** ocurría en la cola en segundo plano, con una regla inteligente que elige la carpeta y descargas HTTP
+  simples: las dos escribían en un solo archivo parcial, así que una terminaba como completada con el contenido
+  equivocado y la otra fallaba. Si hiciste esto, descarga esos archivos de nuevo. Ahora la cola reserva el nombre
+  antes de escribir nada, también cuando lo da el servidor.
+- **Un archivo de FTP o SFTP podía recibir datos de otro, también en las versiones 1.8.0 a 1.9.3:** cuando una
+  descarga se cancelaba o fallaba a medias, y otra con el mismo nombre de archivo y otro servidor se pausaba antes de
+  empezar y luego se reanudaba, seguía desde el archivo parcial de la primera y terminaba como completada, con el
+  contenido equivocado. Si hiciste esto, descarga ese archivo de nuevo. Una descarga que aún no escribió nada ahora
+  siempre empieza desde el principio, y una cancelada o fallida conserva su nombre mientras exista su archivo parcial.
 
 ### Seguridad
 - **Ocultar secretos en los enlaces, en las apps:** una opción en **Privacy**, activada por defecto. Una descarga cuyo
@@ -258,6 +290,23 @@ los torrents ya no se quedan en 0% sin explicación.
   corrijas. Actualiza enseguida: KGet 1.9 no conoce esta opción, y `--save-config` o el `config set` del modo
   interactivo escriben el archivo sin ella. Después de actualizar, `kget config set privacy.hide_link_secrets false`
   hace lo mismo, pero solo para los enlaces nuevos.
+- **Revisa tus archivos si usaste la cola en segundo plano en las versiones 1.8.0 a 1.9.3.** En los casos de
+  abajo, un archivo podía perderse o terminar con el contenido equivocado, y KGet no avisaba:
+  - **Reglas que eligen la carpeta:** una descarga turbo, FTP o SFTP podía reemplazar un archivo con el mismo nombre
+    que ya estaba en esa carpeta, incluso uno que no vino de KGet. Con una suma de verificación incorrecta, el archivo
+    antiguo podía borrarse.
+  - **Reglas que eligen la carpeta, dos descargas a la vez:** dos descargas HTTP simples con el mismo nombre de archivo
+    podían mezclar sus datos. Una terminaba como completada con el contenido equivocado, y la otra fallaba.
+  - **Una descarga en pausa:** al reanudarla, podía reemplazar el archivo terminado de otra con el mismo nombre de
+    archivo.
+  - **Una descarga FTP o SFTP en pausa:** al reanudarla, podía seguir desde el archivo parcial de otra con el mismo
+    nombre de archivo que se canceló o falló, y terminar como completada con el contenido equivocado.
+
+  Esta versión corrige todos ellos, pero no recupera ni repara esos archivos: descárgalos de nuevo o restáuralos de
+  una copia de seguridad. Quedan dos casos raros para la 1.10.1. Un archivo con el mismo nombre todavía puede
+  reemplazarse si otro programa lo crea casi en el instante en que KGet da a la descarga su nombre final, o si se
+  escribe allí después de que la descarga empezara y el servicio en segundo plano se mata mientras la descarga todavía
+  se está conectando. Los detalles están en Corregido.
 - **Reglas que ejecutan un comando:** `{url}` lleva ahora `***` en lugar del secreto del enlace. Un script que lo
   usaba para descargar el archivo otra vez necesita el enlace de otro lugar, o la opción desactivada.
 - **Apps de escritorio:** la 1.9.3 todavía no se actualiza desde su propia ventana, así que instala esta versión a mano
@@ -265,11 +314,12 @@ los torrents ya no se quedan en 0% sin explicación.
   sistema o ejecuta `kget update`. Las próximas versiones llegan desde la ventana de la app.
 - **Daemon:** si usas `kget daemon`, reinícialo después de actualizar: `kget daemon stop` y luego `kget daemon`. Un
   daemon que sigue con la 1.9 continúa guardando enlaces completos en el historial.
-- **Biblioteca (rompe código):** `Config`, `TorrentConfig`, `BandwidthConfig`, `TorrentStats`, `JobInfo`, `HistoryEntry`
-  y `cli::DoctorBandwidth` tienen campos públicos nuevos, y `JsonEvent::Saved` también (`kept_existing`). El código que
-  crea uno de ellos campo por campo, o que usa `Saved` en un `match` sin `..`, ya no compila. `KgetError` tiene una
-  variante nueva, `LinkSecretRemoved`, y `UpdateEvent` también, `UpdateReady`: un `match` sobre ellos sin una rama `_`
-  tampoco compila ya.
+- **Biblioteca (rompe código):** `Config`, `TorrentConfig`, `BandwidthConfig`, `TorrentStats`, `JobInfo`,
+  `HistoryEntry` y `cli::DoctorBandwidth` tienen campos públicos nuevos, y `JsonEvent::Saved` también
+  (`kept_existing`). En `JobInfo`, el que dice qué archivo puede reemplazar el trabajo es `replaces`; usa `None` si lo
+  creas a mano. El código que crea uno de ellos campo por campo, o que usa `Saved` en un `match` sin `..`, ya no
+  compila. `KgetError` tiene una variante nueva, `LinkSecretRemoved`, y `UpdateEvent` también, `UpdateReady`: un
+  `match` sobre ellos sin una rama `_` tampoco compila ya.
 
 ## [1.9.3] - 2026-12-26
 
