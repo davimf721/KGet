@@ -4,7 +4,7 @@ import XCTest
 
 /// UpdateManager against a fake kget-bin that speaks the protocol of
 /// src/app_update.rs. The real one is tested in tests/app_update_tests.rs.
-final class UpdateManagerTests: XCTestCase {
+final class UpdateManagerTests: KGetTestCase {
     private var dir: URL!
     private var suite: String!
     private var defaults: UserDefaults!
@@ -36,6 +36,10 @@ final class UpdateManagerTests: XCTestCase {
 
     private static let found = #"echo '{"v":1,"event":"update","current":"1.0.0","latest":"2.0.0","newer":true,"url":"https://example.com/v2"}'"#
     private static let ready = #"echo '{"v":1,"event":"update_ready","version":"2.0.0"}'"#
+
+    /// Condition of every loop in a fake kget-bin: the test runner is there.
+    /// An interrupted run does not reach tearDown, which removes the files.
+    private static let testsRun = "kill -0 $PPID 2>/dev/null"
 
     /// A kget-bin that records its arguments and runs `check` or `update`.
     private func fake(check: String = found, update: String = "") throws {
@@ -109,7 +113,7 @@ final class UpdateManagerTests: XCTestCase {
         XCTAssertTrue(updates.showsNotice(with: downloads.queueProblem))
 
         // Asked for while the check of the opening still runs.
-        try fake(check: "while [ ! -e go ] && [ -e args ]; do sleep 0.05; done; \(upToDate)")
+        try fake(check: "while [ ! -e go ] && [ -e args ] && \(Self.testsRun); do sleep 0.05; done; \(upToDate)")
         updates = makeManager()
         updates.check(quietly: true)
         updates.check()
@@ -134,10 +138,10 @@ final class UpdateManagerTests: XCTestCase {
         try fake(update: """
         \(Self.found)
         echo '{"v":1,"event":"progress","bytes":50,"total":100,"percent":50.0,"speed_bps":1,"eta_secs":1,"progress":0.5}'
-        while [ ! -e go ] && [ -e args ]; do sleep 0.05; done
+        while [ ! -e go ] && [ -e args ] && \(Self.testsRun); do sleep 0.05; done
         \(Self.ready)
         read line; echo "$line" > answer
-        while [ ! -e end ] && [ -e args ]; do sleep 0.05; done
+        while [ ! -e end ] && [ -e args ] && \(Self.testsRun); do sleep 0.05; done
         """)
         updates.check()
         waitFor(.available(version: "2.0.0"))
@@ -290,7 +294,7 @@ final class UpdateManagerTests: XCTestCase {
         #!/bin/sh
         trap 'sleep 0.3; echo stopped >> "\(dir.path)/runs"; exit 130' INT
         echo "run $@" >> "\(dir.path)/runs"
-        while [ -e "$0" ]; do sleep 0.05; done
+        while [ -e "$0" ] && \(Self.testsRun); do sleep 0.05; done
         """.write(to: kget, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: kget.path)
         func manager() -> DownloadManager {
@@ -332,7 +336,7 @@ final class UpdateManagerTests: XCTestCase {
         #!/bin/sh
         trap 'exit 130' INT
         echo "run $@" >> "\(dir.path)/runs"
-        while [ -e "$0" ]; do sleep 0.05; done
+        while [ -e "$0" ] && \(Self.testsRun); do sleep 0.05; done
         """.write(to: kget, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: kget.path)
         for (choice, runsAgain) in [(QuitChoice.pause, false), (.goOn, true)] {
