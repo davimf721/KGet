@@ -8,7 +8,7 @@ mod common;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::path::Path;
-use std::process::{Command, Output, Stdio};
+use std::process::{Output, Stdio};
 use tempfile::TempDir;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -72,7 +72,7 @@ fn update(server: &MockServer, exe: &Path, extra: &[&str]) -> Output {
 /// starts no package manager.
 fn update_with(server: &MockServer, exe: &Path, extra: &[&str], env: &[(&str, &Path)]) -> Output {
     let config = TempDir::new().unwrap();
-    Command::new(common::kget())
+    common::command()
         .arg("update")
         .args(extra)
         .env("KGET_TEST", "1")

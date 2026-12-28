@@ -900,6 +900,7 @@ updates the Homebrew tap. See [CONTRIBUTING.md](CONTRIBUTING.md#releasing-mainta
 ## Testing
 
 ```bash
+export KGET_CONFIG_DIR="$(mktemp -d)" # never your own configuration
 cargo test                          # all tests
 cargo test --lib --test unit_tests  # unit tests only
 cargo test --test mock_server_tests # HTTP mock server tests

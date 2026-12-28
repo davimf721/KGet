@@ -30,9 +30,8 @@ jobs:
     # Time limits in this file are several times the slowest run seen: they are
     # there to end a job that hangs, not a slow one.
     timeout-minutes: 60
-    env:
-      # Never touch a real user configuration from tests
-      KGET_CONFIG_DIR: ${{ github.workspace }}/.kget-test-config
+    # KGET_CONFIG_DIR is not set here on purpose: with KGET_TEST, a test that
+    # would open the real configuration of a developer stops and fails.
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

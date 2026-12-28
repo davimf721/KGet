@@ -58,7 +58,7 @@ fn initialize() -> Value {
 /// output line as JSON.
 fn one_shot(env: &Env, messages: &[Value]) -> Vec<Value> {
     let input: String = messages.iter().map(|m| format!("{m}\n")).collect();
-    let mut cmd = Command::new(common::kget());
+    let mut cmd = common::command();
     env.apply(&mut cmd);
     let out = AssertCommand::from_std(cmd)
         .write_stdin(input)
@@ -135,7 +135,7 @@ struct Session {
 
 impl Session {
     fn start(env: &Env) -> Self {
-        let mut cmd = Command::new(common::kget());
+        let mut cmd = common::command();
         env.apply(&mut cmd);
         let mut child = cmd
             .stdin(Stdio::piped())
@@ -324,7 +324,7 @@ fn parse_errors_keep_the_session_alive() {
         json!("not an object"),
         json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
     ];
-    let mut cmd = Command::new(common::kget());
+    let mut cmd = common::command();
     env.apply(&mut cmd);
     let text: String = format!("{}\n{{broken json\n{}\n{}\n", input[0], input[1], input[2]);
     let out = AssertCommand::from_std(cmd)

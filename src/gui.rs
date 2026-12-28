@@ -22,6 +22,34 @@ mod saved;
 /// rules) hold this lock so they never see each other's files.
 #[cfg(test)]
 static TEST_CONFIG_DIR: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// An empty configuration of its own for a test, until it is dropped. Any
+/// test that shows the window needs one: it reads the settings and the history.
+#[cfg(test)]
+struct TestConfig {
+    _dir: tempfile::TempDir,
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl TestConfig {
+    fn new() -> Self {
+        let lock = TEST_CONFIG_DIR.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        kget::config::set_config_dir_override(Some(dir.path().to_path_buf()));
+        Self {
+            _dir: dir,
+            _lock: lock,
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestConfig {
+    fn drop(&mut self) {
+        kget::config::set_config_dir_override(None);
+    }
+}
 #[path = "gui_pattern.rs"]
 mod pattern;
 #[path = "gui_privacy.rs"]
@@ -5050,7 +5078,7 @@ mod tests {
     /// names that a screen reader (and the CI's update test) reads.
     #[test]
     fn restart_to_update_orders_the_installation_and_quits() {
-        let _lock = TEST_CONFIG_DIR.lock().unwrap_or_else(|e| e.into_inner());
+        let _config = TestConfig::new();
         let dir = tempfile::tempdir().unwrap();
         let mut screen = Screen::new();
         let (to_worker, _commands) = mpsc::channel();
@@ -5385,16 +5413,13 @@ mod tests {
     const SCALES: [f32; 3] = [1.0, 1.25, 1.5];
 
     fn at_every_size(mut check: impl FnMut(&mut AppScreen, String)) {
-        let _lock = TEST_CONFIG_DIR.lock().unwrap_or_else(|e| e.into_inner());
-        let dir = tempfile::tempdir().unwrap();
-        kget::config::set_config_dir_override(Some(dir.path().to_path_buf()));
+        let _config = TestConfig::new();
         for scale in SCALES {
             for width in WIDTHS {
                 let mut screen = AppScreen::new([width, 1000.0], scale);
                 check(&mut screen, format!("{width} px at {scale}"));
             }
         }
-        kget::config::set_config_dir_override(None);
     }
 
     /// Issue #100: the URL panel was wider than the window at any size, and
@@ -5556,7 +5581,7 @@ mod tests {
     /// bottom of the sidebar can have.
     #[test]
     fn nothing_in_the_sidebar_covers_anything_else() {
-        let _lock = TEST_CONFIG_DIR.lock().unwrap_or_else(|e| e.into_inner());
+        let _config = TestConfig::new();
         let mut wrong = Vec::new();
         for scale in SCALES {
             for (height, full) in [(560.0, false), (560.0, true), (600.0, true), (680.0, true)] {
@@ -5902,7 +5927,7 @@ mod tests {
 
     #[test]
     fn a_pattern_of_several_zips_has_no_list_of_files() {
-        let _lock = TEST_CONFIG_DIR.lock().unwrap_or_else(|e| e.into_inner());
+        let _config = TestConfig::new();
         let mut screen = AppScreen::new([1280.0, 800.0], 1.0);
         let mut link = |url: &str| {
             screen.gui.url = url.into();
@@ -5920,6 +5945,7 @@ mod tests {
     /// stood still before.
     #[test]
     fn an_old_reason_does_not_come_back_with_the_download() {
+        let _config = TestConfig::new();
         let mut screen = AppScreen::new([1280.0, 800.0], 1.0);
         let link = "magnet:?xt=urn:btih:dd8255ecdc7ca55fb0bbf81323d87062db1f6d1c&dn=a";
         let mut row = DownloadItem::new(1, link.into(), String::new(), false, false, None);
@@ -5983,7 +6009,7 @@ mod tests {
 
     #[test]
     fn download_starts_every_file_of_a_pattern() {
-        let _lock = TEST_CONFIG_DIR.lock().unwrap_or_else(|e| e.into_inner());
+        let _config = TestConfig::new();
         let dir = tempfile::tempdir().unwrap();
         let (mut screen, commands) = screen_with_worker(dir.path());
         let gui = &mut screen.gui;
@@ -6047,7 +6073,7 @@ mod tests {
     /// drawn, and the list is as long as with all of them.
     #[test]
     fn only_the_cards_in_sight_are_drawn() {
-        let _lock = TEST_CONFIG_DIR.lock().unwrap_or_else(|e| e.into_inner());
+        let _config = TestConfig::new();
         let dir = tempfile::tempdir().unwrap();
         let (mut screen, commands) = screen_with_worker(dir.path());
         screen.gui.url = "https://a.example/f[00001-10000].zip".into();

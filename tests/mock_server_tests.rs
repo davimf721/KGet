@@ -1331,7 +1331,7 @@ async fn no_clobber_never_claims_a_typed_sha256() {
         let config = dir.path().join("config");
         let mine = dir.path().join("kept.bin");
         fs::write(&mine, b"the user's own file").unwrap();
-        let mut cmd = std::process::Command::new(crate::common::kget());
+        let mut cmd = crate::common::command();
         cmd.env("KGET_CONFIG_DIR", &config)
             .env("KGET_KEYCHAIN", "off")
             .arg(format!("{}/kept.bin", server.uri()))
@@ -1350,7 +1350,7 @@ async fn no_clobber_never_claims_a_typed_sha256() {
             !stdout.contains("\"verified\""),
             "turbo={turbo}: a kept file was reported as verified: {stdout}"
         );
-        let hist = std::process::Command::new(crate::common::kget())
+        let hist = crate::common::command()
             .env("KGET_CONFIG_DIR", &config)
             .env("KGET_KEYCHAIN", "off")
             .args(["--history", "--json"])

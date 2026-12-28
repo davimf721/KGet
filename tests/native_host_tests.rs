@@ -56,7 +56,7 @@ impl Dirs {
     }
 
     fn command(&self) -> Command {
-        let mut cmd = Command::new(common::kget());
+        let mut cmd = common::command();
         cmd.env("KGET_CONFIG_DIR", &self.config)
             .env("KGET_RUNTIME_DIR", &self.runtime)
             .env("KGET_NATIVE_HOST_DIR", &self.host_dir)

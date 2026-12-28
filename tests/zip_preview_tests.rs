@@ -399,7 +399,7 @@ fn cli_escapes_names_and_prints_json() {
     .build();
     std::fs::write(&path, zip).unwrap();
     let kget = || {
-        let mut cmd = Command::new(common::kget());
+        let mut cmd = Command::from_std(common::command());
         cmd.env("KGET_CONFIG_DIR", dir.path().join("config"))
             .env("KGET_KEYCHAIN", "off")
             .arg("--preview-zip");
@@ -432,9 +432,9 @@ fn cli_honours_the_timeout() {
         let _held: Vec<_> = listener.incoming().flatten().collect();
     });
     let dir = TempDir::new().unwrap();
-    let kget = common::kget(); // before the clock starts
+    common::kget(); // before the clock starts
     let started = std::time::Instant::now();
-    Command::new(kget)
+    Command::from_std(common::command())
         .env("KGET_CONFIG_DIR", dir.path())
         .env("KGET_KEYCHAIN", "off")
         .args(["--preview-zip", "--timeout", "2", &url])
@@ -570,7 +570,7 @@ fn cli_preview_follows_the_auto_referer_setting() {
     let (base, _) = serve_with_referer();
     let dir = TempDir::new().unwrap();
     let kget = |args: &[&str]| {
-        Command::new(assert_cmd::cargo::cargo_bin!("kget"))
+        Command::from_std(common::command())
             .env("KGET_CONFIG_DIR", dir.path())
             .env("KGET_KEYCHAIN", "off")
             .args(["--preview-zip", &format!("{base}/a.zip")])

@@ -497,6 +497,11 @@ pub fn set_config_dir_override(dir: Option<PathBuf>) {
 ///
 /// Honours [`set_config_dir_override`], then `KGET_CONFIG_DIR`; otherwise
 /// `<OS config dir>/kget`.
+///
+/// # Panics
+///
+/// If the last one would be used while `KGET_TEST` is set, which
+/// `.cargo/config.toml` of this repository does for everything cargo runs.
 pub fn config_dir() -> Result<PathBuf, io::Error> {
     if let Some(dir) = CONFIG_DIR_OVERRIDE
         .read()
@@ -508,9 +513,40 @@ pub fn config_dir() -> Result<PathBuf, io::Error> {
     if let Some(dir) = std::env::var_os("KGET_CONFIG_DIR").filter(|d| !d.is_empty()) {
         return Ok(PathBuf::from(dir));
     }
+    // A test that got here once cleaned the links of a real history, with no
+    // way back. Not an error: many callers go on without the directory.
+    #[cfg(test)]
+    return Ok(unit_test_dir());
+    #[cfg(not(test))]
+    if std::env::var_os(crate::system_open::TEST_ENV).is_some() {
+        refuse_real_config();
+    }
+    #[cfg(not(test))]
     dirs::config_dir()
         .map(|d| d.join("kget"))
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Not able to find config directory"))
+}
+
+#[cfg(not(test))]
+#[allow(clippy::panic)] // only under KGET_TEST: the test has to fail
+fn refuse_real_config() -> ! {
+    panic!(
+        "{} is set and KGET_CONFIG_DIR is not: a test must not open the real configuration and \
+         history of this computer. Give it a temporary directory; under `cargo run`, set \
+         KGET_CONFIG_DIR to a directory for tests",
+        crate::system_open::TEST_ENV
+    )
+}
+
+/// The configuration of the unit tests of this library: one directory for each
+/// run, in the temporary directory of the system.
+#[cfg(test)]
+fn unit_test_dir() -> PathBuf {
+    static DIR: std::sync::LazyLock<PathBuf> = std::sync::LazyLock::new(|| {
+        let dir = tempfile::Builder::new().prefix("kget-unit-").tempdir();
+        dir.unwrap().keep()
+    });
+    DIR.clone()
 }
 
 /// Held (shared) by every [`write_atomic`] in progress; taken exclusively by

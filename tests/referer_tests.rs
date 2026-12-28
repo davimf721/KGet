@@ -19,6 +19,7 @@ type Seen = Arc<Mutex<Vec<Option<String>>>>;
 
 /// Serve `SIZE` bytes with range support, or redirect everything to `target`.
 fn serve(host: &str, target: Option<String>) -> (String, Seen) {
+    common::isolate();
     let listener = TcpListener::bind((host, 0)).unwrap();
     let base = format!("http://{host}:{}", listener.local_addr().unwrap().port());
     let seen: Seen = Arc::default();
@@ -227,7 +228,7 @@ fn turned_off_sends_no_referer() {
 }
 
 fn kget(config_dir: &std::path::Path) -> Command {
-    let mut cmd = Command::new(common::kget());
+    let mut cmd = Command::from_std(common::command());
     cmd.env("KGET_CONFIG_DIR", config_dir);
     cmd.env("KGET_KEYCHAIN", "off");
     cmd

@@ -2,6 +2,8 @@
 //! query (`?token=...`) show up nowhere: not on the terminal, in `--jsonl`, in the daemon's answers, events and
 //! log, in the MCP server or in the history.
 
+mod common;
+
 use kget::daemon::client::DaemonClient;
 use kget::daemon::protocol::SubscribeParams;
 use kget::daemon::{Backend, DaemonPaths};
@@ -41,7 +43,7 @@ impl Dirs {
     }
 
     fn command(&self, args: &[&str]) -> Command {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_kget"));
+        let mut cmd = common::command();
         cmd.args(args)
             .current_dir(self.path("dl"))
             .env("KGET_CONFIG_DIR", self.path("c"))

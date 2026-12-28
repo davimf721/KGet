@@ -5,7 +5,7 @@
 mod common;
 
 use serde_json::Value;
-use std::process::{Command, Output, Stdio};
+use std::process::{Output, Stdio};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use wiremock::matchers::{header, method, path};
@@ -17,7 +17,7 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// or settings) and `KGET_UPDATE_URL` set to `url` (or unset).
 fn check(url: Option<&str>, extra: &[&str]) -> (Output, Duration) {
     let config = TempDir::new().unwrap();
-    let mut cmd = Command::new(common::kget());
+    let mut cmd = common::command();
     cmd.arg("--check-update")
         .args(extra)
         .env("KGET_CONFIG_DIR", config.path())

@@ -4,11 +4,19 @@
 //! Every test opens its own database in a temporary directory through
 //! `HistoryStore::open`, so nothing touches the user's config dir.
 
+mod common;
+
 use kget::queue::{
     EntryStatus, HistoryEntry, HistoryQuery, HistorySort, HistoryStore, MAX_ENTRIES,
     SCHEMA_VERSION, parse_date_bound,
 };
 use std::path::Path;
+
+fn open(db: impl AsRef<Path>) -> HistoryStore {
+    // It reads the privacy settings from the configuration.
+    common::isolate();
+    HistoryStore::open(db).unwrap()
+}
 
 fn entry(url: &str, status: EntryStatus, created_at: u64, bytes: Option<u64>) -> HistoryEntry {
     let mut e = HistoryEntry::new(url, "/tmp", None);
@@ -57,7 +65,7 @@ fn migrates_history_json_once_and_keeps_backup() {
     std::fs::write(dir.path().join("history.json"), json).unwrap();
     std::fs::write(dir.path().join("history.lock"), "").unwrap();
 
-    let store = HistoryStore::open(dir.path().join("history.db")).unwrap();
+    let store = open(dir.path().join("history.db"));
     let all = store.all().unwrap();
     assert_eq!(ids(&all), ["one.iso", "two.zip", "abc"], "order is kept");
     assert_eq!(all[0].bytes_total, Some(100));
@@ -72,7 +80,7 @@ fn migrates_history_json_once_and_keeps_backup() {
     drop(store);
 
     // Reopening does not import again
-    let store = HistoryStore::open(dir.path().join("history.db")).unwrap();
+    let store = open(dir.path().join("history.db"));
     assert_eq!(store.all().unwrap().len(), 3);
     drop(store);
 
@@ -86,7 +94,7 @@ fn migrates_history_json_once_and_keeps_backup() {
        "created_at":4000,"finished_at":4000,"error":null}
     ]"#;
     std::fs::write(dir.path().join("history.json"), json2).unwrap();
-    let store = HistoryStore::open(dir.path().join("history.db")).unwrap();
+    let store = open(dir.path().join("history.db"));
     assert_eq!(
         ids(&store.all().unwrap()),
         ["one.iso", "two.zip", "abc", "new.bin"]
@@ -97,7 +105,7 @@ fn migrates_history_json_once_and_keeps_backup() {
 fn corrupt_json_is_preserved_not_imported() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("history.json"), "[{broken").unwrap();
-    let store = HistoryStore::open(dir.path().join("history.db")).unwrap();
+    let store = open(dir.path().join("history.db"));
     assert!(store.all().unwrap().is_empty());
     assert!(dir.path().join("history.json.corrupt").exists());
 }
@@ -107,7 +115,7 @@ fn corrupt_database_is_moved_aside() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("history.db");
     std::fs::write(&db, vec![0x42u8; 8192]).unwrap();
-    let mut store = HistoryStore::open(&db).unwrap();
+    let mut store = open(&db);
     store
         .insert(&entry(
             "https://example.com/a",
@@ -124,7 +132,7 @@ fn corrupt_database_is_moved_aside() {
 fn schema_version_is_recorded() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("history.db");
-    drop(HistoryStore::open(&db).unwrap());
+    drop(open(&db));
     let conn = rusqlite_version(&db);
     assert_eq!(conn, SCHEMA_VERSION);
 }
@@ -138,7 +146,7 @@ fn rusqlite_version(db: &Path) -> i32 {
 #[test]
 fn extra_columns_round_trip() {
     let dir = tempfile::tempdir().unwrap();
-    let mut store = HistoryStore::open(dir.path().join("history.db")).unwrap();
+    let mut store = open(dir.path().join("history.db"));
     let mut e = entry(
         "ftp://files.example.com/pub/a.tar.gz",
         EntryStatus::Completed,
@@ -162,7 +170,7 @@ fn extra_columns_round_trip() {
 }
 
 fn sample_store(dir: &Path) -> HistoryStore {
-    let mut store = HistoryStore::open(dir.join("history.db")).unwrap();
+    let mut store = open(dir.join("history.db"));
     let day = 86_400;
     let rows = [
         (
@@ -346,7 +354,7 @@ fn delete_and_update() {
 #[test]
 fn keeps_only_the_newest_max_entries() {
     let dir = tempfile::tempdir().unwrap();
-    let mut store = HistoryStore::open(dir.path().join("history.db")).unwrap();
+    let mut store = open(dir.path().join("history.db"));
     let entries: Vec<_> = (0..MAX_ENTRIES + 5)
         .map(|i| {
             let mut e = HistoryEntry::new(&format!("https://example.com/{i}"), "/tmp", None);
@@ -370,7 +378,7 @@ fn concurrent_writers_from_many_threads() {
             std::thread::spawn(move || {
                 for i in 0..25 {
                     // A fresh connection per write, like separate processes
-                    let mut store = HistoryStore::open(&db).unwrap();
+                    let mut store = open(&db);
                     let e = HistoryEntry::new(&format!("https://example.com/{t}/{i}"), "/", None);
                     store.insert(&e).unwrap();
                     // Readers never block writers in WAL mode
@@ -382,7 +390,7 @@ fn concurrent_writers_from_many_threads() {
     for h in handles {
         h.join().unwrap();
     }
-    let store = HistoryStore::open(&db).unwrap();
+    let store = open(&db);
     let all = store.all().unwrap();
     assert_eq!(all.len(), 200);
     let mut ids: Vec<_> = all.iter().map(|e| e.id.clone()).collect();
@@ -394,7 +402,7 @@ fn concurrent_writers_from_many_threads() {
 #[test]
 fn credentials_never_reach_the_database() {
     let dir = tempfile::tempdir().unwrap();
-    let mut store = HistoryStore::open(dir.path().join("history.db")).unwrap();
+    let mut store = open(dir.path().join("history.db"));
     let mut e = HistoryEntry::new("https://alice:s3cret@example.com/f", "/tmp", None);
     assert_eq!(e.url, "https://example.com/f");
     // Even if a caller puts credentials back, insert redacts them.
