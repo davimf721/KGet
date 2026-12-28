@@ -234,6 +234,7 @@ fn sftp_pause_cancel_and_resume_against_a_local_sshd() {
     let mut config = kget::Config::default();
     config.sftp.key_path = Some(sshd_dir.join("user_key").to_string_lossy().into_owned());
     let sftp_config = config.clone();
+    let both_config = config.clone();
     let m = JobManager::with_concurrency(config, 1);
     m.set_record_history(false);
     let job = |name: &str| -> (DownloadJob, PathBuf) {
@@ -322,6 +323,25 @@ fn sftp_pause_cancel_and_resume_against_a_local_sshd() {
     for free in ["there (1).bin", "there (2).bin"] {
         assert!(std::fs::read(dl.join(free)).unwrap() == data, "{free}");
     }
+
+    // The same name at the same time, and a file that another program creates
+    // during the download.
+    let two = JobManager::with_concurrency(both_config, 2);
+    two.set_record_history(false);
+    let (j, out) = job("both.bin");
+    let mut other = j.clone();
+    other.url = other.url.replace("file.bin", "other.bin");
+    let reversed: Vec<u8> = data.iter().rev().copied().collect();
+    std::fs::write(sshd_dir.join("other.bin"), &reversed).unwrap();
+    let ids = [two.submit(j), two.submit(other)];
+    wait_for("some bytes", Duration::from_secs(30), || part_len(&out) > 0);
+    std::fs::write(&out, "theirs").unwrap();
+    for (id, want) in ids.into_iter().zip([&data, &reversed]) {
+        let info = two.wait(id, Some(Duration::from_secs(90))).unwrap();
+        assert_eq!(info.state, DownloadState::Completed, "{:?}", info.error);
+        assert!(std::fs::read(info.path.unwrap()).unwrap() == *want);
+    }
+    assert_eq!(std::fs::read(&out).unwrap(), b"theirs");
 
     // `--sha256` is computed from the file, not taken on trust (KGE-105):
     // the right hash passes, a wrong one fails and removes the file.

@@ -352,6 +352,69 @@ fn ftp_with_a_rule_keeps_the_file_and_the_partial_one_that_are_there() {
     }
 }
 
+/// Two links with one file name at the same time, and another program that
+/// creates the file of a third one while it downloads: nothing is replaced and
+/// no `.part` is shared.
+#[test]
+fn ftp_downloads_at_once_keep_their_files_and_the_one_that_appears() {
+    use kget::daemon::{PathPolicy, service::Service};
+    let sites = [b'A', b'B'].map(|b| (b, FtpServer::start(Arc::new(vec![b; SIZE]), None)));
+    for there in [true, false] {
+        let dir = TempDir::new().unwrap();
+        let m = manager();
+        let rule = serde_json::json!({
+            "name": "bins",
+            "match": { "extensions": ["bin"] },
+            "action": { "folder": "Bins" }
+        });
+        m.set_config(kget::Config {
+            rules_enabled: true,
+            rules: vec![serde_json::from_value(rule).unwrap()],
+            ..Default::default()
+        });
+        let s = Service::new(m.clone(), PathPolicy::new(dir.path(), false).unwrap());
+        let file = dir.path().join("Bins/file.bin");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        if there {
+            std::fs::write(&file, "theirs").unwrap();
+        }
+        let ids = sites.each_ref().map(|(byte, server)| {
+            let p = serde_json::json!({ "url": server.url("file.bin") });
+            (
+                *byte,
+                s.handle("submit", p).unwrap()["id"].as_u64().unwrap(),
+            )
+        });
+        for (byte, id) in ids {
+            let done = m.wait(id, Some(Duration::from_secs(30))).unwrap();
+            assert_eq!(done.state, DownloadState::Completed, "{:?}", done.error);
+            let got = std::fs::read(done.path.unwrap()).unwrap();
+            assert!(got == vec![byte; SIZE], "there: {there}, {}", byte as char);
+        }
+        if there {
+            assert_eq!(std::fs::read(&file).unwrap(), b"theirs");
+        }
+    }
+
+    let dir = TempDir::new().unwrap();
+    let m = manager();
+    let (job, file) = job(&sites[0].1, &dir, "file.bin");
+    let id = m.submit(job);
+    wait_for("some bytes", Duration::from_secs(20), || {
+        part_len(&file) > 0
+    });
+    std::fs::write(&file, "theirs").unwrap();
+    let done = m.wait(id, Some(Duration::from_secs(30))).unwrap();
+    assert_eq!(done.state, DownloadState::Completed, "{:?}", done.error);
+    assert_eq!(std::fs::read(&file).unwrap(), b"theirs");
+    let free = dir.path().join("file (1).bin");
+    assert_eq!(
+        PathBuf::from(done.path.unwrap()).file_name(),
+        free.file_name()
+    );
+    assert!(std::fs::read(&free).unwrap() == vec![b'A'; SIZE]);
+}
+
 /// `Rename` without the queue: the file is kept, and the same job run again
 /// continues the `.part` of the free name.
 #[test]

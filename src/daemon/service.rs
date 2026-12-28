@@ -1788,12 +1788,25 @@ mod tests {
         let sum = hex::encode(&<sha2::Sha256 as sha2::Digest>::digest(body.as_bytes())[..]);
         let bad = "0".repeat(64);
         for advanced in [false, true] {
-            // The answers for the checksum: none asked for, 503 or a wrong one.
-            for first in [None, Some((503, &bad)), Some((200, &bad))] {
-                let case = format!("advanced {advanced}, first try {first:?}");
+            // The first answer for the checksum (none asked for, 503 or a wrong
+            // one), and whether the link itself fails before it.
+            for (first, link_fails) in [
+                (None, false),
+                (Some((503, &bad)), false),
+                (Some((200, &bad)), false),
+                (None, true),
+            ] {
+                if advanced && link_fails {
+                    continue; // Turbo asks again after the first answer.
+                }
+                let case = format!("advanced {advanced}, {first:?}, link fails: {link_fails}");
                 let server = rt.block_on(async {
                     let server = MockServer::start().await;
-                    let mut answers = vec![("/f.zip", 200, body.clone(), u64::MAX)];
+                    let mut answers = Vec::new();
+                    if link_fails {
+                        answers.push(("/f.zip", 404, String::new(), 1));
+                    }
+                    answers.push(("/f.zip", 200, body.clone(), u64::MAX));
                     if let Some((status, sum)) = first {
                         answers.push(("/sum", status, format!("{sum}  f.zip\n"), 1));
                     }
@@ -1832,7 +1845,7 @@ mod tests {
                 let id = s.handle("submit", p).unwrap()["id"].as_u64().unwrap();
                 let m = &s.inner.manager;
                 let mut done = m.wait(id, Some(Duration::from_secs(20))).unwrap();
-                if first.is_some() {
+                if first.is_some() || link_fails {
                     assert_eq!(done.state, DownloadState::Failed, "{case}");
                     assert_eq!(std::fs::read_to_string(&file).unwrap(), "theirs", "{case}");
                     let own = done
@@ -1852,6 +1865,285 @@ mod tests {
                 assert_eq!(mine, body, "{case}");
                 assert_eq!(std::fs::read_to_string(&file).unwrap(), "theirs", "{case}");
             }
+        }
+    }
+
+    /// An HTTP server. `answer` gives the body for a path, and the name in
+    /// `Content-Disposition`. Half of a body is sent, then `half` is called
+    /// with the path, then the rest is sent.
+    fn site(
+        answer: impl Fn(&str) -> (Vec<u8>, Option<&'static str>) + Send + Sync + 'static,
+        half: impl Fn(&str) + Send + Sync + 'static,
+    ) -> String {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let (answer, half) = (Arc::new(answer), Arc::new(half));
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let (answer, half) = (answer.clone(), half.clone());
+                std::thread::spawn(move || {
+                    let mut lines = BufReader::new(stream.try_clone().unwrap())
+                        .lines()
+                        .map_while(Result::ok);
+                    let first = lines.next().unwrap_or_default();
+                    let mut words = first.split(' ');
+                    let (method, path) = (words.next().unwrap(), words.next().unwrap_or("/"));
+                    let range = (lines.by_ref().take_while(|l| !l.is_empty()))
+                        .filter_map(|l| {
+                            l.to_lowercase()
+                                .strip_prefix("range: bytes=")
+                                .map(String::from)
+                        })
+                        .last();
+                    let (body, name) = answer(path);
+                    let (mut from, mut to) = (0, body.len());
+                    if let Some((a, b)) = range.as_deref().and_then(|r| r.split_once('-')) {
+                        from = a.parse().unwrap();
+                        to = b.parse().map_or(to, |b: usize| (b + 1).min(to));
+                    }
+                    let mut head = format!(
+                        "HTTP/1.1 {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\nContent-Length: {}\r\n",
+                        if range.is_some() {
+                            "206 Partial"
+                        } else {
+                            "200 OK"
+                        },
+                        to - from
+                    );
+                    if range.is_some() {
+                        head +=
+                            &format!("Content-Range: bytes {from}-{}/{}\r\n", to - 1, body.len());
+                    }
+                    if let Some(name) = name {
+                        head +=
+                            &format!("Content-Disposition: attachment; filename=\"{name}\"\r\n");
+                    }
+                    let _ = stream.write_all((head + "\r\n").as_bytes());
+                    if method == "HEAD" {
+                        return;
+                    }
+                    let mid = (from + to) / 2;
+                    let _ = stream.write_all(&body[from..mid]);
+                    half(path);
+                    let _ = stream.write_all(&body[mid..to]);
+                });
+            }
+        });
+        base
+    }
+
+    /// Waits up to 20 seconds.
+    fn until(what: &str, mut cond: impl FnMut() -> bool) {
+        let start = std::time::Instant::now();
+        while !cond() {
+            assert!(start.elapsed() < Duration::from_secs(20), "waiting: {what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// `.zip` files go to `Zips`, returned.
+    fn zips_rule(s: &Service) -> PathBuf {
+        let rule = json!({
+            "name": "zips",
+            "match": { "extensions": ["zip"] },
+            "action": { "folder": "Zips" }
+        });
+        s.inner.manager.set_config(crate::Config {
+            rules_enabled: true,
+            rules: vec![serde_json::from_value(rule).unwrap()],
+            ..Default::default()
+        });
+        let zips = s.inner.policy.root().join("Zips");
+        std::fs::create_dir_all(&zips).unwrap();
+        zips
+    }
+
+    /// The link and how it is downloaded
+    fn with_engine(engine: &str, url: String) -> Value {
+        let url = match engine {
+            "webdav" => url.replacen("http://", "webdav://", 1),
+            _ => url,
+        };
+        json!({ "url": url, "advanced": engine == "turbo", "retries": 1 })
+    }
+
+    /// The link is `get.zip`, the server calls it `report.zip`, and there is
+    /// a `report.zip` in the folder of the rule. WebDAV keeps the name of the
+    /// link.
+    #[test]
+    fn a_name_the_server_gives_does_not_replace_the_file_that_is_there() {
+        let body = Arc::new(vec![b'm'; 300_000]);
+        for engine in ["http", "webdav"] {
+            for how in ["resume asked", "failed", "paused", "overwrite asked"] {
+                let case = format!("{engine}, {how}");
+                let hold = Arc::new(std::sync::atomic::AtomicBool::new(how == "paused"));
+                let sums = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let sum = hex::encode(&<sha2::Sha256 as sha2::Digest>::digest(&body[..])[..]);
+                let (b, h) = (body.clone(), hold.clone());
+                let u = site(
+                    move |path| match path {
+                        "/sum" if sums.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 => {
+                            (format!("{}  x\n", "0".repeat(64)).into(), None)
+                        }
+                        "/sum" => (sum.clone().into(), None),
+                        _ => (b.to_vec(), Some("report.zip")),
+                    },
+                    move |_| {
+                        for _ in 0..4_000 {
+                            if !h.load(std::sync::atomic::Ordering::SeqCst) {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                    },
+                );
+                let (s, _dir) = service();
+                let zips = zips_rule(&s);
+                let theirs = zips.join("report.zip");
+                std::fs::write(&theirs, "theirs").unwrap();
+                let mut p = with_engine(engine, format!("{u}/get.zip"));
+                match how {
+                    "resume asked" => p["resume"] = true.into(),
+                    "failed" => p["checksum_url"] = format!("{u}/sum").into(),
+                    "overwrite asked" => p["overwrite"] = "overwrite".into(),
+                    _ => {}
+                }
+                let m = &s.inner.manager;
+                let id = s.handle("submit", p).unwrap()["id"].as_u64().unwrap();
+                let wait = || m.wait(id, Some(Duration::from_secs(20))).unwrap();
+                if how == "failed" {
+                    assert_eq!(wait().state, DownloadState::Failed, "{case}");
+                    m.resume(id).unwrap();
+                }
+                if how == "paused" {
+                    until("some bytes", || m.get(id).unwrap().progress.bytes > 0);
+                    m.pause(id).unwrap();
+                    hold.store(false, std::sync::atomic::Ordering::SeqCst);
+                    assert_eq!(wait().state, DownloadState::Paused, "{case}");
+                    m.resume(id).unwrap();
+                }
+                let done = wait();
+                assert_eq!(
+                    done.state,
+                    DownloadState::Completed,
+                    "{case}: {:?}",
+                    done.error
+                );
+                let path = PathBuf::from(done.path.unwrap());
+                assert!(std::fs::read(&path).unwrap() == *body, "{case}");
+                let replaced = engine == "http" && how == "overwrite asked";
+                let name = match (engine, replaced) {
+                    ("webdav", _) => "get.zip",
+                    (_, true) => "report.zip",
+                    (_, false) => "report (1).zip",
+                };
+                assert_eq!(path.file_name().unwrap(), name, "{case}");
+                if !replaced {
+                    assert_eq!(std::fs::read(&theirs).unwrap(), b"theirs", "{case}");
+                }
+                let files = std::fs::read_dir(&zips).unwrap().count();
+                let want = if replaced { 1 } else { 2 };
+                assert_eq!(files, want, "{case}: no copy or partial file is left");
+            }
+        }
+    }
+
+    /// Two links with one file name, at the same time: neither writes to the
+    /// `.part` of the other. The server sends the second half of each file
+    /// once both have the first.
+    #[test]
+    fn two_downloads_at_once_never_share_a_partial_file() {
+        for engine in ["http", "webdav", "turbo"] {
+            for (link, there) in [
+                ("f.zip", true),
+                ("f.zip", false),
+                ("get.zip", true),
+                ("get.zip", false),
+            ] {
+                if engine == "turbo" && link == "get.zip" {
+                    continue; // It takes the name from the link only.
+                }
+                let case = format!("{engine}, {link}, file there: {there}");
+                let seen = Arc::new(Mutex::new(std::collections::HashSet::new()));
+                let u = site(
+                    move |path| {
+                        let body = vec![path.as_bytes()[1]; 300_000];
+                        (body, path.ends_with("get.zip").then_some("f.zip"))
+                    },
+                    move |path| {
+                        seen.lock().unwrap().insert(path.to_string());
+                        for _ in 0..1_000 {
+                            if seen.lock().unwrap().len() == 2 {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                    },
+                );
+                let (s, _dir) = service();
+                let zips = zips_rule(&s);
+                if there {
+                    std::fs::write(zips.join("f.zip"), "theirs").unwrap();
+                }
+                let ids = ["a", "b"].map(|site| {
+                    let p = with_engine(engine, format!("{u}/{site}/{link}"));
+                    (site, s.handle("submit", p).unwrap()["id"].as_u64().unwrap())
+                });
+                for (site, id) in ids {
+                    let m = &s.inner.manager;
+                    let done = m.wait(id, Some(Duration::from_secs(20))).unwrap();
+                    assert_eq!(
+                        done.state,
+                        DownloadState::Completed,
+                        "{case}: {:?}",
+                        done.error
+                    );
+                    let got = std::fs::read(done.path.unwrap()).unwrap();
+                    assert!(got == vec![site.as_bytes()[0]; 300_000], "{case}, {site}");
+                }
+                if there {
+                    let theirs = std::fs::read(zips.join("f.zip")).unwrap();
+                    assert_eq!(theirs, b"theirs", "{case}");
+                }
+                let files = std::fs::read_dir(&zips).unwrap().count();
+                assert_eq!(files, 2 + usize::from(there), "{case}");
+            }
+        }
+    }
+
+    /// Another program creates the file while the job is downloading.
+    #[test]
+    fn a_file_created_during_the_download_is_kept() {
+        for engine in ["http", "webdav", "turbo"] {
+            let (s, dir) = service();
+            let file = dir.path().join("f.bin");
+            let theirs = file.clone();
+            let u = site(
+                |_| (vec![b'm'; 300_000], None),
+                move |_| {
+                    let part = crate::download::part_path_for(&theirs);
+                    until("the .part", || part.exists() || theirs.exists());
+                    std::fs::write(&theirs, "theirs").unwrap();
+                },
+            );
+            let p = with_engine(engine, format!("{u}/f.bin"));
+            let id = s.handle("submit", p).unwrap()["id"].as_u64().unwrap();
+            let m = &s.inner.manager;
+            let done = m.wait(id, Some(Duration::from_secs(20))).unwrap();
+            assert_eq!(
+                done.state,
+                DownloadState::Completed,
+                "{engine}: {:?}",
+                done.error
+            );
+            let path = PathBuf::from(done.path.unwrap());
+            assert_eq!(path.file_name().unwrap(), "f (1).bin", "{engine}");
+            assert!(
+                std::fs::read(&path).unwrap() == vec![b'm'; 300_000],
+                "{engine}"
+            );
+            assert_eq!(std::fs::read(&file).unwrap(), b"theirs", "{engine}");
         }
     }
 

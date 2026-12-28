@@ -50,6 +50,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use crate::download::NameStep;
+
 type BoxError = Box<dyn Error + Send + Sync>;
 
 // ============================================================================
@@ -393,19 +395,28 @@ pub fn run_job(
     ctx: &RunContext,
     reporter: &Reporter,
 ) -> Result<Outcome, BoxError> {
-    run_job_with(job, ctx, reporter, &|_| false, &|_| {})
+    run_job_with(
+        job,
+        ctx,
+        reporter,
+        &|_| None,
+        &|path| path.to_path_buf(),
+        &|_| {},
+    )
 }
 
 /// [`run_job`], with `place` called once the smart rules chose the folder and
 /// before anything is written: it may change the job's output, and returns
-/// whether it made sure that the file there may be replaced. `named` is
+/// what the job may replace there. `reserve` gets the name that the HTTP
+/// engine found out, before it writes, and returns the one to use. `named` is
 /// called when a file this job downloaded has its final name, before its
 /// checksum is known.
 pub(crate) fn run_job_with(
     job: &DownloadJob,
     ctx: &RunContext,
     reporter: &Reporter,
-    place: &dyn Fn(&mut DownloadJob) -> bool,
+    place: &dyn Fn(&mut DownloadJob) -> Option<Placed>,
+    reserve: &dyn Fn(&Path) -> PathBuf,
     named: &dyn Fn(&Path),
 ) -> Result<Outcome, BoxError> {
     let proto = job.protocol();
@@ -420,14 +431,23 @@ pub(crate) fn run_job_with(
             Ok((tags, run)) => (tags, run, Ok(())),
             Err(e) => (job.tags.clone(), None, Err(e)),
         };
+    let placed = match &rule_check {
+        Ok(()) => place(&mut job),
+        Err(_) => None,
+    };
     if rule_check.is_ok()
-        && !place(&mut job)
+        && placed.is_none()
         && needs_free_name(&job)
         && let Some(file) = target_file(&job).filter(|file| file.exists())
     {
         let free = utils::numbered_path(&file, Path::exists);
         job.output = Some(free.to_string_lossy().into_owned());
     }
+    let name = FinalName {
+        overwrite: job.overwrite == OverwritePolicy::Overwrite,
+        placed,
+        chosen: Arc::default(),
+    };
     let job = &job;
     let ctx = &ruled_ctx;
     if job.lost_link_secret() {
@@ -500,7 +520,9 @@ pub(crate) fn run_job_with(
             let mut first = None;
             let result = FirstFile::keep(job, proto).and_then(|file| {
                 first = file;
-                dispatch(job, ctx, reporter, proto, &creds, &mut kept, &mut first)
+                dispatch(
+                    job, ctx, reporter, proto, &creds, &mut kept, &mut first, &name, reserve,
+                )
             });
             let result = result.and_then(|outcome| {
                 // Before `dedupe_after`, which may put a link to an older
@@ -1066,6 +1088,7 @@ fn event_status(reporter: &Reporter) -> impl Fn(String) + Send + Sync + 'static 
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn dispatch(
     job: &DownloadJob,
     ctx: &RunContext,
@@ -1074,6 +1097,8 @@ fn dispatch(
     creds: &Arc<CredentialResolver>,
     kept: &mut bool,
     first: &mut Option<FirstFile>,
+    name: &FinalName,
+    reserve: &dyn Fn(&Path) -> PathBuf,
 ) -> Result<Outcome, BoxError> {
     let config = &ctx.config;
     let optimizer = Optimizer::from_config(config.optimization.clone())
@@ -1082,6 +1107,18 @@ fn dispatch(
     let jsonl = reporter.jsonl();
     let quiet = reporter.quiet || jsonl;
     let status = event_status(reporter);
+    // HTTP and WebDAV. The server may choose another name than the one
+    // `first` is for.
+    let mut on_name = |path: &Path, step: NameStep| {
+        if step == NameStep::Start {
+            return Ok(reserve(path));
+        }
+        let path = name.choose(path);
+        if FirstFile::needed(job, proto) && first.as_ref().is_none_or(|f| f.file != path) {
+            *first = FirstFile::keep_file(path.clone())?;
+        }
+        Ok(path)
+    };
 
     match proto {
         Protocol::HuggingFace => {
@@ -1194,7 +1231,7 @@ fn dispatch(
             )
             .with_options(options)
             .with_credentials(creds.clone())
-            .download_to_path(Some(&status))?;
+            .download_to_path_with(Some(&status), &mut on_name)?;
             Ok(Outcome::Saved(Some(path)))
         }
         Protocol::Metalink => {
@@ -1221,6 +1258,7 @@ fn dispatch(
             .with_config(config.ftp.clone())
             .with_credentials(creds.clone())
             .with_cancel_token(ctx.cancel.clone())
+            .with_final_name(name.clone())
             .with_resume(job.resume || job.overwrite != OverwritePolicy::Overwrite);
             if let Some(cb) = event_progress(reporter) {
                 dl = dl.with_progress_callback(cb);
@@ -1230,7 +1268,7 @@ fn dispatch(
                 return Ok(Outcome::Saved(Some(absolute(&output))));
             }
             dl.download()?;
-            Ok(Outcome::Saved(Some(absolute(&output))))
+            Ok(Outcome::Saved(Some(name.path(absolute(&output)))))
         }
         Protocol::Sftp => {
             let output = utils::resolve_output_path(job.output.clone(), &job.url, "sftp_output");
@@ -1248,12 +1286,13 @@ fn dispatch(
             .with_key_path(config.sftp.key_path.clone())
             .with_credentials(creds.clone())
             .with_cancel_token(ctx.cancel.clone())
+            .with_final_name(name.clone())
             .with_resume(job.resume || job.overwrite != OverwritePolicy::Overwrite);
             if let Some(cb) = event_progress(reporter) {
                 dl = dl.with_progress_callback(cb);
             }
             dl.download()?;
-            Ok(Outcome::Saved(Some(absolute(&output))))
+            Ok(Outcome::Saved(Some(name.path(absolute(&output)))))
         }
         Protocol::Torrent => {
             let output_dir = job
@@ -1388,6 +1427,7 @@ fn dispatch(
             downloader.set_extra_headers(job.headers.clone());
             downloader.set_cancel_token(ctx.cancel.clone());
             downloader.set_retries(job.retries);
+            downloader.set_final_name(name.clone());
             downloader.set_timeout_secs(job.timeout)?;
             if let Some(v) = job.http_version.or(config.optimization.http_version) {
                 downloader.set_http_version(v.ensure_available()?)?;
@@ -1402,7 +1442,7 @@ fn dispatch(
                 downloader.set_status_callback(event_status(reporter));
             }
             downloader.download()?;
-            Ok(Outcome::Saved(Some(output_abs)))
+            Ok(Outcome::Saved(Some(name.path(output_abs))))
         }
         Protocol::Http => {
             let options = DownloadOptions {
@@ -1418,20 +1458,13 @@ fn dispatch(
                 cancel: Some(ctx.cancel.clone()),
                 progress_callback: event_progress(reporter),
             };
-            // The server may choose another name than the one `first` is for.
-            let mut before_save = |path: &Path| {
-                if FirstFile::needed(job, proto) && first.as_ref().is_none_or(|f| f.file != path) {
-                    *first = FirstFile::keep_file(path.to_path_buf())?;
-                }
-                Ok(())
-            };
             let path = crate::download::download_to_path_with(
                 &job.url,
                 config.proxy.clone(),
                 optimizer,
                 options,
                 jsonl.then_some(&status as &(dyn Fn(String) + Send + Sync)),
-                &mut before_save,
+                &mut on_name,
             )?;
 
             let is_iso = path
@@ -1501,6 +1534,60 @@ fn history_url(job: &DownloadJob, proto: Protocol) -> String {
         absolute(&job.url).to_string_lossy().into_owned()
     } else {
         job.url.clone()
+    }
+}
+
+/// What a job of the queue may replace.
+#[derive(Clone)]
+pub(crate) struct Placed {
+    /// The file it is to write to
+    pub(crate) file: PathBuf,
+    /// The [`file_mark`](crate::jobs::file_mark) of the file it may replace
+    pub(crate) mark: Option<String>,
+    /// `overwrite` was asked for in the folder of a rule: that includes a
+    /// file whose name only the server tells
+    pub(crate) asked: bool,
+}
+
+/// Asked by the engines for the final path right before a complete file takes
+/// it. Whatever happened since the job started, a file that the job may not
+/// replace stays, and the new one gets a free name.
+#[derive(Clone)]
+pub(crate) struct FinalName {
+    /// Without the queue: to replace the file is the policy
+    overwrite: bool,
+    placed: Option<Placed>,
+    /// The last answer
+    chosen: Arc<Mutex<Option<PathBuf>>>,
+}
+
+impl FinalName {
+    pub(crate) fn choose(&self, path: &Path) -> PathBuf {
+        let path = match crate::jobs::file_mark(path) {
+            Some(there) if !self.may_replace(path, &there) => {
+                utils::numbered_path(path, |p| p.exists() || crate::jobs::has_part(p))
+            }
+            _ => path.to_path_buf(),
+        };
+        *self.chosen.lock().unwrap_or_else(|e| e.into_inner()) = Some(path.clone());
+        path
+    }
+
+    fn may_replace(&self, path: &Path, there: &str) -> bool {
+        let Some(placed) = &self.placed else {
+            return self.overwrite;
+        };
+        let key = |p: &Path| utils::name_key(Path::new(p.file_name().unwrap_or_default()));
+        crate::jobs::is_marked(there, placed.mark.as_deref())
+            || (placed.asked && key(path) != key(&placed.file))
+    }
+
+    /// The path the engine was told to use, else `path`.
+    fn path(&self, path: PathBuf) -> PathBuf {
+        let chosen = self.chosen.lock().unwrap_or_else(|e| e.into_inner());
+        chosen
+            .clone()
+            .map_or(path, |p| absolute(&p.to_string_lossy()))
     }
 }
 

@@ -183,23 +183,33 @@ pub fn download_to_path(
         optimizer,
         options,
         status_callback,
-        &mut |_| Ok(()),
+        &mut |path, _| Ok(path.to_path_buf()),
     )
 }
 
-/// Called with the final path of a complete file, before it is there.
-type BeforeSave<'a> = dyn FnMut(&Path) -> Result<(), Box<dyn Error + Send + Sync>> + 'a;
+/// When a [`NameHook`] is called.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NameStep {
+    /// The name is known, from the URL or the server, and nothing is written
+    Start,
+    /// The file is complete and about to take that name
+    Save,
+}
 
-/// [`download_to_path`], with `before_save` called with the final path right
-/// before the complete file takes its place: only then is the name sure, as
-/// the server may choose it. An error stops the download there.
+/// Called with the path of the file. Returns the path to use instead.
+pub(crate) type NameHook<'a> =
+    dyn FnMut(&Path, NameStep) -> Result<PathBuf, Box<dyn Error + Send + Sync>> + 'a;
+
+/// [`download_to_path`], with `on_name` called when the name is known, as the
+/// server may choose it (not when it continues a `.part`), and again right
+/// before the complete file takes its place. An error stops the download.
 pub(crate) fn download_to_path_with(
     target: &str,
     proxy: ProxyConfig,
     optimizer: Optimizer,
     options: DownloadOptions,
     status_callback: Option<&(dyn Fn(String) + Send + Sync)>,
-    before_save: &mut BeforeSave<'_>,
+    on_name: &mut NameHook<'_>,
 ) -> Result<PathBuf, Box<dyn Error + Send + Sync>> {
     let quiet_mode = options.quiet_mode;
     let max_attempts = options.retries.max(1);
@@ -434,6 +444,9 @@ pub(crate) fn download_to_path_with(
                         server_filename.as_deref(),
                     )?
                 };
+                if !append {
+                    path = on_name(&path, NameStep::Start)?;
+                }
                 if !append && path.exists() {
                     match options.overwrite {
                         OverwritePolicy::Skip => {
@@ -628,7 +641,8 @@ pub(crate) fn download_to_path_with(
         return Err(e);
     }
 
-    before_save(&final_path)?;
+    let state_path = state_path_for(&final_path);
+    let final_path = on_name(&final_path, NameStep::Save)?;
     std::fs::rename(&part_path, &final_path).map_err(|e| {
         format!(
             "Failed to move {} to {}: {}",
@@ -637,7 +651,7 @@ pub(crate) fn download_to_path_with(
             e
         )
     })?;
-    let _ = std::fs::remove_file(state_path_for(&final_path));
+    let _ = std::fs::remove_file(state_path);
     Ok(final_path)
 }
 
@@ -787,7 +801,7 @@ pub fn part_path_for(final_path: &Path) -> PathBuf {
     final_path.with_file_name(name)
 }
 
-fn is_dir_like(output: &str) -> bool {
+pub(crate) fn is_dir_like(output: &str) -> bool {
     let p = Path::new(output);
     p.is_dir() || output.ends_with('/') || output.ends_with(std::path::MAIN_SEPARATOR)
 }

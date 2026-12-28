@@ -94,6 +94,7 @@ pub struct SftpDownloader {
     optimizer: Optimizer,
     key_path: Option<PathBuf>,
     resume: bool,
+    final_name: Option<crate::runner::FinalName>,
     progress_callback: Option<ByteProgressCallback>,
     credentials: Option<Arc<CredentialResolver>>,
     cancel: Option<Arc<AtomicBool>>,
@@ -124,6 +125,7 @@ impl SftpDownloader {
             optimizer,
             key_path: None,
             resume: true,
+            final_name: None,
             progress_callback: None,
             credentials: None,
             cancel: None,
@@ -149,6 +151,12 @@ impl SftpDownloader {
         self.key_path = key_path
             .filter(|k| !k.trim().is_empty())
             .map(|k| PathBuf::from(crate::utils::expand_tilde(k.trim())));
+        self
+    }
+
+    /// Asked for the final path once the file is complete.
+    pub(crate) fn with_final_name(mut self, name: crate::runner::FinalName) -> Self {
+        self.final_name = Some(name);
         self
     }
 
@@ -385,6 +393,8 @@ impl SftpDownloader {
             )
             .into());
         }
+        let name = self.final_name.as_ref();
+        let final_path = name.map_or(final_path.clone(), |n| n.choose(&final_path));
         std::fs::rename(&part, &final_path)?;
         if let Some(cb) = &self.progress_callback {
             cb(downloaded, Some(downloaded));
@@ -393,7 +403,7 @@ impl SftpDownloader {
         progress.finish_with_message("Download complete");
 
         if !self.quiet {
-            println!("Saved to '{}'", self.output);
+            println!("Saved to '{}'", final_path.display());
         }
 
         Ok(())

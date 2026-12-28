@@ -9,7 +9,7 @@ use crate::utils::print;
 use std::error::Error;
 use std::io::{ErrorKind, Read, Write};
 use std::net::ToSocketAddrs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -74,6 +74,7 @@ pub struct FtpDownloader {
     optimizer: Optimizer,
     config: FtpConfig,
     resume: bool,
+    final_name: Option<crate::runner::FinalName>,
     progress_callback: Option<ByteProgressCallback>,
     credentials: Option<Arc<CredentialResolver>>,
     cancel: Option<Arc<AtomicBool>>,
@@ -104,6 +105,7 @@ impl FtpDownloader {
             optimizer,
             config: FtpConfig::default(),
             resume: true,
+            final_name: None,
             progress_callback: None,
             credentials: None,
             cancel: None,
@@ -127,6 +129,12 @@ impl FtpDownloader {
     /// Use the passive-mode / default-port settings from the configuration.
     pub fn with_config(mut self, config: FtpConfig) -> Self {
         self.config = config;
+        self
+    }
+
+    /// Asked for the final path once the file is complete.
+    pub(crate) fn with_final_name(mut self, name: crate::runner::FinalName) -> Self {
+        self.final_name = Some(name);
         self
     }
 
@@ -333,7 +341,11 @@ impl FtpDownloader {
         if let Some(cb) = &cb {
             cb(downloaded, Some(downloaded));
         }
-        std::fs::rename(&part, Path::new(&self.output_path))?;
+        let name = self.final_name.as_ref();
+        std::fs::rename(
+            &part,
+            name.map_or(final_path.clone(), |n| n.choose(&final_path)),
+        )?;
 
         progress.finish();
         print("Download completed successfully!", self.quiet_mode);

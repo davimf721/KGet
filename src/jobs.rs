@@ -515,7 +515,6 @@ impl State {
         let Some(entry) = self.jobs.get(&id) else {
             return;
         };
-        let waited_from = entry.waited_from;
         let foreign = there.is_some_and(|mark| !is_marked(mark, entry.info.replaces.as_deref()))
             && match job.overwrite {
                 crate::OverwritePolicy::Overwrite => true,
@@ -525,8 +524,44 @@ impl State {
         let Some(file) = runner::target_file(job) else {
             return;
         };
+        let (key, free) = self.free_name(id, job, &file, folder, foreign);
+        if let Some(free) = &free {
+            job.output = Some(free.clone());
+        }
+        // The policy for the engine. With plain HTTP the server may give
+        // another name, and `Rename` still has to look at it. But a file of
+        // the job itself is replaced, under the name it has.
+        // FTP and SFTP continue any `.part` unless the policy is `Overwrite`,
+        // and only `resume` says that it is the job's.
+        let own = there.is_some() && !foreign && free.is_none();
+        let settled = match (job.overwrite, job.protocol()) {
+            (crate::OverwritePolicy::Rename, Protocol::Ftp | Protocol::Sftp) => true,
+            (crate::OverwritePolicy::Skip, Protocol::Ftp | Protocol::Sftp) => there.is_none(),
+            (crate::OverwritePolicy::Rename, _) if own && runner::needs_free_name(job) => {
+                job.output = Some(file.to_string_lossy().into_owned());
+                true
+            }
+            _ => false,
+        };
+        if settled {
+            job.overwrite = crate::OverwritePolicy::Overwrite;
+        }
+        self.rename(id, key, free);
+    }
+
+    /// The key of `file` for [`Entry::file`], or of `name (1).ext` and that
+    /// path, when the file there is `foreign` or another job has the name.
+    fn free_name(
+        &self,
+        id: JobId,
+        job: &DownloadJob,
+        file: &Path,
+        folder: &Path,
+        foreign: bool,
+    ) -> (PathBuf, Option<String>) {
+        let waited_from = self.jobs.get(&id).map_or(0, |e| e.waited_from);
         let key_of = |p: &Path| utils::name_key(&folder.join(p.file_name().unwrap_or_default()));
-        let mut key = key_of(&file);
+        let mut key = key_of(file);
         let taken = |key: &PathBuf, path: &Path| {
             self.files.get(key, &self.jobs).any(|e| {
                 let same_url = e.info.job.url == job.url;
@@ -548,27 +583,53 @@ impl State {
             })
         };
         let mut free = None;
-        if foreign || taken(&key, &file) {
-            let path = utils::numbered_path(&file, |p| taken(&key_of(p), p) || p.exists());
+        if foreign || taken(&key, file) {
+            let path = utils::numbered_path(file, |p| taken(&key_of(p), p) || p.exists());
             key = key_of(&path);
             free = Some(path.to_string_lossy().into_owned());
         }
-        if free.is_some() {
-            job.output = free.clone();
-        }
-        // The name is settled. FTP and SFTP continue any `.part` unless the
-        // policy is `Overwrite`, and only `resume` says that it is the job's.
-        let settled = match job.overwrite {
-            crate::OverwritePolicy::Overwrite => false,
-            crate::OverwritePolicy::Rename => runner::needs_free_name(job),
-            crate::OverwritePolicy::Skip => {
-                there.is_none() && matches!(job.protocol(), Protocol::Ftp | Protocol::Sftp)
-            }
+        (key, free)
+    }
+
+    /// Running job `id` found out the name of its file, from the server or
+    /// because the queue left it to the engine, and wrote nothing yet. Two
+    /// jobs must not write to one `.part`: returns the path that is now its
+    /// own. `asked`: a file with another name than the one of
+    /// [`State::place`] may be replaced.
+    fn reserve(
+        &mut self,
+        id: JobId,
+        path: &Path,
+        folder: &Path,
+        there: Option<&str>,
+        asked: bool,
+    ) -> PathBuf {
+        let Some(entry) = self.jobs.get_mut(&id) else {
+            return path.to_path_buf();
         };
-        if settled {
-            job.overwrite = crate::OverwritePolicy::Overwrite;
+        let job = entry.info.job.clone();
+        let key = utils::name_key(&folder.join(path.file_name().unwrap_or_default()));
+        let renamed = entry.file.as_ref() != Some(&key);
+        if there.is_some() {
+            if job.overwrite == crate::OverwritePolicy::Skip {
+                return path.to_path_buf();
+            }
+            if asked && renamed {
+                entry.info.replaces = there.map(str::to_string);
+            }
         }
-        self.rename(id, key, free);
+        let foreign = there.is_some_and(|mark| !is_marked(mark, entry.info.replaces.as_deref()));
+        let (key, free) = self.free_name(id, &job, path, folder, foreign);
+        let path = free.map_or(path.to_path_buf(), PathBuf::from);
+        // A resumed job goes on under the same name.
+        let output = (renamed
+            || self
+                .jobs
+                .get(&id)
+                .is_some_and(|e| e.file.as_ref() != Some(&key)))
+        .then(|| path.to_string_lossy().into_owned());
+        self.rename(id, key, output);
+        path
     }
 
     /// Take `id` out of the run queue and the schedule.
@@ -640,7 +701,7 @@ pub(crate) fn file_mark(path: &Path) -> Option<String> {
 }
 
 /// Is the file with the mark `there` the one that `expected` marks?
-fn is_marked(there: &str, expected: Option<&str>) -> bool {
+pub(crate) fn is_marked(there: &str, expected: Option<&str>) -> bool {
     !there.is_empty() && expected == Some(there)
 }
 
@@ -653,7 +714,7 @@ fn changed_since(path: &Path, since: Option<u64>) -> bool {
 }
 
 /// The partial data of a download to `path` is there.
-fn has_part(path: &Path) -> bool {
+pub(crate) fn has_part(path: &Path) -> bool {
     crate::download::part_path_for(path).exists()
 }
 
@@ -1363,29 +1424,49 @@ impl Inner {
             #[cfg(test)]
             tests::inject_panic(&job);
             let organized = is_organized(&job);
+            // The daemon also uses `Overwrite` for a free name it chose, but
+            // then the output is a file and not a folder.
+            let asked = job.overwrite == crate::OverwritePolicy::Overwrite
+                && (organized
+                    || job
+                        .output
+                        .as_deref()
+                        .is_none_or(crate::download::is_dir_like));
             let place = |job: &mut DownloadJob| {
-                let Some(file) = runner::target_file(job) else {
-                    return false;
-                };
+                let file = runner::target_file(job)?;
                 // Not under the lock: the disk may be slow.
                 let folder = utils::real_folder(&file);
                 let there = file_mark(&file);
                 let mut st = self.lock();
                 if first
                     && organized
-                    && job.overwrite == crate::OverwritePolicy::Overwrite
+                    && asked
                     && let Some(entry) = st.jobs.get_mut(&id)
                 {
                     // Asked to replace what is in the folder of the rule.
                     entry.info.replaces = there.clone();
                 }
                 st.place(id, job, &folder, there.as_deref());
-                // Only what the job may replace is given back to it.
-                let own = (st.jobs.get(&id).and_then(|e| e.info.replaces.clone()))
-                    .filter(|own| there.as_deref().is_some_and(|m| is_marked(m, Some(own))));
+                let mark = st.jobs.get(&id).and_then(|e| e.info.replaces.clone());
                 drop(st);
-                before.replace(runner::target_file(job).map(|file| (file, own)));
-                true
+                let file = runner::target_file(job).unwrap_or(file);
+                // Only what the job may replace is given back to it.
+                let own = (mark.clone())
+                    .filter(|own| there.as_deref().is_some_and(|m| is_marked(m, Some(own))));
+                before.replace(Some((file.clone(), own)));
+                Some(runner::Placed { file, mark, asked })
+            };
+            let reserve = |path: &Path| {
+                let folder = utils::real_folder(path);
+                let there = file_mark(path);
+                let mut st = self.lock();
+                let path = st.reserve(id, path, &folder, there.as_deref(), asked);
+                let mark = st.jobs.get(&id).and_then(|e| e.info.replaces.clone());
+                drop(st);
+                let own =
+                    mark.filter(|own| there.as_deref().is_some_and(|m| is_marked(m, Some(own))));
+                before.replace(Some((path.clone(), own)));
+                path
             };
             let named = |path: &Path| {
                 let name = path.file_name().unwrap_or_default();
@@ -1397,7 +1478,7 @@ impl Inner {
                     entry.info.replaces = mark;
                 }
             };
-            runner::run_job_with(&job, &ctx, &reporter, &place, &named)
+            runner::run_job_with(&job, &ctx, &reporter, &place, &reserve, &named)
         })
         .unwrap_or_else(|msg| Err(format!("Download thread panicked: {msg}").into()));
         // The new file failed its checksum and the first one is back.
