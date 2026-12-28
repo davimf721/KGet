@@ -209,6 +209,12 @@ pub struct JobInfo {
     /// `***` in it.
     #[serde(default)]
     pub link_secret_removed: bool,
+    /// Which file at its output the job may replace: the one that was there
+    /// when it was submitted, or the one it downloaded. An opaque mark of
+    /// that very file. A job that finds any other file there when it starts
+    /// gets a free name. `None`: no file, as in jobs saved before KGet 1.10.
+    #[serde(default)]
+    pub replaces: Option<String>,
 }
 
 impl JobInfo {
@@ -495,20 +501,68 @@ impl State {
     /// `name (1).ext`, as the daemon does.
     ///
     /// It belongs to a job that started and is not finished, to a paused one
-    /// (but its own URL continues it), and to one that completed while this
-    /// one waited in the queue.
+    /// (but its own URL continues it), to a cancelled or failed one while its
+    /// `.part` is there, and to one that completed while this one waited in
+    /// the queue.
+    ///
+    /// The file on the disk (`there`, its [`file_mark`]) is also left alone,
+    /// unless the job is to replace that very file ([`JobInfo::replaces`]):
+    /// its own partial data is in a `.part`. The owner may be gone from the
+    /// list, or no job at all, and older versions gave two jobs the same name.
     ///
     /// `folder` is the [`utils::real_folder`] of that file.
-    fn place(&mut self, id: JobId, job: &mut DownloadJob, folder: &Path) {
-        let Some(waited_from) = self.jobs.get(&id).map(|e| e.waited_from) else {
+    fn place(&mut self, id: JobId, job: &mut DownloadJob, folder: &Path, there: Option<&str>) {
+        let Some(entry) = self.jobs.get(&id) else {
             return;
         };
+        let foreign = there.is_some_and(|mark| !is_marked(mark, entry.info.replaces.as_deref()))
+            && match job.overwrite {
+                crate::OverwritePolicy::Overwrite => true,
+                crate::OverwritePolicy::Rename => runner::needs_free_name(job),
+                crate::OverwritePolicy::Skip => false,
+            };
         let Some(file) = runner::target_file(job) else {
             return;
         };
+        let (key, free) = self.free_name(id, job, &file, folder, foreign);
+        if let Some(free) = &free {
+            job.output = Some(free.clone());
+        }
+        // The policy for the engine. With plain HTTP the server may give
+        // another name, and `Rename` still has to look at it. But a file of
+        // the job itself is replaced, under the name it has.
+        // FTP and SFTP continue any `.part` unless the policy is `Overwrite`,
+        // and only `resume` says that it is the job's.
+        let own = there.is_some() && !foreign && free.is_none();
+        let settled = match (job.overwrite, job.protocol()) {
+            (crate::OverwritePolicy::Rename, Protocol::Ftp | Protocol::Sftp) => true,
+            (crate::OverwritePolicy::Skip, Protocol::Ftp | Protocol::Sftp) => there.is_none(),
+            (crate::OverwritePolicy::Rename, _) if own && runner::needs_free_name(job) => {
+                job.output = Some(file.to_string_lossy().into_owned());
+                true
+            }
+            _ => false,
+        };
+        if settled {
+            job.overwrite = crate::OverwritePolicy::Overwrite;
+        }
+        self.rename(id, key, free);
+    }
+
+    /// The key of `file` for [`Entry::file`], or of `name (1).ext` and that
+    /// path, when the file there is `foreign` or another job has the name.
+    fn free_name(
+        &self,
+        id: JobId,
+        job: &DownloadJob,
+        file: &Path,
+        folder: &Path,
+        foreign: bool,
+    ) -> (PathBuf, Option<String>) {
+        let waited_from = self.jobs.get(&id).map_or(0, |e| e.waited_from);
         let key_of = |p: &Path| utils::name_key(&folder.join(p.file_name().unwrap_or_default()));
-        let mut key = key_of(&file);
-        let taken = |key: &PathBuf| {
+        let mut key = key_of(file);
+        let taken = |key: &PathBuf, path: &Path| {
             self.files.get(key, &self.jobs).any(|e| {
                 let same_url = e.info.job.url == job.url;
                 e.info.id != id
@@ -519,20 +573,75 @@ impl State {
                                 && job.overwrite != crate::OverwritePolicy::Skip
                                 && e.completed.is_some_and(|n| n > waited_from)
                         }
-                        state => !state.is_finished(),
+                        DownloadState::Cancelled | DownloadState::Failed => {
+                            !same_url && has_part(path)
+                        }
+                        DownloadState::Queued
+                        | DownloadState::Running
+                        | DownloadState::Verifying => true,
                     }
             })
         };
         let mut free = None;
-        if taken(&key) {
-            let path = utils::numbered_path(&file, |p| taken(&key_of(p)) || p.exists());
+        if foreign || taken(&key, file) {
+            let path = utils::numbered_path(file, |p| taken(&key_of(p), p) || p.exists());
             key = key_of(&path);
             free = Some(path.to_string_lossy().into_owned());
         }
-        if free.is_some() {
-            job.output = free.clone();
+        (key, free)
+    }
+
+    /// Running job `id` found out the name of its file, from the server or
+    /// because the queue left it to the engine, and wrote nothing yet. Two
+    /// jobs must not write to one `.part`: returns the path that is now its
+    /// own. `asked`: a file with another name than the one of
+    /// [`State::place`] may be replaced.
+    fn reserve(
+        &mut self,
+        id: JobId,
+        path: &Path,
+        folder: &Path,
+        there: Option<&str>,
+        asked: bool,
+    ) -> PathBuf {
+        let Some(entry) = self.jobs.get_mut(&id) else {
+            return path.to_path_buf();
+        };
+        let job = entry.info.job.clone();
+        let key = utils::name_key(&folder.join(path.file_name().unwrap_or_default()));
+        let renamed = entry.file.as_ref() != Some(&key);
+        if there.is_some() {
+            if job.overwrite == crate::OverwritePolicy::Skip {
+                return path.to_path_buf();
+            }
+            if asked && renamed {
+                entry.info.replaces = there.map(str::to_string);
+            }
         }
-        self.rename(id, key, free);
+        let foreign = there.is_some_and(|mark| !is_marked(mark, entry.info.replaces.as_deref()));
+        let (key, free) = self.free_name(id, &job, path, folder, foreign);
+        let path = free.map_or(path.to_path_buf(), PathBuf::from);
+        // A resumed job goes on under the same name.
+        let output = (renamed
+            || self
+                .jobs
+                .get(&id)
+                .is_some_and(|e| e.file.as_ref() != Some(&key)))
+        .then(|| path.to_string_lossy().into_owned());
+        self.rename(id, key, output);
+        path
+    }
+
+    /// The complete file of job `id` may not take the name `path`: returns a
+    /// free one, which is now its own. Another job may have reserved a name
+    /// and not written yet, or finish at this moment.
+    fn reserve_free(&mut self, id: JobId, path: &Path, folder: &Path) -> PathBuf {
+        let Some(job) = self.jobs.get(&id).map(|e| e.info.job.clone()) else {
+            return path.to_path_buf();
+        };
+        let (key, free) = self.free_name(id, &job, path, folder, true);
+        self.rename(id, key, free.clone());
+        free.map_or(path.to_path_buf(), PathBuf::from)
     }
 
     /// Take `id` out of the run queue and the schedule.
@@ -554,6 +663,104 @@ struct Entry {
     cancel: Arc<AtomicBool>,
     /// Why the running job was asked to stop
     stop: Option<DownloadState>,
+}
+
+impl Entry {
+    /// No new job for `url` may get the file name of this one, `path`: it is
+    /// not finished, or paused, even before it wrote anything, or stopped
+    /// with its `.part` still there. Its own URL may, as in [`State::place`].
+    fn keeps_name_from(&self, url: &str, path: Option<&Path>) -> bool {
+        let same_url = self.info.job.url == url;
+        match self.info.state {
+            DownloadState::Paused => !same_url,
+            DownloadState::Cancelled | DownloadState::Failed => {
+                !same_url && self.info.started_at.is_some() && path.is_some_and(has_part)
+            }
+            DownloadState::Completed => false,
+            DownloadState::Queued | DownloadState::Running | DownloadState::Verifying => true,
+        }
+    }
+}
+
+/// The smart rules choose the folder of the job when it starts.
+fn is_organized(job: &DownloadJob) -> bool {
+    job.output.is_none() && job.base_dir.is_some()
+}
+
+/// Tells the file at `path` from any other that is there later: its size, the
+/// time it was last written and its number on the disk. A rename
+/// keeps them. `None` when there is no file.
+pub(crate) fn file_mark(path: &Path) -> Option<String> {
+    let meta = match std::fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        // It is there, but nothing proves whose it is: see `is_marked`.
+        Err(_) => return Some(String::new()),
+    };
+    let written = (meta.modified().ok())
+        .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |at| at.as_nanos());
+    #[cfg(unix)]
+    let number = {
+        use std::os::unix::fs::MetadataExt;
+        format!("{}-{}", meta.dev(), meta.ino())
+    };
+    #[cfg(windows)]
+    let Some(number) = file_number(path) else {
+        return Some(String::new());
+    };
+    #[cfg(not(any(unix, windows)))]
+    let number = 0;
+    Some(format!("{}-{written}-{number}", meta.len()))
+}
+
+/// The volume and the number of a file. Not the creation date: Windows gives a
+/// file the date of the one that had its name moments before.
+#[cfg(windows)]
+fn file_number(path: &Path) -> Option<String> {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, GetFileInformationByHandle,
+    };
+    // No access asked for: it works while another program has the file open.
+    // The flag is for folders.
+    let file = std::fs::OpenOptions::new()
+        .access_mode(0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+        .ok()?;
+    // SAFETY: a plain C struct, valid when zeroed.
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: the handle is open and `info` is writable.
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
+    (ok != 0).then(|| {
+        let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+        format!("{}-{index}", info.dwVolumeSerialNumber)
+    })
+}
+
+/// Is the file with the mark `there` the one that `expected` marks?
+pub(crate) fn is_marked(there: &str, expected: Option<&str>) -> bool {
+    !there.is_empty() && expected == Some(there)
+}
+
+/// The file at `path` was written at `since` (Unix seconds) or later.
+fn changed_since(path: &Path, since: Option<u64>) -> bool {
+    let written = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+    written
+        .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
+        .is_some_and(|at| since.is_some_and(|since| at.as_secs() >= since))
+}
+
+/// The partial data of a download to `path` is there.
+pub(crate) fn has_part(path: &Path) -> bool {
+    crate::download::part_path_for(path).exists()
+}
+
+/// A stopped job may continue the `.part` at its output: it wrote there. A
+/// job that never got that far would continue the data of another link.
+fn continues(info: &JobInfo) -> bool {
+    info.job.resume || info.progress.bytes > 0 || runner::target_file(&info.job).is_none()
 }
 
 impl JobManager {
@@ -737,9 +944,15 @@ impl JobManager {
     /// Callers decide whether a time in the past is an error; the daemon
     /// rejects one (see [`crate::daemon::protocol::SubmitParams`]).
     pub fn submit_scheduled(&self, job: DownloadJob, at: Option<u64>) -> JobId {
+        use crate::OverwritePolicy::Overwrite;
+        // With smart rules the folder is known when the job starts.
+        let replaces = (!is_organized(&job) && (job.overwrite == Overwrite || job.resume))
+            .then(|| runner::target_file(&job).and_then(|file| file_mark(&file)))
+            .flatten();
         let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
         let info = JobInfo {
             id,
+            replaces,
             protocol: job.protocol(),
             job,
             state: DownloadState::Queued,
@@ -793,11 +1006,21 @@ impl JobManager {
             info.state,
             DownloadState::Queued | DownloadState::Running | DownloadState::Verifying
         );
+        let was_running = queued && info.state != DownloadState::Queued;
         if queued {
             info.state = DownloadState::Queued;
-            info.job.resume = true;
+            info.job.resume = was_running || continues(&info);
             info.finished_at = None;
             info.error = None;
+        }
+        // Stopped between the final name and the end of the job: with no
+        // `.part` left, a file written since it started is the job's own.
+        if was_running
+            && let Some(file) = runner::target_file(&info.job)
+            && changed_since(&file, info.started_at)
+            && !has_part(&file)
+        {
+            info.replaces = file_mark(&file);
         }
         // It may have partial data there.
         let file = (info.started_at.is_some() && info.job.output.is_some())
@@ -868,7 +1091,7 @@ impl JobManager {
                 }
             }
             entry.info.state = DownloadState::Queued;
-            entry.info.job.resume = true;
+            entry.info.job.resume = continues(&entry.info);
             entry.info.error = None;
             entry.info.finished_at = None;
             entry.info.metered_pause = false;
@@ -936,24 +1159,24 @@ impl JobManager {
             .collect()
     }
 
-    /// Is `path` the output of a job that is not finished? `same` compares
-    /// paths that differ at most in case.
-    pub(crate) fn is_reserved(&self, path: &Path, same: impl Fn(&Path) -> bool) -> bool {
+    /// Is `path` the output of a job that keeps its name from a new job for
+    /// `url`? `same` compares paths that differ at most in case.
+    pub(crate) fn is_reserved(&self, path: &Path, url: &str, same: impl Fn(&Path) -> bool) -> bool {
         let st = self.inner.lock();
         st.outputs
             .get(&output_key(&path.to_string_lossy()), &st.jobs)
             .any(|e| {
-                !e.info.state.is_finished()
+                e.keeps_name_from(url, Some(path))
                     && e.info.job.output.as_ref().is_some_and(|o| same(o.as_ref()))
             })
     }
 
-    /// Has a job that is not finished the file name of `url`?
+    /// Has a job that keeps its name from a new one the file name of `url`?
     pub(crate) fn has_url_name(&self, url: &str) -> bool {
         let st = self.inner.lock();
         st.url_names
             .get(&url_name(url), &st.jobs)
-            .any(|e| !e.info.state.is_finished())
+            .any(|e| e.keeps_name_from(url, None))
     }
 
     /// Is every job in a state that `ok` accepts?
@@ -1183,7 +1406,7 @@ impl Inner {
             }
         }
         loop {
-            let (id, job, ctx) = {
+            let (id, job, ctx, first) = {
                 let mut st = self.lock();
                 if st.running >= st.max_concurrent || st.metered.pauses() {
                     return;
@@ -1200,7 +1423,7 @@ impl Inner {
                     continue;
                 }
                 entry.info.state = DownloadState::Running;
-                entry.info.started_at = Some(unix_now());
+                let first = entry.info.started_at.replace(unix_now()).is_none();
                 entry.info.progress = JobProgress::default();
                 // Of an earlier run, if the job was resumed.
                 entry.info.path = None;
@@ -1211,21 +1434,21 @@ impl Inner {
                 let job = entry.info.job.clone();
                 st.running += 1;
                 self.broadcast(state_event(id, DownloadState::Running, None));
-                (id, job, ctx)
+                (id, job, ctx, first)
             };
 
             let inner = self.clone();
             let spawned = std::thread::Builder::new()
                 .name(format!("kget-job-{id}"))
-                .spawn(move || inner.run(id, job, ctx));
+                .spawn(move || inner.run(id, job, ctx, first));
             if let Err(e) = spawned {
                 self.finish(id, Err(format!("Cannot start download thread: {e}").into()));
             }
         }
     }
 
-    /// Worker thread body.
-    fn run(self: Arc<Self>, id: JobId, job: DownloadJob, ctx: RunContext) {
+    /// Worker thread body. `first`: the job never started before.
+    fn run(self: Arc<Self>, id: JobId, job: DownloadJob, ctx: RunContext, first: bool) {
         let reporter = Reporter {
             quiet: true,
             events: Some({
@@ -1235,18 +1458,85 @@ impl Inner {
         };
         // A panic anywhere in a download fails that job only: the slot is
         // freed and the queue keeps going (state locks recover from poison).
+        let before = std::cell::RefCell::new(None);
         let result = crate::guard::catch(|| {
             #[cfg(test)]
             tests::inject_panic(&job);
-            runner::run_job_with(&job, &ctx, &reporter, &|job| {
+            let organized = is_organized(&job);
+            // The daemon also uses `Overwrite` for a free name it chose, but
+            // then the output is a file and not a folder.
+            let asked = job.overwrite == crate::OverwritePolicy::Overwrite
+                && (organized
+                    || job
+                        .output
+                        .as_deref()
+                        .is_none_or(crate::download::is_dir_like));
+            let place = |job: &mut DownloadJob| {
+                let file = runner::target_file(job)?;
                 // Not under the lock: the disk may be slow.
-                if let Some(file) = runner::target_file(job) {
-                    let folder = utils::real_folder(&file);
-                    self.lock().place(id, job, &folder);
+                let folder = utils::real_folder(&file);
+                let there = file_mark(&file);
+                let mut st = self.lock();
+                if first
+                    && organized
+                    && asked
+                    && let Some(entry) = st.jobs.get_mut(&id)
+                {
+                    // Asked to replace what is in the folder of the rule.
+                    entry.info.replaces = there.clone();
                 }
-            })
+                st.place(id, job, &folder, there.as_deref());
+                let mark = st.jobs.get(&id).and_then(|e| e.info.replaces.clone());
+                drop(st);
+                let file = runner::target_file(job).unwrap_or(file);
+                // Only what the job may replace is given back to it.
+                let own = (mark.clone())
+                    .filter(|own| there.as_deref().is_some_and(|m| is_marked(m, Some(own))));
+                before.replace(Some((file.clone(), own)));
+                let inner = self.clone();
+                let free = Arc::new(move |path: &Path| {
+                    let folder = utils::real_folder(path);
+                    inner.lock().reserve_free(id, path, &folder)
+                });
+                Some(runner::Placed {
+                    file,
+                    mark,
+                    asked,
+                    free,
+                })
+            };
+            let reserve = |path: &Path| {
+                let folder = utils::real_folder(path);
+                let there = file_mark(path);
+                let mut st = self.lock();
+                let path = st.reserve(id, path, &folder, there.as_deref(), asked);
+                let mark = st.jobs.get(&id).and_then(|e| e.info.replaces.clone());
+                drop(st);
+                let own =
+                    mark.filter(|own| there.as_deref().is_some_and(|m| is_marked(m, Some(own))));
+                before.replace(Some((path.clone(), own)));
+                path
+            };
+            let named = |path: &Path| {
+                let name = path.file_name().unwrap_or_default();
+                let key = utils::name_key(&utils::real_folder(path).join(name));
+                let mark = file_mark(path);
+                if let Some(entry) = self.lock().jobs.get_mut(&id)
+                    && entry.file == Some(key)
+                {
+                    entry.info.replaces = mark;
+                }
+            };
+            runner::run_job_with(&job, &ctx, &reporter, &place, &reserve, &named)
         })
         .unwrap_or_else(|msg| Err(format!("Download thread panicked: {msg}").into()));
+        // The new file failed its checksum and the first one is back.
+        if let (Err(_), Some((file, Some(before)))) = (&result, before.into_inner())
+            && file_mark(&file).is_some_and(|mark| is_marked(&mark, Some(&before)))
+            && let Some(entry) = self.lock().jobs.get_mut(&id)
+        {
+            entry.info.replaces = Some(before);
+        }
         self.finish(id, result);
     }
 
@@ -1360,7 +1650,7 @@ impl Inner {
                     && !st.metered.pauses();
                 if lifted && let Some(entry) = st.jobs.get_mut(&id) {
                     entry.info.state = DownloadState::Queued;
-                    entry.info.job.resume = true;
+                    entry.info.job.resume = continues(&entry.info);
                     entry.info.finished_at = None;
                     entry.info.metered_pause = false;
                     entry.cancel = Arc::new(AtomicBool::new(false));
@@ -1400,6 +1690,31 @@ mod tests {
     use serde_json::{Value, json};
 
     fn assert_send_sync<T: Send + Sync>() {}
+
+    /// A file keeps its mark when it is renamed, also to the name of one that
+    /// was deleted a moment before, and no other file has it.
+    #[test]
+    fn a_mark_follows_the_file_and_only_that_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let [a, b, link] = ["a", "b", "link"].map(|n| dir.path().join(n));
+        std::fs::write(&a, "same").unwrap();
+        let mark = file_mark(&a).unwrap();
+        std::fs::hard_link(&a, &link).unwrap();
+        assert_eq!(file_mark(&link).as_ref(), Some(&mark));
+        // `a` is replaced by a copy with the same size and date.
+        let date = std::fs::metadata(&a).unwrap().modified().unwrap();
+        std::fs::write(&b, "same").unwrap();
+        let open = std::fs::File::options().write(true).open(&b).unwrap();
+        open.set_modified(date).unwrap();
+        drop(open);
+        std::fs::rename(&b, &a).unwrap();
+        assert_ne!(file_mark(&a).as_ref(), Some(&mark));
+        // The first file comes back.
+        std::fs::remove_file(&a).unwrap();
+        assert_eq!(file_mark(&a), None);
+        std::fs::rename(&link, &a).unwrap();
+        assert_eq!(file_mark(&a).as_ref(), Some(&mark));
+    }
 
     #[test]
     fn manager_is_send_sync() {

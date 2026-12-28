@@ -1258,6 +1258,62 @@ async fn the_app_logs_in_to_an_http_server_that_answers_401() {
     result.unwrap();
 }
 
+/// Without the queue: `Rename` keeps the file that is there, also in turbo,
+/// after a wrong checksum, and with `resume` and a `.part` beside it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rename_never_replaces_the_file_that_is_there() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/kept.bin"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"server copy".to_vec()))
+        .mount(&server)
+        .await;
+    // The rest of the file, for whoever continues the `.part`.
+    Mock::given(header("range", "bytes=4-"))
+        .respond_with(
+            ResponseTemplate::new(206)
+                .insert_header("content-range", "bytes 4-10/11")
+                .set_body_bytes(b"er copy".to_vec()),
+        )
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    let url = format!("{}/kept.bin", server.uri());
+    tokio::task::spawn_blocking(move || {
+        use kget::runner::{DownloadJob, Reporter, RunContext, run_job};
+        for advanced in [false, true] {
+            for (wrong_sum, resume) in [(false, false), (true, false), (false, true)] {
+                let case = format!("advanced {advanced}, wrong {wrong_sum}, resume {resume}");
+                let dir = TempDir::new().unwrap();
+                let theirs = dir.path().join("kept.bin");
+                fs::write(&theirs, b"the user's own file").unwrap();
+                if resume {
+                    fs::write(kget::download::part_path_for(&theirs), b"serv").unwrap();
+                }
+                let mut job = DownloadJob::new(url.clone());
+                job.output = Some(theirs.to_string_lossy().into_owned());
+                job.overwrite = kget::OverwritePolicy::Rename;
+                job.advanced = advanced;
+                job.resume = resume;
+                job.sha256 = wrong_sum.then(|| "ab".repeat(32));
+                let mut ctx = RunContext::new(kget::Config::default());
+                ctx.record_history = false;
+                let result = run_job(&job, &ctx, &Reporter::quiet());
+                assert_eq!(result.is_err(), wrong_sum, "{case}");
+                let kept = fs::read(&theirs).unwrap();
+                assert_eq!(kept, b"the user's own file", "{case}");
+                let free = dir.path().join("kept (1).bin");
+                assert_eq!(free.exists(), !wrong_sum, "{case}");
+                if !wrong_sum {
+                    assert_eq!(fs::read(&free).unwrap(), b"server copy", "{case}");
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
+}
+
 /// `--no-clobber` over HTTP (simple and turbo) keeps an existing file
 /// without downloading it: a typed `--sha256` is never reported as verified
 /// nor recorded as the file's hash (KGE-105).

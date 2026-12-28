@@ -244,6 +244,200 @@ fn ftp_pause_stops_mid_file_and_resume_continues_at_the_offset() {
     );
 }
 
+/// Two servers have a `file.bin`. The first download is cancelled half way;
+/// the second is paused before it starts, and the daemon restarts.
+#[test]
+fn ftp_never_continues_the_partial_file_of_another_link() {
+    use kget::daemon::{PathPolicy, service::Service};
+    let theirs = FtpServer::start(Arc::new(vec![b'T'; SIZE]), None);
+    let mine = FtpServer::start(Arc::new(vec![b'M'; SIZE]), None);
+    // Whether the cancelled job is still in the list.
+    for listed in [true, false] {
+        let dir = TempDir::new().unwrap();
+        let m = manager();
+        let policy = PathPolicy::new(dir.path(), false).unwrap();
+        let s = Service::new(m.clone(), policy);
+        let submit = |url: String, at: Option<u64>| {
+            let p = serde_json::json!({ "url": url, "scheduled_at": at });
+            let job = s.handle("submit", p).unwrap();
+            let output = job["job"]["output"].as_str().unwrap();
+            (job["id"].as_u64().unwrap(), PathBuf::from(output))
+        };
+        let (first, first_out) = submit(theirs.url("file.bin"), None);
+        wait_for("256 KiB", Duration::from_secs(20), || {
+            part_len(&first_out) >= 256 * 1024
+        });
+        m.cancel(first).unwrap();
+        m.wait(first, Some(Duration::from_secs(20))).unwrap();
+        let kept = part_len(&first_out);
+        if !listed {
+            m.remove(first).unwrap();
+        }
+
+        let (second, out) = submit(mine.url("file.bin"), Some(m.now() + 3600));
+        assert_eq!(out != first_out, listed, "{out:?}");
+        m.pause(second).unwrap();
+        let mut info = m.remove(second).unwrap();
+        info.scheduled_at = None;
+        if listed {
+            // An older version gave both the same name.
+            info.job.output = Some(first_out.to_string_lossy().into_owned());
+        }
+        assert!(m.restore(info));
+        m.resume(second).unwrap();
+        let done = m.wait(second, Some(Duration::from_secs(30))).unwrap();
+        assert_eq!(done.state, DownloadState::Completed, "{:?}", done.error);
+        let got = std::fs::read(done.path.unwrap()).unwrap();
+        let foreign = got.iter().filter(|b| **b != b'M').count();
+        assert_eq!((got.len(), foreign), (SIZE, 0), "listed: {listed}");
+        if listed {
+            assert_eq!(part_len(&first_out), kept, "the first can go on");
+        }
+    }
+}
+
+/// A rule chooses the folder when the job starts: neither the file nor the
+/// `.part` that is already there belongs to the job.
+#[test]
+fn ftp_with_a_rule_keeps_the_file_and_the_partial_one_that_are_there() {
+    use kget::daemon::{PathPolicy, service::Service};
+    let server = FtpServer::start(Arc::new(vec![b'M'; 64 * 1024]), None);
+    // `overwrite`, what is in the folder, the name the download gets
+    for (overwrite, there, name) in [
+        (None, "file.bin", "file (1).bin"),
+        (Some("overwrite"), "file.bin", "file.bin"),
+        (None, "file.bin.part", "file.bin"),
+        (Some("skip"), "file.bin.part", "file.bin"),
+    ] {
+        let case = format!("{overwrite:?}, {there}");
+        let dir = TempDir::new().unwrap();
+        let m = manager();
+        let rule = serde_json::json!({
+            "name": "bins",
+            "match": { "extensions": ["bin"] },
+            "action": { "folder": "Bins" }
+        });
+        m.set_config(kget::Config {
+            rules_enabled: true,
+            rules: vec![serde_json::from_value(rule).unwrap()],
+            ..Default::default()
+        });
+        let s = Service::new(m.clone(), PathPolicy::new(dir.path(), false).unwrap());
+        let folder = dir.path().join("Bins");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join(there), "theirs").unwrap();
+        let mut p = serde_json::json!({ "url": server.url("file.bin") });
+        if let Some(overwrite) = overwrite {
+            p["overwrite"] = overwrite.into();
+        }
+        let id = s.handle("submit", p).unwrap()["id"].as_u64().unwrap();
+        let done = m.wait(id, Some(Duration::from_secs(20))).unwrap();
+        assert_eq!(
+            done.state,
+            DownloadState::Completed,
+            "{case}: {:?}",
+            done.error
+        );
+        let path = PathBuf::from(done.path.unwrap());
+        assert_eq!(path.file_name().unwrap(), name, "{case}");
+        let got = std::fs::read(&path).unwrap();
+        assert!(got == vec![b'M'; 64 * 1024], "{case}: {} bytes", got.len());
+        if overwrite.is_none() && there == "file.bin" {
+            assert_eq!(
+                std::fs::read(folder.join(there)).unwrap(),
+                b"theirs",
+                "{case}"
+            );
+        }
+    }
+}
+
+/// Two links with one file name at the same time, and another program that
+/// creates the file of a third one while it downloads: nothing is replaced and
+/// no `.part` is shared.
+#[test]
+fn ftp_downloads_at_once_keep_their_files_and_the_one_that_appears() {
+    use kget::daemon::{PathPolicy, service::Service};
+    let sites = (*b"AB").map(|b| (b, FtpServer::start(Arc::new(vec![b; SIZE]), None)));
+    for there in [true, false] {
+        let dir = TempDir::new().unwrap();
+        let m = manager();
+        let rule = serde_json::json!({
+            "name": "bins",
+            "match": { "extensions": ["bin"] },
+            "action": { "folder": "Bins" }
+        });
+        m.set_config(kget::Config {
+            rules_enabled: true,
+            rules: vec![serde_json::from_value(rule).unwrap()],
+            ..Default::default()
+        });
+        let s = Service::new(m.clone(), PathPolicy::new(dir.path(), false).unwrap());
+        let file = dir.path().join("Bins/file.bin");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        if there {
+            std::fs::write(&file, "theirs").unwrap();
+        }
+        let ids = sites.each_ref().map(|(byte, server)| {
+            let p = serde_json::json!({ "url": server.url("file.bin") });
+            (
+                *byte,
+                s.handle("submit", p).unwrap()["id"].as_u64().unwrap(),
+            )
+        });
+        for (byte, id) in ids {
+            let done = m.wait(id, Some(Duration::from_secs(30))).unwrap();
+            assert_eq!(done.state, DownloadState::Completed, "{:?}", done.error);
+            let got = std::fs::read(done.path.unwrap()).unwrap();
+            assert!(got == vec![byte; SIZE], "there: {there}, {}", byte as char);
+        }
+        if there {
+            assert_eq!(std::fs::read(&file).unwrap(), b"theirs");
+        }
+    }
+
+    let dir = TempDir::new().unwrap();
+    let m = manager();
+    let (job, file) = job(&sites[0].1, &dir, "file.bin");
+    let id = m.submit(job);
+    wait_for("some bytes", Duration::from_secs(20), || {
+        part_len(&file) > 0
+    });
+    std::fs::write(&file, "theirs").unwrap();
+    let done = m.wait(id, Some(Duration::from_secs(30))).unwrap();
+    assert_eq!(done.state, DownloadState::Completed, "{:?}", done.error);
+    assert_eq!(std::fs::read(&file).unwrap(), b"theirs");
+    let free = dir.path().join("file (1).bin");
+    assert_eq!(
+        PathBuf::from(done.path.unwrap()).file_name(),
+        free.file_name()
+    );
+    assert!(std::fs::read(&free).unwrap() == vec![b'A'; SIZE]);
+}
+
+/// `Rename` without the queue: the file is kept, and the same job run again
+/// continues the `.part` of the free name.
+#[test]
+fn ftp_rename_without_the_queue_keeps_the_file_that_is_there() {
+    let server = FtpServer::start(payload(), None);
+    let dir = TempDir::new().unwrap();
+    let (mut job, file) = job(&server, &dir, "file.bin");
+    std::fs::write(&file, "theirs").unwrap();
+    let free = dir.path().join("file (1).bin");
+    let part = kget::download::part_path_for(&free);
+    std::fs::write(&part, vec![b'P'; SIZE / 2]).unwrap();
+    job.overwrite = kget::OverwritePolicy::Rename;
+    let mut ctx = kget::runner::RunContext::new(kget::Config::default());
+    ctx.record_history = false;
+    kget::runner::run_job(&job, &ctx, &kget::runner::Reporter::quiet()).unwrap();
+    assert_eq!(std::fs::read(&file).unwrap(), b"theirs");
+    let got = std::fs::read(&free).unwrap();
+    assert_eq!(got.len(), SIZE);
+    assert!(got[..SIZE / 2].iter().all(|b| *b == b'P'), "it went on");
+    assert!(got[SIZE / 2..] == payload()[SIZE / 2..]);
+    assert!(!part.exists());
+}
+
 #[test]
 fn ftp_cancel_stops_mid_file_and_keeps_the_partial_file() {
     let server = FtpServer::start(payload(), None);

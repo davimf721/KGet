@@ -13,7 +13,7 @@
 use crate::DownloadOptions;
 use crate::config::ProxyConfig;
 use crate::credentials::{CredentialResolver, Target};
-use crate::download::download_to_path as http_download;
+use crate::download::{NameHook, download_to_path_with};
 use crate::optimization::Optimizer;
 use std::error::Error;
 use std::sync::Arc;
@@ -85,6 +85,16 @@ impl WebDavDownloader {
         &self,
         status_callback: Option<&(dyn Fn(String) + Send + Sync)>,
     ) -> Result<std::path::PathBuf, Box<dyn Error + Send + Sync>> {
+        self.download_to_path_with(status_callback, &mut |path, _| Ok(path.to_path_buf()))
+    }
+
+    /// [`Self::download_to_path`], with `on_name` as in
+    /// [`download_to_path_with`].
+    pub(crate) fn download_to_path_with(
+        &self,
+        status_callback: Option<&(dyn Fn(String) + Send + Sync)>,
+        on_name: &mut NameHook<'_>,
+    ) -> Result<std::path::PathBuf, Box<dyn Error + Send + Sync>> {
         let mut options = self.options.clone();
         options.quiet_mode = self.quiet;
         options.output_path = Some(self.output.clone());
@@ -110,12 +120,13 @@ impl WebDavDownloader {
                 .push(("Authorization".to_string(), format!("Basic {creds}")));
         }
 
-        let path = http_download(
+        let path = download_to_path_with(
             &self.http_url,
             self.proxy.clone(),
             self.optimizer.clone(),
             options,
             status_callback,
+            on_name,
         )?;
         if let Some((r, t)) = creds {
             r.accepted(t);

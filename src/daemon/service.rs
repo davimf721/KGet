@@ -295,9 +295,16 @@ impl Service {
                 let params: SubmitParams = parse_params(params)?;
                 let at = params.scheduled_at;
                 self.check_schedule(at)?;
-                let job = self.build_job(params)?;
-                let url = redact_url(&job.url);
-                let id = m.submit_scheduled(job, at);
+                let (id, url) = {
+                    // Until the new job is in the list, no other may choose
+                    // its name.
+                    let mut numbers = crate::guard::lock(&self.inner.submit_lock);
+                    let job = self.build_job_with(params, &mut numbers)?;
+                    #[cfg(test)]
+                    tests::hold_submit(&job);
+                    let url = redact_url(&job.url);
+                    (m.submit_scheduled(job, at), url)
+                };
                 match at {
                     Some(at) => self
                         .logger()
@@ -682,6 +689,16 @@ impl Service {
 
     /// Validate `params` and turn them into a job writing inside the policy.
     pub fn build_job(&self, p: SubmitParams) -> Result<DownloadJob, RpcError> {
+        self.build_job_with(p, &mut crate::guard::lock(&self.inner.submit_lock))
+    }
+
+    /// [`build_job`](Self::build_job) for a caller that holds
+    /// `ServiceInner::submit_lock` (`numbers`).
+    fn build_job_with(
+        &self,
+        p: SubmitParams,
+        numbers: &mut HashMap<PathBuf, u32>,
+    ) -> Result<DownloadJob, RpcError> {
         let url = p.url.trim().to_string();
         validate_source(&url)?;
         let lost = crate::privacy::link_secret_removed;
@@ -803,7 +820,7 @@ impl Service {
                     proto,
                     Protocol::Http | Protocol::Ftp | Protocol::Sftp | Protocol::WebDav
                 )
-                && let Some(path) = self.organized_free_path(&job, &dir)?
+                && let Some(path) = self.organized_free_path(&job, &dir, numbers)?
             {
                 job.output = Some(path.to_string_lossy().into_owned());
                 job.overwrite = OverwritePolicy::Overwrite;
@@ -820,16 +837,11 @@ impl Service {
                     Some(n) => n.trim().to_string(),
                     None => utils::get_filename_from_url_or_default(&job.url, "download"),
                 };
-                let mut numbers = self
-                    .inner
-                    .submit_lock
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
                 let mut path = policy.resolve_file(Some(&dir_str), &name)?;
                 if overwrite == OverwritePolicy::Rename && !job.resume {
                     // Pick the free name now, so the job resumes into the same
                     // file after a restart.
-                    path = self.numbered(dir.join(&name), None, &mut numbers);
+                    path = self.numbered(dir.join(&name), &job.url, None, numbers);
                     job.overwrite = OverwritePolicy::Overwrite;
                 } else {
                     job.overwrite = overwrite;
@@ -922,7 +934,7 @@ impl Service {
             let mut path = policy.resolve_file(Some(&dir), &name)?;
             if !replace {
                 let (stem, ext) = utils::split_name(&name);
-                path = self.free_path(path, &stem, &ext);
+                path = self.free_path(path, &job.url, &stem, &ext);
             }
             job.output = Some(path.to_string_lossy().into_owned());
             return Ok(job);
@@ -956,7 +968,7 @@ impl Service {
             };
             let dir = parent.to_string_lossy();
             let mut out = self
-                .free_path(policy.resolve_file(Some(&dir), &name)?, &name, "")
+                .free_path(policy.resolve_file(Some(&dir), &name)?, &job.url, &name, "")
                 .to_string_lossy()
                 .into_owned();
             out.push(std::path::MAIN_SEPARATOR);
@@ -966,12 +978,12 @@ impl Service {
     }
 
     /// `path`, or the first `stem (1)ext` beside it that neither exists nor
-    /// belongs to a job that is not finished.
-    fn free_path(&self, path: PathBuf, stem: &str, ext: &str) -> PathBuf {
+    /// belongs to a job that keeps it from a new one for `url`.
+    fn free_path(&self, path: PathBuf, url: &str, stem: &str, ext: &str) -> PathBuf {
         let taken = |p: &Path| {
             let key = utils::name_key(p);
             let same = |other: &Path| utils::name_key(other) == key;
-            self.inner.manager.is_reserved(p, same) || p.exists()
+            self.inner.manager.is_reserved(p, url, same) || p.exists()
         };
         if !taken(&path) {
             return path;
@@ -1003,7 +1015,7 @@ impl Service {
     }
 
     /// A free path for an organized `job` whose file name is also the name of
-    /// an unfinished one; `None` when there is no such job.
+    /// an unfinished or paused one; `None` when there is no such job.
     ///
     /// The runner picks the rule's folder when the job starts and only sees
     /// finished files, so two jobs with the same name would write to the same
@@ -1012,13 +1024,9 @@ impl Service {
         &self,
         job: &DownloadJob,
         dir: &std::path::Path,
+        numbers: &mut HashMap<PathBuf, u32>,
     ) -> Result<Option<PathBuf>, RpcError> {
         let name = utils::get_filename_from_url_or_default(&job.url, "download");
-        let mut numbers = self
-            .inner
-            .submit_lock
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
         if !self.inner.manager.has_url_name(&job.url) {
             return Ok(None);
         }
@@ -1033,13 +1041,14 @@ impl Service {
         let path_in_folder = folder.join(&name);
         Ok(Some(self.numbered(
             path_in_folder,
+            &job.url,
             Some(&path),
-            &mut numbers,
+            numbers,
         )))
     }
 
     /// `path`, or the first number beside it that neither exists nor is the
-    /// output of an unfinished job nor `taken`. Names that differ only in
+    /// output of a job that keeps it from a new one for `url`, nor `taken`. Names that differ only in
     /// case count as the same: on macOS and Windows they are.
     ///
     /// `numbers` is `ServiceInner::submit_lock`: when thousands of queued jobs
@@ -1047,12 +1056,13 @@ impl Service {
     fn numbered(
         &self,
         path: PathBuf,
+        url: &str,
         taken: Option<&Path>,
         numbers: &mut HashMap<PathBuf, u32>,
     ) -> PathBuf {
         /// Up to here it is always the first free one.
         const SHORT: u32 = 100;
-        let queued = |p: &Path| self.inner.manager.is_reserved(p, |_| true);
+        let queued = |p: &Path| self.inner.manager.is_reserved(p, url, |_| true);
         let is_taken = |p: &Path| taken == Some(p) || queued(p) || p.exists();
         if !is_taken(&path) {
             return path;
@@ -1424,6 +1434,1040 @@ mod tests {
         assert_eq!(submit("https://h/asia/F.zip"), Some(zips.join("F (2).zip")));
         assert_eq!(submit("https://h/other.zip"), None);
         drop(dir);
+    }
+
+    /// A paused job keeps its file name, also when nothing of it is on the
+    /// disk yet: the answer of `submit` already has the new job's own.
+    #[test]
+    fn a_new_job_does_not_get_the_name_of_a_paused_one() {
+        let (s, _dir) = service();
+        let later = s.inner.manager.now() + 3600;
+        let submit = |url: &str| {
+            let p = json!({ "url": url, "scheduled_at": later });
+            let job = s.handle("submit", p).unwrap();
+            let output = job["job"]["output"].as_str().unwrap().to_string();
+            (job["id"].as_u64().unwrap(), output)
+        };
+        let (first, output) = submit("https://h/f.bin?key=one");
+        s.handle("pause", json!({ "id": first })).unwrap();
+
+        let (_, other) = submit("https://h/F.bin?key=two");
+        assert!(other.ends_with("F (1).bin"), "{other}");
+        // The same link goes on with the paused job's data.
+        assert_eq!(submit("https://h/f.bin?key=one").1, output);
+    }
+
+    #[test]
+    fn an_organized_job_does_not_get_the_name_of_a_paused_one() {
+        let (s, _dir) = service();
+        let rule = json!({
+            "name": "zips",
+            "match": { "extensions": ["zip"] },
+            "action": { "folder": "Zips" }
+        });
+        s.inner.manager.set_config(crate::Config {
+            rules_enabled: true,
+            rules: vec![serde_json::from_value(rule).unwrap()],
+            ..Default::default()
+        });
+        let later = s.inner.manager.now() + 3600;
+        let submit = |url: &str| {
+            let p = json!({ "url": url, "scheduled_at": later });
+            s.handle("submit", p).unwrap()
+        };
+        let first = submit("https://h/f.zip?key=one");
+        s.handle("pause", json!({ "id": first["id"] })).unwrap();
+        let other = submit("https://h/f.zip?key=two");
+        let zips = s.inner.policy.root().join("Zips");
+        assert_eq!(
+            other["job"]["output"].as_str().map(PathBuf::from),
+            Some(zips.join("f (1).zip"))
+        );
+    }
+
+    /// The paused job never started, and the other one is no longer in the
+    /// list: only the name says that the file is not the paused job's.
+    #[test]
+    fn a_resumed_job_does_not_replace_the_file_of_another_link() {
+        use wiremock::matchers::query_param;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let server = rt.block_on(async {
+            let server = MockServer::start().await;
+            for key in ["one", "two"] {
+                Mock::given(query_param("key", key))
+                    .respond_with(ResponseTemplate::new(200).set_body_string(key))
+                    .mount(&server)
+                    .await;
+            }
+            server
+        });
+        let link = |key: &str| format!("{}/f.bin?key={key}", server.uri());
+        let (s, _dir) = service();
+        let (m, clock) = clocked_manager(1_000);
+        let s = Service::new(m, s.inner.policy.clone());
+        let run = |id: &Value| {
+            let done = s.handle("wait", json!({ "id": id, "timeout_secs": 20 }));
+            let job = done.unwrap()["job"].take();
+            assert_eq!(job["state"], "completed", "{job}");
+            PathBuf::from(job["path"].as_str().unwrap())
+        };
+
+        let p = json!({ "url": link("one"), "scheduled_at": 2_000 });
+        let first = s.handle("submit", p).unwrap()["id"].take();
+        s.handle("pause", json!({ "id": first })).unwrap();
+        let second = s.handle("submit", json!({ "url": link("two") })).unwrap()["id"].take();
+        let theirs = run(&second);
+        s.handle("remove", json!({ "id": second })).unwrap();
+
+        clock.store(3_000, Ordering::SeqCst);
+        s.handle("resume", json!({ "id": first })).unwrap();
+        let mine = run(&first);
+        assert_eq!(std::fs::read_to_string(&theirs).unwrap(), "two");
+        assert_eq!(std::fs::read_to_string(&mine).unwrap(), "one");
+    }
+
+    /// A queue saved by an older version, which gave both jobs one name.
+    #[test]
+    fn a_restored_job_does_not_replace_the_file_of_another() {
+        use wiremock::matchers::path;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let server = rt.block_on(async {
+            let server = MockServer::start().await;
+            Mock::given(path("/f.bin"))
+                .respond_with(ResponseTemplate::new(200).set_body_string("mine"))
+                .mount(&server)
+                .await;
+            server
+        });
+        let (s, dir) = service();
+        let m = &s.inner.manager;
+        let file = dir.path().canonicalize().unwrap().join("f.bin");
+        const DAY: u64 = 86_400;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        // `replaces`: the job may replace that file. `started`: days ago.
+        // `part`: the job had not finished when the daemon died.
+        let run = |id: u64, state: &str, replaces: bool, started: u64, part: bool| {
+            std::fs::write(&file, "theirs").unwrap();
+            // A file keeps its date when it is moved here.
+            let old = std::time::SystemTime::now() - Duration::from_secs(30 * DAY);
+            let theirs = std::fs::File::options().write(true).open(&file).unwrap();
+            theirs.set_modified(old).unwrap();
+            let partial = dir.path().join("f.bin.part");
+            let _ = std::fs::remove_file(&partial);
+            if part {
+                std::fs::write(&partial, "mi").unwrap();
+            }
+            let mut info = json!({
+                "id": id,
+                "job": {
+                    "url": format!("{}/f.bin", server.uri()),
+                    "output": file,
+                    "overwrite": "overwrite",
+                },
+                "protocol": "http",
+                "state": state,
+                "created_at": now - 50 * DAY,
+                "started_at": now - started * DAY,
+                "progress": crate::jobs::JobProgress::default(),
+                "handed_off": false,
+            });
+            // An older version has no such field.
+            if replaces {
+                info["replaces"] = crate::jobs::file_mark(&file).into();
+            }
+            assert!(m.restore(serde_json::from_value(info).unwrap()));
+            if state == "failed" {
+                m.resume(id).unwrap();
+            }
+            let done = m.wait(id, Some(Duration::from_secs(20))).unwrap();
+            assert_eq!(done.state, DownloadState::Completed, "{:?}", done.error);
+            m.remove(id).unwrap();
+            let path = PathBuf::from(done.path.unwrap());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "mine");
+            let kept = std::fs::read_to_string(&file).unwrap() == "theirs";
+            assert_eq!(kept, path != file);
+            kept
+        };
+        assert!(run(1, "failed", false, 40, false), "nothing says it may");
+        assert!(!run(2, "failed", true, 40, false), "it was to replace it");
+        // The daemon died after the file got its name, or before.
+        for state in ["running", "verifying"] {
+            assert!(!run(3, state, false, 40, false), "the job's own file");
+            assert!(run(4, state, false, 40, true), "the job had a .part");
+            assert!(run(5, state, false, 1, false), "older than the start");
+        }
+    }
+
+    /// The first try leaves `f.bin` not checked, or KGet deletes it. Then
+    /// something happens to the file, perhaps the daemon restarts, and the
+    /// job is resumed: it replaces its own file and nothing else.
+    #[test]
+    fn a_resumed_job_replaces_only_its_own_file() {
+        use wiremock::matchers::path;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Then {
+            Nothing,
+            DeletedByKget,
+            Deleted,
+            Moved,
+            Edited,
+            /// By a file of the same size, with an old date
+            Swapped,
+            /// The queue is of an older version
+            Forgotten,
+        }
+        use Then::*;
+        let old = std::time::SystemTime::now() - Duration::from_secs(30 * 86_400);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        for then in [
+            Nothing,
+            DeletedByKget,
+            Deleted,
+            Moved,
+            Edited,
+            Swapped,
+            Forgotten,
+        ] {
+            for (restart, removed) in [(false, false), (false, true), (true, false), (true, true)] {
+                let case = format!("{then:?}, restart {restart}, removed {removed}");
+                let server = rt.block_on(async {
+                    let server = MockServer::start().await;
+                    let ok = |b: String| ResponseTemplate::new(200).set_body_string(b);
+                    let sum = hex::encode(&<sha2::Sha256 as sha2::Digest>::digest(b"mine")[..]);
+                    let first = if then == DeletedByKget {
+                        ok(format!("{}  f.bin\n", "0".repeat(64)))
+                    } else {
+                        ResponseTemplate::new(503)
+                    };
+                    for (at, answer, times) in [
+                        ("/a/f.bin", ok("mine".into()), u64::MAX),
+                        ("/b/f.bin", ok("theirs".into()), u64::MAX),
+                        ("/sum", first, 1),
+                        ("/sum", ok(format!("{sum}  f.bin\n")), u64::MAX),
+                    ] {
+                        let mock = Mock::given(path(at)).respond_with(answer);
+                        mock.up_to_n_times(times).mount(&server).await;
+                    }
+                    server
+                });
+                let (mut s, dir) = service();
+                let link = |name: &str| format!("{}/{name}", server.uri());
+                let go = |s: &Service, p: Value| {
+                    let id = s.handle("submit", p).unwrap()["id"].as_u64().unwrap();
+                    let m = &s.inner.manager;
+                    (id, m.wait(id, Some(Duration::from_secs(20))).unwrap())
+                };
+                let p =
+                    json!({ "url": link("a/f.bin"), "checksum_url": link("sum"), "retries": 1 });
+                let (first, info) = go(&s, p);
+                assert_eq!(info.state, DownloadState::Failed, "{case}");
+
+                let file = dir.path().join("f.bin");
+                // The files that are not the job's.
+                let mut others = Vec::new();
+                match then {
+                    Nothing | Forgotten => {}
+                    DeletedByKget => assert!(!file.exists(), "{case}"),
+                    Deleted => std::fs::remove_file(&file).unwrap(),
+                    Moved => {
+                        let to = dir.path().join("kept.bin");
+                        std::fs::rename(&file, &to).unwrap();
+                        others.push((to, "mine"));
+                    }
+                    Edited => {
+                        std::fs::write(&file, "edited").unwrap();
+                        others.push((file.clone(), "edited"));
+                    }
+                    Swapped => {
+                        let new = dir.path().join("new");
+                        std::fs::write(&new, "yarn").unwrap();
+                        let open = std::fs::File::options().write(true).open(&new);
+                        open.unwrap().set_modified(old).unwrap();
+                        std::fs::rename(&new, &file).unwrap();
+                        others.push((file.clone(), "yarn"));
+                    }
+                }
+                if then == Forgotten {
+                    others.push((file.clone(), "mine"));
+                }
+                let (second, info) = go(&s, json!({ "url": link("b/f.bin") }));
+                assert_eq!(info.state, DownloadState::Completed, "{case}");
+                others.push((PathBuf::from(info.path.unwrap()), "theirs"));
+
+                if removed {
+                    s.inner.manager.remove(second).unwrap();
+                }
+                if restart || then == Forgotten {
+                    let m = JobManager::new(crate::Config::default());
+                    m.set_record_history(false);
+                    for info in s.inner.manager.list() {
+                        let mut saved = serde_json::to_value(info).unwrap();
+                        if then == Forgotten {
+                            saved.as_object_mut().unwrap().remove("replaces");
+                        }
+                        assert!(m.restore(serde_json::from_value(saved).unwrap()));
+                    }
+                    s = Service::new(m, s.inner.policy.clone());
+                }
+                let m = &s.inner.manager;
+                m.resume(first).unwrap();
+                let done = m.wait(first, Some(Duration::from_secs(20))).unwrap();
+                assert_eq!(
+                    done.state,
+                    DownloadState::Completed,
+                    "{case}: {:?}",
+                    done.error
+                );
+                let mine = PathBuf::from(done.path.unwrap());
+                assert_eq!(std::fs::read_to_string(&mine).unwrap(), "mine", "{case}");
+                for (path, text) in &others {
+                    let now = std::fs::read_to_string(path).unwrap();
+                    assert_eq!(&now, text, "{case}: {}", path.display());
+                }
+                let files = std::fs::read_dir(dir.path()).unwrap().count();
+                assert_eq!(files, others.len() + 1, "{case}: no copy is left");
+            }
+        }
+    }
+
+    /// The folder of a rule is only known when the job starts.
+    #[test]
+    fn an_organized_job_replaces_a_file_only_when_asked() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let server = rt.block_on(wiremock::MockServer::start());
+        let body = wiremock::ResponseTemplate::new(200).set_body_string("mine");
+        rt.block_on(
+            wiremock::Mock::given(wiremock::matchers::any())
+                .respond_with(body)
+                .mount(&server),
+        );
+        let (s, _dir) = service();
+        let rule = json!({
+            "name": "zips",
+            "match": { "extensions": ["zip"] },
+            "action": { "folder": "Zips" }
+        });
+        s.inner.manager.set_config(crate::Config {
+            rules_enabled: true,
+            rules: vec![serde_json::from_value(rule).unwrap()],
+            ..Default::default()
+        });
+        let file = s.inner.policy.root().join("Zips/f.zip");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        for (overwrite, name) in [("overwrite", "f.zip"), ("rename", "f (1).zip")] {
+            std::fs::write(&file, "theirs").unwrap();
+            let p = json!({ "url": format!("{}/f.zip", server.uri()), "overwrite": overwrite });
+            let id = s.handle("submit", p).unwrap()["id"].take();
+            let done = s.handle("wait", json!({ "id": id, "timeout_secs": 20 }));
+            let path = done.unwrap()["job"]["path"].as_str().unwrap().to_string();
+            assert!(path.ends_with(name), "{overwrite}: {path}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "mine");
+        }
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "theirs");
+    }
+
+    /// A rule chooses the folder when the job starts, and `f.zip` is already
+    /// there. Turbo does not look for a free name by itself. A job that fails
+    /// gets no right to that file, and neither does its second try.
+    #[test]
+    fn an_organized_job_keeps_the_file_that_is_there() {
+        use wiremock::matchers::path;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let body = "mine".repeat(1_000);
+        let sum = hex::encode(&<sha2::Sha256 as sha2::Digest>::digest(body.as_bytes())[..]);
+        let bad = "0".repeat(64);
+        for advanced in [false, true] {
+            // The first answer for the checksum (none asked for, 503 or a wrong
+            // one), and whether the link itself fails before it.
+            for (first, link_fails) in [
+                (None, false),
+                (Some((503, &bad)), false),
+                (Some((200, &bad)), false),
+                (None, true),
+            ] {
+                if advanced && link_fails {
+                    continue; // Turbo asks again after the first answer.
+                }
+                let case = format!("advanced {advanced}, {first:?}, link fails: {link_fails}");
+                let server = rt.block_on(async {
+                    let server = MockServer::start().await;
+                    let mut answers = Vec::new();
+                    if link_fails {
+                        answers.push(("/f.zip", 404, String::new(), 1));
+                    }
+                    answers.push(("/f.zip", 200, body.clone(), u64::MAX));
+                    if let Some((status, sum)) = first {
+                        answers.push(("/sum", status, format!("{sum}  f.zip\n"), 1));
+                    }
+                    answers.push(("/sum", 200, format!("{sum}  f.zip\n"), u64::MAX));
+                    for (at, status, text, times) in answers {
+                        Mock::given(path(at))
+                            .respond_with(ResponseTemplate::new(status).set_body_string(text))
+                            .up_to_n_times(times)
+                            .mount(&server)
+                            .await;
+                    }
+                    server
+                });
+                let (s, _dir) = service();
+                let rule = json!({
+                    "name": "zips",
+                    "match": { "extensions": ["zip"] },
+                    "action": { "folder": "Zips" }
+                });
+                s.inner.manager.set_config(crate::Config {
+                    rules_enabled: true,
+                    rules: vec![serde_json::from_value(rule).unwrap()],
+                    ..Default::default()
+                });
+                let file = s.inner.policy.root().join("Zips/f.zip");
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                std::fs::write(&file, "theirs").unwrap();
+                let mut p = json!({
+                    "url": format!("{}/f.zip", server.uri()),
+                    "advanced": advanced,
+                    "retries": 1,
+                });
+                if first.is_some() {
+                    p["checksum_url"] = format!("{}/sum", server.uri()).into();
+                }
+                let id = s.handle("submit", p).unwrap()["id"].as_u64().unwrap();
+                let m = &s.inner.manager;
+                let mut done = m.wait(id, Some(Duration::from_secs(20))).unwrap();
+                if first.is_some() || link_fails {
+                    assert_eq!(done.state, DownloadState::Failed, "{case}");
+                    assert_eq!(std::fs::read_to_string(&file).unwrap(), "theirs", "{case}");
+                    let own = done
+                        .replaces
+                        .is_some_and(|m| Some(m) == crate::jobs::file_mark(&file));
+                    assert!(!own, "{case}: it may not replace that file");
+                    m.resume(id).unwrap();
+                    done = m.wait(id, Some(Duration::from_secs(20))).unwrap();
+                }
+                assert_eq!(
+                    done.state,
+                    DownloadState::Completed,
+                    "{case}: {:?}",
+                    done.error
+                );
+                let mine = std::fs::read_to_string(done.path.unwrap()).unwrap();
+                assert_eq!(mine, body, "{case}");
+                assert_eq!(std::fs::read_to_string(&file).unwrap(), "theirs", "{case}");
+            }
+        }
+    }
+
+    /// An HTTP server. `answer` gives the body for a path, and the name in
+    /// `Content-Disposition`. Half of a body is sent, then `half` is called
+    /// with the path, then the rest is sent.
+    fn site(
+        answer: impl Fn(&str) -> (Vec<u8>, Option<&'static str>) + Send + Sync + 'static,
+        half: impl Fn(&str) + Send + Sync + 'static,
+    ) -> String {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let (answer, half) = (Arc::new(answer), Arc::new(half));
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let (answer, half) = (answer.clone(), half.clone());
+                std::thread::spawn(move || {
+                    let mut lines = BufReader::new(stream.try_clone().unwrap())
+                        .lines()
+                        .map_while(Result::ok);
+                    let first = lines.next().unwrap_or_default();
+                    let mut words = first.split(' ');
+                    let (method, path) = (words.next().unwrap(), words.next().unwrap_or("/"));
+                    let range = (lines.by_ref().take_while(|l| !l.is_empty()))
+                        .filter_map(|l| {
+                            l.to_lowercase()
+                                .strip_prefix("range: bytes=")
+                                .map(String::from)
+                        })
+                        .last();
+                    let (body, name) = answer(path);
+                    let (mut from, mut to) = (0, body.len());
+                    if let Some((a, b)) = range.as_deref().and_then(|r| r.split_once('-')) {
+                        from = a.parse().unwrap();
+                        to = b.parse().map_or(to, |b: usize| (b + 1).min(to));
+                    }
+                    let mut head = format!(
+                        "HTTP/1.1 {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\nContent-Length: {}\r\n",
+                        if range.is_some() {
+                            "206 Partial"
+                        } else {
+                            "200 OK"
+                        },
+                        to - from
+                    );
+                    if range.is_some() {
+                        head +=
+                            &format!("Content-Range: bytes {from}-{}/{}\r\n", to - 1, body.len());
+                    }
+                    if let Some(name) = name {
+                        head +=
+                            &format!("Content-Disposition: attachment; filename=\"{name}\"\r\n");
+                    }
+                    let _ = stream.write_all((head + "\r\n").as_bytes());
+                    if method == "HEAD" {
+                        return;
+                    }
+                    let mid = (from + to) / 2;
+                    let _ = stream.write_all(&body[from..mid]);
+                    half(path);
+                    let _ = stream.write_all(&body[mid..to]);
+                });
+            }
+        });
+        base
+    }
+
+    /// Waits up to 20 seconds.
+    fn until(what: &str, mut cond: impl FnMut() -> bool) {
+        let start = std::time::Instant::now();
+        while !cond() {
+            assert!(start.elapsed() < Duration::from_secs(20), "waiting: {what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// `.zip` files go to `Zips`, returned.
+    fn zips_rule(s: &Service) -> PathBuf {
+        let rule = json!({
+            "name": "zips",
+            "match": { "extensions": ["zip"] },
+            "action": { "folder": "Zips" }
+        });
+        s.inner.manager.set_config(crate::Config {
+            rules_enabled: true,
+            rules: vec![serde_json::from_value(rule).unwrap()],
+            ..Default::default()
+        });
+        let zips = s.inner.policy.root().join("Zips");
+        std::fs::create_dir_all(&zips).unwrap();
+        zips
+    }
+
+    /// The link and how it is downloaded
+    fn with_engine(engine: &str, url: String) -> Value {
+        let url = match engine {
+            "webdav" => url.replacen("http://", "webdav://", 1),
+            _ => url,
+        };
+        json!({ "url": url, "advanced": engine == "turbo", "retries": 1 })
+    }
+
+    /// The link is `get.zip`, the server calls it `report.zip`, and there is
+    /// a `report.zip` in the folder of the rule. WebDAV keeps the name of the
+    /// link.
+    #[test]
+    fn a_name_the_server_gives_does_not_replace_the_file_that_is_there() {
+        let body = Arc::new(vec![b'm'; 300_000]);
+        for engine in ["http", "webdav"] {
+            for how in ["resume asked", "failed", "paused", "overwrite asked"] {
+                let case = format!("{engine}, {how}");
+                let hold = Arc::new(std::sync::atomic::AtomicBool::new(how == "paused"));
+                let sums = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let sum = hex::encode(&<sha2::Sha256 as sha2::Digest>::digest(&body[..])[..]);
+                let (b, h) = (body.clone(), hold.clone());
+                let u = site(
+                    move |path| match path {
+                        "/sum" if sums.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 => {
+                            (format!("{}  x\n", "0".repeat(64)).into(), None)
+                        }
+                        "/sum" => (sum.clone().into(), None),
+                        _ => (b.to_vec(), Some("report.zip")),
+                    },
+                    move |_| {
+                        for _ in 0..4_000 {
+                            if !h.load(std::sync::atomic::Ordering::SeqCst) {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                    },
+                );
+                let (s, _dir) = service();
+                let zips = zips_rule(&s);
+                let theirs = zips.join("report.zip");
+                std::fs::write(&theirs, "theirs").unwrap();
+                let mut p = with_engine(engine, format!("{u}/get.zip"));
+                match how {
+                    "resume asked" => p["resume"] = true.into(),
+                    "failed" => p["checksum_url"] = format!("{u}/sum").into(),
+                    "overwrite asked" => p["overwrite"] = "overwrite".into(),
+                    _ => {}
+                }
+                let m = &s.inner.manager;
+                let id = s.handle("submit", p).unwrap()["id"].as_u64().unwrap();
+                let wait = || m.wait(id, Some(Duration::from_secs(20))).unwrap();
+                if how == "failed" {
+                    assert_eq!(wait().state, DownloadState::Failed, "{case}");
+                    m.resume(id).unwrap();
+                }
+                if how == "paused" {
+                    until("some bytes", || m.get(id).unwrap().progress.bytes > 0);
+                    m.pause(id).unwrap();
+                    hold.store(false, std::sync::atomic::Ordering::SeqCst);
+                    assert_eq!(wait().state, DownloadState::Paused, "{case}");
+                    m.resume(id).unwrap();
+                }
+                let done = wait();
+                assert_eq!(
+                    done.state,
+                    DownloadState::Completed,
+                    "{case}: {:?}",
+                    done.error
+                );
+                let path = PathBuf::from(done.path.unwrap());
+                assert!(std::fs::read(&path).unwrap() == *body, "{case}");
+                let replaced = engine == "http" && how == "overwrite asked";
+                let name = match (engine, replaced) {
+                    ("webdav", _) => "get.zip",
+                    (_, true) => "report.zip",
+                    (_, false) => "report (1).zip",
+                };
+                assert_eq!(path.file_name().unwrap(), name, "{case}");
+                if !replaced {
+                    assert_eq!(std::fs::read(&theirs).unwrap(), b"theirs", "{case}");
+                }
+                let files = std::fs::read_dir(&zips).unwrap().count();
+                let want = if replaced { 1 } else { 2 };
+                assert_eq!(files, want, "{case}: no copy or partial file is left");
+            }
+        }
+    }
+
+    /// Two links with one file name, at the same time: neither writes to the
+    /// `.part` of the other. The server sends the second half of each file
+    /// once both have the first.
+    #[test]
+    fn two_downloads_at_once_never_share_a_partial_file() {
+        for engine in ["http", "webdav", "turbo"] {
+            for (link, there) in [
+                ("f.zip", true),
+                ("f.zip", false),
+                ("get.zip", true),
+                ("get.zip", false),
+            ] {
+                if engine == "turbo" && link == "get.zip" {
+                    continue; // It takes the name from the link only.
+                }
+                let case = format!("{engine}, {link}, file there: {there}");
+                let seen = Arc::new(Mutex::new(std::collections::HashSet::new()));
+                let u = site(
+                    move |path| {
+                        let body = vec![path.as_bytes()[1]; 300_000];
+                        (body, path.ends_with("get.zip").then_some("f.zip"))
+                    },
+                    move |path| {
+                        seen.lock().unwrap().insert(path.to_string());
+                        for _ in 0..1_000 {
+                            if seen.lock().unwrap().len() == 2 {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                    },
+                );
+                let (s, _dir) = service();
+                let zips = zips_rule(&s);
+                if there {
+                    std::fs::write(zips.join("f.zip"), "theirs").unwrap();
+                }
+                let ids = ["a", "b"].map(|site| {
+                    let p = with_engine(engine, format!("{u}/{site}/{link}"));
+                    (site, s.handle("submit", p).unwrap()["id"].as_u64().unwrap())
+                });
+                for (site, id) in ids {
+                    let m = &s.inner.manager;
+                    let done = m.wait(id, Some(Duration::from_secs(20))).unwrap();
+                    assert_eq!(
+                        done.state,
+                        DownloadState::Completed,
+                        "{case}: {:?}",
+                        done.error
+                    );
+                    let got = std::fs::read(done.path.unwrap()).unwrap();
+                    assert!(got == vec![site.as_bytes()[0]; 300_000], "{case}, {site}");
+                }
+                if there {
+                    let theirs = std::fs::read(zips.join("f.zip")).unwrap();
+                    assert_eq!(theirs, b"theirs", "{case}");
+                }
+                let files = std::fs::read_dir(&zips).unwrap().count();
+                assert_eq!(files, 2 + usize::from(there), "{case}");
+            }
+        }
+    }
+
+    /// Another program creates the file while the job is downloading.
+    #[test]
+    fn a_file_created_during_the_download_is_kept() {
+        for engine in ["http", "webdav", "turbo"] {
+            let (s, dir) = service();
+            let file = dir.path().join("f.bin");
+            let theirs = file.clone();
+            let u = site(
+                |_| (vec![b'm'; 300_000], None),
+                move |_| {
+                    let part = crate::download::part_path_for(&theirs);
+                    until("the .part", || part.exists() || theirs.exists());
+                    std::fs::write(&theirs, "theirs").unwrap();
+                },
+            );
+            let p = with_engine(engine, format!("{u}/f.bin"));
+            let id = s.handle("submit", p).unwrap()["id"].as_u64().unwrap();
+            let m = &s.inner.manager;
+            let done = m.wait(id, Some(Duration::from_secs(20))).unwrap();
+            assert_eq!(
+                done.state,
+                DownloadState::Completed,
+                "{engine}: {:?}",
+                done.error
+            );
+            let path = PathBuf::from(done.path.unwrap());
+            assert_eq!(path.file_name().unwrap(), "f (1).bin", "{engine}");
+            assert!(
+                std::fs::read(&path).unwrap() == vec![b'm'; 300_000],
+                "{engine}"
+            );
+            assert_eq!(std::fs::read(&file).unwrap(), b"theirs", "{engine}");
+        }
+    }
+
+    /// Another program takes the name of the first job, and the second one has
+    /// the next name but wrote nothing yet: that one is not free either.
+    #[test]
+    fn the_last_free_name_is_not_one_that_another_job_reserved() {
+        let (s, dir) = service();
+        let file = dir.path().join("f.bin");
+        let theirs = file.clone();
+        let wait = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let hold = wait.clone();
+        let u = site(
+            move |path| {
+                let second = path.starts_with("/b/");
+                for _ in 0..4_000 {
+                    if !second || !hold.load(std::sync::atomic::Ordering::SeqCst) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                (vec![path.as_bytes()[1]; 300_000], None)
+            },
+            move |path| {
+                if path.starts_with("/a/") {
+                    let part = crate::download::part_path_for(&theirs);
+                    until("the .part", || part.exists());
+                    until("the second job", || theirs.with_file_name("go").exists());
+                    std::fs::write(&theirs, "theirs").unwrap();
+                }
+            },
+        );
+        let m = &s.inner.manager;
+        let submit = |site: &str| {
+            let p = json!({ "url": format!("{u}/{site}/f.bin"), "retries": 1 });
+            s.handle("submit", p).unwrap()["id"].as_u64().unwrap()
+        };
+        let done = |id: u64, name: &str, byte: u8| {
+            let done = m.wait(id, Some(Duration::from_secs(20))).unwrap();
+            assert_eq!(done.state, DownloadState::Completed, "{:?}", done.error);
+            let path = PathBuf::from(done.path.unwrap());
+            assert_eq!(path.file_name().unwrap(), name);
+            assert!(std::fs::read(&path).unwrap() == vec![byte; 300_000]);
+        };
+        let first = submit("a");
+        until("it runs", || crate::download::part_path_for(&file).exists());
+        let second = submit("b");
+        until("it runs", || {
+            m.get(second).unwrap().state == DownloadState::Running
+        });
+        std::fs::write(dir.path().join("go"), "").unwrap();
+        done(first, "f (2).bin", b'a');
+        wait.store(false, std::sync::atomic::Ordering::SeqCst);
+        done(second, "f (1).bin", b'b');
+        assert_eq!(std::fs::read(&file).unwrap(), b"theirs");
+    }
+
+    /// `overwrite` with a checksum, and another program puts a new file there
+    /// during the download: the copy of the first file does not come back
+    /// over it.
+    #[test]
+    fn the_first_file_does_not_come_back_over_a_newer_one() {
+        let body = vec![b'm'; 300_000];
+        let good = hex::encode(&<sha2::Sha256 as sha2::Digest>::digest(&body)[..]);
+        for engine in ["http", "webdav", "turbo"] {
+            for (sum, name) in [(good.clone(), Some("f (1).bin")), ("0".repeat(64), None)] {
+                let case = format!("{engine}, right checksum: {}", name.is_some());
+                let (s, dir) = service();
+                let file = dir.path().join("f.bin");
+                std::fs::write(&file, "old").unwrap();
+                let (theirs, sent) = (file.clone(), body.clone());
+                let u = site(
+                    move |path| match path {
+                        "/sum" => (format!("{sum}  f.bin\n").into(), None),
+                        _ => (sent.clone(), None),
+                    },
+                    move |path| {
+                        if path == "/sum" || std::fs::read(&theirs).unwrap() == b"new" {
+                            return;
+                        }
+                        let part = crate::download::part_path_for(&theirs);
+                        until("the .part", || part.exists());
+                        // Each connection of turbo has its own.
+                        let id = format!("{:?}", std::thread::current().id());
+                        let tmp = theirs.with_file_name(format!("tmp-{id}"));
+                        std::fs::write(&tmp, "new").unwrap();
+                        std::fs::rename(&tmp, &theirs).unwrap();
+                    },
+                );
+                let mut p = with_engine(engine, format!("{u}/f.bin"));
+                p["overwrite"] = "overwrite".into();
+                p["checksum_url"] = format!("{u}/sum").into();
+                let id = s.handle("submit", p).unwrap()["id"].as_u64().unwrap();
+                let m = &s.inner.manager;
+                let done = m.wait(id, Some(Duration::from_secs(20))).unwrap();
+                assert_eq!(std::fs::read(&file).unwrap(), b"new", "{case}");
+                let completed = done.state == DownloadState::Completed;
+                assert_eq!(completed, name.is_some(), "{case}: {:?}", done.error);
+                if let Some(name) = name {
+                    let path = PathBuf::from(done.path.unwrap());
+                    assert_eq!(path.file_name().unwrap(), name, "{case}");
+                    assert!(std::fs::read(&path).unwrap() == body, "{case}");
+                }
+                let files = std::fs::read_dir(dir.path()).unwrap().count();
+                assert_eq!(files, 1 + usize::from(completed), "{case}: no copy is left");
+            }
+        }
+    }
+
+    /// `overwrite` with a checksum that fails: the first file comes back, and
+    /// the resumed job still replaces it.
+    #[test]
+    fn a_job_asked_to_replace_a_file_still_does_after_it_failed() {
+        use wiremock::matchers::path;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let sum = hex::encode(&<sha2::Sha256 as sha2::Digest>::digest(b"mine")[..]);
+        let server = rt.block_on(async {
+            let server = MockServer::start().await;
+            for (at, text, times) in [
+                ("/f.bin", "mine".to_string(), u64::MAX),
+                ("/sum", format!("{}  f.bin\n", "0".repeat(64)), 1),
+                ("/sum", format!("{sum}  f.bin\n"), u64::MAX),
+            ] {
+                Mock::given(path(at))
+                    .respond_with(ResponseTemplate::new(200).set_body_string(text))
+                    .up_to_n_times(times)
+                    .mount(&server)
+                    .await;
+            }
+            server
+        });
+        let (s, dir) = service();
+        let m = &s.inner.manager;
+        let file = dir.path().join("f.bin");
+        std::fs::write(&file, "old").unwrap();
+        let p = json!({
+            "url": format!("{}/f.bin", server.uri()),
+            "checksum_url": format!("{}/sum", server.uri()),
+            "overwrite": "overwrite",
+        });
+        let id = s.handle("submit", p).unwrap()["id"].as_u64().unwrap();
+        let wait = || m.wait(id, Some(Duration::from_secs(20))).unwrap();
+        assert_eq!(wait().state, DownloadState::Failed);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "old");
+        m.resume(id).unwrap();
+        assert_eq!(wait().state, DownloadState::Completed);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "mine");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    /// The name was free when the job got it.
+    #[test]
+    fn a_waiting_job_does_not_replace_a_file_put_there_meanwhile() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let server = rt.block_on(wiremock::MockServer::start());
+        let body = wiremock::ResponseTemplate::new(200).set_body_string("mine");
+        rt.block_on(
+            wiremock::Mock::given(wiremock::matchers::any())
+                .respond_with(body)
+                .mount(&server),
+        );
+        let (s, dir) = service();
+        let (m, clock) = clocked_manager(1_000);
+        let s = Service::new(m, s.inner.policy.clone());
+        let p = json!({ "url": format!("{}/f.bin", server.uri()), "scheduled_at": 2_000 });
+        let id = s.handle("submit", p).unwrap()["id"].take();
+        let file = dir.path().join("f.bin");
+        std::fs::write(&file, "theirs").unwrap();
+        clock.store(3_000, Ordering::SeqCst);
+        s.inner.manager.poll_schedule();
+        let done = s.handle("wait", json!({ "id": id, "timeout_secs": 20 }));
+        let path = done.unwrap()["job"]["path"].as_str().unwrap().to_string();
+        assert!(path.ends_with("f (1).bin"), "{path}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "theirs");
+    }
+
+    /// The server of the checksum fails once: the file stays, not checked,
+    /// and the job downloads it again in its place.
+    #[test]
+    fn a_resumed_job_replaces_the_file_it_could_not_check() {
+        use wiremock::matchers::path;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let sum = hex::encode(&<sha2::Sha256 as sha2::Digest>::digest(b"mine")[..]);
+        let server = rt.block_on(async {
+            let server = MockServer::start().await;
+            let ok = |body: String| ResponseTemplate::new(200).set_body_string(body);
+            Mock::given(path("/f.bin"))
+                .respond_with(ok("mine".into()))
+                .mount(&server)
+                .await;
+            // Twice: the second time after a restart.
+            Mock::given(path("/f.bin.sha256"))
+                .respond_with(ResponseTemplate::new(503))
+                .up_to_n_times(2)
+                .mount(&server)
+                .await;
+            Mock::given(path("/f.bin.sha256"))
+                .respond_with(ok(format!("{sum}  f.bin\n")))
+                .mount(&server)
+                .await;
+            server
+        });
+        let (s, dir) = service();
+        let m = &s.inner.manager;
+        let url = format!("{}/f.bin", server.uri());
+        let p = json!({ "url": url, "checksum_url": format!("{url}.sha256"), "retries": 1 });
+        let id = s.handle("submit", p).unwrap()["id"].as_u64().unwrap();
+        let wait = || m.wait(id, Some(Duration::from_secs(20))).unwrap();
+        assert_eq!(wait().state, DownloadState::Failed);
+        m.resume(id).unwrap();
+        assert_eq!(wait().state, DownloadState::Failed);
+        // As the store writes and reads it.
+        let saved = serde_json::to_string(&m.remove(id).unwrap()).unwrap();
+        assert!(m.restore(serde_json::from_str(&saved).unwrap()));
+        m.resume(id).unwrap();
+        let done = wait();
+        assert_eq!(done.state, DownloadState::Completed, "{:?}", done.error);
+        let names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["f.bin"]);
+    }
+
+    /// A `.part` with no `.kget` beside it does not say whose it is.
+    #[test]
+    fn a_job_that_never_started_does_not_continue_the_part_of_another() {
+        use wiremock::{Mock, MockServer, Request, ResponseTemplate, matchers::any};
+
+        let mine = "m".repeat(4000);
+        let body = mine.clone();
+        let answer = move |r: &Request| {
+            let range = r.headers.get("range").and_then(|v| v.to_str().ok());
+            let from = range
+                .and_then(|v| v.strip_prefix("bytes=")?.split('-').next())
+                .and_then(|n| n.parse::<usize>().ok());
+            match from {
+                Some(n) => ResponseTemplate::new(206)
+                    .insert_header("content-range", format!("bytes {n}-3999/4000"))
+                    .set_body_string(&body[n..]),
+                None => ResponseTemplate::new(200).set_body_string(&body[..]),
+            }
+        };
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let server = rt.block_on(MockServer::start());
+        rt.block_on(Mock::given(any()).respond_with(answer).mount(&server));
+        for advanced in [false, true] {
+            let (s, dir) = service();
+            let m = &s.inner.manager;
+            let p = json!({
+                "url": format!("{}/f.bin", server.uri()),
+                "scheduled_at": m.now() + 3600,
+                "advanced": advanced,
+            });
+            let id = s.handle("submit", p).unwrap()["id"].as_u64().unwrap();
+            m.pause(id).unwrap();
+            let mut info = m.remove(id).unwrap();
+            info.scheduled_at = None;
+            std::fs::write(dir.path().join("f.bin.part"), "t".repeat(1000)).unwrap();
+            assert!(m.restore(info));
+            m.resume(id).unwrap();
+            let done = m.wait(id, Some(Duration::from_secs(20))).unwrap();
+            assert_eq!(done.state, DownloadState::Completed, "{:?}", done.error);
+            let got = std::fs::read_to_string(done.path.unwrap()).unwrap();
+            assert!(got == mine, "advanced={advanced}: another file's bytes");
+        }
+    }
+
+    /// Asked for when the file was there: also after a pause.
+    #[test]
+    fn a_job_knows_whether_it_replaces_a_file() {
+        let (s, _dir) = service();
+        let later = s.inner.manager.now() + 3600;
+        std::fs::write(s.inner.policy.root().join("old.bin"), "old").unwrap();
+        let replaces = |name: &str, more: Value| {
+            let mut p = json!({ "url": format!("https://h/{name}"), "scheduled_at": later });
+            let more = more.as_object().unwrap().clone();
+            p.as_object_mut().unwrap().extend(more);
+            s.handle("submit", p).unwrap()["replaces"].is_string()
+        };
+        assert!(!replaces("old.bin", json!({})), "it gets a free name");
+        assert!(replaces("old.bin", json!({ "overwrite": "overwrite" })));
+        assert!(!replaces("new.bin", json!({ "overwrite": "overwrite" })));
+        assert!(replaces("old.bin", json!({ "resume": true })));
+        assert!(!replaces("old.bin", json!({ "overwrite": "skip" })));
+    }
+
+    /// The submit of a job of this host takes a while (test builds only).
+    const SLOW_SUBMIT: &str = "https://slow-submit.test/";
+
+    pub(super) fn hold_submit(job: &DownloadJob) {
+        if job.url.starts_with(SLOW_SUBMIT) {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    /// Two programs may add downloads at the same moment.
+    #[test]
+    fn jobs_submitted_at_the_same_time_get_their_own_files() {
+        const CLIENTS: usize = 4;
+        let (s, _dir) = service();
+        let later = s.inner.manager.now() + 3600;
+        let together = std::sync::Barrier::new(CLIENTS);
+        let submit = |client: usize| {
+            together.wait();
+            let url = format!("{SLOW_SUBMIT}{client}/f.bin");
+            let p = json!({ "url": url, "scheduled_at": later });
+            let job = s.handle("submit", p).unwrap();
+            job["job"]["output"].as_str().unwrap().to_string()
+        };
+        let mut outputs: Vec<String> = std::thread::scope(|scope| {
+            let submit = &submit;
+            let clients: Vec<_> = (0..CLIENTS)
+                .map(|client| scope.spawn(move || submit(client)))
+                .collect();
+            clients.into_iter().map(|c| c.join().unwrap()).collect()
+        });
+        outputs.sort();
+        outputs.dedup();
+        assert_eq!(outputs.len(), CLIENTS, "two jobs share a file: {outputs:?}");
     }
 
     #[test]

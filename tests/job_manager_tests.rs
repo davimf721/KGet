@@ -244,7 +244,10 @@ async fn pause_and_resume_complete_the_job() {
 
     assert_eq!(paused.state, DownloadState::Paused);
     assert_eq!(done.state, DownloadState::Completed, "{:?}", done.error);
-    assert!(done.job.resume, "resumed jobs continue their .part file");
+    assert!(
+        !done.job.resume,
+        "it wrote nothing before the pause: a .part would be another job's"
+    );
     assert_eq!(std::fs::read(out).unwrap(), b"paused payload");
     assert!(matches!(resume_err, Err(JobError::InvalidState { .. })));
 }
@@ -463,23 +466,37 @@ async fn a_stopped_job_and_a_new_one_of_the_same_name_keep_both_files() {
     assert_eq!(m.wait(first, WAIT).unwrap().state, DownloadState::Completed);
     assert_eq!(files(dir.path()), both());
 
-    // Cancelled: the name is free, and then it belongs to the other one.
-    let dir = TempDir::new().unwrap();
-    let file = dir.path().join("f.bin");
-    let first = submit(&m, &server, "a/f.bin", &file);
-    running(first);
-    m.cancel(first).unwrap();
-    assert_eq!(m.wait(first, WAIT).unwrap().state, DownloadState::Cancelled);
-    let second = submit(&m, &server, "b/f.bin", &file);
-    assert_eq!(
-        m.wait(second, WAIT).unwrap().state,
-        DownloadState::Completed
-    );
-    m.resume(first).unwrap();
-    assert_eq!(m.wait(first, WAIT).unwrap().state, DownloadState::Completed);
-    let read = |name: &str| std::fs::read(dir.path().join(name)).unwrap_or_default();
-    assert_eq!(read("f.bin"), b"second one");
-    assert_eq!(read("f (1).bin"), b"first");
+    // Cancelled: it keeps its file while its partial data is there; without
+    // it the name is free, and then it belongs to the other one.
+    for part_left in [true, false] {
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join("f.bin");
+        let first = submit(&m, &server, "a/f.bin", &file);
+        running(first);
+        m.cancel(first).unwrap();
+        assert_eq!(m.wait(first, WAIT).unwrap().state, DownloadState::Cancelled);
+        let part = kget::download::part_path_for(&file);
+        if part_left {
+            std::fs::write(&part, "fi").unwrap();
+        } else {
+            let _ = std::fs::remove_file(&part);
+        }
+        let second = submit(&m, &server, "b/f.bin", &file);
+        assert_eq!(
+            m.wait(second, WAIT).unwrap().state,
+            DownloadState::Completed
+        );
+        m.resume(first).unwrap();
+        assert_eq!(m.wait(first, WAIT).unwrap().state, DownloadState::Completed);
+        let (firsts, seconds) = if part_left {
+            ("f.bin", "f (1).bin")
+        } else {
+            ("f (1).bin", "f.bin")
+        };
+        let read = |name: &str| std::fs::read(dir.path().join(name)).unwrap_or_default();
+        assert_eq!(read(firsts), b"first", "part left: {part_left}");
+        assert_eq!(read(seconds), b"second one", "part left: {part_left}");
+    }
 }
 
 /// The file that was there before is not another job's: as before, the job's
