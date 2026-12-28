@@ -1,6 +1,6 @@
 <img width="1000" height="500" alt="KGet Banner" src="https://github.com/user-attachments/assets/d0888e3f-90a2-42d6-a9aa-b216dc36f1f4" />
 
-# KGet v1.9.3
+# KGet v1.10.0
 
 **Un gestor de descargas rápido y moderno escrito en Rust.**  
 HTTP/HTTPS · FTP/SFTP · WebDAV · BitTorrent · Metalink · yt-dlp · Hugging Face · Ollama · CLI · TUI · GUI · MCP · Biblioteca
@@ -8,11 +8,12 @@ HTTP/HTTPS · FTP/SFTP · WebDAV · BitTorrent · Metalink · yt-dlp · Hugging 
 [English](../README.md) | [Português](README.pt-BR.md) | [Español](README.es.md)
 
 
-> **1.9** lleva la app de escritorio a Linux y Windows, con un instalador para cada sistema en cada release: un `.msi`,
-> un AppImage y un `.deb`. La cola del daemon suma descargas programadas, perfiles de ancho de banda por horario, el
-> modo red medida y una acción para cuando la cola termina, y una regla puede ejecutar un comando tras la descarga.
-> En macOS, Compartir > KGet funciona en Safari, y los enlaces se abren en la ventana que ya está abierta.
-> `kget --doctor --jsonl` entrega el diagnóstico a scripts. Ver el [CHANGELOG](CHANGELOG.es.md).
+> **1.10** hace que las apps de escritorio para macOS, Windows y Linux se actualicen desde su propia ventana. La app de
+> macOS pone sus descargas en la cola del daemon, y siguen con la ventana cerrada. Los enlaces con patrón
+> (`f[01-10].zip`) y los archivos dentro de un ZIP se ven antes de la descarga, y un torrent parado dice el motivo.
+> **Si vienes de 1.9:** los secretos como `?token=...` se quitan de los enlaces que ya están en el historial, y no se
+> puede deshacer. Para conservarlos, [desactiva la opción antes de actualizar](#secretos-en-los-enlaces). Ver el
+> [CHANGELOG](CHANGELOG.es.md).
 
 ---
 
@@ -117,14 +118,14 @@ brew install davimf721/kget/kget --with-gui --with-torrent # todas las caracter�
 ### Binarios precompilados
 
 Descarga la última versión desde [Releases](https://github.com/davimf721/KGet/releases):
-- **App para macOS** — `KGet-1.9.3-macOS-Native.dmg` (app SwiftUI nativa para Apple Silicon, sin necesidad de Rust)
-- **Instalador para Windows** — `KGet-1.9.3-windows-x64.msi` (app de escritorio, acceso directo en el menú Inicio, `kget` en el PATH opcional)
-- **Paquetes de Linux** — `KGet-1.9.3-x86_64.AppImage` (cualquier distro) y `kget_1.9.3_amd64.deb` (Debian, Ubuntu); los dos necesitan glibc 2.35 o posterior
-- **App de escritorio sin instalar** — `kget-1.9.3-linux-x64-gui` / `.tar.gz` (Linux x86_64), `kget-1.9.3-windows-x64-gui.exe` / `.zip` (Windows x64)
-- **CLI para macOS** — `kget-1.9.3-macos-arm64` (Apple Silicon) / `kget-1.9.3-macos-x64` (Intel)
-- **CLI para Linux** — `kget-1.9.3-linux-x64`, `kget-1.9.3-linux-x64-static` (musl), `kget-1.9.3-linux-arm64`
-- **CLI para Windows** — `kget-1.9.3-windows-x64.exe` / `.zip`
-- Verifica con `SHA256SUMS-1.9.3.txt`
+- **App para macOS** — `KGet-1.10.0-macOS-Native.dmg` (app SwiftUI nativa para Apple Silicon, sin necesidad de Rust)
+- **Instalador para Windows** — `KGet-1.10.0-windows-x64.msi` (app de escritorio, acceso directo en el menú Inicio, `kget` en el PATH opcional)
+- **Paquetes de Linux** — `KGet-1.10.0-x86_64.AppImage` (cualquier distro) y `kget_1.10.0_amd64.deb` (Debian, Ubuntu); los dos necesitan glibc 2.35 o posterior
+- **App de escritorio sin instalar** — `kget-1.10.0-linux-x64-gui` / `.tar.gz` (Linux x86_64), `kget-1.10.0-windows-x64-gui.exe` / `.zip` (Windows x64)
+- **CLI para macOS** — `kget-1.10.0-macos-arm64` (Apple Silicon) / `kget-1.10.0-macos-x64` (Intel)
+- **CLI para Linux** — `kget-1.10.0-linux-x64`, `kget-1.10.0-linux-x64-static` (musl), `kget-1.10.0-linux-arm64`
+- **CLI para Windows** — `kget-1.10.0-windows-x64.exe` / `.zip`
+- Verifica con `SHA256SUMS-1.10.0.txt`
 
 ### Desde crates.io
 
@@ -648,7 +649,7 @@ KGet también es una biblioteca Rust reutilizable. Agrégala a tu proyecto:
 
 ```toml
 [dependencies]
-Kget = "1.9.3"
+Kget = "1.10.0"
 ```
 
 ### API Builder (recomendada)
@@ -773,8 +774,8 @@ cargo fuzz run url                  # fuzzing (cargo-fuzz, nightly; ver fuzz/)
 
 ## Colaboradores
 
-Gracias a todas las personas que han contribuido a KGet, entre ellas [yehia2amer](https://github.com/yehia2amer)
-y [gladson](https://github.com/gladson). [CONTRIBUTORS.md](../CONTRIBUTORS.md) muestra qué aportó cada una.
+Gracias a todas las personas que han contribuido a KGet, entre ellas [Zaick99](https://github.com/Zaick99),
+[yehia2amer](https://github.com/yehia2amer) y [gladson](https://github.com/gladson). [CONTRIBUTORS.md](../CONTRIBUTORS.md) muestra qué aportó cada una.
 
 ## Licencia
 
