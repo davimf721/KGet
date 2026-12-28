@@ -215,6 +215,17 @@ impl Service {
     /// Mirror every state change into the store until the handle is stopped.
     pub fn start_persistence(&self) -> Option<PersistHandle> {
         let store = self.inner.store.clone()?;
+        let (jobs, logger) = (store.clone(), self.inner.logger.clone());
+        self.inner.manager.set_saver(Arc::new(move |job| {
+            // The job is read under this lock, as below: a newer state is
+            // never replaced by an older one.
+            let store = crate::guard::lock(&jobs);
+            if let Some(info) = job()
+                && let Err(e) = store.save(&info)
+            {
+                logger.warn(&format!("cannot save job {}: {e}", info.id));
+            }
+        }));
         let rx = self.inner.manager.subscribe();
         let stop = Arc::new(AtomicBool::new(false));
         let manager = self.inner.manager.clone();
@@ -1597,9 +1608,9 @@ mod tests {
         };
         assert!(run(1, "failed", false, 40, false), "nothing says it may");
         assert!(!run(2, "failed", true, 40, false), "it was to replace it");
-        // The daemon died after the file got its name, or before.
+        // A daemon of 1.10.0 died: it did not note which file is the job's.
         for state in ["running", "verifying"] {
-            assert!(!run(3, state, false, 40, false), "the job's own file");
+            assert!(run(3, state, false, 40, false), "not known to be its own");
             assert!(run(4, state, false, 40, true), "the job had a .part");
             assert!(run(5, state, false, 1, false), "older than the start");
         }
@@ -2363,6 +2374,91 @@ mod tests {
                 .map(|e| e.unwrap().file_name().into_string().unwrap())
                 .collect();
             assert!(!left.iter().any(|n| n.ends_with(".swap")), "{left:?}");
+        }
+    }
+
+    /// KGE-178: the daemon is killed right before or after the complete file
+    /// gets its name. What the queue on the disk says at that moment must be
+    /// enough to know the job's file from the one of another program.
+    #[test]
+    fn a_daemon_killed_at_the_name_knows_its_own_file() {
+        use crate::place::tests::{Moment, on};
+        let body = vec![b'm'; 300_000];
+        for engine in ["http", "webdav", "turbo", "ftp"] {
+            for then in ["own", "swapped", "part swapped"] {
+                let case = format!("{engine}, {then}");
+                let u = match engine {
+                    "ftp" => ftp_site(body.clone()),
+                    _ => {
+                        let sent = body.clone();
+                        site(move |_| (sent.clone(), None), |_| {})
+                    }
+                };
+                let config = tempfile::tempdir().unwrap();
+                let downloads = tempfile::tempdir().unwrap();
+                let db = config.path().join("jobs.db");
+                let policy = || PathPolicy::new(downloads.path(), false).unwrap();
+                let start = || {
+                    let m = JobManager::new(crate::Config::default());
+                    m.set_record_history(false);
+                    let store = JobStore::open(&db).unwrap();
+                    let s = Service::with_store(m, policy(), store, Arc::new(Logger::disabled()));
+                    let persist = s.start_persistence().unwrap();
+                    (s, persist)
+                };
+                let (s, persist) = start();
+                let file = downloads.path().join("f.bin");
+                let part = downloads.path().join("f.bin.part");
+                let (tx, rx) = std::sync::mpsc::channel();
+                let (from, saved) = (db.clone(), part.clone());
+                on(Moment::Chosen, &file, move || {
+                    let there = JobStore::open(from).unwrap().load_all().unwrap();
+                    tx.send((there, std::fs::read(saved).unwrap())).unwrap();
+                });
+                let p = with_engine(engine, format!("{u}/f.bin"));
+                let id = s.handle("submit", p).unwrap()["id"].as_u64().unwrap();
+                let done = s.inner.manager.wait(id, Some(Duration::from_secs(20)));
+                assert_eq!(done.unwrap().state, DownloadState::Completed, "{case}");
+                let (mut jobs, complete) = rx.recv().unwrap();
+                assert!(complete == body, "{case}");
+                persist.stop();
+                drop(s);
+
+                let theirs = downloads.path().join("tmp");
+                std::fs::write(&theirs, "theirs").unwrap();
+                match then {
+                    "swapped" => std::fs::rename(&theirs, &file).unwrap(),
+                    // Killed before the name, and then another `.part`.
+                    "part swapped" => {
+                        std::fs::rename(&theirs, &part).unwrap();
+                        std::fs::rename(&file, downloads.path().join("moved")).unwrap();
+                    }
+                    _ => std::fs::remove_file(&theirs).unwrap(),
+                }
+                let m = JobManager::new(crate::Config::default());
+                m.set_record_history(false);
+                assert_eq!(jobs.len(), 1, "{case}");
+                assert!(!jobs[0].state.is_finished(), "{case}");
+                assert!(m.restore(jobs.remove(0)));
+                let done = m.wait(id, Some(Duration::from_secs(20))).unwrap();
+                assert_eq!(
+                    done.state,
+                    DownloadState::Completed,
+                    "{case}: {:?}",
+                    done.error
+                );
+                let path = PathBuf::from(done.path.unwrap());
+                assert!(std::fs::read(&path).unwrap() == body, "{case}");
+                let name = if then == "swapped" {
+                    "f (1).bin"
+                } else {
+                    "f.bin"
+                };
+                assert_eq!(path.file_name().unwrap(), name, "{case}");
+                if then == "swapped" {
+                    assert_eq!(std::fs::read(&file).unwrap(), b"theirs", "{case}");
+                }
+            }
         }
     }
 

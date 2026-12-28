@@ -283,6 +283,7 @@ mod tests {
             link_secret_removed: false,
             kept_existing: None,
             replaces: None,
+            partial: None,
         }
     }
 

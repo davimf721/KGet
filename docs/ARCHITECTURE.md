@@ -86,6 +86,11 @@ the browser extension's native host.
   `127.0.0.1` with a random token kept in an owner-only file (`daemon.tcp`).
 - **Queue:** queued, running and paused jobs are saved in `jobs.db` (SQLite),
   so a restarted daemon resumes them. A lock file keeps a single instance.
+  Events are saved a moment after they happen, so two facts are written at
+  once, before the job goes on: that its `.part` has data, and the mark of the
+  complete `.part` (`JobInfo::partial`) right before it gets the final name. A
+  rename keeps the mark, so a daemon that was killed knows its own files from
+  those of another program.
 - **Scheduled jobs:** `submit` with `scheduled_at` (Unix seconds) keeps a job
   `queued` until that time without taking a slot; `JobManager` holds them in
   a time-ordered set and a timer thread starts them. The time is part of the

@@ -772,6 +772,7 @@ mod tests {
             link_secret_removed: false,
             kept_existing: None,
             replaces: None,
+            partial: None,
         };
         let text = redact_info(&info).to_string();
         assert!(!text.contains("pa55w0rd"), "{text}");
