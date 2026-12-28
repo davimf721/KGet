@@ -667,8 +667,7 @@ jobs:
   ffi:
     name: FFI bindings (UniFFI, macOS)
     runs-on: macos-latest
-    env:
-      KGET_CONFIG_DIR: ${{ github.workspace }}/.kget-test-config
+    # No KGET_CONFIG_DIR here either: see the rust job.
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

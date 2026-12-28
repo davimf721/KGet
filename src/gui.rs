@@ -4341,6 +4341,19 @@ mod tests {
         }
     }
 
+    /// The window reads the settings and the history. It asks for the
+    /// configuration of the test because one that forgot it would pass with
+    /// the directory of another test that runs at the same time.
+    fn window(
+        _config: &TestConfig,
+        ctx: &egui::Context,
+        to_worker: mpsc::Sender<DownloadCommand>,
+        from_worker: mpsc::Receiver<WorkerToGuiMessage>,
+        folder: String,
+    ) -> KGetGui {
+        KGetGui::with_context(ctx, to_worker, from_worker, folder)
+    }
+
     fn hub() -> Hub {
         let (to_hub, from_worker) = mpsc::channel();
         let (to_window, window) = mpsc::channel();
@@ -5078,13 +5091,13 @@ mod tests {
     /// names that a screen reader (and the CI's update test) reads.
     #[test]
     fn restart_to_update_orders_the_installation_and_quits() {
-        let _config = TestConfig::new();
+        let config = TestConfig::new();
         let dir = tempfile::tempdir().unwrap();
         let mut screen = Screen::new();
         let (to_worker, _commands) = mpsc::channel();
         let (_to_app, from_worker) = mpsc::channel();
         let folder = dir.path().to_string_lossy().into_owned();
-        let mut gui = KGetGui::with_context(&screen.ctx, to_worker, from_worker, folder);
+        let mut gui = window(&config, &screen.ctx, to_worker, from_worker, folder);
         gui.update = Some(new_version());
         let (updater, say, orders) = updater::tests::played();
         gui.updater = updater;
@@ -5295,13 +5308,13 @@ mod tests {
     }
 
     impl AppScreen {
-        fn new(pixels: [f32; 2], scale: f32) -> Self {
+        fn new(config: &TestConfig, pixels: [f32; 2], scale: f32) -> Self {
             let ctx = egui::Context::default();
             let (to_worker, _) = mpsc::channel();
             let (to_app, from_worker) = mpsc::channel();
             let folder = "/home/someone/Downloads/a folder with a long name".to_string();
             AppScreen {
-                gui: KGetGui::with_context(&ctx, to_worker, from_worker, folder),
+                gui: window(config, &ctx, to_worker, from_worker, folder),
                 ctx,
                 size: egui::vec2(pixels[0], pixels[1]) / scale,
                 scale,
@@ -5413,10 +5426,10 @@ mod tests {
     const SCALES: [f32; 3] = [1.0, 1.25, 1.5];
 
     fn at_every_size(mut check: impl FnMut(&mut AppScreen, String)) {
-        let _config = TestConfig::new();
+        let config = TestConfig::new();
         for scale in SCALES {
             for width in WIDTHS {
-                let mut screen = AppScreen::new([width, 1000.0], scale);
+                let mut screen = AppScreen::new(&config, [width, 1000.0], scale);
                 check(&mut screen, format!("{width} px at {scale}"));
             }
         }
@@ -5581,12 +5594,12 @@ mod tests {
     /// bottom of the sidebar can have.
     #[test]
     fn nothing_in_the_sidebar_covers_anything_else() {
-        let _config = TestConfig::new();
+        let config = TestConfig::new();
         let mut wrong = Vec::new();
         for scale in SCALES {
             for (height, full) in [(560.0, false), (560.0, true), (600.0, true), (680.0, true)] {
                 let at = format!("{height} points at {scale}, all lines: {full}");
-                let mut screen = AppScreen::new([820.0 * scale, height * scale], scale);
+                let mut screen = AppScreen::new(&config, [820.0 * scale, height * scale], scale);
                 let mut status = kget::jobs::BandwidthStatus {
                     metered: Default::default(),
                     limit: None,
@@ -5927,8 +5940,8 @@ mod tests {
 
     #[test]
     fn a_pattern_of_several_zips_has_no_list_of_files() {
-        let _config = TestConfig::new();
-        let mut screen = AppScreen::new([1280.0, 800.0], 1.0);
+        let config = TestConfig::new();
+        let mut screen = AppScreen::new(&config, [1280.0, 800.0], 1.0);
         let mut link = |url: &str| {
             screen.gui.url = url.into();
             screen.settled();
@@ -5945,8 +5958,8 @@ mod tests {
     /// stood still before.
     #[test]
     fn an_old_reason_does_not_come_back_with_the_download() {
-        let _config = TestConfig::new();
-        let mut screen = AppScreen::new([1280.0, 800.0], 1.0);
+        let config = TestConfig::new();
+        let mut screen = AppScreen::new(&config, [1280.0, 800.0], 1.0);
         let link = "magnet:?xt=urn:btih:dd8255ecdc7ca55fb0bbf81323d87062db1f6d1c&dn=a";
         let mut row = DownloadItem::new(1, link.into(), String::new(), false, false, None);
         row.status = DownloadStatus::Downloading;
@@ -5986,9 +5999,10 @@ mod tests {
 
     /// A screen whose worker is the test, saving into `folder`.
     fn screen_with_worker(
+        config: &TestConfig,
         folder: &std::path::Path,
     ) -> (AppScreen, mpsc::Receiver<DownloadCommand>) {
-        let mut screen = AppScreen::new([1280.0, 800.0], 1.0);
+        let mut screen = AppScreen::new(config, [1280.0, 800.0], 1.0);
         let (to_worker, commands) = mpsc::channel();
         screen.gui.download_tx = to_worker;
         screen.gui.output_path = folder.to_string_lossy().into_owned();
@@ -6009,9 +6023,9 @@ mod tests {
 
     #[test]
     fn download_starts_every_file_of_a_pattern() {
-        let _config = TestConfig::new();
+        let config = TestConfig::new();
         let dir = tempfile::tempdir().unwrap();
-        let (mut screen, commands) = screen_with_worker(dir.path());
+        let (mut screen, commands) = screen_with_worker(&config, dir.path());
         let gui = &mut screen.gui;
         let inside = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
 
@@ -6073,9 +6087,9 @@ mod tests {
     /// drawn, and the list is as long as with all of them.
     #[test]
     fn only_the_cards_in_sight_are_drawn() {
-        let _config = TestConfig::new();
+        let config = TestConfig::new();
         let dir = tempfile::tempdir().unwrap();
-        let (mut screen, commands) = screen_with_worker(dir.path());
+        let (mut screen, commands) = screen_with_worker(&config, dir.path());
         screen.gui.url = "https://a.example/f[00001-10000].zip".into();
         screen.gui.start_download();
         assert_eq!(started(&commands).len(), 10_000);

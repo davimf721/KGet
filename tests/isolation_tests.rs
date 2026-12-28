@@ -5,41 +5,81 @@ mod common;
 
 use std::path::Path;
 
+/// Programs that are not written out in `Command::new`, and are not `kget`.
+const OTHER_PROGRAMS: [(&str, &str); 3] = [
+    ("app_update_tests.rs", "program"), // codesign, ditto...
+    ("app_update_tests.rs", "app"),     // a shell script that waits
+    ("sftp_tests.rs", "sshd"),
+];
+
+/// What in `text` could start `kget` without `tests/common`. The other half
+/// of the guard is that `Command::new` does not take `common::kget()`.
+fn starts_of_kget(file: &str, text: &str) -> Vec<String> {
+    // rustfmt breaks long calls into lines.
+    let text: String = text.split_whitespace().collect();
+    let mut found = Vec::new();
+    for word in [concat!("CARGO_BIN", "_EXE"), concat!("cargo", "_bin")] {
+        if text.contains(word) {
+            found.push(word.to_string());
+        }
+    }
+    for (at, call) in text.match_indices(concat!("Command", "::new(")) {
+        let rest = &text[at + call.len()..];
+        let program = &rest[..rest.find(')').unwrap_or(rest.len())];
+        if !rest.starts_with('"') && !OTHER_PROGRAMS.contains(&(file, program)) {
+            found.push(format!("{call}{program})"));
+        }
+    }
+    found
+}
+
 /// Only `tests/common` starts `kget`: there it gets `KGET_TEST` and a
 /// temporary `KGET_CONFIG_DIR`.
 #[test]
 fn only_the_shared_helper_starts_kget() {
     let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
-    // Split, so that this file does not find itself.
-    let forbidden = [
-        concat!("CARGO_BIN", "_EXE"),
-        concat!("cargo", "_bin"),
-        concat!("Command::new(common", "::kget"),
-        concat!("Command::new(crate::common", "::kget"),
-        concat!("Command::new(kget", ")"),
-        concat!("Command::new(BIN", ")"),
-    ];
     let mut checked = 0;
     for entry in std::fs::read_dir(tests).unwrap() {
         let path = entry.unwrap().path();
-        if path.extension().is_none_or(|e| e != "rs") {
+        let file = path.file_name().unwrap().to_str().unwrap();
+        // This one has the examples below.
+        if !file.ends_with(".rs") || file == "isolation_tests.rs" {
             continue;
         }
-        let text = std::fs::read_to_string(&path).unwrap();
-        for (n, line) in text.lines().enumerate() {
-            for word in forbidden {
-                assert!(
-                    !line.contains(word),
-                    "{}:{}: start kget with common::command() or common::isolated(), \
-                     not with {word}",
-                    path.display(),
-                    n + 1
-                );
-            }
-        }
+        let found = starts_of_kget(file, &std::fs::read_to_string(&path).unwrap());
+        assert!(
+            found.is_empty(),
+            "{file}: start kget with common::command() or common::isolated(); another program \
+             goes in OTHER_PROGRAMS. Found: {found:?}"
+        );
         checked += 1;
     }
     assert!(checked > 20, "only {checked} files");
+}
+
+#[test]
+fn the_check_finds_every_way_to_start_kget() {
+    for text in [
+        "Command::new(common::kget())",
+        "let bin = common::kget();\n    Command::new(bin)",
+        "let bin = common::kget().path();\n    std::process::Command::new(bin).arg(\"x\")",
+        "Command::new(\n        common::kget()\n            .path(),\n    )",
+        "std::process::Command\n    ::new(crate::common::kget().path())",
+        "Command::new(env!(\"CARGO_BIN_EXE_kget\"))",
+        "Command::cargo_bin(\"kget\")",
+        "Command::new(program)", // allowed only in app_update_tests.rs
+    ] {
+        assert!(!starts_of_kget("a_tests.rs", text).is_empty(), "{text}");
+    }
+    for text in [
+        "common::command()",
+        "common::isolated(\"sh\")",
+        "Command::new(\"kill\")",
+        "Command::new(\n        \"kill\",\n    )",
+    ] {
+        assert!(starts_of_kget("a_tests.rs", text).is_empty(), "{text}");
+    }
+    assert!(starts_of_kget("sftp_tests.rs", "Command::new(sshd)").is_empty());
 }
 
 #[test]

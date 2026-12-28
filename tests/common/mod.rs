@@ -18,7 +18,7 @@ static CONFIG: LazyLock<PathBuf> = LazyLock::new(|| {
 
 /// `kget`, set up as in [`isolated`].
 pub fn command() -> Command {
-    isolated(kget())
+    isolated(kget().path())
 }
 
 /// `program`, which is a `kget` or starts one, unable to touch this computer:
@@ -45,17 +45,27 @@ pub fn isolate() -> &'static Path {
     &CONFIG
 }
 
-/// Path of the built `kget`, already started once. To start it, use
-/// [`command`].
+/// The built `kget`. Not a path, so that `Command::new` does not take it: only
+/// [`command`] and [`isolated`] may start it.
+pub struct Kget(&'static str);
+
+impl Kget {
+    /// To copy the file, or to give to a program that starts it.
+    pub fn path(&self) -> &'static str {
+        self.0
+    }
+}
+
+/// The built `kget`, already started once. To start it, use [`command`].
 ///
 /// The first start of a newly built program can take many seconds (macOS
 /// checks it, an antivirus on Windows too), and the tests have time limits.
-pub fn kget() -> &'static str {
+pub fn kget() -> Kget {
     const BIN: &str = env!("CARGO_BIN_EXE_kget");
     static STARTED_ONCE: Once = Once::new();
     STARTED_ONCE.call_once(|| {
         let out = isolated(BIN).arg("--version").output().unwrap();
         assert!(out.status.success(), "kget --version: {out:?}");
     });
-    BIN
+    Kget(BIN)
 }

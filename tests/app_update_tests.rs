@@ -72,9 +72,10 @@ impl Fixture {
             d
         };
         let app = make_app(&dir("Apps"), "1.0.0");
-        std::fs::hard_link(common::kget(), app.join("Contents/MacOS/kget-bin"))
+        std::fs::hard_link(common::kget().path(), app.join("Contents/MacOS/kget-bin"))
             .or_else(|_| {
-                std::fs::copy(common::kget(), app.join("Contents/MacOS/kget-bin")).map(|_| ())
+                std::fs::copy(common::kget().path(), app.join("Contents/MacOS/kget-bin"))
+                    .map(|_| ())
             })
             .unwrap();
         dir("config");
@@ -148,7 +149,7 @@ impl Fixture {
     }
 
     fn update(&self, app_pid: u32) -> Killed {
-        let mut c = self.command(Path::new(common::kget()));
+        let mut c = self.command(Path::new(common::kget().path()));
         c.args(["update", "--jsonl", "--relaunch", "--wait-pid"])
             .arg(app_pid.to_string())
             .stdin(Stdio::piped())
@@ -301,8 +302,8 @@ async fn says_when_the_app_cannot_be_replaced_where_it_is() {
     assert_eq!(events[0]["code"], "update_move_app", "{events:?}");
 
     // And a kget that is not inside the app never touches one.
-    let mut c = f.command(Path::new(common::kget()));
-    c.env("KGET_UPDATE_EXE", common::kget())
+    let mut c = f.command(Path::new(common::kget().path()));
+    c.env("KGET_UPDATE_EXE", common::kget().path())
         .args(["update", "--jsonl", "--wait-pid", "1"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped());

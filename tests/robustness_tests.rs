@@ -833,7 +833,7 @@ fn kget_with_file_limit(dir: &Path, args: &[&str]) -> std::process::Output {
     common::isolated("/bin/sh")
         .arg("-c")
         .arg(script)
-        .arg(common::kget())
+        .arg(common::kget().path())
         .args(args)
         .current_dir(dir)
         .env("HOME", dir)

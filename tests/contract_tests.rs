@@ -861,7 +861,7 @@ impl Dirs {
             "rules": [{
                 "name": "Bins",
                 "match": {"extensions": ["bin"]},
-                "action": {"tags": ["contract"], "run": [common::kget(), "--version"]}
+                "action": {"tags": ["contract"], "run": [common::kget().path(), "--version"]}
             }],
             "bandwidth": {"profiles": [
                 {"name": "day", "start": "00:00", "end": "12:00", "limit": 1_000_000_000},
@@ -1201,7 +1201,7 @@ fn the_daemon_answers_as_in_the_contract() {
     call("when_done.get", Value::Null);
     call(
         "when_done.set",
-        json!({"action": "command", "command": [common::kget(), "--version"]}),
+        json!({"action": "command", "command": [common::kget().path(), "--version"]}),
     );
     let cancelled = call("when_done.cancel", Value::Null);
     assert_eq!(cancelled["cancelled"], false, "no countdown was running");

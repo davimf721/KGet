@@ -132,7 +132,7 @@ fn test_cli_torrent_flag() {
 #[cfg(unix)]
 #[test]
 fn test_cli_runs_with_a_one_mib_main_stack() {
-    let bin = common::kget();
+    let bin = common::kget().path();
     for args in ["-h", "queue throttle -h", "--version"] {
         let out = common::isolated("sh")
             .arg("-c")

@@ -451,7 +451,7 @@ fn install_writes_manifests_per_browser() {
     assert!(script.contains("native-host"));
     assert!(
         script.contains(
-            Path::new(common::kget())
+            Path::new(common::kget().path())
                 .file_name()
                 .unwrap()
                 .to_str()
