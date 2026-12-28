@@ -216,8 +216,9 @@ no longer stay at 0% in silence.
   or failed half way, another one with the same file name, from another server, could go on from its partial file and
   end as completed with the wrong content. It happened if the second one was paused, or the background service
   restarted, before it started; with a smart rule that chooses the folder, it could happen with no pause at all. If
-  this may have happened to you, download that file again. A download that wrote nothing yet now always starts from the
-  beginning, and a cancelled or failed one keeps its name while its partial file is there.
+  this may have happened to you, compare the checksum of the file with the one the site publishes, or download it
+  again. A download that wrote nothing yet now always starts from the beginning, and a cancelled or failed one keeps
+  its name while its partial file is there.
 
 ### Security
 - **Hide secrets in links, in the apps:** a setting in **Privacy**, on by default. A download whose link was saved
@@ -288,10 +289,12 @@ no longer stay at 0% in silence.
     background service restarted, before it started. With rules that choose the folder, it could happen with no pause
     at all.
 
-  This version fixes all of them, but cannot bring back or repair those files: download them again, or restore them from
-  a backup. Two rare cases are left for 1.10.1. A file with the same name can still be replaced if another program
-  creates it almost at the instant KGet gives the download its final name, or if it is written there after the download
-  started and the background service is killed while the download is still connecting. The details are under Fixed.
+  This version fixes all of them, but cannot bring back or repair those files. To check a file, compare its checksum
+  with the one the site publishes, if there is one; if there is none, or it does not match, download the file again. A
+  file that was replaced can only come from a new download or a backup. Two rare cases are left for 1.10.1. A file with
+  the same name can still be replaced if another program creates it almost at the instant KGet gives the download its
+  final name, or if it is written there after the download started and the background service is killed while the
+  download is still connecting. The details are under Fixed.
 - **Rules that run a command:** `{url}` now has `***` in place of the secret of a link. A script that used it to
   download the file again needs the link from somewhere else, or this setting off.
 - **Desktop apps:** 1.9.3 cannot update itself from its own window yet, so install this version once by hand. On macOS,

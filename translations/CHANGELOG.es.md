@@ -228,8 +228,9 @@ los torrents ya no se quedan en 0% sin explicación.
   se cancelaba o fallaba a medias, otra con el mismo nombre de archivo, de otro servidor, podía seguir desde su archivo
   parcial y terminar como completada, con el contenido equivocado. Ocurría si la segunda se pausaba, o el servicio en
   segundo plano se reiniciaba, antes de que empezara; con una regla inteligente que elige la carpeta, podía ocurrir sin
-  ninguna pausa. Si esto pudo ocurrirte, descarga ese archivo de nuevo. Una descarga que aún no escribió nada ahora
-  siempre empieza desde el principio, y una cancelada o fallida conserva su nombre mientras exista su archivo parcial.
+  ninguna pausa. Si esto pudo ocurrirte, compara la suma de verificación (checksum) del archivo con la que publica el
+  sitio, o descárgalo de nuevo. Una descarga que aún no escribió nada ahora siempre empieza desde el principio, y una
+  cancelada o fallida conserva su nombre mientras exista su archivo parcial.
 
 ### Seguridad
 - **Ocultar secretos en los enlaces, en las apps:** una opción en **Privacy**, activada por defecto. Una descarga cuyo
@@ -305,11 +306,13 @@ los torrents ya no se quedan en 0% sin explicación.
     servicio en segundo plano se reiniciaba, antes de que empezara. Con reglas que eligen la carpeta, podía ocurrir sin
     ninguna pausa.
 
-  Esta versión corrige todos ellos, pero no recupera ni repara esos archivos: descárgalos de nuevo o restáuralos de
-  una copia de seguridad. Quedan dos casos raros para la 1.10.1. Un archivo con el mismo nombre todavía puede
-  reemplazarse si otro programa lo crea casi en el instante en que KGet da a la descarga su nombre final, o si se
-  escribe allí después de que la descarga empezara y el servicio en segundo plano se mata mientras la descarga todavía
-  se está conectando. Los detalles están en Corregido.
+  Esta versión corrige todos ellos, pero no recupera ni repara esos archivos. Para comprobar un archivo, compara su
+  suma de verificación (checksum) con la que publica el sitio, si la hay; si no la hay, o si es distinta, descarga el
+  archivo de nuevo. Un archivo que fue reemplazado solo vuelve con una nueva descarga o una copia de seguridad. Quedan
+  dos casos raros para la 1.10.1. Un archivo con el mismo nombre todavía puede reemplazarse si otro programa lo crea
+  casi en el instante en que KGet da a la descarga su nombre final, o si se escribe allí después de que la descarga
+  empezara y el servicio en segundo plano se mata mientras la descarga todavía se está conectando. Los detalles están
+  en Corregido.
 - **Reglas que ejecutan un comando:** `{url}` lleva ahora `***` en lugar del secreto del enlace. Un script que lo
   usaba para descargar el archivo otra vez necesita el enlace de otro lugar, o la opción desactivada.
 - **Apps de escritorio:** la 1.9.3 todavía no se actualiza desde su propia ventana, así que instala esta versión a mano

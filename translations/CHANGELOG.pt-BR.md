@@ -220,8 +220,9 @@ ficam mais parados em 0% sem explicação.
   cancelado ou falhava no meio, outro de mesmo nome de arquivo, de outro servidor, podia continuar o arquivo parcial
   dele e terminar como concluído, com o conteúdo errado. Acontecia se o segundo fosse pausado, ou o serviço em segundo
   plano reiniciado, antes de ele começar; com uma regra inteligente que escolhe a pasta, podia acontecer sem pausa
-  nenhuma. Se isso pode ter acontecido com você, baixe esse arquivo de novo. Um download que ainda não gravou nada
-  agora sempre começa do início, e um cancelado ou com falha guarda o seu nome enquanto o arquivo parcial existir.
+  nenhuma. Se isso pode ter acontecido com você, compare a soma de verificação (checksum) do arquivo com a que o site
+  publica, ou baixe-o de novo. Um download que ainda não gravou nada agora sempre começa do início, e um cancelado ou
+  com falha guarda o seu nome enquanto o arquivo parcial existir.
 
 ### Segurança
 - **Esconder segredos em links, nos apps:** uma opção em **Privacy**, ligada por padrão. Um download cujo link foi
@@ -295,11 +296,12 @@ ficam mais parados em 0% sem explicação.
     serviço em segundo plano reiniciado, antes de ele começar. Com regras que escolhem a pasta, podia acontecer sem
     pausa nenhuma.
 
-  Esta versão corrige todos eles, mas não recupera nem conserta esses arquivos: baixe-os de novo ou restaure-os de um
-  backup. Dois casos raros ficam para a 1.10.1. Um arquivo de mesmo nome ainda pode ser substituído se outro programa
-  o criar quase no instante em que o KGet dá ao download o nome final, ou se ele for gravado ali depois que o download
-  começou e o serviço em segundo plano for morto enquanto o download ainda está conectando. Os detalhes estão em
-  Corrigido.
+  Esta versão corrige todos eles, mas não recupera nem conserta esses arquivos. Para conferir um arquivo, compare a
+  soma de verificação (checksum) dele com a que o site publica, se houver; se não houver, ou se for diferente, baixe o
+  arquivo de novo. Um arquivo que foi substituído só volta com um novo download ou um backup. Dois casos raros ficam
+  para a 1.10.1. Um arquivo de mesmo nome ainda pode ser substituído se outro programa o criar quase no instante em que
+  o KGet dá ao download o nome final, ou se ele for gravado ali depois que o download começou e o serviço em segundo
+  plano for morto enquanto o download ainda está conectando. Os detalhes estão em Corrigido.
 - **Regras que executam um comando:** o `{url}` agora vem com `***` no lugar do segredo do link. Um script que o usava
   para baixar o arquivo de novo precisa do link de outro lugar, ou da opção desligada.
 - **Apps de desktop:** a 1.9.3 ainda não se atualiza pela própria janela, então instale esta versão à mão uma vez. No
