@@ -358,7 +358,7 @@ fn ftp_with_a_rule_keeps_the_file_and_the_partial_one_that_are_there() {
 #[test]
 fn ftp_downloads_at_once_keep_their_files_and_the_one_that_appears() {
     use kget::daemon::{PathPolicy, service::Service};
-    let sites = [b'A', b'B'].map(|b| (b, FtpServer::start(Arc::new(vec![b; SIZE]), None)));
+    let sites = (*b"AB").map(|b| (b, FtpServer::start(Arc::new(vec![b; SIZE]), None)));
     for there in [true, false] {
         let dir = TempDir::new().unwrap();
         let m = manager();
