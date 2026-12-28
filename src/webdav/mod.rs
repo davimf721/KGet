@@ -85,7 +85,7 @@ impl WebDavDownloader {
         &self,
         status_callback: Option<&(dyn Fn(String) + Send + Sync)>,
     ) -> Result<std::path::PathBuf, Box<dyn Error + Send + Sync>> {
-        self.download_to_path_with(status_callback, &mut |path, _| Ok(path.to_path_buf()))
+        self.download_to_path_with(status_callback, &mut crate::download::keep_name)
     }
 
     /// [`Self::download_to_path`], with `on_name` as in

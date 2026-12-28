@@ -2147,6 +2147,115 @@ mod tests {
         }
     }
 
+    /// An FTP server with one file.
+    fn ftp_site(body: Vec<u8>) -> String {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("ftp://{}", listener.local_addr().unwrap());
+        let body = Arc::new(body);
+        std::thread::spawn(move || {
+            for mut out in listener.incoming().flatten() {
+                let body = body.clone();
+                std::thread::spawn(move || {
+                    let lines = BufReader::new(out.try_clone().unwrap()).lines();
+                    let mut data = None;
+                    out.write_all(b"220 hi\r\n").unwrap();
+                    for line in lines.map_while(Result::ok) {
+                        let answer = match line.split(' ').next().unwrap() {
+                            "USER" => "331 password".into(),
+                            "PASS" => "230 in".into(),
+                            "TYPE" => "200 ok".into(),
+                            "SIZE" => format!("213 {}", body.len()),
+                            "PASV" => {
+                                let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                                let port = l.local_addr().unwrap().port();
+                                data = Some(l);
+                                format!("227 ok (127,0,0,1,{},{})", port >> 8, port & 255)
+                            }
+                            "RETR" => {
+                                out.write_all(b"150 sending\r\n").unwrap();
+                                let (mut to, _) = data.take().unwrap().accept().unwrap();
+                                to.write_all(&body).unwrap();
+                                "226 done".into()
+                            }
+                            "QUIT" => "221 bye".into(),
+                            _ => "502 no".to_string(),
+                        };
+                        if out.write_all(format!("{answer}\r\n").as_bytes()).is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        base
+    }
+
+    /// Another program puts its file there after the job chose the name, right
+    /// before the complete file gets it. SFTP saves with the same function.
+    #[test]
+    fn a_file_created_at_the_very_last_moment_is_kept() {
+        use crate::place::tests::{Moment, on};
+        let body = vec![b'm'; 300_000];
+        for engine in ["http", "webdav", "turbo", "ftp"] {
+            for how in ["free", "free twice", "replaced", "removed"] {
+                let case = format!("{engine}, {how}");
+                let u = match engine {
+                    "ftp" => ftp_site(body.clone()),
+                    _ => {
+                        let sent = body.clone();
+                        site(move |_| (sent.clone(), None), |_| {})
+                    }
+                };
+                let (s, dir) = service();
+                let file = dir.path().join("f.bin");
+                let mut p = with_engine(engine, format!("{u}/f.bin"));
+                if matches!(how, "replaced" | "removed") {
+                    std::fs::write(&file, "old").unwrap();
+                    p["overwrite"] = "overwrite".into();
+                }
+                // Another file each time, as a program that saves does.
+                let theirs = |name: &str| {
+                    let (to, tmp) = (dir.path().join(name), dir.path().join("tmp"));
+                    let path = to.clone();
+                    on(Moment::Chosen, &path, move || {
+                        std::fs::write(&tmp, "theirs").unwrap();
+                        std::fs::rename(&tmp, &to).unwrap();
+                    });
+                };
+                match how {
+                    "removed" => {
+                        let gone = file.clone();
+                        on(Moment::Chosen, &file, move || {
+                            std::fs::remove_file(gone).unwrap();
+                        });
+                    }
+                    "free twice" => ["f.bin", "f (1).bin"].map(theirs).into_iter().collect(),
+                    _ => theirs("f.bin"),
+                }
+                let id = s.handle("submit", p).unwrap()["id"].as_u64().unwrap();
+                let m = &s.inner.manager;
+                let done = m.wait(id, Some(Duration::from_secs(20))).unwrap();
+                let error = &done.error;
+                assert_eq!(done.state, DownloadState::Completed, "{case}: {error:?}");
+                let path = PathBuf::from(done.path.unwrap());
+                let (name, kept) = match how {
+                    "removed" => ("f.bin", vec![]),
+                    "free twice" => ("f (2).bin", vec!["f.bin", "f (1).bin"]),
+                    _ => ("f (1).bin", vec!["f.bin"]),
+                };
+                assert_eq!(path.file_name().unwrap(), name, "{case}");
+                assert!(std::fs::read(&path).unwrap() == body, "{case}");
+                for name in &kept {
+                    let text = std::fs::read(dir.path().join(name)).unwrap();
+                    assert_eq!(text, b"theirs", "{case}: {name}");
+                }
+                let files = std::fs::read_dir(dir.path()).unwrap().count();
+                assert_eq!(files, 1 + kept.len(), "{case}: nothing else is left");
+            }
+        }
+    }
+
     /// Another program takes the name of the first job, and the second one has
     /// the next name but wrote nothing yet: that one is not free either.
     #[test]
