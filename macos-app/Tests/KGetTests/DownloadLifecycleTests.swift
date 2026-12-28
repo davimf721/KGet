@@ -5,7 +5,7 @@ import XCTest
 /// time to save its resume state after SIGINT. Regression for KGE-77: a resume
 /// issued before the paused process exited used to run two processes on the
 /// same file and leave the download Cancelled.
-final class DownloadLifecycleTests: XCTestCase {
+final class DownloadLifecycleTests: KGetTestCase {
     private var dir: URL!
     private var log: URL!
     private var manager: DownloadManager!
@@ -16,7 +16,8 @@ final class DownloadLifecycleTests: XCTestCase {
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         log = dir.appendingPathComponent("log")
         let fake = dir.appendingPathComponent("fake-kget")
-        // First run: loop until SIGINT, then take 0.8 s to exit with 130.
+        // First run: loop until SIGINT, then take 0.8 s to exit with 130. The
+        // loop also ends without the test runner: an interrupted run sends none.
         // Run with -c (resume): finish after 0.2 s with 0.
         try """
         #!/bin/sh
@@ -27,12 +28,10 @@ final class DownloadLifecycleTests: XCTestCase {
         fi
         trap 'sleep 0.8; echo "exit $$" >> "$LOG"; exit 130' INT
         echo "start $$ 0" >> "$LOG"
-        while true; do sleep 0.05; done
+        while kill -0 $PPID 2>/dev/null; do sleep 0.05; done
         """.write(to: fake, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fake.path)
 
-        // Any kget-bin these tests start inherits this, so it can never write
-        // to the real history.db or config.json.
         setenv("KGET_CONFIG_DIR", dir.appendingPathComponent("config").path, 1)
         manager = DownloadManager()
         // UNUserNotificationCenter aborts outside an app bundle.

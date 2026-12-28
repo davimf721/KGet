@@ -1,7 +1,7 @@
 import XCTest
 @testable import KGet
 
-final class ZipPreviewTests: XCTestCase {
+final class ZipPreviewTests: KGetTestCase {
     private var folder: URL!
 
     override func setUpWithError() throws {

@@ -4,12 +4,26 @@ import XCTest
 /// The app's list against a real `kget daemon`, given by KGET_TEST_BIN (CI
 /// builds it; without it these tests are skipped). Everything lives in a
 /// temporary folder: the person's queue and settings are never touched.
-final class DaemonQueueTests: XCTestCase {
+final class DaemonQueueTests: KGetTestCase {
     private var dir: URL!
     private var binary = ""
     private var manager: DownloadManager!
     private var server: Process?
     private var port = 0
+
+    /// First lines of every Python helper: it ends when the test runner is
+    /// gone, and the daemon of the test's folder with it. An interrupted run
+    /// does not reach tearDown.
+    private static let endsWithTheTests = """
+    import os, threading, time
+    def watch():
+        while os.getppid() != 1: time.sleep(0.5)
+        try: os.kill(int(open(os.environ["KGET_CONFIG_DIR"] + "/daemon.pid").read()), 9)
+        except (OSError, ValueError): pass
+        os._exit(0)
+    threading.Thread(target=watch, daemon=True).start()
+
+    """
 
     /// Sends 1 MB in about 4 s, and honours Range so a paused job continues.
     private static let slowServer = """
@@ -123,7 +137,7 @@ final class DaemonQueueTests: XCTestCase {
         manager.kgetBinaryPath = { path }
         let python = Process(), output = Pipe()
         python.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-        python.arguments = ["python3", "-c", Self.slowServer]
+        python.arguments = ["python3", "-c", Self.endsWithTheTests + Self.slowServer]
         python.standardOutput = output
         try python.run()
         server = python
@@ -302,7 +316,7 @@ final class DaemonQueueTests: XCTestCase {
         """
         let python = Process(), output = Pipe()
         python.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-        python.arguments = ["python3", "-c", other, dir.path]
+        python.arguments = ["python3", "-c", Self.endsWithTheTests + other, dir.path]
         python.standardOutput = output
         try python.run()
         server = python
@@ -515,7 +529,7 @@ final class DaemonQueueTests: XCTestCase {
         try? FileManager.default.removeItem(atPath: socket)
         let python = Process(), output = Pipe()
         python.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-        python.arguments = ["python3", "-c", script, socket, methods, "\(handedOff)"]
+        python.arguments = ["python3", "-c", Self.endsWithTheTests + script, socket, methods, "\(handedOff)"]
         python.standardOutput = output
         try python.run()
         server = python

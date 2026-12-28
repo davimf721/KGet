@@ -3,7 +3,7 @@ import XCTest
 
 /// The menu bar panel and the main window both read these rules, so a
 /// download shows the same pause, resume and cancel controls in each.
-final class DownloadControlsTests: XCTestCase {
+final class DownloadControlsTests: KGetTestCase {
     private func download(_ status: DownloadStatus, torrent: Bool = false) -> Download {
         Download(id: UUID(), url: "https://example.com/file.iso", outputPath: "/tmp",
                  fullFilePath: "/tmp/file.iso", status: status, progress: 0,
