@@ -355,6 +355,17 @@ fn sftp_pause_cancel_and_resume_against_a_local_sshd() {
     let info = m.wait(m.submit(j), Some(Duration::from_secs(60))).unwrap();
     assert_eq!(info.state, DownloadState::Completed, "{:?}", info.error);
     assert_eq!(std::fs::read(&out).unwrap(), data);
+    // KGE-178: stopped while the complete `.part` was checked. The next run
+    // checks it, and does not download it again.
+    let (mut j, out) = job("complete.bin");
+    j.sha256 = Some(real.clone());
+    j.resume = true;
+    std::fs::write(kget::download::part_path_for(&out), &data).unwrap();
+    let info = m.wait(m.submit(j), Some(Duration::from_secs(60))).unwrap();
+    assert_eq!(info.state, DownloadState::Completed, "{:?}", info.error);
+    assert!(std::fs::read(&out).unwrap() == data);
+    let sent = *proxy.sent().last().unwrap();
+    assert!(sent < 128 * 1024, "{sent} bytes were sent again");
     let (mut j, out) = job("wrong.bin");
     j.sha256 = Some("0".repeat(64));
     let info = m.wait(m.submit(j), Some(Duration::from_secs(60))).unwrap();

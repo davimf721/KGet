@@ -2366,6 +2366,74 @@ mod tests {
         }
     }
 
+    /// Another program puts its file at the final name while the checksum is
+    /// compared. The download does not have that name yet.
+    #[test]
+    fn a_file_created_during_the_checksum_is_kept() {
+        use crate::place::tests::{Moment, on};
+        let body = vec![b'm'; 300_000];
+        let good = hex::encode(&<sha2::Sha256 as sha2::Digest>::digest(&body)[..]);
+        for engine in ["http", "webdav", "turbo", "ftp"] {
+            for sum in ["right", "wrong", "missing"] {
+                for old in [false, true] {
+                    let case = format!("{engine}, {sum} checksum, file there: {old}");
+                    let text = match sum {
+                        "right" => format!("{good}  f.bin\n"),
+                        "wrong" => format!("{}  f.bin\n", "0".repeat(64)),
+                        _ => "nothing".into(),
+                    };
+                    let sent = body.clone();
+                    let http = site(
+                        move |path| match path {
+                            "/sum" => (text.clone().into(), None),
+                            _ => (sent.clone(), None),
+                        },
+                        |_| {},
+                    );
+                    let u = match engine {
+                        "ftp" => ftp_site(body.clone()),
+                        _ => http.clone(),
+                    };
+                    let (s, dir) = service();
+                    let file = dir.path().join("f.bin");
+                    let mut p = with_engine(engine, format!("{u}/f.bin"));
+                    p["checksum_url"] = format!("{http}/sum").into();
+                    if old {
+                        std::fs::write(&file, "old").unwrap();
+                        p["overwrite"] = "overwrite".into();
+                    }
+                    let (to, tmp) = (file.clone(), dir.path().join("tmp"));
+                    let seen = Arc::new(Mutex::new(None));
+                    let saw = seen.clone();
+                    on(Moment::Checking, &file, move || {
+                        *saw.lock().unwrap() = Some(std::fs::read(&to).ok());
+                        std::fs::write(&tmp, "theirs").unwrap();
+                        std::fs::rename(&tmp, &to).unwrap();
+                    });
+                    let id = s.handle("submit", p).unwrap()["id"].as_u64().unwrap();
+                    let m = &s.inner.manager;
+                    let done = m.wait(id, Some(Duration::from_secs(20))).unwrap();
+                    let want = match sum {
+                        "right" => DownloadState::Completed,
+                        _ => DownloadState::Failed,
+                    };
+                    assert_eq!(done.state, want, "{case}: {:?}", done.error);
+                    let before = old.then(|| b"old".to_vec());
+                    let seen = seen.lock().unwrap().clone();
+                    assert_eq!(seen, Some(before), "{case}: while it is checked");
+                    assert_eq!(std::fs::read(&file).unwrap(), b"theirs", "{case}");
+                    // Without its checksum, the file is kept: it may be good.
+                    let ours = dir.path().join("f (1).bin");
+                    let kept = sum != "wrong";
+                    assert_eq!(ours.exists(), kept, "{case}");
+                    assert!(!kept || std::fs::read(&ours).unwrap() == body, "{case}");
+                    let files = std::fs::read_dir(dir.path()).unwrap().count();
+                    assert_eq!(files, 1 + usize::from(kept), "{case}: nothing is left");
+                }
+            }
+        }
+    }
+
     /// Another program takes the name of the first job, and the second one has
     /// the next name but wrote nothing yet: that one is not free either.
     #[test]
