@@ -2147,6 +2147,58 @@ mod tests {
         }
     }
 
+    /// `overwrite` with a checksum, and another program puts a new file there
+    /// during the download: the copy of the first file does not come back
+    /// over it.
+    #[test]
+    fn the_first_file_does_not_come_back_over_a_newer_one() {
+        let body = vec![b'm'; 300_000];
+        let good = hex::encode(&<sha2::Sha256 as sha2::Digest>::digest(&body)[..]);
+        for engine in ["http", "webdav", "turbo"] {
+            for (sum, name) in [(good.clone(), Some("f (1).bin")), ("0".repeat(64), None)] {
+                let case = format!("{engine}, right checksum: {}", name.is_some());
+                let (s, dir) = service();
+                let file = dir.path().join("f.bin");
+                std::fs::write(&file, "old").unwrap();
+                let (theirs, sent) = (file.clone(), body.clone());
+                let u = site(
+                    move |path| match path {
+                        "/sum" => (format!("{sum}  f.bin\n").into(), None),
+                        _ => (sent.clone(), None),
+                    },
+                    move |path| {
+                        if path == "/sum" || std::fs::read(&theirs).unwrap() == b"new" {
+                            return;
+                        }
+                        let part = crate::download::part_path_for(&theirs);
+                        until("the .part", || part.exists());
+                        // Each connection of turbo has its own.
+                        let id = format!("{:?}", std::thread::current().id());
+                        let tmp = theirs.with_file_name(format!("tmp-{id}"));
+                        std::fs::write(&tmp, "new").unwrap();
+                        std::fs::rename(&tmp, &theirs).unwrap();
+                    },
+                );
+                let mut p = with_engine(engine, format!("{u}/f.bin"));
+                p["overwrite"] = "overwrite".into();
+                p["checksum_url"] = format!("{u}/sum").into();
+                let id = s.handle("submit", p).unwrap()["id"].as_u64().unwrap();
+                let m = &s.inner.manager;
+                let done = m.wait(id, Some(Duration::from_secs(20))).unwrap();
+                assert_eq!(std::fs::read(&file).unwrap(), b"new", "{case}");
+                let completed = done.state == DownloadState::Completed;
+                assert_eq!(completed, name.is_some(), "{case}: {:?}", done.error);
+                if let Some(name) = name {
+                    let path = PathBuf::from(done.path.unwrap());
+                    assert_eq!(path.file_name().unwrap(), name, "{case}");
+                    assert!(std::fs::read(&path).unwrap() == body, "{case}");
+                }
+                let files = std::fs::read_dir(dir.path()).unwrap().count();
+                assert_eq!(files, 1 + usize::from(completed), "{case}: no copy is left");
+            }
+        }
+    }
+
     /// `overwrite` with a checksum that fails: the first file comes back, and
     /// the resumed job still replaces it.
     #[test]

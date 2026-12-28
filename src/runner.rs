@@ -532,6 +532,9 @@ pub(crate) fn run_job_with(
                     if !existed {
                         named(path);
                     }
+                    if let Some(first) = &mut first {
+                        first.saved(path);
+                    }
                 }
                 // Checksums and dedupe apply to single files, not hf:// directories.
                 if let Outcome::Saved(Some(path)) = &outcome
@@ -815,10 +818,14 @@ fn has_checksum(job: &DownloadJob) -> bool {
 
 /// The file a job replaces, kept under a second name while its checksum can
 /// still fail: [`post_verify`] runs once the new file is in its place.
-/// Dropped, it brings the first file back.
+/// Dropped, it brings the first file back, unless another program put a file
+/// there in the meantime.
 struct FirstFile {
     file: PathBuf,
     kept: PathBuf,
+    /// The [`file_mark`](crate::jobs::file_mark) of the file this job put
+    /// there
+    new: Option<String>,
 }
 
 impl FirstFile {
@@ -862,7 +869,18 @@ impl FirstFile {
             return Ok(None);
         }
         crate::dedupe::link_or_copy(&file, &kept)?;
-        Ok(Some(Self { file, kept }))
+        Ok(Some(Self {
+            file,
+            kept,
+            new: None,
+        }))
+    }
+
+    /// The job saved its file as `path`, not checked yet.
+    fn saved(&mut self, path: &Path) {
+        if path == self.file {
+            self.new = crate::jobs::file_mark(path);
+        }
     }
 
     /// The new file is good.
@@ -884,8 +902,11 @@ fn same_content(a: &Path, b: &Path) -> std::io::Result<bool> {
 
 impl Drop for FirstFile {
     fn drop(&mut self) {
-        // Renaming a hard link to its own file succeeds and leaves both.
-        if std::fs::rename(&self.kept, &self.file).is_ok() {
+        let there = crate::jobs::file_mark(&self.file);
+        if there.is_none_or(|there| crate::jobs::is_marked(&there, self.new.as_deref())) {
+            let _ = std::fs::rename(&self.kept, &self.file);
+        } else {
+            // The first file itself, or one of another program.
             let _ = std::fs::remove_file(&self.kept);
         }
     }
@@ -2391,8 +2412,9 @@ mod tests {
         // Replaced since: both are kept, and the current one comes back.
         killed();
         replace("v2");
-        let first = keep();
+        let mut first = keep();
         replace("bad");
+        first.saved(&file);
         drop(first);
         assert_eq!(read("f.bin").as_deref(), Some("v2"));
         assert_eq!(read("f (1).bin").as_deref(), Some("v1"));
