@@ -759,7 +759,13 @@ extension DownloadManager {
         case "download":
             guard let raw = event["event"] as? [String: Any], let name = raw["event"] as? String else { return }
             var row = downloads[index]
-            if name == "started" { row.progress = 0 } // a retry may start over
+            if name == "started" {
+                row.progress = 0 // a retry may start over
+                // As it starts, it gets another file name if its own is taken.
+                if row.isSingleFile, let output = raw["output"] as? String, !output.isEmpty, !output.hasSuffix("/") {
+                    row.fullFilePath = output
+                }
+            }
             // A failure comes with the job's state; before that, it is an
             // attempt the engine may repeat.
             if name != "error" { Self.apply(KEvent(event: name, raw: raw), to: &row) }

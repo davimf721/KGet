@@ -463,6 +463,7 @@ pub struct AdvancedDownloader {
     extra_headers: Vec<(String, String)>,
     resume_policy: ResumePolicy,
     max_retries: u32,
+    final_name: Option<crate::runner::FinalName>,
     timeout_secs: u64,
     http_version: HttpVersion,
 }
@@ -520,6 +521,7 @@ impl AdvancedDownloader {
             extra_headers: Vec::new(),
             resume_policy: ResumePolicy::default(),
             max_retries: http::DEFAULT_RETRIES,
+            final_name: None,
             timeout_secs: http::DEFAULT_TIMEOUT_SECS,
             http_version: HttpVersion::Auto,
         })
@@ -642,6 +644,11 @@ impl AdvancedDownloader {
         self.http_version = version;
         self.client = http::build_async_download_client(&self.proxy, &self.client_options())?;
         Ok(())
+    }
+
+    /// Asked for the final path once the file is complete.
+    pub(crate) fn set_final_name(&mut self, name: crate::runner::FinalName) {
+        self.final_name = Some(name);
     }
 
     /// Maximum consecutive failed attempts per chunk without progress (default 3).
@@ -1055,7 +1062,9 @@ impl AdvancedDownloader {
             self.send_status("Integrity check passed - file is not corrupted");
         }
 
-        std::fs::rename(part, &self.output_path)?;
+        let path = PathBuf::from(&self.output_path);
+        let name = self.final_name.as_ref();
+        std::fs::rename(part, name.map_or(path.clone(), |n| n.choose(&path)))?;
         self.send_status("Advanced download completed successfully!");
         Ok(())
     }

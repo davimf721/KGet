@@ -236,4 +236,28 @@ fn environment_dependent_behaviour() {
         );
         assert!(kget::ytdlp::ytdlp_not_found_message().contains("KGET_YTDLP_PATH"));
     }
+
+    // ── a link to an earlier download keeps the file that is there ───────────
+    let links = tempfile::tempdir().unwrap();
+    set_env("KGET_CONFIG_DIR", links.path().join("config"));
+    let mut job = kget::runner::DownloadJob::new(format!("{}/l.bin", serve_slowly(b"new".into())));
+    let ctx = kget::runner::RunContext::new(kget::Config::default());
+    let quiet = kget::runner::Reporter::quiet();
+    job.output = Some(
+        links
+            .path()
+            .join("first.bin")
+            .to_string_lossy()
+            .into_owned(),
+    );
+    kget::runner::run_job(&job, &ctx, &quiet).unwrap();
+    let theirs = links.path().join("l.bin");
+    std::fs::write(&theirs, "theirs").unwrap();
+    job.output = Some(theirs.to_string_lossy().into_owned());
+    job.duplicates = Some(kget::dedupe::DuplicatePolicy::Link);
+    job.overwrite = kget::OverwritePolicy::Rename;
+    kget::runner::run_job(&job, &ctx, &quiet).unwrap();
+    assert_eq!(std::fs::read(&theirs).unwrap(), b"theirs");
+    let linked = links.path().join("l (1).bin");
+    assert_eq!(std::fs::read(linked).unwrap(), b"new");
 }
