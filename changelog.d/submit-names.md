@@ -6,9 +6,10 @@
   which was written over the file of the second. If you did this, check those files. Now a paused download keeps its
   name, two programs that add downloads at the same moment never get the same one, and an HTTP, FTP, SFTP or WebDAV
   download leaves the file that is already there alone, unless it is its own or replacing it was asked for. In a queue
-  saved by an older version, a download that finds a file with its name on the disk gets a new name. One case is left
-  for 1.10.1: a file that another program creates with the same name almost at the instant KGet gives the download its
-  final name is still replaced.
+  saved by an older version, a download that finds a file with its name on the disk gets a new name. A rare case is
+  left for 1.10.1: a file that another program creates with the same name almost at the instant KGet gives the
+  download its final name is still replaced. So may be one written there after the download started, if the background
+  service is killed while the download is still connecting.
 - **With a smart rule that chooses the folder, a turbo, FTP or SFTP download could replace a file that was already
   there, in versions 1.8.0 to 1.9.3 too:** it happened in the background queue, with no pause or failure, when that
   folder had a file with the same name. With a wrong checksum, the old file could be deleted. If you use rules that
@@ -32,8 +33,10 @@
   guarda o seu nome, dois programas que adicionam downloads no mesmo instante nunca recebem o mesmo, e um download
   HTTP, FTP, SFTP ou WebDAV não mexe no arquivo que já está lá, a não ser que seja o seu ou que a substituição tenha
   sido pedida. Em uma fila salva por uma versão anterior, um download que encontra no disco um arquivo com o seu nome
-  ganha outro nome. Um caso fica para a 1.10.1: um arquivo que outro programa cria com o mesmo nome quase no instante
-  em que o KGet dá ao download o nome final ainda é substituído.
+  ganha outro nome. Um caso raro fica para a 1.10.1: um arquivo que outro programa cria com o mesmo nome quase no
+  instante em que o KGet dá ao download o nome final ainda é substituído. Também pode ser substituído um arquivo
+  gravado ali depois que o download começou, se o serviço em segundo plano for morto enquanto o download ainda está
+  conectando.
 - **Com uma regra inteligente que escolhe a pasta, um download turbo, FTP ou SFTP podia substituir um arquivo que já
   estava lá, também nas versões 1.8.0 a 1.9.3:** acontecia na fila em segundo plano, sem pausa nem falha, quando a
   pasta tinha um arquivo de mesmo nome. Com a soma de verificação errada, o arquivo antigo podia ser apagado. Se você
@@ -58,8 +61,10 @@
   archivos. Ahora una descarga en pausa conserva su nombre, dos programas que añaden descargas a la vez nunca reciben
   el mismo, y una descarga HTTP, FTP, SFTP o WebDAV no toca el archivo que ya está allí, salvo que sea el suyo o que
   se haya pedido reemplazarlo. En una cola guardada por una versión anterior, una descarga que encuentra en el disco
-  un archivo con su nombre recibe otro nombre. Queda un caso para la 1.10.1: un archivo que otro programa crea con el
-  mismo nombre casi en el instante en que KGet da a la descarga su nombre final todavía se reemplaza.
+  un archivo con su nombre recibe otro nombre. Queda un caso raro para la 1.10.1: un archivo que otro programa crea
+  con el mismo nombre casi en el instante en que KGet da a la descarga su nombre final todavía se reemplaza. También
+  puede reemplazarse uno escrito allí después de que la descarga empezara, si el servicio en segundo plano se mata
+  mientras la descarga todavía se está conectando.
 - **Con una regla inteligente que elige la carpeta, una descarga turbo, FTP o SFTP podía reemplazar un archivo que ya
   estaba allí, también en las versiones 1.8.0 a 1.9.3:** ocurría en la cola en segundo plano, sin pausa ni fallo,
   cuando la carpeta tenía un archivo con el mismo nombre. Con una suma de verificación incorrecta, el archivo antiguo
