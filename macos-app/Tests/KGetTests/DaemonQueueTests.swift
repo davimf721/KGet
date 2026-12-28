@@ -18,7 +18,9 @@ final class DaemonQueueTests: KGetTestCase {
     import os, threading, time
     def watch():
         while os.getppid() != 1: time.sleep(0.5)
-        try: os.kill(int(open(os.environ["KGET_CONFIG_DIR"] + "/daemon.pid").read()), 9)
+        try:
+            pid = int(open(os.environ["KGET_CONFIG_DIR"] + "/daemon.pid").read())
+            if pid > 1: os.kill(pid, 9) # -1 would be every process of the person
         except (OSError, ValueError): pass
         os._exit(0)
     threading.Thread(target=watch, daemon=True).start()
