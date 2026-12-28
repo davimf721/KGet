@@ -224,10 +224,11 @@ los torrents ya no se quedan en 0% sin explicación.
   simples: las dos escribían en un solo archivo parcial, así que una terminaba como completada con el contenido
   equivocado y la otra fallaba. Si hiciste esto, descarga esos archivos de nuevo. Ahora la cola reserva el nombre
   antes de escribir nada, también cuando lo da el servidor.
-- **Un archivo de FTP o SFTP podía recibir datos de otro, también en las versiones 1.8.0 a 1.9.3:** cuando una
-  descarga se cancelaba o fallaba a medias, y otra con el mismo nombre de archivo y otro servidor se pausaba antes de
-  empezar y luego se reanudaba, seguía desde el archivo parcial de la primera y terminaba como completada, con el
-  contenido equivocado. Si hiciste esto, descarga ese archivo de nuevo. Una descarga que aún no escribió nada ahora
+- **Un archivo de FTP o SFTP podía recibir datos de otro, también en las versiones 1.8.0 a 1.9.3:** cuando una descarga
+  se cancelaba o fallaba a medias, otra con el mismo nombre de archivo, de otro servidor, podía seguir desde su archivo
+  parcial y terminar como completada, con el contenido equivocado. Ocurría si la segunda se pausaba, o el servicio en
+  segundo plano se reiniciaba, antes de que empezara; con una regla inteligente que elige la carpeta, podía ocurrir sin
+  ninguna pausa. Si esto pudo ocurrirte, descarga ese archivo de nuevo. Una descarga que aún no escribió nada ahora
   siempre empieza desde el principio, y una cancelada o fallida conserva su nombre mientras exista su archivo parcial.
 
 ### Seguridad
@@ -299,8 +300,10 @@ los torrents ya no se quedan en 0% sin explicación.
     podían mezclar sus datos. Una terminaba como completada con el contenido equivocado, y la otra fallaba.
   - **Una descarga en pausa:** al reanudarla, podía reemplazar el archivo terminado de otra con el mismo nombre de
     archivo.
-  - **Una descarga FTP o SFTP en pausa:** al reanudarla, podía seguir desde el archivo parcial de otra con el mismo
-    nombre de archivo que se canceló o falló, y terminar como completada con el contenido equivocado.
+  - **Una descarga FTP o SFTP:** podía seguir desde el archivo parcial de otra con el mismo nombre de archivo que se
+    canceló o falló, y terminar como completada con el contenido equivocado. Ocurría si la descarga se pausaba, o el
+    servicio en segundo plano se reiniciaba, antes de que empezara. Con reglas que eligen la carpeta, podía ocurrir sin
+    ninguna pausa.
 
   Esta versión corrige todos ellos, pero no recupera ni repara esos archivos: descárgalos de nuevo o restáuralos de
   una copia de seguridad. Quedan dos casos raros para la 1.10.1. Un archivo con el mismo nombre todavía puede

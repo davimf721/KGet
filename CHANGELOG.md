@@ -213,10 +213,11 @@ no longer stay at 0% in silence.
   one partial file, so one ended as completed with the wrong content and the other failed. If you did this, download
   those files again. Now the queue reserves the name before anything is written, also when the server gives it.
 - **An FTP or SFTP file could get data of another one, in versions 1.8.0 to 1.9.3 too:** when a download was cancelled
-  or failed half way, and one with the same file name from another server was paused before it started and then
-  resumed, it went on from the partial file of the first, and ended as completed with the wrong content. If you did
-  this, download that file again. A download that wrote nothing yet now always starts from the beginning, and a
-  cancelled or failed one keeps its name while its partial file is there.
+  or failed half way, another one with the same file name, from another server, could go on from its partial file and
+  end as completed with the wrong content. It happened if the second one was paused, or the background service
+  restarted, before it started; with a smart rule that chooses the folder, it could happen with no pause at all. If
+  this may have happened to you, download that file again. A download that wrote nothing yet now always starts from the
+  beginning, and a cancelled or failed one keeps its name while its partial file is there.
 
 ### Security
 - **Hide secrets in links, in the apps:** a setting in **Privacy**, on by default. A download whose link was saved
@@ -282,8 +283,10 @@ no longer stay at 0% in silence.
   - **Rules that choose the folder, two downloads at once:** two simple HTTP downloads with the same file name could mix
     their data. One ended as completed with the wrong content, and the other failed.
   - **A paused download:** when resumed, it could replace the finished file of another with the same file name.
-  - **A paused FTP or SFTP download:** when resumed, it could go on from the partial file of another with the same
-    file name that was cancelled or failed, and end as completed with the wrong content.
+  - **An FTP or SFTP download:** it could go on from the partial file of another with the same file name that was
+    cancelled or failed, and end as completed with the wrong content. It happened if the download was paused, or the
+    background service restarted, before it started. With rules that choose the folder, it could happen with no pause
+    at all.
 
   This version fixes all of them, but cannot bring back or repair those files: download them again, or restore them from
   a backup. Two rare cases are left for 1.10.1. A file with the same name can still be replaced if another program

@@ -217,10 +217,11 @@ ficam mais parados em 0% sem explicação.
   falhava. Se você fez isso, baixe esses arquivos de novo. Agora a fila reserva o nome antes de gravar qualquer coisa,
   também quando é o servidor que o informa.
 - **Um arquivo de FTP ou SFTP podia receber dados de outro, também nas versões 1.8.0 a 1.9.3:** quando um download era
-  cancelado ou falhava no meio, e outro de mesmo nome de arquivo e outro servidor era pausado antes de começar e
-  depois retomado, ele continuava o arquivo parcial do primeiro e terminava como concluído, com o conteúdo errado. Se
-  você fez isso, baixe esse arquivo de novo. Um download que ainda não gravou nada agora sempre começa do início, e um
-  cancelado ou com falha guarda o seu nome enquanto o arquivo parcial existir.
+  cancelado ou falhava no meio, outro de mesmo nome de arquivo, de outro servidor, podia continuar o arquivo parcial
+  dele e terminar como concluído, com o conteúdo errado. Acontecia se o segundo fosse pausado, ou o serviço em segundo
+  plano reiniciado, antes de ele começar; com uma regra inteligente que escolhe a pasta, podia acontecer sem pausa
+  nenhuma. Se isso pode ter acontecido com você, baixe esse arquivo de novo. Um download que ainda não gravou nada
+  agora sempre começa do início, e um cancelado ou com falha guarda o seu nome enquanto o arquivo parcial existir.
 
 ### Segurança
 - **Esconder segredos em links, nos apps:** uma opção em **Privacy**, ligada por padrão. Um download cujo link foi
@@ -289,8 +290,10 @@ ficam mais parados em 0% sem explicação.
   - **Regras que escolhem a pasta, dois downloads ao mesmo tempo:** dois downloads HTTP simples com o mesmo nome de
     arquivo podiam misturar os dados. Um terminava como concluído com o conteúdo errado, e o outro falhava.
   - **Um download pausado:** ao ser retomado, podia substituir o arquivo pronto de outro com o mesmo nome de arquivo.
-  - **Um download FTP ou SFTP pausado:** ao ser retomado, podia continuar o arquivo parcial de outro com o mesmo nome
-    de arquivo que foi cancelado ou falhou, e terminar como concluído com o conteúdo errado.
+  - **Um download FTP ou SFTP:** podia continuar o arquivo parcial de outro com o mesmo nome de arquivo que foi
+    cancelado ou falhou, e terminar como concluído com o conteúdo errado. Acontecia se o download fosse pausado, ou o
+    serviço em segundo plano reiniciado, antes de ele começar. Com regras que escolhem a pasta, podia acontecer sem
+    pausa nenhuma.
 
   Esta versão corrige todos eles, mas não recupera nem conserta esses arquivos: baixe-os de novo ou restaure-os de um
   backup. Dois casos raros ficam para a 1.10.1. Um arquivo de mesmo nome ainda pode ser substituído se outro programa
