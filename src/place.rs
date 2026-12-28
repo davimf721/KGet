@@ -143,8 +143,9 @@ fn replace_in_steps(from: &Path, to: &Path, mark: &str) -> Result<bool> {
 
 /// Before a job writes to `to`: what a KGet killed while it gave a file that
 /// name left there. The file that it was to replace, with the mark `own`, is
-/// removed. Any other may be of another program and gets a visible name back:
-/// `to`, or a free one next to it.
+/// removed if the new one is at `to`. Else it is the only copy, and the new one
+/// is not complete yet: like a file of another program, it gets a visible name
+/// back, `to` or a free one next to it.
 pub(crate) fn recover(to: &Path, own: Option<&str>) {
     let aside = swap_path(to);
     // Killed between the two steps of a hard link: one file has two names, and
@@ -164,7 +165,7 @@ pub(crate) fn recover(to: &Path, own: Option<&str>) {
             let _ = std::fs::remove_file(&aside);
         }
     }
-    if is_the_file(&aside, own) {
+    if is_taken(to) && is_the_file(&aside, own) {
         let _ = std::fs::remove_file(&aside);
     } else if is_taken(&aside) {
         let _ = put_back(&aside, to);
@@ -321,7 +322,7 @@ pub(crate) mod tests {
     use std::sync::Mutex;
 
     thread_local! {
-        pub(super) static REFUSE: Cell<bool> = const { Cell::new(false) };
+        pub(crate) static REFUSE: Cell<bool> = const { Cell::new(false) };
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -513,8 +514,12 @@ pub(crate) mod tests {
                 let count = |text: &str| all.iter().filter(|(_, t)| t == text).count();
                 assert_eq!(count("theirs"), usize::from(theirs), "{case}: {all:?}");
                 assert_eq!(count("new"), 1, "{case}: {all:?}");
+                // The first file is gone only once another one has its name.
+                assert!(to.exists(), "{case}: {all:?}");
                 assert!(count("old") <= 1, "{case}: {all:?}");
-                assert!(to.exists() || !killed || !theirs, "{case}: {all:?}");
+                if !theirs && count("old") == 0 {
+                    assert_eq!(std::fs::read(&to).unwrap(), b"new", "{case}");
+                }
             }
         });
     }

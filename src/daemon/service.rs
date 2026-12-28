@@ -2282,6 +2282,53 @@ mod tests {
         }
     }
 
+    /// KGet stopped while the file to be replaced was aside and nothing had
+    /// its name. The job cannot finish now, and the person keeps that file.
+    #[test]
+    fn a_job_that_cannot_finish_gives_the_file_aside_its_name_back() {
+        use crate::place::tests::{Moment, REFUSE, on};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let gone = Arc::new(AtomicBool::new(false));
+        let fails = gone.clone();
+        let u = site(
+            move |_| {
+                if fails.load(Ordering::SeqCst) {
+                    std::panic::resume_unwind(Box::new("no answer"));
+                }
+                (b"mine".to_vec(), None)
+            },
+            |_| {},
+        );
+        let (s, dir) = service();
+        let file = dir.path().join("f.bin");
+        std::fs::write(&file, "old").unwrap();
+        // As on a disk that cannot swap: only the job's thread sees this.
+        on(Moment::Chosen, &file, || REFUSE.set(true));
+        on(Moment::Aside, &file, || {
+            std::panic::resume_unwind(Box::new("stopped"))
+        });
+        let mut p = with_engine("http", format!("{u}/f.bin"));
+        p["overwrite"] = "overwrite".into();
+        p["retries"] = 1.into();
+        let id = s.handle("submit", p).unwrap()["id"].as_u64().unwrap();
+        let m = &s.inner.manager;
+        let wait = || m.wait(id, Some(Duration::from_secs(20))).unwrap();
+        assert_eq!(wait().state, DownloadState::Failed);
+        assert!(!file.exists(), "it is aside");
+
+        gone.store(true, Ordering::SeqCst);
+        m.resume(id).unwrap();
+        assert_eq!(wait().state, DownloadState::Failed);
+        assert_eq!(std::fs::read(&file).unwrap(), b"old");
+
+        gone.store(false, Ordering::SeqCst);
+        m.resume(id).unwrap();
+        let done = wait();
+        assert_eq!(done.state, DownloadState::Completed, "{:?}", done.error);
+        assert_eq!(std::fs::read(&file).unwrap(), b"mine");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
     /// KGet stops right after the two files swap names, in the job's thread.
     /// The same link asked again must not continue the first file.
     #[cfg(any(target_vendor = "apple", target_os = "linux"))]
