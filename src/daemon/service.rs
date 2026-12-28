@@ -2256,6 +2256,69 @@ mod tests {
         }
     }
 
+    /// Links to nothing have a name too, also `f (1).bin`.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_nothing_put_there_last_is_not_a_free_name() {
+        use crate::place::tests::{Moment, on};
+        let u = site(|_| (b"mine".to_vec(), None), |_| {});
+        let (s, dir) = service();
+        let names = ["f.bin", "f (1).bin"].map(|name| dir.path().join(name));
+        let links = names.clone();
+        on(Moment::Chosen, &names[0], move || {
+            for link in links {
+                std::os::unix::fs::symlink("/nope/x", link).unwrap();
+            }
+        });
+        let p = with_engine("http", format!("{u}/f.bin"));
+        let id = s.handle("submit", p).unwrap()["id"].as_u64().unwrap();
+        let m = &s.inner.manager;
+        let done = m.wait(id, Some(Duration::from_secs(20))).unwrap();
+        assert_eq!(done.state, DownloadState::Completed, "{:?}", done.error);
+        let path = PathBuf::from(done.path.unwrap());
+        assert_eq!(path.file_name().unwrap(), "f (2).bin");
+        for link in names {
+            assert!(std::fs::read_link(link).is_ok());
+        }
+    }
+
+    /// KGet stops right after the two files swap names, in the job's thread.
+    /// The same link asked again must not continue the first file.
+    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
+    #[test]
+    fn a_job_stopped_during_the_swap_continues_no_other_file() {
+        use crate::place::tests::{Moment, on};
+        let body = vec![b'm'; 300_000];
+        for engine in ["http", "webdav", "turbo", "ftp"] {
+            let u = match engine {
+                "ftp" => ftp_site(body.clone()),
+                _ => {
+                    let sent = body.clone();
+                    site(move |_| (sent.clone(), None), |_| {})
+                }
+            };
+            let (s, dir) = service();
+            let file = dir.path().join("f.bin");
+            std::fs::write(&file, "old").unwrap();
+            on(Moment::Swapped, &file, || {
+                std::panic::resume_unwind(Box::new("stopped"))
+            });
+            for state in [DownloadState::Failed, DownloadState::Completed] {
+                let mut p = with_engine(engine, format!("{u}/f.bin"));
+                p["overwrite"] = "overwrite".into();
+                let id = s.handle("submit", p).unwrap()["id"].as_u64().unwrap();
+                let m = &s.inner.manager;
+                let done = m.wait(id, Some(Duration::from_secs(20))).unwrap();
+                assert_eq!(done.state, state, "{engine}: {:?}", done.error);
+                assert!(std::fs::read(&file).unwrap() == body, "{engine}, {state}");
+            }
+            let left: Vec<_> = (std::fs::read_dir(dir.path()).unwrap())
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect();
+            assert!(!left.iter().any(|n| n.ends_with(".swap")), "{left:?}");
+        }
+    }
+
     /// Another program takes the name of the first job, and the second one has
     /// the next name but wrote nothing yet: that one is not free either.
     #[test]

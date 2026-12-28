@@ -1,8 +1,14 @@
 //! Give a complete file its final name without losing a file that another
 //! program puts there at the same moment. To look first and rename later
 //! leaves a moment in between: here the system does both in one step.
+//!
+//! Always true, also when KGet is killed between any two steps: only the
+//! download itself is ever called `<name>.part`, as a later run continues what
+//! has that name. A file on its way out is `.kget-<id>.swap` meanwhile, and
+//! [`recover`] deals with the one that a killed KGet left.
 
 use crate::jobs::{file_mark, is_marked};
+use crate::utils::{is_taken, numbered_path};
 use std::io::{Error, ErrorKind, Result};
 use std::path::{Path, PathBuf};
 
@@ -50,28 +56,60 @@ fn reserve_and_rename(from: &Path, to: &Path) -> Result<()> {
 
 /// Put `from` in the place of the file `to` that has the mark `mark`.
 /// `false`: `to` is another file by now. It stays, and so does `from`.
+///
+/// `from` first gets another name, as `to` gets the one that it has.
 pub(crate) fn replace_marked(from: &Path, to: &Path, mark: &str) -> Result<bool> {
-    let new = file_mark(from);
-    match swap(from, to) {
-        Ok(()) => {
-            if is_the_file(from, Some(mark)) {
-                std::fs::remove_file(from)?;
-                return Ok(true);
-            }
-            // Of another program: back to its name.
-            swap(from, to)?;
-            if is_the_file(from, new.as_deref()) {
-                return Ok(false);
-            }
-            Err(Error::other(format!(
-                "another program keeps changing {}",
-                to.display()
-            )))
-        }
-        Err(e) if e.kind() == ErrorKind::NotFound && from.exists() => Ok(false),
-        Err(e) if unsupported(&e) => replace_in_steps(from, to, mark),
-        Err(e) => Err(e),
+    if cfg!(windows) || tests_refuse() {
+        return replace_in_steps(from, to, mark);
     }
+    let aside = aside_path(to);
+    rename_new(from, &aside)?;
+    #[cfg(test)]
+    tests::act(tests::Moment::Aside, to);
+    let new = file_mark(&aside);
+    if let Err(e) = swap(&aside, to) {
+        rename_new(&aside, from)?;
+        return match e.kind() {
+            ErrorKind::NotFound => Ok(false),
+            _ if unsupported(&e) => replace_in_steps(from, to, mark),
+            _ => Err(e),
+        };
+    }
+    #[cfg(test)]
+    tests::act(tests::Moment::Swapped, to);
+    if is_the_file(&aside, Some(mark)) {
+        std::fs::remove_file(&aside)?;
+        return Ok(true);
+    }
+    // Of another program: back to its name, if the new file still has it.
+    if is_the_file(to, new.as_deref()) && swap(&aside, to).is_ok() {
+        #[cfg(test)]
+        tests::act(tests::Moment::SwappedBack, to);
+        if is_the_file(&aside, new.as_deref()) {
+            return rename_new(&aside, from).map(|()| false);
+        }
+    }
+    // It removed the new file or wrote over it: nothing is left to save.
+    put_back(&aside, to)?;
+    Err(Error::other(format!(
+        "another program changed {} at the same moment",
+        to.display()
+    )))
+}
+
+/// Give the file `aside` the name `to` again, or a free one next to it when
+/// yet another file is there: both stay.
+fn put_back(aside: &Path, to: &Path) -> Result<()> {
+    let mut name = to.to_path_buf();
+    for _ in 0..100 {
+        match rename_new(aside, &name) {
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                name = numbered_path(to, is_taken);
+            }
+            done => return done,
+        }
+    }
+    Err(ErrorKind::AlreadyExists.into())
 }
 
 /// [`replace_marked`] where two files cannot swap names.
@@ -81,15 +119,10 @@ fn replace_in_steps(from: &Path, to: &Path, mark: &str) -> Result<bool> {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
         moved => moved?,
     }
-    let put_back = || match rename_new(&aside, to) {
-        // Yet another file is there: both stay.
-        Err(e) if e.kind() == ErrorKind::AlreadyExists => {
-            rename_new(&aside, &crate::utils::numbered_path(to, Path::exists))
-        }
-        done => done,
-    };
+    #[cfg(test)]
+    tests::act(tests::Moment::Aside, to);
     if !is_the_file(&aside, Some(mark)) {
-        return put_back().map(|()| false);
+        return put_back(&aside, to).map(|()| false);
     }
     match rename_new(from, to) {
         // The first file was to be replaced, and another program did it.
@@ -97,10 +130,44 @@ fn replace_in_steps(from: &Path, to: &Path, mark: &str) -> Result<bool> {
             std::fs::remove_file(&aside).map(|()| false)
         }
         Err(e) => {
-            let _ = put_back();
+            let _ = put_back(&aside, to);
             Err(e)
         }
-        Ok(()) => std::fs::remove_file(&aside).map(|()| true),
+        Ok(()) => {
+            #[cfg(test)]
+            tests::act(tests::Moment::Swapped, to);
+            std::fs::remove_file(&aside).map(|()| true)
+        }
+    }
+}
+
+/// Before a job writes to `to`: what a KGet killed while it gave a file that
+/// name left there. The file that it was to replace, with the mark `own`, is
+/// removed. Any other may be of another program and gets a visible name back:
+/// `to`, or a free one next to it.
+pub(crate) fn recover(to: &Path, own: Option<&str>) {
+    let aside = swap_path(to);
+    // Killed between the two steps of a hard link: one file has two names, and
+    // to write to the `.part` would change the other.
+    #[cfg(unix)]
+    {
+        let part = crate::download::part_path_for(to);
+        if let Some(mark) = file_mark(&part) {
+            if is_the_file(&aside, Some(&mark)) {
+                let _ = std::fs::remove_file(&aside);
+            }
+            if is_the_file(to, Some(&mark)) {
+                let _ = std::fs::remove_file(&part);
+            }
+        }
+        if file_mark(to).is_some_and(|mark| is_the_file(&aside, Some(&mark))) {
+            let _ = std::fs::remove_file(&aside);
+        }
+    }
+    if is_the_file(&aside, own) {
+        let _ = std::fs::remove_file(&aside);
+    } else if is_taken(&aside) {
+        let _ = put_back(&aside, to);
     }
 }
 
@@ -111,20 +178,24 @@ fn is_the_file(path: &Path, mark: Option<&str>) -> bool {
 /// A free name for the first file while the new one takes its place. Short,
 /// as `<name>.old` could be too long for the file system.
 fn aside_path(file: &Path) -> PathBuf {
-    let name = file.file_name().unwrap_or_default().to_string_lossy();
-    let id = hex::encode(&<sha2::Sha256 as sha2::Digest>::digest(name.as_bytes())[..6]);
-    let path = file.with_file_name(format!(".kget-{id}.swap"));
-    if path.exists() {
-        return crate::utils::numbered_path(&path, Path::exists);
+    let path = swap_path(file);
+    if is_taken(&path) {
+        return numbered_path(&path, is_taken);
     }
     path
+}
+
+fn swap_path(file: &Path) -> PathBuf {
+    let name = file.file_name().unwrap_or_default().to_string_lossy();
+    let id = hex::encode(&<sha2::Sha256 as sha2::Digest>::digest(name.as_bytes())[..6]);
+    file.with_file_name(format!(".kget-{id}.swap"))
 }
 
 /// The disk or the system cannot do it: not an answer about the files.
 fn unsupported(e: &Error) -> bool {
     #[cfg(unix)]
     if let Some(code) = e.raw_os_error() {
-        // EPERM: how Android refuses a system call to an app.
+        // EPERM: how the filter of a container may refuse a system call.
         return [
             libc::ENOTSUP,
             libc::EOPNOTSUPP,
@@ -257,6 +328,12 @@ pub(crate) mod tests {
     pub(crate) enum Moment {
         /// The name was chosen and the file does not have it yet
         Chosen,
+        /// The first of the two files is aside
+        Aside,
+        /// The new file has the name, and the other one is aside
+        Swapped,
+        /// The other file has its name again
+        SwappedBack,
         /// The empty file has the name
         Reserved,
     }
@@ -391,6 +468,121 @@ pub(crate) mod tests {
             assert!(!replace_marked(&f.path("a"), &f.path("b"), &mark).unwrap());
             f.has(&[("a", "new")], case);
         });
+    }
+
+    /// KGet is killed at each step: the thread ends, as the process would.
+    /// Only the download may be `b.part`, and the next run leaves no file of
+    /// another program lost or hidden.
+    #[test]
+    fn killed_at_any_step_only_the_download_is_the_part() {
+        each_way(|way| {
+            let refuse = REFUSE.get();
+            let moments = [Moment::Aside, Moment::Swapped, Moment::SwappedBack];
+            for (moment, theirs) in moments.into_iter().flat_map(|m| [(m, false), (m, true)]) {
+                let case = format!("{way}, {moment:?}, theirs: {theirs}");
+                let f = Files::new(&[("b.part", "new"), ("b", "old"), ("t", "theirs")]);
+                let (part, to) = (f.path("b.part"), f.path("b"));
+                let mark = file_mark(&to).unwrap();
+                if theirs {
+                    std::fs::rename(f.path("t"), &to).unwrap();
+                } else {
+                    std::fs::remove_file(f.path("t")).unwrap();
+                }
+                on(moment, &to, || std::panic::resume_unwind(Box::new(())));
+                let (from, name, own) = (part.clone(), to.clone(), mark.clone());
+                let ended = std::thread::spawn(move || {
+                    REFUSE.set(refuse);
+                    replace_marked(&from, &name, &own)
+                })
+                .join();
+                let killed = ended.is_err();
+                if !killed {
+                    // This way has no such step for this file.
+                    ACTS.lock().unwrap().retain(|(_, p, _)| *p != real(&to));
+                    assert_ne!(moment, Moment::Aside, "{case}");
+                }
+                let is_new = || {
+                    let part = std::fs::read(&part);
+                    assert!(part.is_err() || part.unwrap() == b"new", "{case}");
+                };
+                is_new();
+                recover(&to, Some(&mark));
+                is_new();
+                let all = f.all();
+                assert!(all.iter().all(|(n, _)| !n.ends_with(".swap")), "{case}");
+                let count = |text: &str| all.iter().filter(|(_, t)| t == text).count();
+                assert_eq!(count("theirs"), usize::from(theirs), "{case}: {all:?}");
+                assert_eq!(count("new"), 1, "{case}: {all:?}");
+                assert!(count("old") <= 1, "{case}: {all:?}");
+                assert!(to.exists() || !killed || !theirs, "{case}: {all:?}");
+            }
+        });
+    }
+
+    /// Killed between the two steps of a hard link.
+    #[cfg(unix)]
+    #[test]
+    fn one_file_with_two_names_keeps_the_right_one() {
+        let aside = swap_path(Path::new("b"));
+        let aside = aside.to_str().unwrap();
+        for (names, left) in [
+            (["b.part", "b"], "b"),
+            (["b.part", aside], "b.part"),
+            (["b", aside], "b"),
+        ] {
+            let f = Files::new(&[(names[0], "new")]);
+            if std::fs::hard_link(f.path(names[0]), f.path(names[1])).is_err() {
+                return; // KGET_TEST_DISK has no links
+            }
+            recover(&f.path("b"), None);
+            f.has(&[(left, "new")], left);
+        }
+    }
+
+    /// What the other program does while the two files swap names loses none
+    /// of its files, and none is left as the `.part`.
+    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
+    #[test]
+    fn a_file_changed_during_the_swap_is_never_left_as_the_part() {
+        let probe = Files::new(&[("a", ""), ("b", "")]);
+        if swap(&probe.path("a"), &probe.path("b")).is_err() {
+            return; // KGET_TEST_DISK cannot swap
+        }
+        let start = || {
+            let f = Files::new(&[("a.part", "new"), ("b", "old"), ("t", "theirs")]);
+            let mark = file_mark(&f.path("b")).unwrap();
+            (f.path("a.part"), f.path("b"), mark, f)
+        };
+
+        // Its file is there, and then it is removed, or moved away.
+        let (part, to, mark, f) = start();
+        std::fs::rename(f.path("t"), &to).unwrap();
+        let gone = to.clone();
+        on(Moment::Swapped, &to, move || {
+            std::fs::remove_file(gone).unwrap()
+        });
+        replace_marked(&part, &to, &mark).unwrap_err();
+        f.has(&[("b", "theirs")], "removed");
+
+        // It writes twice: the last one has the name, before or after the
+        // first is back.
+        for (moment, want) in [
+            (Moment::Swapped, [("b", "theirs 2"), ("b (1)", "theirs")]),
+            (Moment::SwappedBack, [("b", "theirs 2"), ("a.part", "new")]),
+        ] {
+            let (part, to, mark, f) = start();
+            std::fs::rename(f.path("t"), &to).unwrap();
+            let (tmp, name) = (f.path("tmp"), to.clone());
+            on(moment, &to, move || {
+                std::fs::write(&tmp, "theirs 2").unwrap();
+                std::fs::rename(&tmp, &name).unwrap();
+            });
+            let done = replace_marked(&part, &to, &mark);
+            assert_eq!(done.is_err(), moment == Moment::Swapped, "{done:?}");
+            let mut want = want.to_vec();
+            want.sort();
+            f.has(&want, "twice");
+        }
     }
 
     #[test]

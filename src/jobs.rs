@@ -584,7 +584,7 @@ impl State {
         };
         let mut free = None;
         if foreign || taken(&key, file) {
-            let path = utils::numbered_path(file, |p| taken(&key_of(p), p) || p.exists());
+            let path = utils::numbered_path(file, |p| taken(&key_of(p), p) || utils::is_taken(p));
             key = key_of(&path);
             free = Some(path.to_string_lossy().into_owned());
         }
@@ -1471,9 +1471,14 @@ impl Inner {
                         .output
                         .as_deref()
                         .is_none_or(crate::download::is_dir_like));
+            let recover = |file: &Path| {
+                let own = (self.lock().jobs.get(&id)).and_then(|e| e.info.replaces.clone());
+                crate::place::recover(file, own.as_deref());
+            };
             let place = |job: &mut DownloadJob| {
                 let file = runner::target_file(job)?;
                 // Not under the lock: the disk may be slow.
+                recover(&file);
                 let folder = utils::real_folder(&file);
                 let there = file_mark(&file);
                 let mut st = self.lock();
@@ -1506,6 +1511,7 @@ impl Inner {
                 })
             };
             let reserve = |path: &Path| {
+                recover(path);
                 let folder = utils::real_folder(path);
                 let there = file_mark(path);
                 let mut st = self.lock();

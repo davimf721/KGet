@@ -435,6 +435,13 @@ pub(crate) fn run_job_with(
         Ok(()) => place(&mut job),
         Err(_) => None,
     };
+    // The queue did it when it placed the job.
+    if rule_check.is_ok()
+        && placed.is_none()
+        && let Some(file) = target_file(&job)
+    {
+        crate::place::recover(&file, None);
+    }
     if rule_check.is_ok()
         && placed.is_none()
         && needs_free_name(&job)
@@ -1638,7 +1645,7 @@ impl FinalName {
     fn free(&self, path: &Path) -> PathBuf {
         match &self.placed {
             Some(placed) => (placed.free)(path),
-            None => utils::numbered_path(path, |p| p.exists() || crate::jobs::has_part(p)),
+            None => utils::numbered_path(path, |p| utils::is_taken(p) || crate::jobs::has_part(p)),
         }
     }
 
