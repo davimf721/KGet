@@ -776,7 +776,7 @@ async fn ollama_plain_output_and_digest_mismatch() {
 // ============================================================================
 
 fn kget(cfg: &Path) -> Command {
-    let mut cmd = Command::new(common::kget());
+    let mut cmd = Command::from_std(common::command());
     cmd.env("KGET_CONFIG_DIR", cfg)
         .env("KGET_KEYCHAIN", "off")
         .env_remove("HF_TOKEN")

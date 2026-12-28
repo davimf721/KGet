@@ -53,7 +53,10 @@ The Rust binary is `target/release/kget`. The macOS `.app` bundle and `.dmg` go 
 
 ## Testing
 
+Set `KGET_CONFIG_DIR` to a scratch directory before any `cargo test` or `cargo run`: without it, `config_dir()` panics under `KGET_TEST` instead of opening the real configuration and history. Tests start `kget` only through `common::command()`/`common::isolated()`, and call `common::isolate()` before using the library's configuration or history (`tests/isolation_tests.rs` checks it).
+
 ```bash
+export KGET_CONFIG_DIR="$(mktemp -d)"
 cargo test                                      # all tests
 cargo test --lib --test unit_tests             # unit tests only
 cargo test --test cli_tests                    # CLI integration tests

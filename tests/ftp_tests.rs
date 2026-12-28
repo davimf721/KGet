@@ -496,7 +496,7 @@ fn cli_ctrl_c_cancels_ftp_cleanly_and_the_next_run_resumes() {
     // stderr goes to a file: an unread pipe fills up and blocks kget.
     let stderr_path = dir.path().join("stderr.txt");
     let run = |jsonl: bool| {
-        let mut cmd = Command::new(common::kget());
+        let mut cmd = common::command();
         cmd.env("KGET_CONFIG_DIR", dir.path().join("config"))
             .env("KGET_KEYCHAIN", "off")
             .arg(server.url("file.bin"))
@@ -569,7 +569,7 @@ fn cli_ctrl_c_without_c_says_to_add_c() {
     let out = dir.path().join("plain.bin");
     let stderr_path = dir.path().join("stderr.txt");
     let run = |resume: bool| {
-        let mut cmd = Command::new(common::kget());
+        let mut cmd = common::command();
         cmd.env("KGET_CONFIG_DIR", dir.path().join("config"))
             .env("KGET_KEYCHAIN", "off")
             .arg(server.url("file.bin"))
@@ -794,7 +794,7 @@ fn sha256_of(bytes: &[u8]) -> String {
 /// Run the `kget` binary with its own config directory (and so its own
 /// history); returns success and the JSONL events.
 fn kget_cli(config: &Path, args: &[&str]) -> (bool, Vec<serde_json::Value>) {
-    let out = std::process::Command::new(common::kget())
+    let out = common::command()
         .env("KGET_CONFIG_DIR", config)
         .env("KGET_KEYCHAIN", "off")
         .args(args)
@@ -810,7 +810,7 @@ fn kget_cli(config: &Path, args: &[&str]) -> (bool, Vec<serde_json::Value>) {
 }
 
 fn history(config: &Path) -> Vec<serde_json::Value> {
-    let out = std::process::Command::new(common::kget())
+    let out = common::command()
         .env("KGET_CONFIG_DIR", config)
         .env("KGET_KEYCHAIN", "off")
         .args(["--history", "--json"])

@@ -689,7 +689,7 @@ fn two_sigints_during_a_turbo_state_save_leave_a_valid_kget() {
     state_path.push(".kget");
     let state_path = std::path::PathBuf::from(state_path);
     let kget = |extra: &[&str]| {
-        let mut cmd = Command::new(common::kget());
+        let mut cmd = common::command();
         cmd.env("KGET_CONFIG_DIR", dir.path().join("config"))
             .env("KGET_KEYCHAIN", "off")
             .args(["-a", "-c", "-q"])

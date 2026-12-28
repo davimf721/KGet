@@ -11,6 +11,8 @@
 //! directory (the client records the host key in `~/.ssh/known_hosts`) and
 //! hides the SSH agent, which must not race with other tests.
 
+mod common;
+
 use kget::jobs::{DownloadState, JobManager};
 use kget::runner::DownloadJob;
 use std::io::{Read, Write};
@@ -231,6 +233,7 @@ fn sftp_pause_cancel_and_resume_against_a_local_sshd() {
     std::fs::write(&remote, &data).unwrap();
     let proxy = SlowProxy::start(server.port);
 
+    common::isolate();
     let mut config = kget::Config::default();
     config.sftp.key_path = Some(sshd_dir.join("user_key").to_string_lossy().into_owned());
     let sftp_config = config.clone();

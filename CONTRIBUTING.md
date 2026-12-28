@@ -62,7 +62,13 @@ KGet has a comprehensive test suite that must pass before any PR is merged. The 
 
 ### Running Tests
 
+Tests never open the configuration, history or saved passwords of your computer. `KGET_TEST`, which
+`.cargo/config.toml` sets for everything cargo runs, makes KGet stop with a message instead. As a second
+protection, set `KGET_CONFIG_DIR` to a temporary directory; `./run-tests.sh` does it for you.
+
 ```bash
+export KGET_CONFIG_DIR="$(mktemp -d)"   # also needed to try a change with `cargo run`
+
 # Run all tests
 cargo test
 
@@ -89,7 +95,10 @@ When contributing new features, please:
 1. Add unit tests for new functions in `tests/unit_tests.rs`
 2. Add CLI tests if new arguments are added in `tests/cli_tests.rs`
 3. Use mock servers for any HTTP-related tests (see `tests/mock_server_tests.rs`)
-4. Ensure all tests pass: `cargo test`
+4. Start `kget` only with `common::command()` (or `common::isolated()` for a script that starts it), and call
+   `common::isolate()` in a test that uses the configuration or the history through the library
+   (see `tests/common/mod.rs`)
+5. Ensure all tests pass: `cargo test`
 
 ## Development with Docker (recommended for contributors)
 

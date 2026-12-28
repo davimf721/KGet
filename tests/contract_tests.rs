@@ -10,6 +10,8 @@
 //! fields filled in (which also covers events that need a torrent swarm), and
 //! the real binary runs downloads and a daemon whose output is checked.
 
+mod common;
+
 use kget::daemon::DaemonPaths;
 use kget::daemon::client::DaemonClient;
 use kget::daemon::protocol::{self, RpcError, SubscribeParams, codes};
@@ -31,7 +33,6 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
-const BIN: &str = env!("CARGO_BIN_EXE_kget");
 const BODY: &[u8] = b"kget contract test";
 
 // ============================================================================
@@ -860,7 +861,7 @@ impl Dirs {
             "rules": [{
                 "name": "Bins",
                 "match": {"extensions": ["bin"]},
-                "action": {"tags": ["contract"], "run": [BIN, "--version"]}
+                "action": {"tags": ["contract"], "run": [common::kget().path(), "--version"]}
             }],
             "bandwidth": {"profiles": [
                 {"name": "day", "start": "00:00", "end": "12:00", "limit": 1_000_000_000},
@@ -872,7 +873,7 @@ impl Dirs {
     }
 
     fn command(&self) -> Command {
-        let mut cmd = Command::new(BIN);
+        let mut cmd = common::command();
         cmd.env("KGET_CONFIG_DIR", &self.config)
             .env("KGET_RUNTIME_DIR", &self.runtime)
             .env("KGET_KEYCHAIN", "off")
@@ -1200,7 +1201,7 @@ fn the_daemon_answers_as_in_the_contract() {
     call("when_done.get", Value::Null);
     call(
         "when_done.set",
-        json!({"action": "command", "command": [BIN, "--version"]}),
+        json!({"action": "command", "command": [common::kget().path(), "--version"]}),
     );
     let cancelled = call("when_done.cancel", Value::Null);
     assert_eq!(cancelled["cancelled"], false, "no countdown was running");

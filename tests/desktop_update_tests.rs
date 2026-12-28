@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use wiremock::matchers::{method, path};
@@ -118,7 +118,7 @@ impl Fixture {
     }
 
     fn update(&self, app_pid: u32) -> Killed {
-        let mut c = Command::new(common::kget());
+        let mut c = common::command();
         c.args(["update", "--jsonl", "--relaunch", "--wait-pid"])
             .arg(app_pid.to_string())
             .env("KGET_TEST", "1")
@@ -151,7 +151,7 @@ impl Fixture {
 
 /// Stands for the open app: a kget that waits for its stdin.
 fn open_app() -> Killed {
-    let mut c = Command::new(common::kget());
+    let mut c = common::command();
     c.arg("mcp")
         .stdin(Stdio::piped())
         .stdout(Stdio::null())

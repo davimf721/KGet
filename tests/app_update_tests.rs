@@ -4,6 +4,8 @@
 //! with `KGET_TEST` set, nothing is opened, only recorded.
 #![cfg(all(target_os = "macos", target_arch = "aarch64"))]
 
+mod common;
+
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::io::{BufRead, BufReader, Write};
@@ -15,7 +17,6 @@ use tempfile::TempDir;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-const BIN: &str = env!("CARGO_BIN_EXE_kget");
 const VERSION: &str = "99.0.0";
 
 fn run(program: &str, args: &[&str]) {
@@ -71,8 +72,11 @@ impl Fixture {
             d
         };
         let app = make_app(&dir("Apps"), "1.0.0");
-        std::fs::hard_link(BIN, app.join("Contents/MacOS/kget-bin"))
-            .or_else(|_| std::fs::copy(BIN, app.join("Contents/MacOS/kget-bin")).map(|_| ()))
+        std::fs::hard_link(common::kget().path(), app.join("Contents/MacOS/kget-bin"))
+            .or_else(|_| {
+                std::fs::copy(common::kget().path(), app.join("Contents/MacOS/kget-bin"))
+                    .map(|_| ())
+            })
             .unwrap();
         dir("config");
 
@@ -121,7 +125,7 @@ impl Fixture {
     }
 
     fn command(&self, program: &Path) -> Command {
-        let mut c = Command::new(program);
+        let mut c = common::isolated(program);
         c.env("KGET_TEST", "1")
             .env("KGET_CONFIG_DIR", self.root.path().join("config"))
             .env("KGET_RUNTIME_DIR", self.root.path().join("config"))
@@ -145,7 +149,7 @@ impl Fixture {
     }
 
     fn update(&self, app_pid: u32) -> Killed {
-        let mut c = self.command(Path::new(BIN));
+        let mut c = self.command(Path::new(common::kget().path()));
         c.args(["update", "--jsonl", "--relaunch", "--wait-pid"])
             .arg(app_pid.to_string())
             .stdin(Stdio::piped())
@@ -298,8 +302,8 @@ async fn says_when_the_app_cannot_be_replaced_where_it_is() {
     assert_eq!(events[0]["code"], "update_move_app", "{events:?}");
 
     // And a kget that is not inside the app never touches one.
-    let mut c = f.command(Path::new(BIN));
-    c.env("KGET_UPDATE_EXE", BIN)
+    let mut c = f.command(Path::new(common::kget().path()));
+    c.env("KGET_UPDATE_EXE", common::kget().path())
         .args(["update", "--jsonl", "--wait-pid", "1"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped());

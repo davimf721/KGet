@@ -15,7 +15,7 @@ use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 fn kget_in(dir: &Path) -> Command {
-    let mut cmd = Command::new(common::kget());
+    let mut cmd = Command::from_std(common::command());
     cmd.env("KGET_CONFIG_DIR", dir);
     cmd.env("KGET_KEYCHAIN", "off");
     cmd.env_remove("ANTHROPIC_API_KEY");
@@ -415,6 +415,7 @@ fn rules_cli_add_list_test_enable_remove() {
 
 #[test]
 fn v1_database_gains_tags_column() {
+    common::isolate();
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("history.db");
     {
@@ -1331,7 +1332,7 @@ async fn ctrl_c_during_the_command_stops_it_and_its_children() {
         ],
     );
     let url = format!("{}/file.bin", server.uri());
-    let mut kget = std::process::Command::new(common::kget())
+    let mut kget = common::command()
         .env("KGET_CONFIG_DIR", cfg.path())
         .env("KGET_KEYCHAIN", "off")
         .current_dir(work.path())

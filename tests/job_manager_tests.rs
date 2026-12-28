@@ -1,8 +1,10 @@
 //! Job manager tests: submit, concurrency limit, cancel, pause/resume and
 //! event fan-out, against a wiremock HTTP server.
 //!
-//! History recording is disabled so the tests never touch the user's
-//! config directory.
+//! History recording is off, but the runner still opens the history for a
+//! checksum: the configuration is a temporary one.
+
+mod common;
 
 use kget::events::JsonEvent;
 use kget::jobs::{DownloadState, JobError, JobEvent, JobManager};
@@ -16,6 +18,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 const WAIT: Option<Duration> = Some(Duration::from_secs(20));
 
 fn manager(max: usize) -> JobManager {
+    common::isolate();
     let m = JobManager::with_concurrency(kget::Config::default(), max);
     m.set_record_history(false);
     m

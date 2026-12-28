@@ -4,6 +4,8 @@
 //!
 //! Every process here has a config directory of its own.
 
+mod common;
+
 use kget::daemon::DaemonPaths;
 use kget::daemon::client::DaemonClient;
 use kget::daemon::protocol::codes;
@@ -44,7 +46,7 @@ impl Dirs {
     }
 
     fn command(&self, args: &[&str]) -> Command {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_kget"));
+        let mut cmd = common::command();
         cmd.args(args)
             .current_dir(self.path("dl"))
             .env("KGET_CONFIG_DIR", self.path("c"))

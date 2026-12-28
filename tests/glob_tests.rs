@@ -39,7 +39,7 @@ fn serve() -> (String, Seen) {
 }
 
 fn kget(dir: &TempDir) -> Command {
-    let mut cmd = Command::new(common::kget());
+    let mut cmd = Command::from_std(common::command());
     cmd.env("KGET_CONFIG_DIR", dir.path().join("config"))
         .env("KGET_KEYCHAIN", "off")
         .current_dir(dir.path());
