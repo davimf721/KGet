@@ -24,6 +24,7 @@ use crate::privacy::{hide_link_secrets, mask_link, may_clean_links};
 use crate::queue::strip_userinfo;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -65,6 +66,21 @@ pub const METERED_SETTING: &str = "metered";
 pub struct JobStore {
     conn: Connection,
     path: PathBuf,
+    /// A row was written over, or deleted, since the file was last put in
+    /// order (see [`JobStore::tidy`]).
+    untidy: std::sync::atomic::AtomicBool,
+    /// Off only in a test that shows what the upkeep is for.
+    tidies: bool,
+    #[cfg(test)]
+    tidied: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    refuses: std::sync::atomic::AtomicUsize,
+}
+
+impl Drop for JobStore {
+    fn drop(&mut self) {
+        let _ = self.tidy();
+    }
 }
 
 impl std::fmt::Debug for JobStore {
@@ -89,7 +105,16 @@ impl JobStore {
         super::restrict_to_owner(&path)?;
         // Overwrite what an update or a delete removes from the file.
         conn.pragma_update(None, "secure_delete", "ON")?;
-        let mut store = Self { conn, path };
+        let mut store = Self {
+            conn,
+            path,
+            untidy: std::sync::atomic::AtomicBool::new(false),
+            tidies: true,
+            #[cfg(test)]
+            tidied: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            refuses: std::sync::atomic::AtomicUsize::new(0),
+        };
         store.migrate()?;
         // Completed jobs saved by KGet 1.9 or older (or with the setting off),
         // and what is left in the file of jobs it deleted. Only a starting
@@ -143,6 +168,7 @@ impl JobStore {
         self.write(clean.as_ref().unwrap_or(info), partial)?;
         if clean.is_some() {
             self.empty_log();
+            self.untidy.store(true, Ordering::Relaxed);
         }
         Ok(())
     }
@@ -176,8 +202,47 @@ impl JobStore {
             .execute("DELETE FROM jobs WHERE id = ?1", params![id as i64])?;
         if had_credentials {
             self.empty_log();
+            self.untidy.store(true, Ordering::Relaxed);
         }
         Ok(())
+    }
+
+    /// Put the file in order: rewrite it without its free pages and the free
+    /// space inside its pages, and empty the write-ahead log. Until now that
+    /// was done only when the daemon started. Done when the queue has nothing
+    /// left to do and when the daemon stops, and only after a row of a
+    /// completed job was written over or deleted.
+    ///
+    /// False when it could not be done (the file is busy, the disk is full):
+    /// it is still to do, and the caller decides when to try again.
+    pub(crate) fn tidy(&self) -> bool {
+        if !self.tidies || !self.untidy.swap(false, Ordering::Relaxed) {
+            return true;
+        }
+        #[cfg(test)]
+        let refused =
+            self.tidied.fetch_add(1, Ordering::Relaxed) < self.refuses.load(Ordering::Relaxed);
+        #[cfg(not(test))]
+        let refused = false;
+        let done = !refused && self.conn.execute_batch("VACUUM").is_ok();
+        if !done {
+            self.untidy.store(true, Ordering::Relaxed);
+        }
+        self.empty_log();
+        done
+    }
+
+    /// The first `n` upkeeps fail, as with a full disk.
+    #[cfg(test)]
+    pub(crate) fn refuse_upkeeps(&self, n: usize) {
+        self.refuses.store(n, Ordering::Relaxed);
+    }
+
+    /// Whether the file waits for its upkeep, and how many it had.
+    #[cfg(test)]
+    pub(crate) fn upkeep(&self) -> (bool, usize) {
+        let waits = self.untidy.load(Ordering::Relaxed);
+        (waits, self.tidied.load(Ordering::Relaxed))
     }
 
     /// The write-ahead log still has the job as it was before.
@@ -517,6 +582,126 @@ mod tests {
         let s = JobStore::open(&path).unwrap();
         assert!(!on_disk(), "an old queue");
         assert!(s.load_all().unwrap().len() > 30);
+    }
+
+    /// One queue, all from `seed`: jobs saved as queued, then up to six at
+    /// a time go, a step each, to completed. Their rows grow on the way, so
+    /// that a page that had four of them has room for three. Returns how many
+    /// rows are in the files, once the store is closed, besides the current
+    /// ones: what the free space of the pages still holds.
+    fn rows_in_free_space(seed: u64, tidy: bool) -> usize {
+        const MARK: &[u8] = b"?token=SEG";
+        let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut rnd = move |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % n
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("jobs.db");
+        let n = 20 + rnd(40);
+        let folder = "p".repeat(60 + rnd(50) as usize);
+        let token = "s".repeat(rnd(60) as usize);
+        let mut jobs: Vec<JobInfo> = (1..=n)
+            .map(|id| {
+                let mut job = info(id, DownloadState::Queued);
+                job.job.url = format!("http://127.0.0.1:9/fast{id}.bin?token=SEG{id}x{token}");
+                job.job.output = Some(format!("/private/tmp/{folder}/dl/fast{id}.bin"));
+                job
+            })
+            .collect();
+        let mut store = JobStore::open(&db).unwrap();
+        store.tidies = tidy;
+        for job in &jobs {
+            store.save(job).unwrap();
+        }
+        let mut step = vec![0u8; n as usize];
+        loop {
+            let going: Vec<usize> = (0..n as usize).filter(|k| step[*k] < 4).take(6).collect();
+            if going.is_empty() {
+                break;
+            }
+            let k = going[rnd(going.len() as u64) as usize];
+            let job = &mut jobs[k];
+            step[k] += 1;
+            match step[k] {
+                1 => {
+                    job.state = DownloadState::Running;
+                    job.started_at = Some(1_798_735_628);
+                }
+                2 => {} // `started`: the same row again
+                3 => {
+                    job.progress.bytes = 20;
+                    job.progress.total = Some(20);
+                    job.progress.percent = Some(100.0);
+                    job.path = job.job.output.clone();
+                    job.kept_existing = Some(false);
+                }
+                _ => {
+                    job.state = DownloadState::Completed;
+                    job.finished_at = Some(1_798_735_629);
+                }
+            }
+            store.save(job).unwrap();
+        }
+        drop(store);
+        let mut found = 0;
+        for end in ["", "-wal", "-shm"] {
+            let mut file = db.clone().into_os_string();
+            file.push(end);
+            let bytes = std::fs::read(&file).unwrap_or_default();
+            found += bytes.windows(MARK.len()).filter(|w| *w == MARK).count();
+        }
+        found
+    }
+
+    /// The database is put in order when its last job completes and when it
+    /// is closed: its pages have no free space with older rows then.
+    #[test]
+    fn a_closed_database_holds_only_its_rows() {
+        assert!(hide_link_secrets(), "the test needs the default setting");
+        let left: usize = (1..=100).map(|seed| rows_in_free_space(seed, true)).sum();
+        assert_eq!(left, 0);
+        // The test can tell: without the upkeep, some of the queues leave it.
+        let without: usize = (1..=100).map(|seed| rows_in_free_space(seed, false)).sum();
+        assert!(
+            without > 0,
+            "these queues no longer show what the upkeep is for"
+        );
+    }
+
+    /// `cargo test --lib -- --ignored --nocapture the_cost_of_the_upkeep`
+    #[test]
+    #[ignore = "a measurement"]
+    fn the_cost_of_the_upkeep() {
+        for n in [100u64, 1_000, 10_000, 50_000] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = JobStore::open(dir.path().join("jobs.db")).unwrap();
+            store.conn.execute_batch("BEGIN").unwrap();
+            for id in 1..=n {
+                let mut job = info(id, DownloadState::Completed);
+                job.job.url = format!("http://127.0.0.1:9/f{id}.bin?token=SEG{id}");
+                job.job.output = Some(format!("/private/tmp/{}/f{id}.bin", "p".repeat(80)));
+                store.save(&job).unwrap();
+            }
+            store.conn.execute_batch("COMMIT").unwrap();
+            let size = std::fs::metadata(store.path()).unwrap().len();
+            let mut times = Vec::new();
+            for _ in 0..5 {
+                store
+                    .untidy
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                let start = std::time::Instant::now();
+                store.tidy();
+                times.push(start.elapsed().as_secs_f64() * 1000.0);
+            }
+            times.sort_by(f64::total_cmp);
+            println!(
+                "UPKEEP {n} jobs, {size} bytes: median {:.1} ms, worst {:.1} ms",
+                times[2], times[4]
+            );
+        }
     }
 
     #[test]

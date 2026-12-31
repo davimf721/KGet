@@ -1194,6 +1194,15 @@ impl JobManager {
     }
 
     /// Snapshots of every job, oldest first.
+    pub fn list(&self) -> Vec<JobInfo> {
+        self.inner
+            .lock()
+            .jobs
+            .values()
+            .map(|e| e.info.clone())
+            .collect()
+    }
+
     /// Job `id` as the daemon saves it.
     pub(crate) fn saved(&self, id: JobId) -> Option<Saved> {
         self.inner.saved(id)
@@ -1204,15 +1213,6 @@ impl JobManager {
         let st = self.inner.lock();
         let all = st.jobs.values();
         all.map(|e| (e.info.clone(), e.partial.clone())).collect()
-    }
-
-    pub fn list(&self) -> Vec<JobInfo> {
-        self.inner
-            .lock()
-            .jobs
-            .values()
-            .map(|e| e.info.clone())
-            .collect()
     }
 
     /// Is `path` the output of a job that keeps its name from a new job for
