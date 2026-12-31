@@ -1003,6 +1003,7 @@ fn fetch(
         &config.proxy,
         asset,
         work.path(),
+        &|| !orders.cancelled(),
         &mut |bytes, total| {
             meter.report(bytes, total);
             !orders.cancelled()

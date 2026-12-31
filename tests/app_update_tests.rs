@@ -76,11 +76,12 @@ impl Fixture {
     /// Version 1.0.0 installed and [`VERSION`] released; `sums` changes the
     /// published SHA-256.
     async fn new(sums: impl Fn(String) -> String) -> Self {
-        Self::slow(sums, Duration::ZERO).await
+        Self::slow(sums, Duration::ZERO, Duration::ZERO).await
     }
 
-    /// The question for the newest release is answered after `delay`.
-    async fn slow(sums: impl Fn(String) -> String, delay: Duration) -> Self {
+    /// The question for the newest release is answered after `delay`, and
+    /// the one for its SHA256SUMS after `sums_delay`.
+    async fn slow(sums: impl Fn(String) -> String, delay: Duration, sums_delay: Duration) -> Self {
         // Short: the daemon's socket path has at most 103 bytes.
         let root = tempfile::Builder::new().prefix("ku").tempdir().unwrap();
         let dir = |name: &str| {
@@ -132,9 +133,18 @@ impl Fixture {
             .mount(&server)
             .await;
         for (name, body) in files {
+            let wait = if name.starts_with("SHA256SUMS") {
+                sums_delay
+            } else {
+                Duration::ZERO
+            };
             Mock::given(method("GET"))
                 .and(path(format!("/{name}")))
-                .respond_with(ResponseTemplate::new(200).set_body_bytes(body))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_bytes(body)
+                        .set_delay(wait),
+                )
                 .mount(&server)
                 .await;
         }
@@ -330,7 +340,7 @@ async fn says_when_the_app_cannot_be_replaced_where_it_is() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancelling_before_the_answer_downloads_nothing() {
     for delay in [2, 60] {
-        let f = Fixture::slow(|h| h, Duration::from_secs(delay)).await;
+        let f = Fixture::slow(|h| h, Duration::from_secs(delay), Duration::ZERO).await;
         let app = f.open_the_app();
         let mut update = f.update(app.0.id());
         while f.server.received_requests().await.unwrap().is_empty() {
@@ -345,4 +355,25 @@ async fn cancelling_before_the_answer_downloads_nothing() {
         assert_eq!(asked.len(), 1, "{delay}: {asked:?}");
         assert_eq!(f.apps(), ["KGet.app"]);
     }
+}
+
+/// Cancelled while the SHA256SUMS is on its way: the app is not requested.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelling_before_the_hashes_does_not_ask_for_the_app() {
+    let f = Fixture::slow(|h| h, Duration::ZERO, Duration::from_secs(2)).await;
+    let app = f.open_the_app();
+    let mut update = f.update(app.0.id());
+    while f.server.received_requests().await.unwrap().len() < 2 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    drop(update.0.stdin.take());
+    let events = update.events("");
+    assert_eq!(names(&events), ["update"], "{events:?}");
+    assert!(update.0.wait().unwrap().success());
+    let asked = f.server.received_requests().await.unwrap();
+    let asked: Vec<_> = asked.iter().map(|r| r.url.path()).collect();
+    let sums = format!("/SHA256SUMS-{VERSION}.txt");
+    assert_eq!(asked, ["/latest", sums.as_str()]);
+    assert_eq!(f.installed_version(), "1.0.0");
+    assert_eq!(f.apps(), ["KGet.app"]);
 }
