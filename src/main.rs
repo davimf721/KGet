@@ -155,6 +155,11 @@ struct Args {
     #[arg(long = "seed-time", value_name = "DURATION")]
     seed_time: Option<String>,
 
+    /// Torrent: give up after this long without any data (e.g. 30m, 2h; bare number = minutes;
+    /// 0 = wait forever). Default: 10m with nothing downloaded, 60m with some data
+    #[arg(long = "torrent-stall-timeout", value_name = "DURATION")]
+    torrent_stall_timeout: Option<String>,
+
     /// Expected SHA256 hash for automatic verification after download
     #[arg(long = "sha256")]
     sha256: Option<String>,
@@ -1046,6 +1051,12 @@ impl Args {
         };
         job.dedupe = self.dedupe;
         job.torrent = self.torrent_options()?;
+        job.torrent_stall_timeout_secs = self
+            .torrent_stall_timeout
+            .as_deref()
+            .map(kget::torrent::selection::parse_duration_secs)
+            .transpose()
+            .map_err(|e| format!("--torrent-stall-timeout: {e}"))?;
         job.http_version = self.http_version;
         job.auto_referer = self.no_auto_referer.then_some(false);
         Ok(job)

@@ -129,6 +129,12 @@ pub struct DownloadJob {
     /// Torrent file selection and seeding limits
     #[serde(skip_serializing_if = "TorrentJobOptions::is_default")]
     pub torrent: TorrentJobOptions,
+    /// Torrent: seconds without a byte after which the download gives up
+    /// with the error `torrent_stalled` (`--torrent-stall-timeout`). `None`:
+    /// 10 minutes for a torrent that has nothing and 60 for one that has
+    /// some data. 0: it waits forever.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub torrent_stall_timeout_secs: Option<u64>,
     /// HTTP version of a turbo download (`--http-version`); `None` = the
     /// configuration's `optimization.http_version`, else auto
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -183,6 +189,7 @@ impl DownloadJob {
             duplicates: None,
             dedupe: false,
             torrent: TorrentJobOptions::default(),
+            torrent_stall_timeout_secs: None,
             http_version: None,
             auto_referer: None,
         }
@@ -695,6 +702,8 @@ pub fn error_code(e: &(dyn Error + Send + Sync + 'static), cancelled: bool) -> (
     match e.downcast_ref::<KgetError>() {
         Some(k) => (k.code(), k.is_retryable(&[408, 429, 500, 502, 503, 504])),
         None if cancelled => ("cancelled".into(), false),
+        // Its peers may be back later.
+        None if e.is::<crate::torrent::Stalled>() => ("torrent_stalled".into(), true),
         None => ("error".into(), true),
     }
 }
@@ -1354,23 +1363,26 @@ fn dispatch(
                     sink(&JsonEvent::TorrentStats(Box::new(stats)));
                 }) as crate::torrent::StatsCb
             });
-            let outcome = crate::torrent::download_torrent(
-                &job.url,
-                &output_dir,
-                quiet,
-                config.proxy.clone(),
-                optimizer,
-                callbacks,
-                TorrentOptions {
-                    config: config.torrent.clone(),
-                    cancel: Some(ctx.cancel.clone()),
-                    on_files,
-                    on_file_progress,
-                    on_stats,
-                    selection: job.torrent.select.clone(),
-                    seed: job.torrent.seed_limits(&config.torrent),
-                },
-            )?;
+            let patience = job.torrent_stall_timeout_secs;
+            let outcome = crate::torrent::with_stall_timeout(patience, || {
+                crate::torrent::download_torrent(
+                    &job.url,
+                    &output_dir,
+                    quiet,
+                    config.proxy.clone(),
+                    optimizer,
+                    callbacks,
+                    TorrentOptions {
+                        config: config.torrent.clone(),
+                        cancel: Some(ctx.cancel.clone()),
+                        on_files,
+                        on_file_progress,
+                        on_stats,
+                        selection: job.torrent.select.clone(),
+                        seed: job.torrent.seed_limits(&config.torrent),
+                    },
+                )
+            })?;
             Ok(match outcome {
                 TorrentOutcome::Downloaded => Outcome::Saved(None),
                 TorrentOutcome::HandedOff => Outcome::HandedOff,

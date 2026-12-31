@@ -132,6 +132,65 @@ pub struct TorrentOptions {
     pub seed: SeedLimits,
 }
 
+/// A torrent got no data for too long and gave up (error code
+/// `torrent_stalled`). What it downloaded is kept, and running it again
+/// continues from there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stalled {
+    /// Seconds without a byte
+    pub secs: u64,
+    /// The torrent has some of its data
+    pub has_data: bool,
+}
+
+impl std::fmt::Display for Stalled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let minutes = self.secs / 60;
+        let what = if self.has_data {
+            "What was downloaded is kept"
+        } else {
+            "Nothing was downloaded"
+        };
+        write!(
+            f,
+            "No data from any peer for {minutes} min: nobody who has this torrent can be reached now. \
+             {what}; run it again to continue, or wait longer with --torrent-stall-timeout \
+             (0 waits forever)."
+        )
+    }
+}
+
+impl std::error::Error for Stalled {}
+
+/// Environment variable with the seconds without a byte after which a
+/// torrent gives up (0 = it waits forever). `--torrent-stall-timeout` wins.
+pub const STALL_TIMEOUT_ENV: &str = "KGET_TORRENT_STALL_TIMEOUT";
+
+thread_local! {
+    /// See [`with_stall_timeout`].
+    static STALL_TIMEOUT: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Run `download` (a call of [`download_torrent`], in this thread) with
+/// `secs` without a byte as the time after which the torrent gives up;
+/// `None` leaves the defaults, 0 waits forever.
+pub(crate) fn with_stall_timeout<T>(secs: Option<u64>, download: impl FnOnce() -> T) -> T {
+    let before = STALL_TIMEOUT.replace(secs);
+    let done = download();
+    STALL_TIMEOUT.set(before);
+    done
+}
+
+/// What [`with_stall_timeout`] set for this thread, else the environment's.
+#[cfg_attr(not(feature = "torrent-native"), allow(dead_code))]
+pub(crate) fn stall_timeout() -> Option<u64> {
+    STALL_TIMEOUT.get().or_else(|| {
+        std::env::var(STALL_TIMEOUT_ENV)
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+    })
+}
+
 /// Fetch the metadata of a magnet link or `.torrent` and return its files
 /// `(path inside the torrent, size)` in torrent order, without downloading
 /// (`kget --list-files`).

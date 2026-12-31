@@ -53,6 +53,26 @@ pub(super) struct Limits {
     pub early: Duration,
     /// Silence of one peer, see [`PEER_SILENCE`]
     pub peer: Duration,
+    /// Silence after which a torrent that never got a byte gives up
+    /// (`None`: it waits forever)
+    pub give_up_empty: Option<Duration>,
+    /// The same for a torrent that has some of its data
+    pub give_up: Option<Duration>,
+}
+
+/// A torrent with nothing gives up after this long without a byte: nobody
+/// has it, or nobody can be reached.
+pub(super) const GIVE_UP_EMPTY: Duration = Duration::from_secs(600);
+
+/// A torrent that has some data waits longer: its peers were there.
+pub(super) const GIVE_UP: Duration = Duration::from_secs(3600);
+
+impl Limits {
+    /// `secs` without a byte end the download; 0 = it waits forever.
+    pub fn give_up_after(&mut self, secs: u64) {
+        let limit = (secs > 0).then(|| Duration::from_secs(secs));
+        (self.give_up_empty, self.give_up) = (limit, limit);
+    }
 }
 
 impl Default for Limits {
@@ -65,6 +85,8 @@ impl Default for Limits {
             tracker: TRACKER_INTERVAL,
             early: EARLY_RESTART,
             peer: PEER_SILENCE,
+            give_up_empty: Some(GIVE_UP_EMPTY),
+            give_up: Some(GIVE_UP),
         }
     }
 }
@@ -172,11 +194,53 @@ impl Watch {
         let reason = self.reason.filter(|_| silence >= TELL_AFTER)?;
         Some((reason, silence.as_secs()))
     }
+
+    /// The seconds without a byte, once they are too many. `has_data`: the
+    /// torrent has some of its data, from now or from an earlier run.
+    pub fn overdue(&self, has_data: bool, now: Instant) -> Option<u64> {
+        let limit = if has_data {
+            self.limits.give_up
+        } else {
+            self.limits.give_up_empty
+        }?;
+        let silence = now - self.last_byte;
+        (silence >= limit).then_some(silence.as_secs())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_torrent_gives_up_sooner_with_nothing_than_with_some_data() {
+        let start = Instant::now();
+        let at = |secs| start + Duration::from_secs(secs);
+        let mut watch = Watch::new(Limits::default(), false, start);
+        assert_eq!(watch.overdue(false, at(599)), None);
+        assert_eq!(watch.overdue(false, at(600)), Some(600));
+        assert_eq!(watch.overdue(true, at(3599)), None);
+        assert_eq!(watch.overdue(true, at(3600)), Some(3600));
+        // A byte, or a check of the files, starts the count again.
+        let reading = Reading {
+            fetched: 1,
+            live: 1,
+            known: 1,
+        };
+        watch.read(reading, at(500));
+        assert_eq!(watch.overdue(false, at(1000)), None);
+        watch.checking(at(1000));
+        assert_eq!(watch.overdue(false, at(1599)), None);
+        assert_eq!(watch.overdue(false, at(1600)), Some(600));
+
+        let mut limits = Limits::default();
+        limits.give_up_after(30);
+        let watch = Watch::new(limits, false, start);
+        assert_eq!(watch.overdue(true, at(30)), Some(30));
+        limits.give_up_after(0);
+        let watch = Watch::new(limits, false, start);
+        assert_eq!(watch.overdue(false, at(1_000_000)), None);
+    }
 
     /// Read once per second, from second `from` to `to`, and restart when told
     /// to. Returns the seconds of the restarts.
