@@ -111,6 +111,36 @@ impl Browser {
         };
         format!(r"HKCU\Software\{vendor}\NativeMessagingHosts\{HOST_NAME}")
     }
+
+    /// Page where the browser loads an unpacked extension. Browsers refuse
+    /// to open it from another program, so users have to paste it.
+    pub fn extensions_page(self) -> &'static str {
+        match self {
+            Browser::Chrome | Browser::Chromium => "chrome://extensions",
+            Browser::Edge => "edge://extensions",
+            Browser::Brave => "brave://extensions",
+            Browser::Firefox => "about:debugging#/runtime/this-firefox",
+        }
+    }
+
+    /// Whether the browser seems installed: its program on Windows, its
+    /// profile directory elsewhere. Can miss portable and Store installs.
+    pub fn is_installed(self, layout: &Layout) -> bool {
+        if layout.os != Os::Windows {
+            return layout.browser_present(self);
+        }
+        let exe = match self {
+            Browser::Chrome => r"Google\Chrome\Application\chrome.exe",
+            Browser::Chromium => r"Chromium\Application\chrome.exe",
+            Browser::Edge => r"Microsoft\Edge\Application\msedge.exe",
+            Browser::Brave => r"BraveSoftware\Brave-Browser\Application\brave.exe",
+            Browser::Firefox => r"Mozilla Firefox\firefox.exe",
+        };
+        ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"]
+            .iter()
+            .filter_map(std::env::var_os)
+            .any(|root| Path::new(&root).join(exe).is_file())
+    }
 }
 
 /// Operating system whose layout is used.
@@ -317,6 +347,54 @@ pub fn launcher_script(os: Os, exe: &Path) -> String {
     }
 }
 
+/// The kget executable a [`launcher_script`] runs.
+fn launcher_target(os: Os, script: &str) -> Option<PathBuf> {
+    script.lines().find_map(|line| {
+        let exe = if os == Os::Windows {
+            line.strip_prefix('"')?
+                .strip_suffix("\" native-host %*")?
+                .replace("%%", "%")
+        } else {
+            line.strip_prefix("exec '")?
+                .strip_suffix("' native-host \"$@\"")?
+                .replace(r"'\''", "'")
+        };
+        Some(PathBuf::from(exe))
+    })
+}
+
+/// How a browser is registered, see [`registration`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Registration {
+    /// The browser does not know the host
+    Missing,
+    /// The browser starts this kget
+    Current,
+    /// The browser starts another kget executable
+    Other(PathBuf),
+}
+
+/// Whether `browser` is registered at `layout`, and with which kget.
+/// `exe` is the executable that counts as [`Registration::Current`].
+pub fn registration(browser: Browser, layout: &Layout, exe: &Path) -> Registration {
+    if !layout.manifest_path(browser).is_file()
+        || (layout.uses_registry() && run_reg(&["query", &browser.registry_key(), "/ve"]).is_err())
+    {
+        return Registration::Missing;
+    }
+    let target = std::fs::read_to_string(layout.launcher_path())
+        .ok()
+        .and_then(|script| launcher_target(layout.os, &script));
+    let same = |a: &Path| {
+        a == exe || (layout.os == Os::Windows && a.as_os_str().eq_ignore_ascii_case(exe))
+    };
+    match target {
+        Some(target) if same(&target) => Registration::Current,
+        Some(target) => Registration::Other(target),
+        None => Registration::Missing,
+    }
+}
+
 /// The origins in the allowlist at `layout`, or the default extension IDs
 /// when there is none.
 pub fn load_allowlist(layout: &Layout) -> Vec<String> {
@@ -332,6 +410,18 @@ pub fn default_origins() -> Vec<String> {
         chrome_origin(DEFAULT_CHROME_EXTENSION_ID),
         DEFAULT_FIREFOX_EXTENSION_ID.to_string(),
     ]
+}
+
+/// The path of this kget that stays valid after it exits: inside an AppImage
+/// the image file, because the running executable is in a temporary mount.
+pub fn stable_exe() -> io::Result<PathBuf> {
+    let probe = crate::self_update::Probe::current()?;
+    if let (Some(image), Some(dir)) = (probe.appimage, probe.appdir)
+        && probe.exe.starts_with(dir)
+    {
+        return Ok(image);
+    }
+    std::env::current_exe()
 }
 
 /// What to register.
@@ -462,10 +552,16 @@ pub fn uninstall(browsers: &[Browser], layout: &Layout) -> io::Result<Vec<String
 
 /// Run `reg.exe` with `args`, failing on a non-zero exit status.
 fn run_reg(args: &[&str]) -> io::Result<()> {
-    let out = std::process::Command::new("reg")
-        .args(args)
-        .stdin(std::process::Stdio::null())
-        .output()?;
+    let mut cmd = std::process::Command::new("reg");
+    cmd.args(args).stdin(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // The GUI has no console, so reg.exe would open its own window.
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let out = cmd.output()?;
     if out.status.success() {
         Ok(())
     } else {
@@ -572,5 +668,52 @@ mod tests {
         assert!(sh.contains(r#"exec '/opt/it'\''s here/kget' native-host "$@""#));
         let bat = launcher_script(Os::Windows, Path::new(r"C:\100%\kget.exe"));
         assert!(bat.contains(r#""C:\100%%\kget.exe" native-host %*"#));
+    }
+
+    #[test]
+    fn launcher_target_round_trips() {
+        for (os, exe) in [
+            (Os::Linux, "/opt/it's here/kget"),
+            (Os::MacOs, "/Applications/KGet.app/kget"),
+            (Os::Windows, r"C:\100%\kget.exe"),
+        ] {
+            let exe = Path::new(exe);
+            let script = launcher_script(os, exe);
+            assert_eq!(launcher_target(os, &script).as_deref(), Some(exe));
+        }
+        assert_eq!(launcher_target(Os::Linux, "#!/bin/sh\n"), None);
+    }
+
+    #[test]
+    fn registration_follows_install_and_uninstall() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let layout = Layout {
+            os: Os::current(),
+            home: root.clone(),
+            config_home: root.clone(),
+            support_dir: root.clone(),
+            override_dir: Some(root.clone()),
+        };
+        let (exe, other) = (root.join("kget"), root.join("other-kget"));
+        let status = |b, exe: &Path| registration(b, &layout, exe);
+        assert_eq!(status(Browser::Edge, &exe), Registration::Missing);
+
+        let opts = InstallOptions {
+            browsers: vec![Browser::Edge],
+            extension_ids: Vec::new(),
+            exe: exe.clone(),
+            only_present: false,
+        };
+        install(&opts, &layout).unwrap();
+        assert_eq!(status(Browser::Edge, &exe), Registration::Current);
+        assert_eq!(
+            status(Browser::Edge, &other),
+            Registration::Other(exe.clone())
+        );
+        assert_eq!(status(Browser::Chrome, &exe), Registration::Missing);
+
+        uninstall(&[Browser::Edge], &layout).unwrap();
+        assert_eq!(status(Browser::Edge, &exe), Registration::Missing);
     }
 }

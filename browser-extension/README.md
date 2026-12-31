@@ -32,7 +32,11 @@ KGet's config, default `~/Downloads`). The extension can only suggest a file
 
 ## 1. Register the native host
 
-Install KGet (1.8 or later), then run:
+In the desktop app, open **Settings**, go to **Browser extension** and click
+**Connect** next to your browser. The same section gives you a copy of the extension folder for
+step 2.
+
+Or, from the command line with KGet 1.8 or later, run:
 
 ```bash
 kget native-host install                    # every installed browser

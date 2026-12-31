@@ -27,7 +27,7 @@ use std::io::IsTerminal;
 mod gui;
 
 /// KGet desktop app (egui). Downloads run in this process; use the `kget`
-/// CLI for scripts, the daemon and the terminal UI.
+/// CLI for scripts and the terminal UI.
 #[derive(Parser)]
 #[command(name = "kget-gui", version)]
 struct Args {
@@ -53,8 +53,20 @@ struct Args {
 }
 
 fn main() {
-    kget::app_update::this_is_the_app();
     kget::privacy::follow_config();
+    // Started by a browser for the extension, or as the daemon it needs.
+    let args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    if let Some(result) = kget::native_host::run_from_app(&args) {
+        // No dialog: nobody is looking at this process.
+        std::process::exit(result.unwrap_or_else(|e| {
+            eprintln!("Error: {e}");
+            1
+        }));
+    }
+    kget::app_update::this_is_the_app();
     let args = match Args::try_parse() {
         Ok(args) => args,
         // --help and --version print to the terminal and exit 0.
