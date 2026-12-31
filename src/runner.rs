@@ -544,7 +544,11 @@ pub(crate) fn run_job_with(
                 named(&path);
                 // The recording that a stopped live stream closed is the
                 // file of the job, as the one of a complete download is:
-                // the queue and the apps show it, with its size.
+                // the queue and the apps show it, with its size. Without
+                // `kept_existing`, which lets a client delete the file: the
+                // job goes on when it is resumed, into another file, and a
+                // client that still has this path would delete a recording
+                // that cannot be made again.
                 if proto == Protocol::Video
                     && ctx.cancelled()
                     && let Ok(meta) = std::fs::metadata(&path)
@@ -553,7 +557,7 @@ pub(crate) fn run_job_with(
                     reporter.emit(&JsonEvent::Saved {
                         path: path.to_string_lossy().into_owned(),
                         bytes: meta.len(),
-                        kept_existing: Some(false),
+                        kept_existing: None,
                     });
                 }
                 closed = Some(path);

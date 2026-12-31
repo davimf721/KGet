@@ -175,7 +175,7 @@ event also has the `url` it belongs to.
 | `duplicate` | `kind` (`url` \| `content`), `action`, `path`, `existing_id`, `sha256` | The download duplicates an earlier one |
 | `phase` | `phase` (`verifying` \| `extracting`), `algorithm` (verifying only) | Post-transfer phase started. HTTP, WebDAV, FTP and SFTP check the file while it is still `<file>.part`; the final path exists from `saved` on (from `extracting` with `--extract`) |
 | `verified` | `algorithm`, `hash`, `ok` | Checksum result |
-| `saved` | `path`, `bytes` | File in its final location |
+| `saved` | `path`, `bytes`, `kept_existing` | File in its final location. Usually followed by `completed`; a live stream that is paused or cancelled closes its recording and sends `saved` in a run that then ends as cancelled (an `error` with code `cancelled` in `--jsonl`), without `kept_existing` |
 | `completed` | — | Job succeeded |
 | `error` | `code`, `message`, `retryable` | Job failed |
 

@@ -210,7 +210,9 @@ fn a_paused_recording_is_in_the_history() {
         info.path.as_deref().map(Path::new),
         Some(recording.as_path())
     );
-    assert_eq!((info.progress.bytes, info.kept_existing), (5, Some(false)));
+    // Without `kept_existing`: no client may delete the recording for the
+    // job, which records into another file when it is resumed.
+    assert_eq!((info.progress.bytes, info.kept_existing), (5, None));
 
     let runs = wait_for(Duration::from_secs(5), || {
         let query = HistoryQuery::new().status(EntryStatus::Cancelled);

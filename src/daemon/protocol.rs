@@ -86,7 +86,12 @@
 //! `kept_existing` in a finished job's snapshot (KGet 1.10) is true when the
 //! file at `path` was there before the job, which did not download it. A
 //! client that deletes files must do so only when it is false: null or
-//! absent (a job of an older version) means it is not known.
+//! absent means that it may not. That is the case of a job of an older
+//! version, where it is not known, and of a live stream that was paused or
+//! cancelled (KGet 1.10.1): its snapshot has the `path` and the size of the
+//! recording that was closed, and no `kept_existing`, because the job
+//! records into another file when it is resumed and a recording cannot be
+//! downloaded again. Resuming clears `path`.
 //!
 //! **When the queue finishes** (KGet 1.9): `when_done.set` chooses what the
 //! daemon does once no job is left queued, scheduled, running or paused
