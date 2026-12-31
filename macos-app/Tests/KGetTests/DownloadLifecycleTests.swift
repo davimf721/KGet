@@ -266,6 +266,23 @@ final class DownloadLifecycleTests: KGetTestCase {
         XCTAssertTrue(has("rec1.mp4"))
     }
 
+    func testAPausedLiveStreamComesBackWithoutTheEarlierRecording() throws {
+        _ = try pausedRecording()
+        let name = "kget-\(UUID().uuidString)", defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        var stopped = false
+        manager.stopOwn(goOnLater: false, defaults: defaults) { stopped = true }
+        XCTAssertTrue(waitUntil { stopped })
+        XCTAssertEqual(manager.downloads[0].filename, "rec1.mp4", "still on the screen")
+
+        manager.downloads = []
+        manager.resumeAfterUpdate(defaults: defaults)
+        XCTAssertEqual(manager.downloads.map(\.filename), ["watch"])
+        XCTAssertEqual(manager.downloads.map(\.status), [.paused])
+        XCTAssertEqual(manager.downloads[0].progress, 0)
+        XCTAssertTrue(has("rec1.mp4"))
+    }
+
     /// The engine does not say the file is only of this download.
     func testDeletingAStoppedRecordingTheEngineDoesNotVouchForKeepsItAndSaysWhy() throws {
         for (kept, cancels) in [("", false), (#","kept_existing":null"#, true)] {

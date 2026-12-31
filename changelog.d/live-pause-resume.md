@@ -11,7 +11,7 @@
 - **The list while a live stream is paused (macOS app and `kget-gui`):** a paused or cancelled recording shows the
   name and size of its file, and Resume clears them, because the next recording is another file. In the macOS app,
   "Remove and Delete File" while it records again deletes no file: the earlier recordings and the one in progress stay
-  in the folder. When a stopped recording is left there, the app says why. For library users of `kget::app`: the new
+  in the folder. It does not delete a stopped recording either, and says so. For library users of `kget::app`: the new
   `WorkerToGuiMessage::Saved` carries the path and size.
 
 ### pt-BR
@@ -25,7 +25,7 @@
 - **A lista com uma transmissão ao vivo pausada (app do macOS e `kget-gui`):** uma gravação pausada ou cancelada
   mostra o nome e o tamanho do arquivo dela, e Retomar os limpa, porque a próxima gravação é outro arquivo. No app do
   macOS, "Remove and Delete File" enquanto grava de novo não apaga nenhum arquivo: as gravações anteriores e a que
-  está em curso ficam na pasta. Quando uma gravação parada fica ali, o app diz o motivo. Para quem usa a biblioteca
+  está em curso ficam na pasta. Uma gravação parada também não é apagada, e o app avisa. Para quem usa a biblioteca
   (`kget::app`): a nova mensagem `WorkerToGuiMessage::Saved` leva o caminho e o tamanho.
 
 ### es
@@ -39,6 +39,6 @@
 - **La lista con una transmisión en vivo en pausa (app de macOS y `kget-gui`):** una grabación en pausa o cancelada
   muestra el nombre y el tamaño de su archivo, y Reanudar los borra de la lista, porque la próxima grabación es otro
   archivo. En la app de macOS, "Remove and Delete File" mientras graba de nuevo no elimina ningún archivo: las
-  grabaciones anteriores y la que está en curso quedan en la carpeta. Cuando una grabación detenida queda allí, la
-  app dice el motivo. Para quien usa la biblioteca (`kget::app`): el nuevo mensaje
-  `WorkerToGuiMessage::Saved` lleva la ruta y el tamaño.
+  grabaciones anteriores y la que está en curso quedan en la carpeta. Una grabación detenida tampoco se elimina, y la
+  app lo avisa. Para quien usa la biblioteca (`kget::app`): el nuevo mensaje `WorkerToGuiMessage::Saved` lleva la ruta
+  y el tamaño.
