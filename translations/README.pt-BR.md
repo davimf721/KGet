@@ -601,7 +601,7 @@ Rode `kget --help` para a lista completa.
 | `--hf-cache` | `hf://`: grava no cache do hub do Hugging Face |
 | `-t, --torrent` | Força torrent |
 | `--list-files` | Torrent: lista numerada de arquivos e sai (`torrent-native`) |
-| `--remux <formato>` | Copia um arquivo de mídia local para outro contêiner com ffmpeg, sem recodificar, mantendo todas as faixas (`-O` define a saída; `--no-clobber` preserva uma existente) |
+| `--remux <formato>` | Copia um arquivo de mídia local para outro contêiner com ffmpeg, sem recodificar, mantendo todas as faixas de vídeo, áudio e legenda; faixas de dados, como o timecode de câmeras, ficam de fora (`-O` define a saída e deve terminar no mesmo formato; `--no-clobber` preserva uma existente) |
 | `--expand-url` | Mostra as URLs que um padrão do `--glob` representa, sem baixar (com `--jsonl`, um evento `url_list` que também traz o caminho de cada arquivo). O usuário e a senha da URL aparecem: não guarde a saída em logs |
 | `--preview-zip` | Lista os arquivos de um ZIP remoto ou local sem baixá-lo (exige `Range` HTTP para arquivos acima de 8 MiB; respeita `-H`, proxy e `--timeout`; com `--jsonl`, um evento `zip_preview`) |
 | `--select <lista>`, `--select-glob <padrão>` | Torrent: baixa só alguns arquivos (repetível) |

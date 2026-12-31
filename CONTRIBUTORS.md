@@ -22,6 +22,7 @@ Everyone else whose work is in KGet, most recent first.
 - URL patterns such as `[01-10]` and `{us,eu}`, with `--glob` ([#14](https://github.com/davimf721/KGet/pull/14))
 - `--preview-zip`, which lists the files of a remote ZIP without downloading it ([#16](https://github.com/davimf721/KGet/pull/16))
 - Video and audio detection in the browser extension ([#19](https://github.com/davimf721/KGet/pull/19))
+- `--remux`, which copies a media file into another container without re-encoding ([#17](https://github.com/davimf721/KGet/pull/17))
 
 ### Gladson ([gladson](https://github.com/gladson))
 

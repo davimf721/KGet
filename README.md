@@ -738,7 +738,7 @@ Run `kget --help` for the full list.
 | `--hf-cache` | `hf://`: write into the Hugging Face hub cache |
 | `-t, --torrent` | Force torrent |
 | `--list-files` | Torrent: print the numbered file list and exit (`torrent-native`) |
-| `--remux <format>` | Copy a local media file into another container with ffmpeg, without re-encoding, keeping every track (`-O` sets the output; `--no-clobber` keeps an existing one) |
+| `--remux <format>` | Copy a local media file into another container with ffmpeg, without re-encoding, keeping every video, audio and subtitle track; data tracks, such as a camera's timecode, are left out (`-O` sets the output and must end in the same format; `--no-clobber` keeps an existing one) |
 | `--expand-url` | Print the URLs a `--glob` pattern stands for, without downloading (with `--jsonl`, one `url_list` event that also has the path of each file). A user name and password in the URL are shown: do not log the output |
 | `--preview-zip` | List the files of a remote or local ZIP without downloading it (needs HTTP `Range` for files over 8 MiB; honours `-H`, proxy and `--timeout`; with `--jsonl`, one `zip_preview` event) |
 | `--select <list>`, `--select-glob <pattern>` | Torrent: download only some files (repeatable) |
