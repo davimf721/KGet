@@ -725,13 +725,23 @@ impl RulesView {
     }
 }
 
+/// The action as `kget --rules list` says it, without its arrow: egui's fonts
+/// do not have one.
+fn action_text(rule: &Rule) -> String {
+    let action = rule.describe_action();
+    match action.strip_prefix("→ ") {
+        Some(rest) => format!("folder={rest}"),
+        None => action,
+    }
+}
+
 fn describe(ui: &mut egui::Ui, c: &Colors, rule: &Rule) {
     ui.label(
         egui::RichText::new(format!("When: {}", rule.describe_match()))
             .size(11.0)
             .color(c.text_secondary),
     );
-    let action = rule.describe_action();
+    let action = action_text(rule);
     if !action.is_empty() {
         ui.label(
             egui::RichText::new(format!("Then: {action}"))
@@ -763,6 +773,18 @@ mod tests {
             name: name.into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn the_action_has_only_characters_that_egui_draws() {
+        let mut rule = rule("ISOs");
+        rule.action.folder = Some("ISOs/{domain}".into());
+        rule.action.tags = vec!["linux".into(), "iso".into()];
+        let text = action_text(&rule);
+        assert_eq!(text, "folder=ISOs/{domain} tags=linux,iso");
+        assert!(text.is_ascii(), "{text}");
+        rule.action.folder = None;
+        assert_eq!(action_text(&rule), "tags=linux,iso");
     }
 
     /// Editing a rule in the app keeps its `run` command (KGE-103 review).
