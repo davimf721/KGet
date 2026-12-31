@@ -1526,6 +1526,8 @@ pub(crate) struct Placed {
     pub(crate) asked: bool,
     /// Reserves a free name in the queue, next to the path it gets
     pub(crate) free: Arc<dyn Fn(&Path) -> PathBuf + Send + Sync>,
+    /// The `.part` is complete and about to get its name: the queue saves so
+    pub(crate) complete: Arc<dyn Fn(&Path) + Send + Sync>,
 }
 
 /// Gives the complete file of an engine its final name. Whatever happened
@@ -1574,6 +1576,9 @@ impl FinalName {
                 Some(_) if !replace => self.free(path),
                 _ => path.to_path_buf(),
             };
+            if let Some(placed) = &self.placed {
+                (placed.complete)(part);
+            }
             #[cfg(test)]
             crate::place::tests::act(crate::place::tests::Moment::Chosen, &to);
             let moved = match there.filter(|_| replace) {
