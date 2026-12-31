@@ -263,7 +263,15 @@ impl Service {
                                 // Started: it may have got another file name.
                                 event: JsonEvent::Saved { .. } | JsonEvent::Started { .. },
                             } => match manager.saved(*id) {
-                                Some((info, partial)) => store.save_marked(&info, &partial),
+                                Some((info, partial)) => {
+                                    let saved = store.save_marked(&info, &partial);
+                                    // Nothing left to do: the upkeep of the
+                                    // file disturbs no download.
+                                    if manager.wait_idle(Some(Duration::ZERO)) {
+                                        store.tidy();
+                                    }
+                                    saved
+                                }
                                 None => Ok(()),
                             },
                             JobEvent::Download { .. } => Ok(()),
@@ -301,6 +309,7 @@ impl Service {
                     .warn(&format!("cannot save job {}: {e}", info.id));
             }
         }
+        store.tidy();
     }
 
     /// Answer one method call.
