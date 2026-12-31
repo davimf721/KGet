@@ -91,7 +91,7 @@
 //! cancelled (KGet 1.10.1): its snapshot has the `path` and the size of the
 //! recording that was closed, and no `kept_existing`, because the job
 //! records into another file when it is resumed and a recording cannot be
-//! downloaded again. Resuming clears `path`.
+//! downloaded again. `path` is cleared when the job runs again.
 //!
 //! **When the queue finishes** (KGet 1.9): `when_done.set` chooses what the
 //! daemon does once no job is left queued, scheduled, running or paused

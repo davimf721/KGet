@@ -341,8 +341,11 @@ impl App {
                 if state == DownloadState::Running {
                     row.error = None;
                     row.speed_bps = 0;
-                    // Of an earlier run, if the job was resumed.
-                    row.path = None;
+                    // Of an earlier run, if the job was resumed: the file,
+                    // and its name, which the row had taken.
+                    if row.path.take().is_some() {
+                        row.name = display_name(&row.url);
+                    }
                 }
                 if state.is_finished() {
                     row.speed_bps = 0;
@@ -1125,8 +1128,13 @@ pub(crate) mod tests {
             Some("/tmp/dl/live 17_21_05.mp4")
         );
 
+        // The row has the name of the file from the event, not from snapshots.
+        app.apply(recorded("/tmp/dl/live 17_21_05.mp4"));
+        assert_eq!(app.jobs[0].name, "live 17_21_05.mp4");
         app.apply(state(DownloadState::Running));
         assert_eq!(app.jobs[0].path, None);
+        // The name is the one of the job again, not of the first recording.
+        assert_eq!(app.jobs[0].name, display_name("https://example.com/live"));
 
         // The same when the row only learns of the new run from a snapshot.
         app.apply(recorded("/tmp/dl/live 17_21_05.mp4"));
