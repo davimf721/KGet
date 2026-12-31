@@ -3,11 +3,5 @@
 # RUSTSEC-2026-0293 requires an element's `Drop` implementation to panic;
 # `u8` has no Drop implementation, so the reported double-free path is not
 # reachable through KGet. See SECURITY.md for the release rationale.
-#
-# RUSTSEC-2026-0724 (zbus 5, Linux only, KGE-175): the fix is only in zbus 6.9,
-# and the newest tray-icon and egui still need zbus 5. A program of the same
-# user can stop the desktop app's tray icon and screen reader support; it cannot
-# read or change anything.
-# Added on 2026-12-27. Review by 2027-01-31, see SECURITY.md.
 [advisories]
-ignore = ["RUSTSEC-2026-0293", "RUSTSEC-2026-0724"]
+ignore = ["RUSTSEC-2026-0293"]

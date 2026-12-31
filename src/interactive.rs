@@ -507,7 +507,10 @@ fn cmd_info(s: &Session, url: Option<&str>) -> Result<(), BoxError> {
         Protocol::Video => {
             match kget::ytdlp_binary() {
                 Some(p) => println!("yt-dlp        {p}"),
-                None => println!("yt-dlp        NOT FOUND (brew install yt-dlp)"),
+                None => println!(
+                    "yt-dlp        NOT FOUND ({})",
+                    kget::ytdlp::YTDLP_INSTALL_HINT
+                ),
             }
             return Ok(());
         }
