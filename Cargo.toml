@@ -153,9 +153,9 @@ features = ["ksni"]
 
 # Asks the session bus whether a tray host is running before the window
 # closes to the tray (stock GNOME has none). tray-icon and egui still bring
-# zbus 5 with them (RUSTSEC-2026-0724).
+# zbus 5 with them.
 [target.'cfg(target_os = "linux")'.dependencies.zbus]
-version = "6.9"
+version = "6.10"
 optional = true
 default-features = false
 features = ["default-rt", "proxy"]
