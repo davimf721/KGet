@@ -641,7 +641,9 @@ class DownloadManager: ObservableObject {
             "bilibili.com/video", "rumble.com/v", "odysee.com/@",
         ]
         let lower = string.lowercased()
+        let path = lower.prefix(while: { $0 != "?" && $0 != "#" })
         return hosts.contains(where: { lower.contains($0) })
+            || (path.hasPrefix("http") && path.hasSuffix(".m3u8"))
     }
 
     func isWebDAVURL(_ string: String) -> Bool {

@@ -60,6 +60,7 @@ Most download tools are either too simple (single-connection wget-clones) or too
 | Magnet / BitTorrent | *(auto-detected)* | Magnet links and `.torrent` files/URLs (`torrent-native` feature) |
 | Metalink `.meta4` / `.metalink` | *(auto)* or `--metalink` | v3 + v4 (RFC 5854), multi-mirror, SHA-256/512/MD5 verified |
 | Video sites | `--ytdlp` or *(auto-detected)* | YouTube, Vimeo, Twitch, TikTok, Instagram… via yt-dlp |
+| HLS streams | *(auto-detected)* | `.m3u8` playlists via yt-dlp |
 | Hugging Face | `hf://` or `huggingface.co/…` *(auto)* | Models, datasets, spaces; `--include`/`--exclude`, `--revision`, `--hf-cache`; LFS SHA-256 verified |
 | Ollama | `ollama://` *(auto)* | Pulls into the Ollama models directory (or plain files with `-O`); digests verified |
 

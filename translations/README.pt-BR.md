@@ -58,6 +58,7 @@ A maioria das ferramentas de download é simples demais (clones de wget com cone
 | Magnet / BitTorrent | *(auto-detectado)* | Cliente torrent nativo (feature `torrent-native`) |
 | Metalink `.meta4` / `.metalink` | *(auto)* ou `--metalink` | Múltiplos mirrors com fallback, SHA-256/512/MD5 verificado (RFC 5854) |
 | Sites de vídeo | `--ytdlp` ou *(auto-detectado)* | YouTube, Vimeo, Twitch, TikTok, Instagram… via yt-dlp |
+| Streams HLS | *(auto-detectado)* | Playlists `.m3u8` via yt-dlp |
 | Hugging Face | `hf://` ou `huggingface.co/…` *(auto)* | Modelos, datasets, spaces; `--include`/`--exclude`, `--revision`, `--hf-cache`; SHA-256 do LFS verificado |
 | Ollama | `ollama://` *(auto)* | Baixa para o diretório de modelos do Ollama (ou arquivos comuns com `-O`); digests verificados |
 

@@ -65,10 +65,16 @@ const VIDEO_HOSTS: &[&str] = &[
     "odysee.com/@",
 ];
 
-/// Returns `true` if the URL points to a known video platform.
+/// Returns `true` if the URL points to a known video platform or an HLS
+/// playlist (`.m3u8`).
 pub fn is_video_url(url: &str) -> bool {
     let lower = url.to_lowercase();
-    VIDEO_HOSTS.iter().any(|h| lower.contains(h))
+    VIDEO_HOSTS.iter().any(|h| lower.contains(h)) || is_hls_url(&lower)
+}
+
+fn is_hls_url(lower: &str) -> bool {
+    let path = lower.split(['?', '#']).next().unwrap_or(lower);
+    path.starts_with("http") && path.ends_with(".m3u8")
 }
 
 fn is_executable(p: &Path) -> bool {
@@ -448,6 +454,10 @@ where
         } else {
             cmd.arg("--merge-output-format").arg("mp4");
         }
+    }
+    if is_hls_url(&url.to_lowercase()) {
+        // By default a missing segment is skipped and reported as success
+        cmd.arg("--abort-on-unavailable-fragments");
     }
     // "--" keeps a URL starting with "-" from being read as a flag
     cmd.arg("--")
