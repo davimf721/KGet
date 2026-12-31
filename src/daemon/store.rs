@@ -71,6 +71,8 @@ pub struct JobStore {
     untidy: std::sync::atomic::AtomicBool,
     /// Off only in a test that shows what the upkeep is for.
     tidies: bool,
+    #[cfg(test)]
+    tidied: std::sync::atomic::AtomicUsize,
 }
 
 impl Drop for JobStore {
@@ -106,6 +108,8 @@ impl JobStore {
             path,
             untidy: std::sync::atomic::AtomicBool::new(false),
             tidies: true,
+            #[cfg(test)]
+            tidied: std::sync::atomic::AtomicUsize::new(0),
         };
         store.migrate()?;
         // Completed jobs saved by KGet 1.9 or older (or with the setting off),
@@ -204,20 +208,24 @@ impl JobStore {
     /// was done only when the daemon started. Done when the queue has nothing
     /// left to do and when the daemon stops, and only after a row of a
     /// completed job was written over or deleted.
-    #[cfg(test)]
-    pub(crate) fn is_untidy(&self) -> bool {
-        self.untidy.load(Ordering::Relaxed)
-    }
-
     pub(crate) fn tidy(&self) {
         if !self.tidies || !self.untidy.swap(false, Ordering::Relaxed) {
             return;
         }
+        #[cfg(test)]
+        self.tidied.fetch_add(1, Ordering::Relaxed);
         if self.conn.execute_batch("VACUUM").is_err() {
             // Busy: the next time.
             self.untidy.store(true, Ordering::Relaxed);
         }
         self.empty_log();
+    }
+
+    /// Whether the file waits for its upkeep, and how many it had.
+    #[cfg(test)]
+    pub(crate) fn upkeep(&self) -> (bool, usize) {
+        let waits = self.untidy.load(Ordering::Relaxed);
+        (waits, self.tidied.load(Ordering::Relaxed))
     }
 
     /// The write-ahead log still has the job as it was before.

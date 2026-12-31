@@ -243,7 +243,13 @@ impl Service {
                 while !flag.load(Ordering::SeqCst) {
                     let event = match rx.recv_timeout(Duration::from_millis(200)) {
                         Ok(ev) => ev,
-                        Err(RecvTimeoutError::Timeout) => continue,
+                        Err(RecvTimeoutError::Timeout) => {
+                            // The events stopped: once, not after each one.
+                            let _ = crate::guard::catch(|| {
+                                tidy_at_rest(&crate::guard::lock(&store), &manager);
+                            });
+                            continue;
+                        }
                         Err(RecvTimeoutError::Disconnected) => break,
                     };
                     // A panic while logging or saving one event is logged and
@@ -1334,14 +1340,22 @@ fn redact_urls_in(text: &str) -> String {
         .join(" ")
 }
 
-/// Write what `event` changed to the store, and put the file in order when
-/// the queue has nothing left to do: the upkeep disturbs no download then.
+/// Put the file of the store in order when the queue has nothing left to do:
+/// the upkeep disturbs no download then. Called when no event came for a
+/// moment, so that many changes in a row are followed by one upkeep.
+fn tidy_at_rest(store: &JobStore, manager: &JobManager) {
+    if manager.wait_idle(Some(Duration::ZERO)) {
+        store.tidy();
+    }
+}
+
+/// Write what `event` changed to the store.
 fn mirror(
     store: &JobStore,
     manager: &JobManager,
     event: &JobEvent,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let done = match event {
+    match event {
         JobEvent::Removed { id } => store.delete(*id),
         JobEvent::State { id, .. }
         | JobEvent::Download {
@@ -1352,12 +1366,8 @@ fn mirror(
             Some((info, partial)) => store.save_marked(&info, &partial),
             None => Ok(()),
         },
-        JobEvent::Download { .. } => return Ok(()),
-    };
-    if manager.wait_idle(Some(Duration::ZERO)) {
-        store.tidy();
+        JobEvent::Download { .. } => Ok(()),
     }
-    done
 }
 
 #[cfg(test)]
@@ -1417,49 +1427,54 @@ mod tests {
     use super::*;
     use crate::runner::RunContext;
 
-    /// The upkeep of the file comes after a job is removed too, not only
-    /// after one changes state, when nothing else is left to do.
+    /// The upkeep of the file comes once the events stopped, whatever the
+    /// last one was, and once for many: a removal is not followed by its own.
     #[test]
-    fn removing_the_last_job_puts_the_file_in_order() {
+    fn the_upkeep_comes_once_after_many_removals() {
         let dir = tempfile::tempdir().unwrap();
         let store = JobStore::open(dir.path().join("jobs.db")).unwrap();
         let m = JobManager::new(crate::Config::default());
-        let done: JobInfo = serde_json::from_value(json!({
-            "id": 1,
-            "job": { "url": "http://me:pw@127.0.0.1:9/f.bin" },
-            "protocol": "http",
-            "state": "completed",
-            "created_at": 1,
-            "progress": crate::jobs::JobProgress::default(),
-            "handed_off": false,
-        }))
-        .unwrap();
-        // As a version that kept the whole link saved it.
-        store
-            .save(&JobInfo {
-                state: DownloadState::Paused,
-                ..done.clone()
-            })
-            .unwrap();
-        assert!(!store.is_untidy());
+        let job = |id: u64, state: &str| -> JobInfo {
+            serde_json::from_value(json!({
+                "id": id,
+                "job": { "url": "http://me:pw@127.0.0.1:9/f.bin" },
+                "protocol": "http",
+                "state": state,
+                "created_at": 1,
+                "progress": crate::jobs::JobProgress::default(),
+                "handed_off": false,
+            }))
+            .unwrap()
+        };
+        // A job that has not completed is saved as it is.
+        for id in 1..=400 {
+            store.save(&job(id, "paused")).unwrap();
+        }
+        assert_eq!(store.upkeep(), (false, 0));
 
-        mirror(&store, &m, &JobEvent::Removed { id: 1 }).unwrap();
+        for id in 1..=400 {
+            mirror(&store, &m, &JobEvent::Removed { id }).unwrap();
+        }
         assert!(store.load_all().unwrap().is_empty());
-        assert!(
-            !store.is_untidy(),
-            "the file was left as the removal made it"
-        );
+        assert_eq!(store.upkeep(), (true, 0), "an upkeep for each removal");
+        tidy_at_rest(&store, &m);
+        assert_eq!(store.upkeep(), (false, 1));
+        // Nothing changed since: nothing to do.
+        tidy_at_rest(&store, &m);
+        assert_eq!(store.upkeep(), (false, 1));
 
-        // The same after a state change, as before.
-        assert!(m.restore(done));
+        // The same after a change of state; and not while a job is waited for.
+        assert!(m.restore(job(500, "completed")));
         let changed = JobEvent::State {
-            id: 1,
+            id: 500,
             state: DownloadState::Completed,
             error: None,
         };
+        store.save(&job(500, "paused")).unwrap();
         mirror(&store, &m, &changed).unwrap();
-        assert_eq!(store.load_all().unwrap().len(), 1);
-        assert!(!store.is_untidy());
+        assert_eq!(store.upkeep(), (true, 1));
+        tidy_at_rest(&store, &m);
+        assert_eq!(store.upkeep(), (false, 2));
     }
 
     fn service() -> (Service, tempfile::TempDir) {
