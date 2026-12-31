@@ -311,34 +311,58 @@ class Engine:
 
 
 class Extension:
-    """`kget native-host`, as the browser keeps it while the extension is on."""
+    """`kget native-host`, as the browser keeps it while the extension uses it."""
 
-    def __init__(self, kget, env):
+    def __init__(self, command, env):
         self.process = subprocess.Popen(
-            [str(kget), "native-host", "manifest.json", FIREFOX_ID], env=env,
+            [*map(str, command), "manifest.json", FIREFOX_ID], env=env,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             # A hidden console of its own, as browsers do.
             creationflags=subprocess.CREATE_NO_WINDOW if WINDOWS else 0,
         )
+        self.replies = queue.Queue()
+        self.ended = threading.Event()  # what the browser sees
+        self.sending = threading.Lock()
+        self.last = 0
+        threading.Thread(target=self._read, daemon=True).start()
 
-    def answers(self, seconds=20):
-        """It is not only open: it answers the extension."""
-        got = queue.Queue()
-        threading.Thread(target=lambda: got.put(self._ping()), daemon=True).start()
-        try:
-            return got.get(timeout=seconds)
-        except queue.Empty:
-            return False
+    def _read(self):
+        with contextlib.suppress(OSError, ValueError):
+            while len(head := self.process.stdout.read(4)) == 4:
+                size = struct.unpack("=I", head)[0]
+                if size > 1 << 20:
+                    break  # not a message: browsers end the connection
+                message = json.loads(self.process.stdout.read(size))
+                if message.get("type") == "event_stream_closed":
+                    self._send("subscribe")  # as background.js does
+                self.replies.put(message)
+        self.ended.set()
 
-    def _ping(self):
-        message = json.dumps({"id": 1, "type": "ping"}).encode()
-        try:
+    def _send(self, kind):
+        with self.sending:
+            self.last += 1
+            message = json.dumps({"id": self.last, "type": kind}).encode()
             self.process.stdin.write(struct.pack("=I", len(message)) + message)
             self.process.stdin.flush()
-            size = struct.unpack("=I", self.process.stdout.read(4))[0]
-            return json.loads(self.process.stdout.read(size))["id"] == 1
-        except (OSError, struct.error):
-            return False
+            return self.last
+
+    def ask(self, kind, seconds=20):
+        """The result, or None."""
+        try:
+            wanted = self._send(kind)
+        except OSError:
+            return None
+        end = time.monotonic() + seconds
+        while time.monotonic() < end and not (self.ended.is_set() and self.replies.empty()):
+            with contextlib.suppress(queue.Empty):
+                reply = self.replies.get(timeout=0.2)
+                if reply.get("id") == wanted:
+                    return reply.get("result")
+        return None
+
+    def answers(self):
+        """It is not only open: it answers the extension."""
+        return self.ask("ping") is not None
 
     def close(self):
         with contextlib.suppress(OSError):
@@ -608,7 +632,7 @@ class Round:
 
     def updates_with_extension(self):
         print("-- the update, with the browser extension on", flush=True)
-        extension = Extension(self.kget, self.env)
+        extension = Extension([self.kget, "native-host"], self.env)
         try:
             check(extension.answers(), "kget native-host answers")
             pid = self.open_app()
@@ -764,43 +788,71 @@ class Msi(Round):
         finally:
             run("reg", "delete", key, "/v", "DisableMSI", "/f")
 
-    def updates_with_extension(self):
-        """Windows Installer would close the kget of the browser, so KGet does
-        not start it: it says so before the download or, when the browser is
-        opened after that, once the app has quit."""
-        code = self.browser_refused
-        for what, late in (("on", False), ("on after the download", True)):
-            print(f"-- the update, with the browser extension {what}", flush=True)
+    def other_failures(self):
+        """Windows Installer would close another kget, so KGet does not start
+        it: it says so before the download or, when that kget was opened
+        after it, once the app has quit."""
+        code = "update_in_use"
+        for when, late in (("before the update", False), ("after the download", True)):
+            print(f"-- another kget, opened {when}", flush=True)
             before = self.listing()
-            extension = None if late else Extension(self.kget, self.env)
+            other = None
             try:
                 pid = self.open_app()
                 screen = Screen(pid)
+                if late and not (screen.click("Update") and screen.says("Restart to Update", 300)):
+                    continue
+                other = subprocess.Popen(
+                    [str(self.kget), "mcp"], env=self.env, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW,
+                )
+                if not screen.click("Restart to Update" if late else "Update"):
+                    continue
                 if late:
-                    if not screen.click("Update") or not screen.says("Restart to Update", 300):
-                        continue
-                    extension = Extension(self.kget, self.env)
-                check(extension.answers(), "kget native-host answers")
-                if late:
-                    if not screen.click("Restart to Update"):
-                        continue
                     self.app_quits(pid)
                     updated, got = self.result(300)
                     check(updated is False and got == code, f"not updated: {got} (expected {code})")
                     pid = self.reopened(self.old)
-                elif not screen.click("Update"):
-                    continue
                 self.says_why(pid, code)
-                named = f"kget.exe (PID {extension.process.pid})"
+                named = f"kget.exe (PID {other.pid})"
                 check(any(named in line for line in Screen(pid).look()), f"the window names {named}")
                 check(pid in apps() and has_window(pid), "the app is open")
-                check(extension.answers(), "kget native-host still answers")
+                check(other.poll() is None, "the other kget is still running")
                 self.is_at(self.old)
                 self.nothing_left(before)
             finally:
-                if extension:
-                    extension.close()
+                if other:
+                    other.kill()
+                    other.wait()
                 self.close_all()
+
+    def updates_with_extension(self):
+        """The installer closes the kget of the browser, which downloads
+        nothing itself; the extension starts the new one at its next request.
+        Here it follows a download: when the app stops the daemon, the
+        extension makes its kget start it again."""
+        print("-- the update, with the browser extension on", flush=True)
+        self.env["KGET_NATIVE_HOST_DIR"] = str(self.work / "nh")
+        run(self.kget, "native-host", "install", "--browser", "firefox", env=self.env)
+        launcher = next((self.work / "nh").rglob("*.bat"))
+        extension = Extension([launcher], self.env)
+        try:
+            check(extension.answers(), "kget native-host answers")
+            check(extension.ask("subscribe") is not None, "it follows the daemon")
+            pid = self.open_app()
+            if self.click_update(pid):
+                self.check_updated(*self.result(300))
+                check(extension.ended.wait(20), "the browser sees that its kget ended")
+                self.reopened(self.new)
+            extension.close()
+            extension = Extension([launcher], self.env)
+            version = (extension.ask("ping") or {}).get("kget")
+            check(version == self.new, f"the next one answers, and is {version} (expected {self.new})")
+            self.is_at(self.new)
+        finally:
+            extension.close()
+            self.close_all()
+            run(self.kget, "daemon", "stop", ok=False, env=self.env)
 
     def remove(self):
         powershell(
@@ -904,8 +956,8 @@ if WINDOWS:
         "msi": Msi,
         "scoop": Scoop,
         "standalone-browser": with_extension(Standalone),
-        # Neither is updated while a kget runs.
-        "msi-browser": with_extension(Msi, "update_in_use"),
+        "msi-browser": with_extension(Msi),
+        # Scoop updates no program that is running.
         "scoop-browser": with_extension(Scoop, "update_in_use"),
     }
 else:

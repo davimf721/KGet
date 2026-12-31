@@ -188,7 +188,8 @@ function Test-Msi([string] $name, [string] $file) {
 # `kget update` refuses, says what to close, and works once it is closed.
 # All of it in one terminal, with a console of its own: the second kget, a
 # program that writes down the Ctrl+C it gets, and a kget copied by hand,
-# which is not in the way.
+# which is not in the way. The kget of a browser extension, in a console of its
+# own as browsers start it, is not in the way either.
 function Test-InUse([string] $file) {
     Write-Host '== Windows installer, another kget open'
     Set-Content (Join-Path $Work 'listener.py') @"
@@ -231,6 +232,7 @@ Start-Sleep 600
     $interrupted = { if (Test-Path $out) { (Get-Content $out) -join ', ' } else { 'nothing' } }
     $shell = $null
     try {
+        $browser = Start-Process $cli -WindowStyle Hidden -PassThru -ArgumentList 'native-host', 'manifest.json', 'kget@davimf721.github.io'
         $shell = Start-Process pwsh -WindowStyle Hidden -PassThru -ArgumentList '-NoProfile', '-File',
             (Join-Path $Work 'terminal.ps1'), '-Out', $out, '-Kget', "`"$cli`"", '-Elsewhere', $elsewhere
         if (-not (Wait-Until { Test-Path "$out.first" } 120)) {
@@ -243,6 +245,7 @@ Start-Sleep 600
         Check ($code -eq '1') "kget update refuses: exit code $code"
         Check ($text.Contains("kget.exe (PID $second)")) "it names the other kget, PID $second"
         Check (-not $text.Contains("PID $other)")) 'and not the one copied by hand'
+        Check ((& $alive $browser.Id) -and -not $text.Contains("PID $($browser.Id))")) 'nor the one of the browser, which is running'
         Check (-not $text.Contains('Downloading') -and -not $text.Contains('Starting the installer')) 'nothing was downloaded or started'
         $last = Get-Content "$out.jsonl" | Select-Object -Last 1
         Write-Host "    | $last"
@@ -260,16 +263,18 @@ Start-Sleep 600
         $null = $daemon.WaitForExit(60000)
         $r = Invoke-Update $cli
         Check ($r.Code -eq 1 -and $r.Text.Contains('is the daemon: stop it with kget daemon stop')) 'with the daemon running, it says how to stop it'
+        Check ($r.Text.Contains('close the browser first')) 'and that the browser may start it again'
         $r = Invoke-Program $cli @('daemon', 'stop') 60
         Check ($r.Code -eq 0) "kget daemon stop: $($r.Text)"
 
+        Check (& $alive $browser.Id) 'the kget of the browser is still running'
         New-Item -ItemType File "$out.go" | Out-Null
         $done = Wait-Until {
             $e = KGetEntries
             $e.Count -eq 1 -and $e[0].DisplayVersion -eq $Latest -and -not (Test-MsiBusy)
         } 240
         if (Test-Path "$out.update") { Write-Host ((Get-Content -Raw "$out.update").Trim() -replace '(?m)^', '    | ') }
-        Check $done "with the others closed, Windows lists KGet $Latest, once"
+        Check $done "with only the kget of the browser open, Windows lists KGet $Latest, once"
         $version = VersionOf $cli
         Check ($version -eq $Latest) "kget is now $version (expected $Latest)"
         Check ((& $interrupted) -eq 'nothing') "the other program of the terminal got $(& $interrupted)"

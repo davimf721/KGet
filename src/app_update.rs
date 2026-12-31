@@ -508,7 +508,7 @@ impl Change {
             }
             Change::Msi(package) => {
                 // Again: one may have been opened after the download.
-                if let Some(message) = su::others_open(&app.exe, &[])? {
+                if let Some(message) = su::others_open(&app.exe, true, &[])? {
                     return Err(Failed::new(su::IN_USE, message));
                 }
                 package.check()?;
@@ -873,14 +873,9 @@ fn prepare(config: &Config, args: &EngineArgs, orders: &Orders) -> Result<Option
         return Ok(None);
     }
     if matches!(install, Install::Msi) {
-        // The app quits and its daemon is stopped before the installer runs.
-        let mut leaving = vec![args.app_pid];
-        leaving.extend(
-            crate::daemon::DaemonPaths::resolve()
-                .ok()
-                .and_then(|p| p.read_pid()),
-        );
-        if let Some(message) = su::others_open(&app.exe, &leaving).map_err(failed)? {
+        // The app quits before the installer runs.
+        let app_pid = [args.app_pid];
+        if let Some(message) = su::others_open(&app.exe, true, &app_pid).map_err(failed)? {
             return Err((su::IN_USE, message, true));
         }
     }

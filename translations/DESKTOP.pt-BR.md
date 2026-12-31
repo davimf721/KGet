@@ -84,8 +84,7 @@ Quando sai um KGet mais novo, a barra de status também mostra um aviso, "KGet 1
   de novo com a fila dele. Se a atualização falhar, a versão antiga abre e diz o motivo. Quando a atualização vem de
   outro lugar, como o AUR ou o `cargo install`, o botão é **How to Update** e mostra o comando.
   Instalado pelo `.msi` do Windows ou pelo winget, o KGet não se atualiza enquanto outro `kget` da mesma instalação
-  estiver aberto, e a janela lista o que fechar. A extensão do navegador mantém um aberto: feche o navegador para
-  atualizar.
+  estiver aberto, e a janela lista o que fechar. A extensão do navegador não atrapalha.
 - **×** esconde o aviso até o próximo início.
 
 O texto do aviso é um link para a página da versão, com as novidades. Nada é baixado antes de você clicar em

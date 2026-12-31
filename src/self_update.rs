@@ -629,9 +629,19 @@ struct Running {
 /// The other programs open from the installation of `exe`, as a message that
 /// says what to close; `None` when there are none. Windows Installer closes
 /// them without asking, and sends a Ctrl+C to everything in their terminal.
-/// `skip`: processes that do not count, besides this one.
-pub(crate) fn others_open(exe: &Path, skip: &[u32]) -> Result<Option<String>, UpdateFailed> {
+///
+/// The native hosts of the browser extension do not count: they download
+/// nothing, have no terminal and are started again by the extension. `app`:
+/// the app that updates itself, which stops its daemon and starts it again
+/// (the extension may have started it meanwhile), so the daemon does not
+/// count either. `skip`: more processes that do not.
+pub(crate) fn others_open(
+    exe: &Path,
+    app: bool,
+    skip: &[u32],
+) -> Result<Option<String>, UpdateFailed> {
     let exe = std::fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf());
+    let paths = crate::daemon::DaemonPaths::resolve().ok();
     let deadline = std::time::Instant::now() + ENDING;
     loop {
         let running = running_kgets().map_err(|e| {
@@ -639,15 +649,21 @@ pub(crate) fn others_open(exe: &Path, skip: &[u32]) -> Result<Option<String>, Up
                 "cannot see whether another KGet is open: {e}; nothing was changed"
             ))
         })?;
-        let others = of_the_installation(&exe, running, skip);
+        let daemon = paths.as_ref().and_then(|p| p.read_pid());
+        let hosts = paths
+            .as_ref()
+            .map(|p| crate::native_host::open_hosts(&p.runtime_dir))
+            .unwrap_or_default();
+        let mut skip = [skip, &hosts].concat();
+        if app {
+            skip.extend(daemon);
+        }
+        let others = of_the_installation(&exe, running, &skip);
         if others.is_empty() {
             return Ok(None);
         }
         if std::time::Instant::now() >= deadline {
-            let daemon = crate::daemon::DaemonPaths::resolve()
-                .ok()
-                .and_then(|paths| paths.read_pid());
-            return Ok(Some(close_them(&others, daemon)));
+            return Ok(Some(close_them(&others, daemon, !hosts.is_empty())));
         }
         std::thread::sleep(Duration::from_millis(200));
     }
@@ -669,34 +685,34 @@ fn of_the_installation(exe: &Path, running: Vec<Running>, skip: &[u32]) -> Vec<R
         .collect()
 }
 
-fn close_them(others: &[Running], daemon: Option<u32>) -> String {
+/// `extension`: a native host is open too.
+fn close_them(others: &[Running], daemon: Option<u32>, extension: bool) -> String {
     let list: Vec<_> = others
         .iter()
-        .map(|r| {
-            let user = match r.exe {
-                Some(_) => "",
-                None => ", maybe of another user",
-            };
-            format!("{} (PID {}{user})", r.name, r.pid)
-        })
+        .map(|r| format!("{} (PID {})", r.name, r.pid))
         .collect();
     let mut message = format!(
         "KGet was not updated, because the installer would close what is still open: {}. Close it \
          and update again.",
         list.join(", ")
     );
-    let is_daemon = |r: &&Running| Some(r.pid) == daemon;
-    if let Some(r) = others.iter().find(is_daemon) {
+    for r in others.iter().filter(|r| r.exe.is_none()) {
+        message += &format!(
+            " PID {} counts because Windows does not let KGet read its folder; it may be another \
+             user's.",
+            r.pid
+        );
+    }
+    if let Some(r) = others.iter().find(|r| Some(r.pid) == daemon) {
         message += &format!(
             " PID {} is the daemon: stop it with kget daemon stop; its downloads go on when it \
              starts again.",
             r.pid
         );
-    }
-    let is_kget = |r: &&Running| r.name.eq_ignore_ascii_case("kget.exe");
-    if others.iter().filter(is_kget).any(|r| !is_daemon(&r)) {
-        message += " A kget.exe that you did not open may be the browser extension's: close the \
-                    browser.";
+        if extension {
+            message += " The browser extension is using it and may start it again: close the \
+                        browser first.";
+        }
     }
     message
 }
@@ -805,7 +821,7 @@ pub(crate) fn execute_steps(
     let nothing_open = || {
         let probe = Probe::current()
             .map_err(|e| UpdateFailed(format!("cannot find the kget executable: {e}")))?;
-        match others_open(&probe.exe, &[])? {
+        match others_open(&probe.exe, false, &[])? {
             Some(message) => Err(NotUpdated::InUse(message)),
             None => Ok(()),
         }
@@ -1757,33 +1773,35 @@ mod tests {
         let gui = running(11, "kget-gui.exe", Some("x"));
         let daemon = running(12, "kget.exe", Some("x"));
         let hidden = running(13, "kget.exe", None);
+        let has = |message: &str, texts: [&str; 4]| texts.map(|t| message.contains(t));
+        let texts = [
+            "is the daemon",
+            "kget daemon stop",
+            "close the browser",
+            "read its folder",
+        ];
 
-        let message = close_them(&[gui.clone(), daemon.clone()], Some(12));
+        let message = close_them(&[gui.clone(), daemon.clone()], Some(12), false);
         assert!(
             message.contains("kget-gui.exe (PID 11), kget.exe (PID 12)."),
             "{message}"
         );
-        assert!(
-            message.contains("PID 12 is the daemon: stop it with kget daemon stop"),
+        assert_eq!(
+            has(&message, texts),
+            [true, true, false, false],
             "{message}"
         );
-        assert!(!message.contains("browser"), "{message}");
-
-        let message = close_them(std::slice::from_ref(&gui), Some(12));
-        assert!(
-            !message.contains("daemon") && !message.contains("browser"),
+        let message = close_them(&[daemon], Some(12), true);
+        assert_eq!(has(&message, texts), [true, true, true, false], "{message}");
+        let message = close_them(&[gui], Some(12), true);
+        assert_eq!(has(&message, texts), [false; 4], "{message}");
+        let message = close_them(&[hidden], None, false);
+        assert_eq!(
+            has(&message, texts),
+            [false, false, false, true],
             "{message}"
         );
-
-        let message = close_them(&[daemon, hidden], None);
-        assert!(
-            message.contains("kget.exe (PID 13, maybe of another user)"),
-            "{message}"
-        );
-        assert!(
-            !message.contains("daemon") && message.contains("close the browser"),
-            "{message}"
-        );
+        assert!(message.contains("PID 13 counts because"), "{message}");
     }
 
     /// The real list. The other kget is a copy of this test program.
@@ -1793,7 +1811,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let exe = dir.path().join("kget.exe");
         std::fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
-        assert_eq!(others_open(&exe, &[]).unwrap(), None);
+        assert_eq!(others_open(&exe, false, &[]).unwrap(), None);
         let mut other = Command::new(&exe)
             .args([
                 "--exact",
@@ -1804,13 +1822,13 @@ mod tests {
             .spawn()
             .unwrap();
         let pid = other.id();
-        let found = others_open(&exe, &[]);
-        let skipped = others_open(&exe, &[pid]);
-        let elsewhere = others_open(&dir.path().join("other").join("kget.exe"), &[]);
+        let found = others_open(&exe, false, &[]);
+        let skipped = others_open(&exe, false, &[pid]);
+        let elsewhere = others_open(&dir.path().join("other").join("kget.exe"), false, &[]);
         other.kill().unwrap();
         other.wait().unwrap();
         // `other` still holds its handle here: it ended, so it does not count.
-        let ended = others_open(&exe, &[]);
+        let ended = others_open(&exe, false, &[]);
         let message = found.unwrap().expect("not found");
         assert!(
             message.contains(&format!("kget.exe (PID {pid})")),

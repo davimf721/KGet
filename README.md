@@ -242,8 +242,9 @@ General turns that off) or with KGet > Check for Updates..., and downloads it on
 **Windows, installed with the `.msi` or winget:** KGet does not update while another `kget` or the app of the same
 installation is open, because the Windows installer would close it without asking and interrupt the other programs of
 its terminal. It lists what to close, with the process IDs, and ends with an error (`update_in_use` with `--jsonl`).
-Stop the daemon with `kget daemon stop`; with the browser extension on, close the browser. `winget upgrade` and a
-`.msi` that you open yourself do not go through KGet, so they still close whatever is open: close KGet first.
+Stop the daemon with `kget daemon stop` (close the browser first if its extension is downloading); the app stops and
+starts its daemon by itself. `winget upgrade` and a `.msi` that you open yourself do not go through KGet, so they still
+close whatever is open: close KGet first.
 
 ### Protocols
 

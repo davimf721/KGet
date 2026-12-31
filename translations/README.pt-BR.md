@@ -191,9 +191,9 @@ Updates..., e só a baixa depois que você clica em Update. O
 **Windows, instalado pelo `.msi` ou pelo winget:** o KGet não se atualiza enquanto outro `kget` ou o app da mesma
 instalação estiver aberto, porque o instalador do Windows o fecharia sem perguntar e interromperia os outros programas
 do terminal dele. Ele lista o que fechar, com os números dos processos (PID), e termina com erro (`update_in_use` com
-`--jsonl`). Pare o daemon com `kget daemon stop`; com a extensão do navegador ligada, feche o navegador. O
-`winget upgrade` e um `.msi` que você mesmo abre não passam pelo KGet e continuam fechando o que estiver aberto: feche
-o KGet antes.
+`--jsonl`). Pare o daemon com `kget daemon stop` (feche antes o navegador, se a extensão estiver baixando); o app para
+e inicia o daemon dele sozinho. O `winget upgrade` e um `.msi` que você mesmo abre não passam pelo KGet e continuam
+fechando o que estiver aberto: feche o KGet antes.
 
 ### Protocolos
 
