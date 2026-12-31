@@ -483,6 +483,10 @@ const STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 /// stdout is parsed into [`VideoEvent`]s; stderr is drained on a separate
 /// thread (so yt-dlp can never block on a full pipe) and its last error line
 /// is included in the returned error.
+///
+/// yt-dlp runs in a process group of its own (a Job Object on Windows), so a
+/// Ctrl+C in the terminal does not reach it: a program that wants to stop it
+/// uses [`download_video_with_cancel`].
 pub fn download_video<F>(
     url: &str,
     output_dir: &str,
@@ -556,6 +560,10 @@ where
         crate::process::spawn(&mut cmd).map_err(|e| format!("Failed to start {bin}: {e}"))?;
 
     let stderr = child.stderr.take().ok_or("yt-dlp stderr unavailable")?;
+    // Each is set when that output ended: nothing that holds it is left.
+    let out_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let err_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let ended = err_done.clone();
     let stderr_tail = std::thread::spawn(move || {
         let mut tail = VecDeque::with_capacity(20);
         for line in BufReader::new(stderr).lines().map_while(Result::ok) {
@@ -564,12 +572,11 @@ where
             }
             tail.push_back(line);
         }
+        ended.store(true, Ordering::Relaxed);
         tail.into_iter().collect::<Vec<_>>().join("\n")
     });
 
     let stdout = child.stdout.take();
-    // Set when the output ended: yt-dlp and what it started are gone.
-    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     // Stop yt-dlp, with the ffmpeg it started, when the download is cancelled
     // (Ctrl+C, Pause in the app). Stopping yt-dlp alone left ffmpeg
     // downloading, and the reading below waited for it to end.
@@ -578,29 +585,30 @@ where
     // it quits (`process::kill_running`).
     let started = std::sync::Arc::new(started);
     let watcher = cancel.clone().map(|cancel| {
-        let (done, child, started) = (done.clone(), child.clone(), started.clone());
+        let (out_done, err_done) = (out_done.clone(), err_done.clone());
+        let (child, started) = (child.clone(), started.clone());
         std::thread::spawn(move || {
-            let gone = |d: &std::sync::atomic::AtomicBool| d.load(Ordering::Relaxed);
-            while !gone(&done) && !cancel.load(Ordering::Relaxed) {
+            let is = |flag: &std::sync::atomic::AtomicBool| flag.load(Ordering::Relaxed);
+            while !is(&out_done) && !is(&cancel) {
                 std::thread::sleep(std::time::Duration::from_millis(100));
             }
-            if gone(&done) {
+            if !is(&cancel) {
                 return;
             }
             // First as Ctrl+C in a terminal does, so that ffmpeg closes its
-            // file; then, after a moment, at once.
+            // file: for as long as one of the outputs is held by somebody.
             if started.interrupt() {
                 let asked = std::time::Instant::now();
-                while !gone(&done) && asked.elapsed() < STOP_GRACE {
+                while !(is(&out_done) && is(&err_done)) && asked.elapsed() < STOP_GRACE {
                     std::thread::sleep(std::time::Duration::from_millis(50));
                 }
             }
-            if !gone(&done) {
-                started.kill();
-                // Where the tree could not be made, yt-dlp at least. It is
-                // only waited for after this thread ends, so this is still it.
-                let _ = crate::guard::lock(&child).kill();
-            }
+            // Then at once, always: a program that holds neither output may
+            // be left, and one that ignored the request. yt-dlp is only
+            // waited for after this thread ends, so the tree is still its own.
+            started.kill();
+            // Where the tree could not be made, yt-dlp at least.
+            let _ = crate::guard::lock(&child).kill();
         })
     });
 
@@ -614,9 +622,9 @@ where
             on_event(ev);
         }
     }
-    // The watcher stops nothing from here on: once yt-dlp is waited for, its
-    // number can belong to another program.
-    done.store(true, Ordering::Relaxed);
+    // After the watcher: once yt-dlp is waited for, the number of its tree
+    // can belong to another program.
+    out_done.store(true, Ordering::Relaxed);
     if let Some(w) = watcher {
         let _ = w.join();
     }

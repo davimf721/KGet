@@ -21,7 +21,8 @@ use tempfile::TempDir;
 /// Started by KGet as yt-dlp, with `-o <folder>/<template>`: starts itself
 /// again as the "ffmpeg", which keeps the same output, and waits for it.
 /// With a file named `stubborn` in the folder, neither stops when asked to
-/// (`SIGINT`).
+/// (`SIGINT`). With `apart`, only the "ffmpeg" does not, and it holds no
+/// output of yt-dlp; with `errors`, it holds the error output alone.
 const FAKE: &str = r#"
 use std::io::Write;
 use std::path::PathBuf;
@@ -32,13 +33,14 @@ unsafe extern "C" {
     fn signal(signum: i32, handler: usize) -> usize;
 }
 
-fn stay(dir: &PathBuf) {
+fn stay(dir: &PathBuf, ffmpeg: bool) {
+    let only_ffmpeg = dir.join("apart").exists() || dir.join("errors").exists();
     #[cfg(unix)]
-    if dir.join("stubborn").exists() {
+    if dir.join("stubborn").exists() || (ffmpeg && only_ffmpeg) {
         // SIGINT (2) is ignored (SIG_IGN is 1).
         unsafe { signal(2, 1) };
     }
-    let _ = dir;
+    let _ = (dir, ffmpeg, only_ffmpeg);
 }
 
 fn main() {
@@ -49,7 +51,7 @@ fn main() {
     }
     if args.first().map(String::as_str) == Some("as-ffmpeg") {
         let dir = PathBuf::from(&args[1]);
-        stay(&dir);
+        stay(&dir, true);
         for beat in 0..300 {
             std::fs::write(dir.join("beat"), beat.to_string()).unwrap();
             // What ffmpeg writes goes where yt-dlp's output goes.
@@ -60,14 +62,17 @@ fn main() {
     }
     let template = args.iter().position(|a| a == "-o").map(|i| &args[i + 1]).unwrap();
     let dir = PathBuf::from(template).parent().unwrap().to_path_buf();
-    stay(&dir);
+    stay(&dir, false);
     let itself = std::env::current_exe().unwrap();
-    let mut ffmpeg = Command::new(itself)
-        .arg("as-ffmpeg")
-        .arg(&dir)
-        .stdin(Stdio::null())
-        .spawn()
-        .unwrap();
+    let mut ffmpeg = Command::new(itself);
+    ffmpeg.arg("as-ffmpeg").arg(&dir).stdin(Stdio::null());
+    if dir.join("apart").exists() || dir.join("errors").exists() {
+        ffmpeg.stdout(Stdio::null());
+    }
+    if dir.join("apart").exists() {
+        ffmpeg.stderr(Stdio::null());
+    }
+    let mut ffmpeg = ffmpeg.spawn().unwrap();
     println!("KGETPROG 5.0%|1.00MiB/s|00:30");
     let _ = ffmpeg.wait();
 }
@@ -127,10 +132,10 @@ fn wait_for<T>(limit: Duration, mut look: impl FnMut() -> Option<T>) -> Option<T
 
 /// Start a video, `stop` it once its ffmpeg is alive, and check that the job
 /// leaves the running state soon and that the ffmpeg is gone.
-fn stopped(case: &str, stubborn: bool, stop: impl FnOnce(&JobManager, u64)) -> DownloadState {
+fn stopped(case: &str, kind: &str, stop: impl FnOnce(&JobManager, u64)) -> DownloadState {
     let dir = TempDir::new().unwrap();
-    if stubborn {
-        std::fs::write(dir.path().join("stubborn"), "").unwrap();
+    if !kind.is_empty() {
+        std::fs::write(dir.path().join(kind), "").unwrap();
     }
     let m = manager();
     let mut job = DownloadJob::new("https://www.youtube.com/watch?v=aaaaaaaaaaa");
@@ -162,20 +167,24 @@ fn stopped(case: &str, stubborn: bool, stop: impl FnOnce(&JobManager, u64)) -> D
 /// that KGet started, so the cases cannot run side by side.
 #[test]
 fn stopping_a_video_stops_the_ffmpeg_that_ytdlp_started() {
-    let paused = stopped("pause", false, |m, id| m.pause(id).unwrap());
+    let paused = stopped("pause", "", |m, id| m.pause(id).unwrap());
     assert_eq!(paused, DownloadState::Paused);
 
-    let cancelled = stopped("cancel", false, |m, id| m.cancel(id).unwrap());
+    let cancelled = stopped("cancel", "", |m, id| m.cancel(id).unwrap());
     assert_eq!(cancelled, DownloadState::Cancelled);
 
     // Programs that do not stop when asked are stopped at once after a moment.
     #[cfg(unix)]
     {
-        let cancelled = stopped("cancel, stubborn", true, |m, id| m.cancel(id).unwrap());
-        assert_eq!(cancelled, DownloadState::Cancelled);
+        // Also one that holds no output of yt-dlp, or its error output
+        // alone, while yt-dlp itself stops when asked.
+        for kind in ["stubborn", "apart", "errors"] {
+            let cancelled = stopped(kind, kind, |m, id| m.cancel(id).unwrap());
+            assert_eq!(cancelled, DownloadState::Cancelled, "{kind}");
+        }
     }
 
     // KGet quits (a second Ctrl+C, the end of the daemon, the app closed).
-    let quit = stopped("quit", true, |_, _| kget::process::kill_running());
+    let quit = stopped("quit", "stubborn", |_, _| kget::process::kill_running());
     assert_eq!(quit, DownloadState::Failed);
 }
