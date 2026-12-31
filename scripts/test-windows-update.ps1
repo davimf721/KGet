@@ -182,6 +182,88 @@ function Test-Msi([string] $name, [string] $file) {
     Check (-not (Test-Path $InstallDir)) 'uninstalled'
 }
 
+# `kget update` typed in a terminal where other programs run: the Windows
+# Installer closes a kget.exe that is in use with a Ctrl+C, which every program
+# of its console gets. A listener in that console writes down what it gets.
+# Everything runs in consoles of its own, apart from the one of this script.
+function New-TerminalFiles {
+    Set-Content (Join-Path $Work 'listener.py') @"
+import signal, sys, time
+def got(n, _):
+    with open(sys.argv[1], "a") as f:
+        f.write(signal.Signals(n).name + "\n")
+signal.signal(signal.SIGINT, got)
+signal.signal(signal.SIGBREAK, got)
+open(sys.argv[1] + ".ready", "w").close()
+end = time.time() + 180
+while time.time() < end:
+    time.sleep(0.05)
+"@
+    Set-Content (Join-Path $Work 'terminal.ps1') @'
+param([string] $Out, [string] $Kget, [string] $Second, [string] $Update)
+if ($Second -eq 'yes') { Start-Process $Kget -NoNewWindow -ArgumentList 'mcp' }
+if ($Update -eq 'yes') {
+    Start-Process python -NoNewWindow -ArgumentList (Join-Path $PSScriptRoot 'listener.py'), $Out
+    while (-not (Test-Path "$Out.ready")) { Start-Sleep -Milliseconds 100 }
+    Start-Sleep 3
+    & $Kget update *> "$Out.update"
+}
+Start-Sleep 180
+'@
+}
+
+function Start-Terminal([string] $file, [string] $cli, [string] $second, [string] $update) {
+    $p = Start-Process pwsh -WindowStyle Hidden -PassThru -ArgumentList '-NoProfile', '-File',
+        (Join-Path $Work 'terminal.ps1'), '-Out', $file, '-Kget', "`"$cli`"", '-Second', $second, '-Update', $update
+    $null = $p.Handle
+    return $p
+}
+
+# $second: where another kget runs: 'none', 'same' terminal or 'other' one.
+function Test-Terminal([string] $name, [string] $msiFile, [string] $second, [int] $round) {
+    Write-Host "== kget update in a terminal, $name, second kget: $second ($round)"
+    Invoke-Msiexec @('/i', "`"$msiFile`"")
+    Start-Sleep 2
+    $cli = Join-Path $InstallDir 'kget.exe'
+    $file = Join-Path $Work "terminal-$second-$round-$(Get-Random).txt"
+    $path = $env:PATH
+    $env:PATH = ($path -split ';' | Where-Object { $_ -and -not (Test-Path (Join-Path $_ 'winget.exe')) }) -join ';'
+    Get-ChildItem $env:TEMP -Filter 'MSI*.LOG' | Remove-Item -ErrorAction SilentlyContinue
+    try {
+        $shells = @()
+        if ($second -eq 'other') { $shells += Start-Terminal "$file.other" $cli 'yes' 'no'; Start-Sleep 3 }
+        $shell = Start-Terminal $file $cli $(if ($second -eq 'same') { 'yes' } else { 'no' }) 'yes'
+        $shells += $shell
+        $null = Wait-Until { Test-Path "$file.ready" } 30
+        $before = @(Get-Process kget -ErrorAction SilentlyContinue).Id
+        $null = Wait-Until { (Test-Path "$file.update") -and (Get-Content -Raw "$file.update") -match 'Starting the installer' } 90
+        $done = Wait-Until {
+            $e = KGetEntries
+            $e.Count -eq 1 -and $e[0].DisplayVersion -eq $Latest -and -not (Test-MsiBusy)
+        } 60
+        Start-Sleep 2
+        $windows = @(Get-Process msiexec -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowTitle } | ForEach-Object { $_.MainWindowTitle })
+        $left = @(Get-Process kget -ErrorAction SilentlyContinue | Where-Object { $_.Id -in $before }).Count
+        $events = if (Test-Path $file) { (Get-Content $file) -join ',' } else { 'none' }
+        $state = if ($shell.HasExited) { "ended with $($shell.ExitCode)" } else { 'open' }
+        Write-Host "TERMINAL $name | second: $second | updated: $done | second kget running before: $($before.Count), after: $left | listener got: $events | terminal: $state | installer windows: $($windows -join '; ')"
+        Get-ChildItem $env:TEMP -Filter 'MSI*.LOG' | ForEach-Object { Get-Content $_ } |
+            Select-String 'RESTART MANAGER: (Will|Did|Succ|Detect|Prev|Disab)|held|FilesInUse.*return|RMFilesInUse' |
+            Select-Object -First 8 | ForEach-Object { Write-Host "    | $_" }
+        Check ($events -eq 'none') "nothing interrupted the other program of the terminal (second kget: $second)"
+    }
+    finally {
+        $env:PATH = $path
+        Get-Process msiexec -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowTitle } | Stop-Process -Force -ErrorAction SilentlyContinue
+        Get-CimInstance Win32_Process -Filter "Name = 'python.exe'" | Where-Object { $_.CommandLine -like '*listener.py*' } |
+            ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+        Get-Process kget -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+        $shells | Where-Object { -not $_.HasExited } | Stop-Process -Force -ErrorAction SilentlyContinue
+        Start-Sleep 1
+        foreach ($entry in KGetEntries) { Invoke-Msiexec @('/x', $entry.PSChildName) }
+    }
+}
+
 function Invoke-Scoop([string[]] $arguments) {
     & (Join-Path $ScoopDir 'shims\scoop.ps1') @arguments 2>&1 | ForEach-Object { Write-Host "    | $_" }
 }
@@ -307,6 +389,16 @@ try {
     Test-Standalone 'this checkout' $Kget $true
     Test-Msi "published $OldVersion" $OldMsi
     Test-Msi 'this checkout' $Msi
+    # The Windows Installer writes a log of each run, also of the ones kget starts.
+    $policy = 'HKLM:\Software\Policies\Microsoft\Windows\Installer'
+    New-Item $policy -Force | Out-Null
+    Set-ItemProperty $policy -Name Logging -Value 'voicewarmup'
+    New-TerminalFiles
+    foreach ($round in 1..3) {
+        foreach ($second in 'same', 'other', 'none') { Test-Terminal 'this checkout' $Msi $second $round }
+    }
+    Test-Terminal "published $OldVersion" $OldMsi 'same' 1
+    Remove-ItemProperty $policy -Name Logging
     Install-Scoop
     Test-Scoop "published $OldVersion" $OldCli ([version] $OldVersion -gt [version] '1.9.2')
     Test-Scoop 'this checkout' $Kget $true
