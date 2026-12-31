@@ -440,7 +440,8 @@ if is_video_url(url) {
 `VideoQuality` variants: `Best`, `P1080`, `P720`, `P480`, `P360`, `AudioOnly`
 (`-x --audio-format m4a`), `Custom(format)`; `VideoQuality::parse("720p")`.
 yt-dlp is found via `KGET_YTDLP_PATH`, `ytdlp_path` in `config.json`, `PATH`,
-then `/opt/homebrew/bin`, `/usr/local/bin`, `/opt/local/bin`, `~/.local/bin`.
+then `/opt/homebrew/bin`, `/usr/local/bin`, `/opt/local/bin`, `~/.local/bin`
+(on Windows, the folders of winget, Scoop, Chocolatey, pipx and `pip --user`).
 ffmpeg is found in `KGET_FFMPEG_PATH`, then next to that yt-dlp, then the same way
 (see `ytdlp::ffmpeg_binary`, cached per process) and passed with `--ffmpeg-location`;
 without it, a format that needs no merge is used.

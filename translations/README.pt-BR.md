@@ -281,7 +281,8 @@ kget --ytdlp --quality audio https://www.youtube.com/watch?v=dQw4w9WgXcQ
 ```
 
 O yt-dlp é procurado no `PATH` e depois em `/opt/homebrew/bin`, `/usr/local/bin`, `/opt/local/bin` e `~/.local/bin`
-(assim o app do macOS acha o do Homebrew quando é aberto pelo Dock). Defina `KGET_YTDLP_PATH=/caminho/do/yt-dlp` para
+(assim o app do macOS acha o do Homebrew quando é aberto pelo Dock). No Windows, depois do `PATH` a busca
+é nas pastas do winget, Scoop, Chocolatey, pipx e `pip --user`. Defina `KGET_YTDLP_PATH=/caminho/do/yt-dlp` para
 usar um binário específico. O ffmpeg, de que o yt-dlp precisa para juntar o vídeo e o áudio dos melhores formatos, é
 procurado em `KGET_FFMPEG_PATH`, depois na pasta desse yt-dlp e depois nos mesmos lugares. Sem ele, o KGet baixa um
 formato que já vem num arquivo só, que pode ter qualidade menor. O daemon e os apps procuram o ffmpeg uma vez só, então
