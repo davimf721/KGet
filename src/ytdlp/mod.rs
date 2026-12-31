@@ -474,6 +474,10 @@ pub fn parse_ytdlp_line(line: &str) -> VideoEvent {
     VideoEvent::Log(line.to_string())
 }
 
+/// How long yt-dlp and its ffmpeg have to stop by themselves when a download
+/// is cancelled, before they are stopped at once.
+const STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Download a video URL using yt-dlp and return the path of the saved file.
 ///
 /// stdout is parsed into [`VideoEvent`]s; stderr is drained on a separate
@@ -491,8 +495,8 @@ where
     download_video_with_cancel(url, output_dir, quality, None, on_event)
 }
 
-/// Like [`download_video`]; setting `cancel` to `true` kills yt-dlp and
-/// returns [`KgetError::Cancelled`](crate::KgetError::Cancelled).
+/// Like [`download_video`]; setting `cancel` to `true` stops yt-dlp, with
+/// the ffmpeg it started, and returns [`KgetError::Cancelled`](crate::KgetError::Cancelled).
 pub fn download_video_with_cancel<F>(
     url: &str,
     output_dir: &str,
@@ -546,9 +550,10 @@ where
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("Failed to start {bin}: {e}"))?;
+    // In a tree of its own: yt-dlp downloads some videos through ffmpeg (a
+    // live stream, for one), and that ffmpeg holds the same output pipes.
+    let (mut child, started) =
+        crate::process::spawn(&mut cmd).map_err(|e| format!("Failed to start {bin}: {e}"))?;
 
     let stderr = child.stderr.take().ok_or("yt-dlp stderr unavailable")?;
     let stderr_tail = std::thread::spawn(move || {
@@ -563,21 +568,38 @@ where
     });
 
     let stdout = child.stdout.take();
-    let child = std::sync::Arc::new(std::sync::Mutex::new(child));
+    // Set when the output ended: yt-dlp and what it started are gone.
     let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    // Kill yt-dlp when the download is cancelled (Ctrl+C, Pause in the app).
+    // Stop yt-dlp, with the ffmpeg it started, when the download is cancelled
+    // (Ctrl+C, Pause in the app). Stopping yt-dlp alone left ffmpeg
+    // downloading, and the reading below waited for it to end.
+    let child = std::sync::Arc::new(std::sync::Mutex::new(child));
+    // Kept until the end also when nothing can cancel: KGet stops it when
+    // it quits (`process::kill_running`).
+    let started = std::sync::Arc::new(started);
     let watcher = cancel.clone().map(|cancel| {
-        let child = child.clone();
-        let done = done.clone();
+        let (done, child, started) = (done.clone(), child.clone(), started.clone());
         std::thread::spawn(move || {
-            while !done.load(Ordering::Relaxed) {
-                if cancel.load(Ordering::Relaxed) {
-                    if let Ok(mut c) = child.lock() {
-                        let _ = c.kill();
-                    }
-                    break;
+            let gone = |d: &std::sync::atomic::AtomicBool| d.load(Ordering::Relaxed);
+            while !gone(&done) && !cancel.load(Ordering::Relaxed) {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            if gone(&done) {
+                return;
+            }
+            // First as Ctrl+C in a terminal does, so that ffmpeg closes its
+            // file; then, after a moment, at once.
+            if started.interrupt() {
+                let asked = std::time::Instant::now();
+                while !gone(&done) && asked.elapsed() < STOP_GRACE {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
                 }
-                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+            if !gone(&done) {
+                started.kill();
+                // Where the tree could not be made, yt-dlp at least. It is
+                // only waited for after this thread ends, so this is still it.
+                let _ = crate::guard::lock(&child).kill();
             }
         })
     });
@@ -592,16 +614,16 @@ where
             on_event(ev);
         }
     }
-
-    let status = child
-        .lock()
-        .map_err(|_| "yt-dlp process lock poisoned")?
-        .wait()
-        .map_err(|e| format!("yt-dlp process error: {e}"))?;
+    // The watcher stops nothing from here on: once yt-dlp is waited for, its
+    // number can belong to another program.
     done.store(true, Ordering::Relaxed);
     if let Some(w) = watcher {
         let _ = w.join();
     }
+    let status = crate::guard::lock(&child)
+        .wait()
+        .map_err(|e| format!("yt-dlp process error: {e}"))?;
+    drop(started);
     let err_tail = stderr_tail.join().unwrap_or_default();
     if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
         return Err(Box::new(crate::KgetError::Cancelled));
