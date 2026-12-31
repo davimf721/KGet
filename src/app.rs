@@ -125,6 +125,12 @@ pub enum WorkerToGuiMessage {
         id: JobId,
         stats: crate::events::TorrentStats,
     },
+    /// A run of the job saved its file. Sent before
+    /// [`Completed`](Self::Completed), and before [`Paused`](Self::Paused) or
+    /// [`Cancelled`](Self::Cancelled) when what was recorded of a live
+    /// stream until then is a finished file. The next run saves another:
+    /// forget this one at [`Started`](Self::Started).
+    Saved { id: JobId, path: String, bytes: u64 },
     /// The job finished; `path` is where the data was saved.
     Completed { id: JobId, path: String },
     /// The job failed.
@@ -201,6 +207,7 @@ impl WorkerToGuiMessage {
             WorkerToGuiMessage::Progress { id, .. }
             | WorkerToGuiMessage::StatusUpdate { id, .. }
             | WorkerToGuiMessage::TorrentStats { id, .. }
+            | WorkerToGuiMessage::Saved { id, .. }
             | WorkerToGuiMessage::Completed { id, .. }
             | WorkerToGuiMessage::Error { id, .. }
             | WorkerToGuiMessage::Cancelled { id }
@@ -232,6 +239,7 @@ impl fmt::Display for WorkerToGuiMessage {
                 "[{id}] Torrent: {} peers, ratio {:.2}",
                 stats.peers, stats.ratio
             ),
+            WorkerToGuiMessage::Saved { id, path, .. } => write!(f, "[{id}] Saved: {path}"),
             WorkerToGuiMessage::Completed { id, path } => write!(f, "[{id}] Completed: {path}"),
             WorkerToGuiMessage::Error { id, message } => write!(f, "[{id}] Error: {message}"),
             WorkerToGuiMessage::Cancelled { id } => write!(f, "[{id}] Cancelled"),
@@ -995,9 +1003,9 @@ fn translate(
                 JsonEvent::Status { message } => {
                     Some(WorkerToGuiMessage::StatusUpdate { id, text: message })
                 }
-                JsonEvent::Saved { path, .. } => {
-                    tracked.saved = Some(path);
-                    None
+                JsonEvent::Saved { path, bytes, .. } => {
+                    tracked.saved = Some(path.clone());
+                    Some(WorkerToGuiMessage::Saved { id, path, bytes })
                 }
                 JsonEvent::TorrentStats(stats) => {
                     Some(WorkerToGuiMessage::TorrentStats { id, stats: *stats })
@@ -1040,7 +1048,11 @@ fn translate(
                 }),
                 false,
             ),
-            DownloadState::Running => (Some(WorkerToGuiMessage::Started { id }), false),
+            DownloadState::Running => {
+                // Of the run before.
+                tracked.saved = None;
+                (Some(WorkerToGuiMessage::Started { id }), false)
+            }
             DownloadState::Verifying => (
                 Some(WorkerToGuiMessage::StatusUpdate {
                     id,
@@ -1254,6 +1266,33 @@ mod tests {
             m.to_string(),
             "[7] Rule 'Notify': notify exited with exit status: 2"
         );
+    }
+
+    #[test]
+    fn the_file_of_a_run_reaches_the_card_and_is_not_of_the_next_run() {
+        let mut job = tracked();
+        let saved = JobEvent::Download {
+            id: 1,
+            event: JsonEvent::Saved {
+                path: "/dl/live 1.mp4".into(),
+                bytes: 2048,
+                kept_existing: Some(false),
+            },
+        };
+        let (m, stopped) = translate(|_| None, &mut job, saved);
+        assert!(!stopped);
+        let Some(m) = m else { panic!("no message") };
+        assert_eq!(m.job_id(), Some(7));
+        assert_eq!(m.to_string(), "[7] Saved: /dl/live 1.mp4");
+        assert!(matches!(m, WorkerToGuiMessage::Saved { bytes: 2048, .. }));
+
+        translate(|_| None, &mut job, state(DownloadState::Paused));
+        translate(|_| None, &mut job, state(DownloadState::Running));
+        let (done, _) = translate(|_| None, &mut job, state(DownloadState::Completed));
+        let Some(WorkerToGuiMessage::Completed { path, .. }) = done else {
+            panic!("not completed")
+        };
+        assert_eq!(path, job.output_path);
     }
 
     #[test]

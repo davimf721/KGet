@@ -8,6 +8,11 @@
   with its final name; otherwise a `.part`. Resume records from that moment into another file: what was broadcast
   in between is not recorded, and the earlier files are not touched. The history lists a paused recording with its
   file.
+- **The list while a live stream is paused (macOS app and `kget-gui`):** a paused or cancelled recording shows the
+  name and size of its file, and Resume clears them, because the next recording is another file. In the macOS app,
+  "Remove and Delete File" while it records again deletes no file: the earlier recordings and the one in progress stay
+  in the folder. When a stopped recording is left there, the app says why. For library users of `kget::app`: the new
+  `WorkerToGuiMessage::Saved` carries the path and size.
 
 ### pt-BR
 - **Pausar e Retomar uma transmissão ao vivo (yt-dlp):** cada gravação de uma transmissão ao vivo agora tem um
@@ -17,6 +22,11 @@
   toca, com o nome final; se não, um `.part`. Retomar grava a partir daquele momento em outro arquivo: o que foi
   transmitido no intervalo não é gravado, e os arquivos anteriores não são tocados. O histórico lista a gravação
   pausada com o arquivo dela.
+- **A lista com uma transmissão ao vivo pausada (app do macOS e `kget-gui`):** uma gravação pausada ou cancelada
+  mostra o nome e o tamanho do arquivo dela, e Retomar os limpa, porque a próxima gravação é outro arquivo. No app do
+  macOS, "Remove and Delete File" enquanto grava de novo não apaga nenhum arquivo: as gravações anteriores e a que
+  está em curso ficam na pasta. Quando uma gravação parada fica ali, o app diz o motivo. Para quem usa a biblioteca
+  (`kget::app`): a nova mensagem `WorkerToGuiMessage::Saved` leva o caminho e o tamanho.
 
 ### es
 - **Pausar y Reanudar una transmisión en vivo (yt-dlp):** cada grabación de una transmisión en vivo ahora tiene un
@@ -26,3 +36,9 @@
   `.mp4` reproducible, con su nombre final; si no, un `.part`. Reanudar graba desde ese momento en otro archivo: lo
   transmitido en el intervalo no se graba, y los archivos anteriores no se tocan. El historial muestra la grabación
   pausada con su archivo.
+- **La lista con una transmisión en vivo en pausa (app de macOS y `kget-gui`):** una grabación en pausa o cancelada
+  muestra el nombre y el tamaño de su archivo, y Reanudar los borra de la lista, porque la próxima grabación es otro
+  archivo. En la app de macOS, "Remove and Delete File" mientras graba de nuevo no elimina ningún archivo: las
+  grabaciones anteriores y la que está en curso quedan en la carpeta. Cuando una grabación detenida queda allí, la
+  app dice el motivo. Para quien usa la biblioteca (`kget::app`): el nuevo mensaje
+  `WorkerToGuiMessage::Saved` lleva la ruta y el tamaño.
