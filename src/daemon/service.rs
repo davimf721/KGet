@@ -2418,7 +2418,7 @@ mod tests {
                 let (tx, rx) = std::sync::mpsc::channel();
                 let (from, saved) = (db.clone(), part.clone());
                 on(Moment::Chosen, &file, move || {
-                    let there = JobStore::open(from).unwrap().load_all().unwrap();
+                    let there = JobStore::open(from).unwrap().load_marked().unwrap();
                     tx.send((there, std::fs::read(saved).unwrap())).unwrap();
                 });
                 let p = with_engine(engine, format!("{u}/f.bin"));
@@ -2444,8 +2444,8 @@ mod tests {
                 let m = JobManager::new(crate::Config::default());
                 m.set_record_history(false);
                 assert_eq!(jobs.len(), 1, "{case}");
-                assert!(!jobs[0].state.is_finished(), "{case}");
-                assert!(m.restore(jobs.remove(0)));
+                assert!(!jobs[0].0.state.is_finished(), "{case}");
+                assert!(m.restore_saved(jobs.remove(0)));
                 let done = m.wait(id, Some(Duration::from_secs(20))).unwrap();
                 assert_eq!(
                     done.state,
