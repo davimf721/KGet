@@ -206,7 +206,8 @@ O app mostra uma notificação do sistema quando um download termina ou falha.
 ![O histórico com o campo de busca e os filtros extras abertos](../docs/images/desktop-history.png)
 
 **History**, na barra lateral, lista os downloads registrados, do mais novo ao mais antigo, com os filtros do
-`kget --history`. Mostra no máximo 500 de cada vez e avisa "(first 500 shown)" quando há mais.
+`kget --history`. Os horários são os do relógio do computador. Mostra no máximo 500 de cada vez e avisa "(first 500
+shown)" quando há mais.
 
 - um campo de busca (URL ou nome do arquivo) e o estado (Completed, Failed, Cancelled, Handed off);
 - a ordem: mais novos, mais antigos, maiores, menores, nome, mais rápidos;
