@@ -435,6 +435,13 @@ pub(crate) fn run_job_with(
         Ok(()) => place(&mut job),
         Err(_) => None,
     };
+    // The queue did it when it placed the job.
+    if rule_check.is_ok()
+        && placed.is_none()
+        && let Some(file) = target_file(&job)
+    {
+        crate::place::recover(&file, None);
+    }
     if rule_check.is_ok()
         && placed.is_none()
         && needs_free_name(&job)
@@ -1130,15 +1137,16 @@ fn dispatch(
     let status = event_status(reporter);
     // HTTP and WebDAV. The server may choose another name than the one
     // `first` is for.
-    let mut on_name = |path: &Path, step: NameStep| {
-        if step == NameStep::Start {
+    let mut on_name = |path: &Path, step: NameStep<'_>| {
+        let NameStep::Save(part) = step else {
             return Ok(reserve(path));
-        }
-        let path = name.choose(path);
-        if FirstFile::needed(job, proto) && first.as_ref().is_none_or(|f| f.file != path) {
-            *first = FirstFile::keep_file(path.clone())?;
-        }
-        Ok(path)
+        };
+        name.save_with(part, path, &mut |path| {
+            if FirstFile::needed(job, proto) && first.as_ref().is_none_or(|f| f.file != path) {
+                *first = FirstFile::keep_file(path.to_path_buf())?;
+            }
+            Ok(())
+        })
     };
 
     match proto {
@@ -1572,9 +1580,9 @@ pub(crate) struct Placed {
     pub(crate) free: Arc<dyn Fn(&Path) -> PathBuf + Send + Sync>,
 }
 
-/// Asked by the engines for the final path right before a complete file takes
-/// it. Whatever happened since the job started, a file that the job may not
-/// replace stays, and the new one gets a free name.
+/// Gives the complete file of an engine its final name. Whatever happened
+/// since the job started, and even at that moment, a file that the job may
+/// not replace stays, and the new one gets a free name.
 #[derive(Clone)]
 pub(crate) struct FinalName {
     /// Without the queue: to replace the file is the policy
@@ -1585,25 +1593,74 @@ pub(crate) struct FinalName {
 }
 
 impl FinalName {
-    pub(crate) fn choose(&self, path: &Path) -> PathBuf {
-        let path = match crate::jobs::file_mark(path) {
-            Some(there) if !self.may_replace(path, &there) => match &self.placed {
-                Some(placed) => (placed.free)(path),
-                None => utils::numbered_path(path, |p| p.exists() || crate::jobs::has_part(p)),
-            },
-            _ => path.to_path_buf(),
-        };
-        *self.chosen.lock().unwrap_or_else(|e| e.into_inner()) = Some(path.clone());
-        path
+    /// Move the complete file `part` to `path`, or to a free name next to it.
+    /// Returns the path it got.
+    pub(crate) fn save(&self, part: &Path, path: &Path) -> Result<PathBuf, BoxError> {
+        self.save_with(part, path, &mut |_| Ok(()))
     }
 
-    fn may_replace(&self, path: &Path, there: &str) -> bool {
+    /// [`Self::save`], with `before` called with each name before it is tried.
+    fn save_with(
+        &self,
+        part: &Path,
+        path: &Path,
+        before: &mut dyn FnMut(&Path) -> Result<(), BoxError>,
+    ) -> Result<PathBuf, BoxError> {
+        // Each time another program took the name first. No limit would be a
+        // loop without end on a disk that answers wrong.
+        for _ in 0..1_000 {
+            let there = Self::there(path);
+            let replace = there.as_ref().is_some_and(|m| self.may_replace(path, m));
+            let to = match &there {
+                Some(_) if !replace => self.free(path),
+                _ => path.to_path_buf(),
+            };
+            before(&to)?;
+            #[cfg(test)]
+            crate::place::tests::act(crate::place::tests::Moment::Chosen, &to);
+            let moved = match there.filter(|_| replace) {
+                // Asked for, whatever file is there.
+                _ if self.replaces_any(path) => std::fs::rename(part, &to).map(|()| true),
+                Some(mark) => crate::place::replace_marked(part, &to, &mark),
+                None => match crate::place::rename_new(part, &to) {
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+                    done => done.map(|()| true),
+                },
+            };
+            if moved.map_err(|e| crate::download::not_moved(part, &to, &e))? {
+                *self.chosen.lock().unwrap_or_else(|e| e.into_inner()) = Some(to.clone());
+                return Ok(to);
+            }
+        }
+        Err(format!("No free name next to {}", path.display()).into())
+    }
+
+    /// The mark of what has the name `path`. A link to a file that does not
+    /// exist has the name too.
+    fn there(path: &Path) -> Option<String> {
+        crate::jobs::file_mark(path)
+            .or_else(|| std::fs::symlink_metadata(path).ok().map(|_| String::new()))
+    }
+
+    fn free(&self, path: &Path) -> PathBuf {
+        match &self.placed {
+            Some(placed) => (placed.free)(path),
+            None => utils::numbered_path(path, |p| utils::is_taken(p) || crate::jobs::has_part(p)),
+        }
+    }
+
+    /// The job was asked to replace what is at `path`, whatever it is.
+    fn replaces_any(&self, path: &Path) -> bool {
         let Some(placed) = &self.placed else {
             return self.overwrite;
         };
         let key = |p: &Path| utils::name_key(Path::new(p.file_name().unwrap_or_default()));
-        crate::jobs::is_marked(there, placed.mark.as_deref())
-            || (placed.asked && key(path) != key(&placed.file))
+        placed.asked && key(path) != key(&placed.file)
+    }
+
+    fn may_replace(&self, path: &Path, there: &str) -> bool {
+        let own = self.placed.as_ref().and_then(|p| p.mark.as_deref());
+        crate::jobs::is_marked(there, own) || self.replaces_any(path)
     }
 
     /// The path the engine was told to use, else `path`.

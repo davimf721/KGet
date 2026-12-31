@@ -527,6 +527,10 @@ The daemon keeps a persistent queue (`jobs.db`), runs `daemon.max_concurrent` jo
 in the same `config.json`. It listens on a `0600` Unix socket (loopback TCP with a token on Windows).
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#daemon-and-mcp) for the protocol and security model.
 
+A job of the queue never writes over a file it was not told to replace, even one that another program creates while
+it finishes: the download gets a free name, such as `file (1).iso`. On disks that cannot rename in one step (exFAT and
+FAT32 on macOS), one case is left: another program that writes over the final name in the last instant loses its file.
+
 `kget queue add --at` takes `HH:MM` (the next time the clock shows it) or a local date and time
 (`"2026-12-20 03:00"`). The job waits in the daemon's queue: `kget queue list` shows it as `scheduled` with its start
 time, it survives a daemon restart, and `kget queue cancel <id>` before the time means it never starts. A date in the

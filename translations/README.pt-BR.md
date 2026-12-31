@@ -469,6 +469,11 @@ O daemon mantém uma fila persistente (`jobs.db`), roda `daemon.max_concurrent` 
 `daemon.allow_outside_download_dir` esteja ativo. Ele escuta num socket Unix `0600` (TCP de loopback com token no
 Windows). Veja [docs/ARCHITECTURE.md](../docs/ARCHITECTURE.md#daemon-and-mcp) para o protocolo e o modelo de segurança.
 
+Um job da fila nunca grava por cima de um arquivo que não mandaram substituir, nem de um que outro programa cria
+enquanto ele termina: o download ganha um nome livre, como `arquivo (1).iso`. Em discos que não renomeiam num passo só
+(exFAT e FAT32 no macOS), resta um caso: outro programa que grave por cima do nome final no último instante perde o
+arquivo dele.
+
 ### Uso por agentes de IA (MCP)
 
 ```bash

@@ -1063,8 +1063,10 @@ impl AdvancedDownloader {
         }
 
         let path = PathBuf::from(&self.output_path);
-        let name = self.final_name.as_ref();
-        std::fs::rename(part, name.map_or(path.clone(), |n| n.choose(&path)))?;
+        match &self.final_name {
+            Some(name) => drop(name.save(part, &path)?),
+            None => std::fs::rename(part, &path)?,
+        }
         self.send_status("Advanced download completed successfully!");
         Ok(())
     }

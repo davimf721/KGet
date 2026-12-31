@@ -183,26 +183,46 @@ pub fn download_to_path(
         optimizer,
         options,
         status_callback,
-        &mut |path, _| Ok(path.to_path_buf()),
+        &mut keep_name,
     )
 }
 
 /// When a [`NameHook`] is called.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum NameStep {
+pub(crate) enum NameStep<'a> {
     /// The name is known, from the URL or the server, and nothing is written
     Start,
-    /// The file is complete and about to take that name
-    Save,
+    /// The file is complete, here. The hook moves it to its final name.
+    Save(&'a Path),
+}
+
+/// The [`NameHook`] without the queue: the file gets the name asked for, over
+/// any file that is there.
+pub(crate) fn keep_name(
+    path: &Path,
+    step: NameStep<'_>,
+) -> Result<PathBuf, Box<dyn Error + Send + Sync>> {
+    if let NameStep::Save(part) = step {
+        std::fs::rename(part, path).map_err(|e| not_moved(part, path, &e))?;
+    }
+    Ok(path.to_path_buf())
+}
+
+pub(crate) fn not_moved(part: &Path, path: &Path, e: &std::io::Error) -> String {
+    format!(
+        "Failed to move {} to {}: {e}",
+        part.display(),
+        path.display()
+    )
 }
 
 /// Called with the path of the file. Returns the path to use instead.
 pub(crate) type NameHook<'a> =
-    dyn FnMut(&Path, NameStep) -> Result<PathBuf, Box<dyn Error + Send + Sync>> + 'a;
+    dyn FnMut(&Path, NameStep<'_>) -> Result<PathBuf, Box<dyn Error + Send + Sync>> + 'a;
 
 /// [`download_to_path`], with `on_name` called when the name is known, as the
-/// server may choose it (not when it continues a `.part`), and again right
-/// before the complete file takes its place. An error stops the download.
+/// server may choose it (not when it continues a `.part`), and again to move
+/// the complete file to its place. An error stops the download.
 pub(crate) fn download_to_path_with(
     target: &str,
     proxy: ProxyConfig,
@@ -642,15 +662,7 @@ pub(crate) fn download_to_path_with(
     }
 
     let state_path = state_path_for(&final_path);
-    let final_path = on_name(&final_path, NameStep::Save)?;
-    std::fs::rename(&part_path, &final_path).map_err(|e| {
-        format!(
-            "Failed to move {} to {}: {}",
-            part_path.display(),
-            final_path.display(),
-            e
-        )
-    })?;
+    let final_path = on_name(&final_path, NameStep::Save(&part_path))?;
     let _ = std::fs::remove_file(state_path);
     Ok(final_path)
 }

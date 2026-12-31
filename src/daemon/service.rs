@@ -2147,6 +2147,225 @@ mod tests {
         }
     }
 
+    /// An FTP server with one file.
+    fn ftp_site(body: Vec<u8>) -> String {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("ftp://{}", listener.local_addr().unwrap());
+        let body = Arc::new(body);
+        std::thread::spawn(move || {
+            for mut out in listener.incoming().flatten() {
+                let body = body.clone();
+                std::thread::spawn(move || {
+                    let lines = BufReader::new(out.try_clone().unwrap()).lines();
+                    let mut data = None;
+                    out.write_all(b"220 hi\r\n").unwrap();
+                    for line in lines.map_while(Result::ok) {
+                        let answer = match line.split(' ').next().unwrap() {
+                            "USER" => "331 password".into(),
+                            "PASS" => "230 in".into(),
+                            "TYPE" => "200 ok".into(),
+                            "SIZE" => format!("213 {}", body.len()),
+                            "PASV" => {
+                                let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                                let port = l.local_addr().unwrap().port();
+                                data = Some(l);
+                                format!("227 ok (127,0,0,1,{},{})", port >> 8, port & 255)
+                            }
+                            "RETR" => {
+                                out.write_all(b"150 sending\r\n").unwrap();
+                                let (mut to, _) = data.take().unwrap().accept().unwrap();
+                                to.write_all(&body).unwrap();
+                                "226 done".into()
+                            }
+                            "QUIT" => "221 bye".into(),
+                            _ => "502 no".to_string(),
+                        };
+                        if out.write_all(format!("{answer}\r\n").as_bytes()).is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        base
+    }
+
+    /// Another program puts its file there after the job chose the name, right
+    /// before the complete file gets it. SFTP saves with the same function.
+    #[test]
+    fn a_file_created_at_the_very_last_moment_is_kept() {
+        use crate::place::tests::{Moment, on};
+        let body = vec![b'm'; 300_000];
+        for engine in ["http", "webdav", "turbo", "ftp"] {
+            for how in ["free", "free twice", "replaced", "removed"] {
+                let case = format!("{engine}, {how}");
+                let u = match engine {
+                    "ftp" => ftp_site(body.clone()),
+                    _ => {
+                        let sent = body.clone();
+                        site(move |_| (sent.clone(), None), |_| {})
+                    }
+                };
+                let (s, dir) = service();
+                let file = dir.path().join("f.bin");
+                let mut p = with_engine(engine, format!("{u}/f.bin"));
+                if matches!(how, "replaced" | "removed") {
+                    std::fs::write(&file, "old").unwrap();
+                    p["overwrite"] = "overwrite".into();
+                }
+                // Another file each time, as a program that saves does.
+                let theirs = |name: &str| {
+                    let (to, tmp) = (dir.path().join(name), dir.path().join("tmp"));
+                    let path = to.clone();
+                    on(Moment::Chosen, &path, move || {
+                        std::fs::write(&tmp, "theirs").unwrap();
+                        std::fs::rename(&tmp, &to).unwrap();
+                    });
+                };
+                match how {
+                    "removed" => {
+                        let gone = file.clone();
+                        on(Moment::Chosen, &file, move || {
+                            std::fs::remove_file(gone).unwrap();
+                        });
+                    }
+                    "free twice" => ["f.bin", "f (1).bin"].map(theirs).into_iter().collect(),
+                    _ => theirs("f.bin"),
+                }
+                let id = s.handle("submit", p).unwrap()["id"].as_u64().unwrap();
+                let m = &s.inner.manager;
+                let done = m.wait(id, Some(Duration::from_secs(20))).unwrap();
+                let error = &done.error;
+                assert_eq!(done.state, DownloadState::Completed, "{case}: {error:?}");
+                let path = PathBuf::from(done.path.unwrap());
+                let (name, kept) = match how {
+                    "removed" => ("f.bin", vec![]),
+                    "free twice" => ("f (2).bin", vec!["f.bin", "f (1).bin"]),
+                    _ => ("f (1).bin", vec!["f.bin"]),
+                };
+                assert_eq!(path.file_name().unwrap(), name, "{case}");
+                assert!(std::fs::read(&path).unwrap() == body, "{case}");
+                for name in &kept {
+                    let text = std::fs::read(dir.path().join(name)).unwrap();
+                    assert_eq!(text, b"theirs", "{case}: {name}");
+                }
+                let files = std::fs::read_dir(dir.path()).unwrap().count();
+                assert_eq!(files, 1 + kept.len(), "{case}: nothing else is left");
+            }
+        }
+    }
+
+    /// Links to nothing have a name too, also `f (1).bin`.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_nothing_put_there_last_is_not_a_free_name() {
+        use crate::place::tests::{Moment, on};
+        let u = site(|_| (b"mine".to_vec(), None), |_| {});
+        let (s, dir) = service();
+        let names = ["f.bin", "f (1).bin"].map(|name| dir.path().join(name));
+        let links = names.clone();
+        on(Moment::Chosen, &names[0], move || {
+            for link in links {
+                std::os::unix::fs::symlink("/nope/x", link).unwrap();
+            }
+        });
+        let p = with_engine("http", format!("{u}/f.bin"));
+        let id = s.handle("submit", p).unwrap()["id"].as_u64().unwrap();
+        let m = &s.inner.manager;
+        let done = m.wait(id, Some(Duration::from_secs(20))).unwrap();
+        assert_eq!(done.state, DownloadState::Completed, "{:?}", done.error);
+        let path = PathBuf::from(done.path.unwrap());
+        assert_eq!(path.file_name().unwrap(), "f (2).bin");
+        for link in names {
+            assert!(std::fs::read_link(link).is_ok());
+        }
+    }
+
+    /// KGet stopped while the file to be replaced was aside and nothing had
+    /// its name. The job cannot finish now, and the person keeps that file.
+    #[test]
+    fn a_job_that_cannot_finish_gives_the_file_aside_its_name_back() {
+        use crate::place::tests::{Moment, REFUSE, on};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let gone = Arc::new(AtomicBool::new(false));
+        let fails = gone.clone();
+        let u = site(
+            move |_| {
+                if fails.load(Ordering::SeqCst) {
+                    std::panic::resume_unwind(Box::new("no answer"));
+                }
+                (b"mine".to_vec(), None)
+            },
+            |_| {},
+        );
+        let (s, dir) = service();
+        let file = dir.path().join("f.bin");
+        std::fs::write(&file, "old").unwrap();
+        // As on a disk that cannot swap: only the job's thread sees this.
+        on(Moment::Chosen, &file, || REFUSE.set(true));
+        on(Moment::Aside, &file, || {
+            std::panic::resume_unwind(Box::new("stopped"))
+        });
+        let mut p = with_engine("http", format!("{u}/f.bin"));
+        p["overwrite"] = "overwrite".into();
+        p["retries"] = 1.into();
+        let id = s.handle("submit", p).unwrap()["id"].as_u64().unwrap();
+        let m = &s.inner.manager;
+        let wait = || m.wait(id, Some(Duration::from_secs(20))).unwrap();
+        assert_eq!(wait().state, DownloadState::Failed);
+        assert!(!file.exists(), "it is aside");
+
+        gone.store(true, Ordering::SeqCst);
+        m.resume(id).unwrap();
+        assert_eq!(wait().state, DownloadState::Failed);
+        assert_eq!(std::fs::read(&file).unwrap(), b"old");
+
+        gone.store(false, Ordering::SeqCst);
+        m.resume(id).unwrap();
+        let done = wait();
+        assert_eq!(done.state, DownloadState::Completed, "{:?}", done.error);
+        assert_eq!(std::fs::read(&file).unwrap(), b"mine");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    /// KGet stops right after the two files swap names, in the job's thread.
+    /// The same link asked again must not continue the first file.
+    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
+    #[test]
+    fn a_job_stopped_during_the_swap_continues_no_other_file() {
+        use crate::place::tests::{Moment, on};
+        let body = vec![b'm'; 300_000];
+        for engine in ["http", "webdav", "turbo", "ftp"] {
+            let u = match engine {
+                "ftp" => ftp_site(body.clone()),
+                _ => {
+                    let sent = body.clone();
+                    site(move |_| (sent.clone(), None), |_| {})
+                }
+            };
+            let (s, dir) = service();
+            let file = dir.path().join("f.bin");
+            std::fs::write(&file, "old").unwrap();
+            on(Moment::Swapped, &file, || {
+                std::panic::resume_unwind(Box::new("stopped"))
+            });
+            for state in [DownloadState::Failed, DownloadState::Completed] {
+                let mut p = with_engine(engine, format!("{u}/f.bin"));
+                p["overwrite"] = "overwrite".into();
+                let id = s.handle("submit", p).unwrap()["id"].as_u64().unwrap();
+                let m = &s.inner.manager;
+                let done = m.wait(id, Some(Duration::from_secs(20))).unwrap();
+                assert_eq!(done.state, state, "{engine}: {:?}", done.error);
+                assert!(std::fs::read(&file).unwrap() == body, "{engine}, {state}");
+            }
+            let left: Vec<_> = (std::fs::read_dir(dir.path()).unwrap())
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect();
+            assert!(!left.iter().any(|n| n.ends_with(".swap")), "{left:?}");
+        }
+    }
+
     /// Another program takes the name of the first job, and the second one has
     /// the next name but wrote nothing yet: that one is not free either.
     #[test]

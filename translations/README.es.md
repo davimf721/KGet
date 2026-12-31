@@ -475,6 +475,11 @@ guarda en `daemon.download_dir` (por defecto `~/Downloads`); los clientes no pue
 Windows). Consulta [docs/ARCHITECTURE.md](../docs/ARCHITECTURE.md#daemon-and-mcp) para el protocolo y el modelo de
 seguridad.
 
+Un trabajo de la cola nunca escribe sobre un archivo que no le mandaron reemplazar, ni sobre uno que otro programa crea
+mientras termina: la descarga recibe un nombre libre, como `archivo (1).iso`. En discos que no renombran en un solo
+paso (exFAT y FAT32 en macOS) queda un caso: otro programa que escriba sobre el nombre final en el último instante
+pierde su archivo.
+
 ### Uso desde agentes de IA (MCP)
 
 ```bash
