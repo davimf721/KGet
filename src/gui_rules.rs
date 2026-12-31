@@ -775,7 +775,6 @@ mod tests {
         }
     }
 
-    /// Editing a rule in the app keeps its `run` command (KGE-103 review).
     #[test]
     fn the_action_has_only_characters_that_egui_draws() {
         let mut rule = rule("ISOs");
@@ -788,6 +787,7 @@ mod tests {
         assert_eq!(action_text(&rule), "tags=linux,iso");
     }
 
+    /// Editing a rule in the app keeps its `run` command (KGE-103 review).
     #[test]
     fn editing_a_rule_keeps_its_command() {
         let mut original = rule("Notify");
