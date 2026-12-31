@@ -222,6 +222,14 @@ fn paused_and_resumed(url: &str, asked: &AtomicUsize) {
     pause("first");
     let first = files(dir.path());
     assert_eq!(first.len(), 1, "{:?}", first.keys());
+    // The paused job has its recording, with the size.
+    let info = m.get(id).unwrap();
+    let (name, content) = first.iter().next().unwrap();
+    if name.ends_with(".mp4") {
+        let path = info.path.clone().unwrap_or_default();
+        assert!(path.ends_with(name.as_str()), "{path} is not {name}");
+        assert_eq!(info.progress.bytes, content.len() as u64);
+    }
 
     m.resume(id).unwrap();
     followed("resumed");
@@ -243,6 +251,13 @@ fn paused_and_resumed(url: &str, asked: &AtomicUsize) {
         .cloned()
         .collect();
     assert_eq!(runs.len(), 2, "{named:?}");
+    // Where the test may not be skipped (CI), it may not check nothing
+    // either: with every recording left as a `.part`, the loop is empty.
+    assert!(
+        !closed.is_empty() || std::env::var_os("KGET_LIVE_TEST_REQUIRED").is_none(),
+        "no recording was closed: {:?}",
+        both.keys()
+    );
     for name in &closed {
         assert!(
             named.contains(name),

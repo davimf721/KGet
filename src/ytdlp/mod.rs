@@ -478,16 +478,24 @@ pub fn parse_ytdlp_line(line: &str) -> VideoEvent {
 /// is cancelled, before they are stopped at once.
 const STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// For a live stream alone, the field `kget_live` gets the second in which
-/// the recording started; no other video has the field.
-const LIVE_START: &str = "%(is_live&live|)s%(epoch>%S)s:^live(?P<kget_live>.+)$";
+/// The name of the file: the title, and for a live stream the field that
+/// [`live_name`] makes.
+const OUTPUT_TEMPLATE: &str = "%(kget_name,title)s.%(ext)s";
 
-/// The name of the file. yt-dlp puts the date and the minute in the title of
-/// a live stream, and takes a file that already has the name for the whole
-/// video: a stream that was paused and recorded again in the same minute
-/// ended as complete, with the first recording alone. With the second in
-/// the name, each recording of a live stream has a file of its own.
-const OUTPUT_TEMPLATE: &str = "%(title)s%(kget_live&_{}|)s.%(ext)s";
+/// The `--parse-metadata` argument that, for a live stream alone, sets the
+/// field `kget_name` to the title with the date and time `now`, to the second.
+///
+/// yt-dlp puts the date and the minute in the title of a live stream, and
+/// takes a file that already has the name for the whole video: a stream that
+/// was paused and recorded again in the same minute ended as complete, with
+/// the first recording alone. With the second, each recording has a file of
+/// its own. The whole date and time come from this one reading of the clock
+/// (the plain title is `fulltitle`): a minute from yt-dlp and a second read
+/// later could name two recordings alike at the turn of a minute.
+fn live_name(now: chrono::DateTime<chrono::Local>) -> String {
+    let stamp = now.format("%Y-%m-%d %H_%M_%S");
+    format!("%(is_live&live|)s%(fulltitle)s {stamp}:(?s)^live(?P<kget_name>.+)$")
+}
 
 /// Download a video URL using yt-dlp and return the path of the saved file.
 ///
@@ -540,7 +548,7 @@ where
     cmd.arg("-f")
         .arg(format)
         .arg("--parse-metadata")
-        .arg(LIVE_START)
+        .arg(live_name(chrono::Local::now()))
         .arg("-o")
         .arg(&template)
         .arg("--no-playlist")
@@ -679,6 +687,29 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The date and time of a live recording's name are one reading of
+    /// the clock: the minute cannot be of one moment and the second of
+    /// another, which named two recordings alike at the turn of a minute.
+    #[test]
+    fn the_name_of_a_live_recording_is_one_reading_of_the_clock() {
+        use chrono::TimeZone;
+        let at = |h, m, s| {
+            chrono::Local
+                .with_ymd_and_hms(2026, 12, 31, h, m, s)
+                .unwrap()
+        };
+        let name = live_name(at(17, 21, 59));
+        let (from, to) = name.split_once(':').unwrap();
+        assert_eq!(from, "%(is_live&live|)s%(fulltitle)s 2026-12-31 17_21_59");
+        assert_eq!(to, "(?s)^live(?P<kget_name>.+)$");
+        // A second later, in the next minute, and a minute earlier.
+        assert!(live_name(at(17, 22, 0)).contains(" 2026-12-31 17_22_00:"));
+        assert_ne!(live_name(at(17, 21, 0)), live_name(at(17, 22, 0)));
+        // The minute that yt-dlp puts in the title is not in the name.
+        assert!(!OUTPUT_TEMPLATE.contains("%(title)s%("));
+        assert!(OUTPUT_TEMPLATE.starts_with("%(kget_name,title)s"));
+    }
 
     #[test]
     fn parses_progress_and_saved_lines() {

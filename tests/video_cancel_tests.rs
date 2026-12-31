@@ -38,13 +38,13 @@ unsafe extern "C" {
 
 fn stay(dir: &PathBuf, ffmpeg: bool) {
     let only_ffmpeg = dir.join("apart").exists() || dir.join("errors").exists();
-    #[cfg(unix)]
     let closes = !ffmpeg && dir.join("closes").exists();
+    #[cfg(unix)]
     if dir.join("stubborn").exists() || (ffmpeg && only_ffmpeg) || closes {
         // SIGINT (2) is ignored (SIG_IGN is 1).
         unsafe { signal(2, 1) };
     }
-    let _ = (dir, ffmpeg, only_ffmpeg);
+    let _ = (dir, ffmpeg, only_ffmpeg, closes);
 }
 
 fn main() {
@@ -203,6 +203,15 @@ fn a_paused_recording_is_in_the_history() {
     });
     assert_eq!(state, Some(DownloadState::Paused));
 
+    // The job has the file, as the queue and the apps show it.
+    let info = m.get(id).unwrap();
+    let recording = dir.path().join("recording.mp4");
+    assert_eq!(
+        info.path.as_deref().map(Path::new),
+        Some(recording.as_path())
+    );
+    assert_eq!((info.progress.bytes, info.kept_existing), (5, Some(false)));
+
     let runs = wait_for(Duration::from_secs(5), || {
         let query = HistoryQuery::new().status(EntryStatus::Cancelled);
         Some(DownloadHistory::query(&query).unwrap()).filter(|runs| !runs.is_empty())
@@ -214,17 +223,24 @@ fn a_paused_recording_is_in_the_history() {
 }
 
 /// Each recording of a live stream gets a file of its own: yt-dlp is asked
-/// for the second of the start in the name, for a live stream alone.
+/// for a name with the date and time to the second, for a live stream alone,
+/// and all of it from one reading of the clock.
 fn the_name_of_a_live_recording_has_its_second(dir: &Path) {
     let args = std::fs::read_to_string(dir.join("args")).unwrap();
     let args: Vec<&str> = args.lines().collect();
     let after = |flag: &str| args[args.iter().position(|a| *a == flag).unwrap() + 1];
+    let (from, to) = after("--parse-metadata").split_once(':').unwrap();
+    assert_eq!(to, "(?s)^live(?P<kget_name>.+)$");
+    let stamp = from
+        .strip_prefix("%(is_live&live|)s%(fulltitle)s ")
+        .unwrap();
+    let digits: String = stamp
+        .chars()
+        .map(|c| if c.is_ascii_digit() { '0' } else { c })
+        .collect();
+    assert_eq!(digits, "0000-00-00 00_00_00", "{stamp}");
     assert!(
-        after("--parse-metadata").contains("is_live")
-            && after("--parse-metadata").contains("kget_live")
-    );
-    assert!(
-        after("-o").ends_with("%(title)s%(kget_live&_{}|)s.%(ext)s"),
+        after("-o").ends_with("%(kget_name,title)s.%(ext)s"),
         "{}",
         after("-o")
     );

@@ -542,6 +542,20 @@ pub(crate) fn run_job_with(
                 // Saved, but its checksum could not be found; or a live
                 // stream that was stopped and closed its recording.
                 named(&path);
+                // The recording that a stopped live stream closed is the
+                // file of the job, as the one of a complete download is:
+                // the queue and the apps show it, with its size.
+                if proto == Protocol::Video
+                    && ctx.cancelled()
+                    && let Ok(meta) = std::fs::metadata(&path)
+                    && meta.is_file()
+                {
+                    reporter.emit(&JsonEvent::Saved {
+                        path: path.to_string_lossy().into_owned(),
+                        bytes: meta.len(),
+                        kept_existing: Some(false),
+                    });
+                }
                 closed = Some(path);
             }
             result.and_then(|outcome| {
@@ -1638,7 +1652,6 @@ impl FinalName {
         crate::guard::lock(&self.checks.as_ref()?.sha256).clone()
     }
 
-    /// The path [`Self::save`] gave.
     /// An engine that names its own file (yt-dlp) says the name it got.
     /// Always false, for a `match` guard that only takes note.
     fn noted(&self, path: &str) -> bool {
@@ -1646,6 +1659,7 @@ impl FinalName {
         false
     }
 
+    /// The path [`Self::save`] gave.
     fn chosen(&self) -> Option<PathBuf> {
         crate::guard::lock(&self.chosen).clone()
     }
