@@ -476,7 +476,7 @@ pub fn parse_ytdlp_line(line: &str) -> VideoEvent {
 
 /// How long yt-dlp and its ffmpeg have to stop by themselves when a download
 /// is cancelled, before they are stopped at once.
-const STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+const STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Download a video URL using yt-dlp and return the path of the saved file.
 ///
