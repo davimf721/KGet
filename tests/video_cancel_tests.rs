@@ -61,7 +61,8 @@ fn main() {
     let template = args.iter().position(|a| a == "-o").map(|i| &args[i + 1]).unwrap();
     let dir = PathBuf::from(template).parent().unwrap().to_path_buf();
     stay(&dir);
-    let mut ffmpeg = Command::new(std::env::current_exe().unwrap())
+    let itself = std::env::current_exe().unwrap();
+    let mut ffmpeg = Command::new(itself)
         .arg("as-ffmpeg")
         .arg(&dir)
         .stdin(Stdio::null())
