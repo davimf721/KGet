@@ -240,10 +240,27 @@ impl Service {
         let thread = std::thread::Builder::new()
             .name("kget-daemon-persist".into())
             .spawn(move || {
+                let mut upkeep = Upkeep::default();
                 while !flag.load(Ordering::SeqCst) {
                     let event = match rx.recv_timeout(Duration::from_millis(200)) {
-                        Ok(ev) => ev,
-                        Err(RecvTimeoutError::Timeout) => continue,
+                        Ok(ev) => {
+                            upkeep.event();
+                            ev
+                        }
+                        Err(RecvTimeoutError::Timeout) => {
+                            // The events stopped: once, not after each one.
+                            let failed = crate::guard::catch(|| {
+                                upkeep.rest(&crate::guard::lock(&store), &manager)
+                            });
+                            if failed.unwrap_or(false) {
+                                // Once for each failure, not for each pause.
+                                logger.warn(
+                                    "the upkeep of jobs.db failed; \
+                                     it is tried again after the next change, and on stop",
+                                );
+                            }
+                            continue;
+                        }
                         Err(RecvTimeoutError::Disconnected) => break,
                     };
                     // A panic while logging or saving one event is logged and
@@ -254,20 +271,7 @@ impl Service {
                         logger.warn(&format!("logging job {} panicked", event.id()));
                     }
                     let result = crate::guard::catch(|| {
-                        let store = crate::guard::lock(&store);
-                        match &event {
-                            JobEvent::Removed { id } => store.delete(*id),
-                            JobEvent::State { id, .. }
-                            | JobEvent::Download {
-                                id,
-                                // Started: it may have got another file name.
-                                event: JsonEvent::Saved { .. } | JsonEvent::Started { .. },
-                            } => match manager.saved(*id) {
-                                Some((info, partial)) => store.save_marked(&info, &partial),
-                                None => Ok(()),
-                            },
-                            JobEvent::Download { .. } => Ok(()),
-                        }
+                        mirror(&crate::guard::lock(&store), &manager, &event)
                     });
                     match result {
                         Ok(Ok(())) => {}
@@ -301,6 +305,7 @@ impl Service {
                     .warn(&format!("cannot save job {}: {e}", info.id));
             }
         }
+        let _ = store.tidy();
     }
 
     /// Answer one method call.
@@ -1346,6 +1351,52 @@ fn redact_urls_in(text: &str) -> String {
         .join(" ")
 }
 
+/// The upkeep of the store's file, done when no event came for a moment: many
+/// changes in a row are followed by one upkeep, and one that failed (the
+/// disk is full) is not tried again at every pause, five times a second, but
+/// after the next event. The stop of the daemon tries in any case.
+#[derive(Default)]
+struct Upkeep {
+    failed: bool,
+}
+
+impl Upkeep {
+    fn event(&mut self) {
+        self.failed = false;
+    }
+
+    /// Put the file in order when the queue has nothing left to do: the
+    /// upkeep disturbs no download then. True when it failed just now.
+    fn rest(&mut self, store: &JobStore, manager: &JobManager) -> bool {
+        if self.failed || !manager.wait_idle(Some(Duration::ZERO)) {
+            return false;
+        }
+        self.failed = !store.tidy();
+        self.failed
+    }
+}
+
+/// Write what `event` changed to the store.
+fn mirror(
+    store: &JobStore,
+    manager: &JobManager,
+    event: &JobEvent,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    match event {
+        JobEvent::Removed { id } => store.delete(*id),
+        JobEvent::State { id, .. }
+        | JobEvent::Download {
+            id,
+            // Started: it may have got another file name.
+            event: JsonEvent::Saved { .. } | JsonEvent::Started { .. },
+        } => match manager.saved(*id) {
+            Some((info, partial)) => store.save_marked(&info, &partial),
+            None => Ok(()),
+        },
+        JobEvent::Download { .. } => Ok(()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
 
@@ -1402,6 +1453,79 @@ mod tests {
     }
     use super::*;
     use crate::runner::RunContext;
+
+    /// The upkeep of the file comes once the events stopped, whatever the
+    /// last one was, and once for many: a removal is not followed by its own.
+    #[test]
+    fn the_upkeep_comes_once_after_many_removals() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = JobStore::open(dir.path().join("jobs.db")).unwrap();
+        let m = JobManager::new(crate::Config::default());
+        let job = |id: u64, state: &str| -> JobInfo {
+            serde_json::from_value(json!({
+                "id": id,
+                "job": { "url": "http://me:pw@127.0.0.1:9/f.bin" },
+                "protocol": "http",
+                "state": state,
+                "created_at": 1,
+                "progress": crate::jobs::JobProgress::default(),
+                "handed_off": false,
+            }))
+            .unwrap()
+        };
+        // A job that has not completed is saved as it is.
+        for id in 1..=400 {
+            store.save(&job(id, "paused")).unwrap();
+        }
+        assert_eq!(store.upkeep(), (false, 0));
+
+        for id in 1..=400 {
+            mirror(&store, &m, &JobEvent::Removed { id }).unwrap();
+        }
+        assert!(store.load_all().unwrap().is_empty());
+        assert_eq!(store.upkeep(), (true, 0), "an upkeep for each removal");
+        let mut upkeep = Upkeep::default();
+        assert!(!upkeep.rest(&store, &m));
+        assert_eq!(store.upkeep(), (false, 1));
+        // Nothing changed since: nothing to do.
+        assert!(!upkeep.rest(&store, &m));
+        assert_eq!(store.upkeep(), (false, 1));
+
+        // The same after a change of state; and not while a job is waited for.
+        assert!(m.restore(job(500, "completed")));
+        let changed = JobEvent::State {
+            id: 500,
+            state: DownloadState::Completed,
+            error: None,
+        };
+        store.save(&job(500, "paused")).unwrap();
+        mirror(&store, &m, &changed).unwrap();
+        upkeep.event();
+        assert_eq!(store.upkeep(), (true, 1));
+        assert!(!upkeep.rest(&store, &m));
+        assert_eq!(store.upkeep(), (false, 2));
+
+        // An upkeep that fails (a full disk) says so once and is not tried
+        // again at every pause: after the next event, and when the store is
+        // closed.
+        store.refuse_upkeeps(4);
+        store.save(&job(500, "paused")).unwrap();
+        mirror(&store, &m, &changed).unwrap();
+        upkeep.event();
+        let said: Vec<bool> = (0..50).map(|_| upkeep.rest(&store, &m)).collect();
+        assert_eq!(said.iter().filter(|failed| **failed).count(), 1);
+        assert!(said[0]);
+        assert_eq!(store.upkeep(), (true, 3), "tried again without an event");
+        upkeep.event();
+        assert!(
+            upkeep.rest(&store, &m),
+            "the next event lets it try, and it fails again"
+        );
+        assert_eq!(store.upkeep(), (true, 4));
+        upkeep.event();
+        assert!(!upkeep.rest(&store, &m));
+        assert_eq!(store.upkeep(), (false, 5));
+    }
 
     fn service() -> (Service, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();

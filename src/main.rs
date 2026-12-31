@@ -155,6 +155,11 @@ struct Args {
     #[arg(long = "seed-time", value_name = "DURATION")]
     seed_time: Option<String>,
 
+    /// Torrent: give up after this long without any data (e.g. 30m, 2h; bare number = minutes;
+    /// 0 = wait forever). Default: 10m with nothing downloaded, 60m with some data
+    #[arg(long = "torrent-stall-timeout", value_name = "DURATION")]
+    torrent_stall_timeout: Option<String>,
+
     /// Expected SHA256 hash for automatic verification after download
     #[arg(long = "sha256")]
     sha256: Option<String>,
@@ -1046,6 +1051,12 @@ impl Args {
         };
         job.dedupe = self.dedupe;
         job.torrent = self.torrent_options()?;
+        job.torrent_stall_timeout_secs = self
+            .torrent_stall_timeout
+            .as_deref()
+            .map(kget::torrent::selection::parse_duration_secs)
+            .transpose()
+            .map_err(|e| format!("--torrent-stall-timeout: {e}"))?;
         job.http_version = self.http_version;
         job.auto_referer = self.no_auto_referer.then_some(false);
         Ok(job)
@@ -1078,6 +1089,17 @@ impl Args {
 // Entry point
 // ============================================================================
 
+/// What the terminal shows for an error: its line, and after it what only
+/// the command line can say (the message of a torrent that got no data
+/// names no option, because the apps show it as it is).
+fn error_lines(e: &(dyn Error + 'static)) -> Vec<String> {
+    let mut lines = vec![format!("Error: {}", redact_urls_in_text(&e.to_string()))];
+    if e.is::<kget::torrent::Stalled>() {
+        lines.push(kget::torrent::Stalled::HINT.to_string());
+    }
+    lines
+}
+
 fn main() {
     let code = match real_main() {
         Ok(code) => code,
@@ -1086,7 +1108,9 @@ fn main() {
                 eprintln!("Download cancelled; run the same command again to resume.");
                 130
             } else {
-                eprintln!("Error: {}", redact_urls_in_text(&e.to_string()));
+                for line in error_lines(e.as_ref()) {
+                    eprintln!("{line}");
+                }
                 1
             }
         }
@@ -1413,6 +1437,16 @@ fn run_cli(args: &Args, config: Config) -> Result<i32, BoxError> {
     // Ask for missing passwords on the terminal (never in --jsonl mode).
     ctx.credential_prompts = true;
 
+    if args.via_daemon && args.torrent_stall_timeout.is_some() {
+        // The daemon has no such parameter yet: without this, the option
+        // would be dropped, and "0" would still give up after ten minutes.
+        return Err(format!(
+            "--torrent-stall-timeout does not reach the daemon with --via-daemon; \
+             set {} where the daemon starts instead",
+            kget::torrent::STALL_TIMEOUT_ENV
+        )
+        .into());
+    }
     if args.glob && args.via_daemon && args.batch.is_some() {
         return Err("--glob with --via-daemon takes one URL, not a --batch file".into());
     }
@@ -1598,6 +1632,23 @@ fn detach_owned_console() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The hint of the command line comes after the line of the error, and
+    /// only for the error it is about.
+    #[test]
+    fn the_hint_of_a_stalled_torrent_comes_after_its_error() {
+        let stalled: BoxError = Box::new(kget::torrent::Stalled {
+            secs: 600,
+            has_data: false,
+        });
+        let lines = error_lines(stalled.as_ref());
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[0].starts_with("Error: No data from any peer for 10 min"));
+        assert!(lines[1].contains("--torrent-stall-timeout"));
+
+        let other: BoxError = "no such file".into();
+        assert_eq!(error_lines(other.as_ref()), ["Error: no such file"]);
+    }
 
     fn parse(args: &[&str]) -> Args {
         Args::try_parse_from(std::iter::once("kget").chain(args.iter().copied()))

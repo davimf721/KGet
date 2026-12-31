@@ -75,7 +75,7 @@
     "config_unreadable", "config_unknown_key", "config_invalid_value", "config_write_failed",
     "update_not_app", "update_move_app", "update_check_failed", "update_failed", "update_manual",
     "update_no_permission", "update_bad_checksum", "update_no_pkexec",
-    "confirmation_required", "paused", "removed"
+    "confirmation_required", "paused", "removed", "torrent_stalled"
   ],
   "zip_preview": {
     "files": "int", "size": "int", "compressed_size": "int", "entries": ["@zip_entry"]

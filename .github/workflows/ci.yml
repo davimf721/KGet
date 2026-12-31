@@ -28,8 +28,12 @@ jobs:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     # Time limits in this file are several times the slowest run seen: they are
-    # there to end a job that hangs, not a slow one.
-    timeout-minutes: 60
+    # there to end a job that hangs, not a slow one. The jobs that install the
+    # .msi on Windows have less room: there the runner itself disappears now and
+    # then, and the limits of the steps do nothing. GitHub notices by itself only
+    # after some 50 minutes; the job's limit ends the wait sooner. Their slowest
+    # good runs took 23 (this one), 20 and 15 minutes.
+    timeout-minutes: ${{ matrix.os == 'windows-latest' && 35 || 60 }}
     # KGET_CONFIG_DIR is not set here on purpose: with KGET_TEST, a test that
     # would open the real configuration of a developer stops and fails.
     steps:
@@ -143,8 +147,9 @@ jobs:
         timeout-minutes: 15
         shell: pwsh
         run: ./scripts/test-windows-installer.ps1 -Msi installer/KGet-ci.msi -UpgradeMsi installer/KGet-ci-9.9.9.msi -UpgradeVersion 9.9.9 -LogDir "$env:RUNNER_TEMP/msiexec-logs"
+      # Also when the job reaches its limit, which counts as cancelled.
       - name: Keep the msiexec logs
-        if: failure() && runner.os == 'Windows'
+        if: (failure() || cancelled()) && runner.os == 'Windows'
         uses: actions/upload-artifact@v4
         with:
           name: msiexec-logs-${{ github.run_attempt }}
@@ -210,7 +215,7 @@ jobs:
     needs: windows-update-changes
     if: needs.windows-update-changes.outputs.changed == 'true'
     runs-on: windows-latest
-    timeout-minutes: 45
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -248,7 +253,7 @@ jobs:
     needs: windows-update-changes
     if: needs.windows-update-changes.outputs.changed == 'true'
     runs-on: windows-latest
-    timeout-minutes: 60
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

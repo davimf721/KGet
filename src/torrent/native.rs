@@ -824,6 +824,15 @@ impl NativeTorrentDownloader {
             }
             reported.stall = watch.stall(Instant::now()).filter(|_| !finished);
             self.report(&stats, ctx, &mut reported);
+            let has_data = stats.progress_bytes > 0;
+            if !finished
+                && !is_checking(&stats)
+                && let Some(secs) = watch.overdue(has_data, Instant::now())
+            {
+                let stalled = crate::torrent::Stalled { secs, has_data };
+                ctx.progress_bar.abandon_with_message(stalled.to_string());
+                return Err(Box::new(stalled));
+            }
 
             if finished {
                 break;
@@ -1107,6 +1116,9 @@ pub fn download_magnet_native(
     downloader.stats_cb = opts.on_stats;
     downloader.set_selection(opts.selection);
     downloader.set_seed_limits(opts.seed);
+    if let Some(secs) = crate::torrent::stall_timeout() {
+        downloader.stall_limits.give_up_after(secs);
+    }
 
     if let Some(status) = callbacks.status {
         downloader.set_status_callback(move |s| status(s));
@@ -1575,6 +1587,72 @@ mod tests {
         let told = std::mem::take(&mut *told.lock().unwrap());
         assert_eq!(told.last().unwrap().downloaded, 150_000);
         (time, announces, told)
+    }
+
+    /// A `.torrent` file that nobody has does not stay at 0% for ever: after
+    /// the time without a byte it ends with an error of its own, which says
+    /// that it may be tried again, and nothing in the folder is removed.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_torrent_that_gets_no_data_gives_up() {
+        let shared = tempfile::tempdir().unwrap();
+        let (seeder, torrent) = seeder(shared.path(), false).await;
+        // Nobody has it any more, and the file names no tracker.
+        seeder.stop().await;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("mine.txt"), "mine").unwrap();
+        let file = dir.path().join("t.torrent");
+        std::fs::write(&file, &torrent.bytes).unwrap();
+        let session = session_on_free_port(dir.path(), &[0], local_options)
+            .await
+            .unwrap();
+        let mut downloader = NativeTorrentDownloader::new(
+            file.to_string_lossy().into_owned(),
+            dir.path().to_string_lossy().into_owned(),
+            true,
+            ProxyConfig::default(),
+            Optimizer::new(),
+        );
+        downloader.stall_limits.give_up_after(3);
+        let (handle, keeps_peers) = downloader.add_torrent(&session).await.unwrap();
+        downloader.wait_for_metadata(&handle).await.unwrap();
+        let ctx = LoopCtx {
+            name: "t",
+            file_infos: &downloader.extract_file_infos(&handle),
+            selected: None,
+            progress_bar: &indicatif::ProgressBar::hidden(),
+            keeps_peers,
+        };
+        let download = downloader.run_download_loop(&session, &handle, &ctx);
+        let error = tokio::time::timeout(Duration::from_secs(30), download)
+            .await
+            .expect("the download stayed at 0%")
+            .unwrap_err();
+        session.stop().await;
+
+        let stalled = error.downcast_ref::<crate::torrent::Stalled>().unwrap();
+        assert!(
+            !stalled.has_data && (3..20).contains(&stalled.secs),
+            "{stalled:?}"
+        );
+        let (code, retryable) = crate::runner::error_code(error.as_ref(), false);
+        assert_eq!((code.as_str(), retryable), ("torrent_stalled", true));
+        // The apps show the message as it is, and they have no options.
+        let message = error.to_string();
+        assert!(
+            !message.contains("--") && message.contains(" s: "),
+            "{message}"
+        );
+        assert!(message.ends_with("try again to continue."), "{message}");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("mine.txt")).unwrap(),
+            "mine"
+        );
+        assert!(file.exists());
+
+        // 0 waits for ever: the limits are off.
+        let mut limits = Limits::default();
+        limits.give_up_after(0);
+        assert!(limits.give_up_empty.is_none() && limits.give_up.is_none());
     }
 
     /// librqbit waits for the silent peer; KGet connects to it again and says
