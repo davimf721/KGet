@@ -283,7 +283,8 @@ kget --ytdlp --quality audio https://www.youtube.com/watch?v=dQw4w9WgXcQ
 ```
 
 yt-dlp se busca en `PATH` y después en `/opt/homebrew/bin`, `/usr/local/bin`, `/opt/local/bin` y `~/.local/bin` (así la
-app de macOS encuentra el de Homebrew cuando se abre desde el Dock). Define `KGET_YTDLP_PATH=/ruta/a/yt-dlp` para usar un
+app de macOS encuentra el de Homebrew cuando se abre desde el Dock). En Windows, después de `PATH` se
+busca en las carpetas de winget, Scoop, Chocolatey, pipx y `pip --user`. Define `KGET_YTDLP_PATH=/ruta/a/yt-dlp` para usar un
 binario específico. ffmpeg, que yt-dlp necesita para unir el video y el audio de los mejores formatos, se busca en
 `KGET_FFMPEG_PATH`, después en la carpeta de ese yt-dlp y después en los mismos lugares. Sin él, KGet descarga un formato
 que ya viene en un solo archivo, que puede tener menor calidad. El daemon y las apps buscan ffmpeg una sola vez, así que
@@ -475,6 +476,11 @@ guarda en `daemon.download_dir` (por defecto `~/Downloads`); los clientes no pue
 `daemon.allow_outside_download_dir` esté activo. Escucha en un socket Unix `0600` (TCP de loopback con token en
 Windows). Consulta [docs/ARCHITECTURE.md](../docs/ARCHITECTURE.md#daemon-and-mcp) para el protocolo y el modelo de
 seguridad.
+
+Un trabajo de la cola nunca escribe sobre un archivo que no le mandaron reemplazar, ni sobre uno que otro programa crea
+mientras termina: la descarga recibe un nombre libre, como `archivo (1).iso`. En discos que no renombran en un solo
+paso (exFAT y FAT32 en macOS) queda un caso: otro programa que escriba sobre el nombre final en el último instante
+pierde su archivo.
 
 ### Uso desde agentes de IA (MCP)
 

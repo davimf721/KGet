@@ -393,9 +393,10 @@ impl SftpDownloader {
             )
             .into());
         }
-        let name = self.final_name.as_ref();
-        let final_path = name.map_or(final_path.clone(), |n| n.choose(&final_path));
-        std::fs::rename(&part, &final_path)?;
+        let final_path = match &self.final_name {
+            Some(name) => name.save(&part, &final_path)?,
+            None => std::fs::rename(&part, &final_path).map(|()| final_path)?,
+        };
         if let Some(cb) = &self.progress_callback {
             cb(downloaded, Some(downloaded));
         }

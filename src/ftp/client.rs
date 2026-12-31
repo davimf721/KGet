@@ -341,11 +341,10 @@ impl FtpDownloader {
         if let Some(cb) = &cb {
             cb(downloaded, Some(downloaded));
         }
-        let name = self.final_name.as_ref();
-        std::fs::rename(
-            &part,
-            name.map_or(final_path.clone(), |n| n.choose(&final_path)),
-        )?;
+        match &self.final_name {
+            Some(name) => drop(name.save(&part, &final_path)?),
+            None => std::fs::rename(&part, &final_path)?,
+        }
 
         progress.finish();
         print("Download completed successfully!", self.quiet_mode);

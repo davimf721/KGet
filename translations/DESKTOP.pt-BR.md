@@ -57,7 +57,7 @@ e `xdg-utils` (para abrir arquivos e pastas).
 
 ## A janela principal
 
-<!-- SCREENSHOT: desktop-sidebar.png: the sidebar with the filters, Rules & Tags, Settings and the queue status at the bottom -->
+<img src="../docs/images/desktop-sidebar.png" alt="A barra lateral: os filtros com as contagens, Rules &amp; Tags, Settings e o estado da fila" width="180">
 
 A barra lateral, à esquerda, tem:
 
@@ -146,7 +146,7 @@ Os padrões foram contribuição de [yehia2amer](https://github.com/yehia2amer)
 
 ## Os cards de download
 
-<!-- SCREENSHOT: desktop-cards.png: cards in several states (downloading with the speed graph, completed with SHA256, failed with its error) -->
+![Cards de download: baixando com o gráfico de velocidade, concluído com o SHA256, com falha e o erro, e pausado](../docs/images/desktop-cards.png)
 
 Cada download é um card com o nome, o tipo (TORRENT, ISO, TURBO), o estado e o link. Um download em andamento
 mostra a barra de progresso, a porcentagem, um pequeno gráfico de velocidade, a velocidade e o tempo restante. Os
@@ -173,7 +173,7 @@ O **Start** da linha de adicionar adia um download: o card diz "Starts 03:00" (Q
 até lá. Um download agendado que volta [depois de reiniciar](#downloads-inacabados-depois-de-reiniciar) aparece como
 Paused: o Resume mantém o horário se ele ainda não chegou.
 
-<!-- SCREENSHOT: desktop-bandwidth.png: the bottom of the sidebar with a limit, its profile and the Metered network switch -->
+<img src="../docs/images/desktop-bandwidth.png" alt="A parte de baixo da barra lateral: limite de 2.0 MB/s do perfil Daytime, quando ele muda e a opção Metered network" width="180">
 
 O pé da barra lateral mostra o limite de velocidade em vigor: "No speed limit", "Limit 2.0 MB/s" com o perfil por
 horário em vigor, e quando ele muda da próxima vez. No modo de rede limitada, mostra "Metered network: 256 KB/s" ou
@@ -190,7 +190,7 @@ No Windows, e nos desktops Linux com bandeja, o KGet põe um ícone na bandeja d
 downloads estão ativos e tem **Open KGet**, **Pause All** e **Quit KGet**; um clique com o botão esquerdo abre a
 janela.
 
-<!-- SCREENSHOT: desktop-tray.png: the tray menu with the active count, Open KGet, Pause All and Quit KGet -->
+![O menu da bandeja no Xfce: 2 downloads ativos, Open KGet, Pause All e Quit KGet](../docs/images/desktop-tray.png)
 
 Fechar a janela então mantém o KGet rodando na bandeja, e os downloads continuam (uma notificação avisa na primeira
 vez). **Quit KGet** encerra o app. Quando os downloads rodam no app e algum está em andamento ou na fila, o app
@@ -203,10 +203,11 @@ O app mostra uma notificação do sistema quando um download termina ou falha.
 
 ## Histórico
 
-<!-- SCREENSHOT: desktop-history.png: the history with the search field and More Filters open -->
+![O histórico com o campo de busca e os filtros extras abertos](../docs/images/desktop-history.png)
 
 **History**, na barra lateral, lista os downloads registrados, do mais novo ao mais antigo, com os filtros do
-`kget --history`. Mostra no máximo 500 de cada vez e avisa "(first 500 shown)" quando há mais.
+`kget --history`. Os horários são os do relógio do computador. Mostra no máximo 500 de cada vez e avisa "(first 500
+shown)" quando há mais.
 
 - um campo de busca (URL ou nome do arquivo) e o estado (Completed, Failed, Cancelled, Handed off);
 - a ordem: mais novos, mais antigos, maiores, menores, nome, mais rápidos;
@@ -235,7 +236,7 @@ arquivo ocupa o tamanho cheio, então escolha uma pasta em outro sistema de arqu
 não escolhidos podem ser apagados quando o download e o compartilhamento terminarem: a peça dividida é necessária para
 semear ou conferir o torrent de novo.
 
-<!-- SCREENSHOT: desktop-torrent-files.png: the Choose Files window with some files ticked -->
+![A janela Choose Files com alguns arquivos do torrent marcados](../docs/images/desktop-torrent-files.png)
 
 O card de um torrent em andamento mostra os peers, a velocidade de envio e a proporção. **Swarm** abre os detalhes
 (**Hide Swarm** os fecha): peers, seeders e leechers, velocidades, baixado e enviado, proporção, tempo semeando,
@@ -251,7 +252,7 @@ apertar nada.
 **Rules & Tags** mostra e muda as regras inteligentes, como o `kget --rules`. Elas separam os downloads em pastas e
 põem tags por domínio, extensão, categoria, protocolo, tipo MIME, padrão de URL ou tamanho.
 
-<!-- SCREENSHOT: desktop-rules.png: the rules list and the New rule form -->
+![A lista de regras e o formulário New rule](../docs/images/desktop-rules.png)
 
 - **Organize downloads** liga ou desliga as regras; **Built-in rules** liga as regras que vêm com o KGet, listadas
   abaixo das suas e aplicadas depois delas.
@@ -279,7 +280,7 @@ marcador no lugar do programa, um tempo limite sem comando.
 
 ## Settings
 
-<!-- SCREENSHOT: desktop-settings.png: the Settings tab -->
+![A aba Settings](../docs/images/desktop-settings.png)
 
 **Settings** reúne configurações que a linha de comando salva com `kget --save-config`, e duas do próprio app:
 
@@ -309,7 +310,7 @@ configurações; com o daemon, veja [Usar o app com o daemon](#usar-o-app-com-o-
 Quando um servidor recusa o login (ou pede um), o download falha e abre a janela **Log In**: digite usuário e senha
 e aperte **Log In**, e o download começa de novo com eles. O botão **Log In** do card abre a janela de novo.
 
-<!-- SCREENSHOT: desktop-login.png: the Log In window with a user name filled in and the keychain box -->
+![A janela Log In com um usuário preenchido e a opção do keychain](../docs/images/desktop-login.png)
 
 - **Save the password in the system keychain** guarda a senha (no Gerenciador de Credenciais do Windows, ou no
   Secret Service no Linux) depois que o servidor a aceita. Usa a mesma entrada do `kget --credentials add`, como
@@ -358,7 +359,7 @@ Sem o daemon, os downloads rodam no app ("Downloads run in this app") e param qu
 
 ## Quando a fila terminar
 
-<!-- SCREENSHOT: desktop-when-done.png: the When the queue finishes window with Shut down chosen, and the countdown with Cancel -->
+![A janela When the queue finishes com Shut down escolhido e a contagem regressiva com Cancel](../docs/images/desktop-when-done.png)
 
 Com o daemon, o pé da barra lateral diz o que o daemon faz quando não sobrar download na fila, agendado, em
 andamento ou pausado: "When done: nothing", "When done: shut down (once)". **Change** abre a janela **When the queue

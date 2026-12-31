@@ -334,9 +334,10 @@ kget --ytdlp --quality audio https://www.youtube.com/watch?v=dQw4w9WgXcQ
 
 yt-dlp is looked up in `PATH`, then in `/opt/homebrew/bin`, `/usr/local/bin`,
 `/opt/local/bin` and `~/.local/bin` (so the macOS app finds Homebrew installs
-when opened from the Dock). Set `KGET_YTDLP_PATH=/path/to/yt-dlp` to use a
-specific binary. ffmpeg, which yt-dlp needs to join the video and audio of the
-best formats, is looked up in `KGET_FFMPEG_PATH`, then in the folder of that
+when opened from the Dock). On Windows, the folders of winget, Scoop,
+Chocolatey, pipx and `pip --user` are searched after `PATH` instead. Set
+`KGET_YTDLP_PATH=/path/to/yt-dlp` to use a specific binary. ffmpeg, which
+yt-dlp needs to join the video and audio of the best formats, is looked up in `KGET_FFMPEG_PATH`, then in the folder of that
 yt-dlp, then in the same places. Without it, KGet downloads a format that comes
 as one file, which may be lower quality. The daemon and the apps look for
 ffmpeg once, so restart them after installing it.
@@ -368,6 +369,8 @@ kget --via-daemon --at "23:00" -a https://example.com/large-file.iso
 kget --sha256 abc123def456... https://example.com/file.iso
 kget --checksum sha512:9f86d08… https://example.com/file.iso
 kget --checksum-url https://example.com/file.iso.sha256 https://example.com/file.iso
+
+# The file is checked as <file>.part and gets its name only if the checksum is right (HTTP, WebDAV, FTP, SFTP)
 
 # Auto-extract after download
 kget --extract https://example.com/archive.tar.gz
@@ -527,6 +530,10 @@ The daemon keeps a persistent queue (`jobs.db`), runs `daemon.max_concurrent` jo
 `daemon.allow_outside_download_dir` is set. The macOS app saves its download folder, speed limit and yt-dlp path
 in the same `config.json`. It listens on a `0600` Unix socket (loopback TCP with a token on Windows).
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#daemon-and-mcp) for the protocol and security model.
+
+A job of the queue never writes over a file it was not told to replace, even one that another program creates while
+it finishes: the download gets a free name, such as `file (1).iso`. On disks that cannot rename in one step (exFAT and
+FAT32 on macOS), one case is left: another program that writes over the final name in the last instant loses its file.
 
 `kget queue add --at` takes `HH:MM` (the next time the clock shows it) or a local date and time
 (`"2026-12-20 03:00"`). The job waits in the daemon's queue: `kget queue list` shows it as `scheduled` with its start
