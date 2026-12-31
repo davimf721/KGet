@@ -19,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 
 BODY = b"kget keychain test\n" * 1000
 passwords = {}  # user -> password the server takes
@@ -53,6 +54,27 @@ def check(ok, what, detail=""):
     print(f"{'ok  ' if ok else 'FAIL'} {what}" + (f"\n     {detail}" if not ok and detail else ""), flush=True)
 
 
+def wait_for_keyring(env, limit=30):
+    """Wait until the gnome-keyring opened here answers for the Secret Service.
+
+    `gnome-keyring-daemon --daemonize` returns before it unlocks the keychain
+    and takes its name on D-Bus. A kget that comes first makes D-Bus open
+    another gnome-keyring, which has no unlocked keychain, and no password is
+    saved. NameHasOwner only asks; it opens nothing.
+    """
+    ask = ["dbus-send", "--session", "--print-reply", "--dest=org.freedesktop.DBus", "/org/freedesktop/DBus",
+           "org.freedesktop.DBus.NameHasOwner", "string:org.freedesktop.secrets"]
+    end = time.monotonic() + limit
+    while True:
+        done = subprocess.run(ask, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=limit)
+        if done.returncode == 0 and "boolean true" in done.stdout:
+            return
+        if time.monotonic() > end:
+            sys.exit(f"gnome-keyring did not take org.freedesktop.secrets on D-Bus in {limit} s; "
+                     f"last answer (exit {done.returncode}): {done.stdout.strip()}")
+        time.sleep(0.1)
+
+
 def main():
     if len(sys.argv) not in (2, 3) or not os.environ.get("DBUS_SESSION_BUS_ADDRESS"):
         sys.exit(__doc__)
@@ -74,6 +96,7 @@ def main():
         subprocess.run(["gnome-keyring-daemon", "--daemonize", "--unlock", "--components=secrets"],
                        input=b"test", env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                        check=True, timeout=30)
+        wait_for_keyring(env)
 
         def use(program, user):
             """Whether `program` downloads with the password that it finds in the keychain."""
