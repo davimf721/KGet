@@ -237,6 +237,30 @@ fn urls_and_missing_files_are_rejected() {
     assert!(!log.exists());
 }
 
+/// ffmpeg takes the container from the name of the output, so `--remux mp4
+/// -O x.mkv` wrote an mkv without a word.
+#[test]
+fn a_format_that_the_output_name_contradicts_is_rejected() {
+    let dir = with_input("v.ts");
+    let log = dir.path().join("args.log");
+    remux(&dir)
+        .env("FAKE_LOG", &log)
+        .args(["-O", "x.mkv", "v.ts"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("name different formats"))
+        .stderr(predicate::str::contains("--remux mkv"));
+    assert!(!log.exists(), "ffmpeg was started");
+    assert_eq!(files(&dir), ["v.ts"]);
+
+    // The same format in other letters, and a name without an extension,
+    // say nothing against it.
+    for out in ["x.MP4", "plain"] {
+        remux(&dir).args(["-O", out, "v.ts"]).assert().success();
+        assert_eq!(read(&dir, out), "remuxed");
+    }
+}
+
 /// A `.mov` from a camera or a phone has a timecode track (`tmcd`), which is
 /// data: with every track mapped, ffmpeg refuses to write the mp4 and the mkv.
 #[test]

@@ -261,7 +261,11 @@ struct Args {
     extract: bool,
 
     /// Remux a local media file to another container (e.g. mp4, mkv) with ffmpeg, without re-encoding
-    #[arg(long = "remux", value_name = "FORMAT", conflicts_with_all = ["batch", "via_daemon"])]
+    #[arg(
+        long = "remux",
+        value_name = "FORMAT",
+        conflicts_with_all = ["batch", "via_daemon", "preview_zip", "expand_url"]
+    )]
     remux: Option<String>,
 
     /// List the files inside a remote or local ZIP archive without downloading it
@@ -1116,6 +1120,17 @@ fn remux(args: &Args, format: &str) -> Result<i32, BoxError> {
         Some(out) => PathBuf::from(utils::expand_tilde(out)),
         None => input.with_extension(format),
     };
+    // ffmpeg chooses the container from the name of the output: a different
+    // extension there would win over the format, without a word.
+    if let Some(named) = output.extension().map(|e| e.to_string_lossy())
+        && !named.eq_ignore_ascii_case(format)
+    {
+        return Err(format!(
+            "--remux {format} and -O '{}' name different formats; use --remux {named} or an output that ends in .{format}",
+            output.display()
+        )
+        .into());
+    }
     let options = RemuxOptions {
         target_format: format.to_string(),
         faststart: true,
