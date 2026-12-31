@@ -201,33 +201,6 @@ pub(crate) fn stall_timeout() -> Option<u64> {
     })
 }
 
-#[cfg(test)]
-mod stall_timeout_tests {
-    /// The variable is written as the option is; what cannot be read
-    /// changes nothing.
-    #[test]
-    fn the_variable_takes_what_the_option_takes() {
-        let of = super::stall_timeout_of;
-        assert_eq!(of("30m"), Some(1800));
-        assert_eq!(of("5s"), Some(5));
-        assert_eq!(of("2"), Some(120));
-        assert_eq!(of("0"), Some(0));
-        assert_eq!(of("soon"), None);
-        assert_eq!(of(""), None);
-    }
-
-    #[test]
-    fn the_message_counts_seconds_under_a_minute_and_names_no_option() {
-        let text = |secs, has_data| super::Stalled { secs, has_data }.to_string();
-        assert!(text(8, false).starts_with("No data from any peer for 8 s: "));
-        assert!(text(600, false).starts_with("No data from any peer for 10 min: "));
-        assert!(text(600, false).contains("Nothing was downloaded"));
-        assert!(text(3600, true).contains("What was downloaded is kept"));
-        assert!(!text(3600, true).contains("--"));
-        assert!(super::Stalled::HINT.contains("--torrent-stall-timeout"));
-    }
-}
-
 /// The seconds that `value` of [`STALL_TIMEOUT_ENV`] names. One that cannot
 /// be read is told once and changes nothing.
 fn stall_timeout_of(value: &str) -> Option<u64> {
@@ -476,4 +449,31 @@ pub fn download_torrent(
 
     external::open_magnet_in_default_client(magnet)?;
     Ok(TorrentOutcome::HandedOff)
+}
+
+#[cfg(test)]
+mod stall_timeout_tests {
+    /// The variable is written as the option is; what cannot be read
+    /// changes nothing.
+    #[test]
+    fn the_variable_takes_what_the_option_takes() {
+        let of = super::stall_timeout_of;
+        assert_eq!(of("30m"), Some(1800));
+        assert_eq!(of("5s"), Some(5));
+        assert_eq!(of("2"), Some(120));
+        assert_eq!(of("0"), Some(0));
+        assert_eq!(of("soon"), None);
+        assert_eq!(of(""), None);
+    }
+
+    #[test]
+    fn the_message_counts_seconds_under_a_minute_and_names_no_option() {
+        let text = |secs, has_data| super::Stalled { secs, has_data }.to_string();
+        assert!(text(8, false).starts_with("No data from any peer for 8 s: "));
+        assert!(text(600, false).starts_with("No data from any peer for 10 min: "));
+        assert!(text(600, false).contains("Nothing was downloaded"));
+        assert!(text(3600, true).contains("What was downloaded is kept"));
+        assert!(!text(3600, true).contains("--"));
+        assert!(super::Stalled::HINT.contains("--torrent-stall-timeout"));
+    }
 }
