@@ -6001,8 +6001,6 @@ mod tests {
         assert!(link(" https://e.com/a.zip ").is_some());
     }
 
-    /// A torrent that goes on after a pause or a failure does not show why it
-    /// stood still before.
     fn shows(out: &egui::FullOutput, text: &str) -> bool {
         out.shapes.iter().any(|s| match &s.shape {
             egui::Shape::Text(t) => t.galley.text().contains(text),
@@ -6083,6 +6081,8 @@ mod tests {
         assert_eq!(card.total_size, "");
     }
 
+    /// A torrent that goes on after a pause or a failure does not show why it
+    /// stood still before.
     #[test]
     fn an_old_reason_does_not_come_back_with_the_download() {
         let config = TestConfig::new();
