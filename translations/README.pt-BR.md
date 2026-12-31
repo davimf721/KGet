@@ -69,7 +69,7 @@ Agora no crates.io: [![Downloads do KGet no crates.io](https://img.shields.io/cr
 - **Fora da conta:** o Homebrew compila o KGet a partir do código-fonte, que o GitHub não conta. O Scoop baixa os
   programas de Windows acima.
 
-`python3 scripts/download-history.py` atualiza a imagem.
+A imagem é atualizada toda semana.
 
 </details>
 

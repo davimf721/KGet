@@ -71,7 +71,7 @@ Now on crates.io: [![KGet downloads on crates.io](https://img.shields.io/crates/
 - **Not included:** Homebrew builds KGet from the source code, which GitHub does not count. Scoop downloads the
   Windows programs above.
 
-`python3 scripts/download-history.py` updates the picture.
+The picture is updated every week.
 
 </details>
 

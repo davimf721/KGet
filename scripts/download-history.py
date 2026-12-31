@@ -3,13 +3,14 @@
 
     python3 scripts/download-history.py
 
-Needs the GitHub CLI (`gh`), signed in, and the network. Writes:
+.github/workflows/download-history.yml runs it every week and commits the result to main. It needs the
+GitHub CLI (`gh`), signed in, and the network. Writes:
 
     crates-io.csv         downloads per month on crates.io, of KGet and of KelpsGet, its name until May 2025
     github-releases.csv   downloads per release on GitHub, now
     history-light.svg, history-dark.svg   the picture in the three READMEs
 
-crates.io's API has the last 90 days, so run this at least every two months: it counts again the last month of
+crates.io's API has the last 90 days, so it has to run at least every two months: it counts again the last month of
 crates-io.csv, adds the new ones, and stops if days are missing. The older months came from the daily files in
 https://static.crates.io/archive/version-downloads/ (on 2026-12-31 they added up to within 1% of the totals of
 the API; 1 to 5 October 2026 were in neither). GitHub has no history, only one running total per file.
