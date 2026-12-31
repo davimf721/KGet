@@ -199,12 +199,16 @@ impl JobStore {
         Ok(())
     }
 
-    /// Put the file in order: rewrite it with nothing but its rows, and
-    /// empty the write-ahead log. A page that is rearranged keeps, in its
-    /// free space, rows as they were before; the upkeep at the start of the
-    /// daemon removed them only then. Done when the queue has nothing left
-    /// to do and when the daemon stops, and only after a row of a completed
-    /// job was written over or deleted.
+    /// Put the file in order: rewrite it without its free pages and the free
+    /// space inside its pages, and empty the write-ahead log. Until now that
+    /// was done only when the daemon started. Done when the queue has nothing
+    /// left to do and when the daemon stops, and only after a row of a
+    /// completed job was written over or deleted.
+    #[cfg(test)]
+    pub(crate) fn is_untidy(&self) -> bool {
+        self.untidy.load(Ordering::Relaxed)
+    }
+
     pub(crate) fn tidy(&self) {
         if !self.tidies || !self.untidy.swap(false, Ordering::Relaxed) {
             return;
@@ -558,8 +562,9 @@ mod tests {
     /// One queue, all from `seed`: jobs saved as queued, then up to six at
     /// a time go, a step each, to completed. Their rows grow on the way, so
     /// that a page that had four of them has room for three. Returns how many
-    /// times the text of a link is in the files once the store is closed.
-    fn links_left_in_the_files(seed: u64, tidy: bool) -> usize {
+    /// rows are in the files, once the store is closed, besides the current
+    /// ones: what the free space of the pages still holds.
+    fn rows_in_free_space(seed: u64, tidy: bool) -> usize {
         const MARK: &[u8] = b"?token=SEG";
         let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
         let mut rnd = move |n: u64| {
@@ -627,18 +632,14 @@ mod tests {
     }
 
     /// The database is put in order when its last job completes and when it
-    /// is closed: nothing but its rows is in the files then.
+    /// is closed: its pages have no free space with older rows then.
     #[test]
     fn a_closed_database_holds_only_its_rows() {
         assert!(hide_link_secrets(), "the test needs the default setting");
-        let left: usize = (1..=100)
-            .map(|seed| links_left_in_the_files(seed, true))
-            .sum();
+        let left: usize = (1..=100).map(|seed| rows_in_free_space(seed, true)).sum();
         assert_eq!(left, 0);
         // The test can tell: without the upkeep, some of the queues leave it.
-        let without: usize = (1..=100)
-            .map(|seed| links_left_in_the_files(seed, false))
-            .sum();
+        let without: usize = (1..=100).map(|seed| rows_in_free_space(seed, false)).sum();
         assert!(
             without > 0,
             "these queues no longer show what the upkeep is for"

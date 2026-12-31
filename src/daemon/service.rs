@@ -254,28 +254,7 @@ impl Service {
                         logger.warn(&format!("logging job {} panicked", event.id()));
                     }
                     let result = crate::guard::catch(|| {
-                        let store = crate::guard::lock(&store);
-                        match &event {
-                            JobEvent::Removed { id } => store.delete(*id),
-                            JobEvent::State { id, .. }
-                            | JobEvent::Download {
-                                id,
-                                // Started: it may have got another file name.
-                                event: JsonEvent::Saved { .. } | JsonEvent::Started { .. },
-                            } => match manager.saved(*id) {
-                                Some((info, partial)) => {
-                                    let saved = store.save_marked(&info, &partial);
-                                    // Nothing left to do: the upkeep of the
-                                    // file disturbs no download.
-                                    if manager.wait_idle(Some(Duration::ZERO)) {
-                                        store.tidy();
-                                    }
-                                    saved
-                                }
-                                None => Ok(()),
-                            },
-                            JobEvent::Download { .. } => Ok(()),
-                        }
+                        mirror(&crate::guard::lock(&store), &manager, &event)
                     });
                     match result {
                         Ok(Ok(())) => {}
@@ -1355,6 +1334,32 @@ fn redact_urls_in(text: &str) -> String {
         .join(" ")
 }
 
+/// Write what `event` changed to the store, and put the file in order when
+/// the queue has nothing left to do: the upkeep disturbs no download then.
+fn mirror(
+    store: &JobStore,
+    manager: &JobManager,
+    event: &JobEvent,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let done = match event {
+        JobEvent::Removed { id } => store.delete(*id),
+        JobEvent::State { id, .. }
+        | JobEvent::Download {
+            id,
+            // Started: it may have got another file name.
+            event: JsonEvent::Saved { .. } | JsonEvent::Started { .. },
+        } => match manager.saved(*id) {
+            Some((info, partial)) => store.save_marked(&info, &partial),
+            None => Ok(()),
+        },
+        JobEvent::Download { .. } => return Ok(()),
+    };
+    if manager.wait_idle(Some(Duration::ZERO)) {
+        store.tidy();
+    }
+    done
+}
+
 #[cfg(test)]
 mod tests {
 
@@ -1411,6 +1416,51 @@ mod tests {
     }
     use super::*;
     use crate::runner::RunContext;
+
+    /// The upkeep of the file comes after a job is removed too, not only
+    /// after one changes state, when nothing else is left to do.
+    #[test]
+    fn removing_the_last_job_puts_the_file_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = JobStore::open(dir.path().join("jobs.db")).unwrap();
+        let m = JobManager::new(crate::Config::default());
+        let done: JobInfo = serde_json::from_value(json!({
+            "id": 1,
+            "job": { "url": "http://me:pw@127.0.0.1:9/f.bin" },
+            "protocol": "http",
+            "state": "completed",
+            "created_at": 1,
+            "progress": crate::jobs::JobProgress::default(),
+            "handed_off": false,
+        }))
+        .unwrap();
+        // As a version that kept the whole link saved it.
+        store
+            .save(&JobInfo {
+                state: DownloadState::Paused,
+                ..done.clone()
+            })
+            .unwrap();
+        assert!(!store.is_untidy());
+
+        mirror(&store, &m, &JobEvent::Removed { id: 1 }).unwrap();
+        assert!(store.load_all().unwrap().is_empty());
+        assert!(
+            !store.is_untidy(),
+            "the file was left as the removal made it"
+        );
+
+        // The same after a state change, as before.
+        assert!(m.restore(done));
+        let changed = JobEvent::State {
+            id: 1,
+            state: DownloadState::Completed,
+            error: None,
+        };
+        mirror(&store, &m, &changed).unwrap();
+        assert_eq!(store.load_all().unwrap().len(), 1);
+        assert!(!store.is_untidy());
+    }
 
     fn service() -> (Service, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
