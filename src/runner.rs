@@ -1382,11 +1382,6 @@ fn dispatch(
                         seed: job.torrent.seed_limits(&config.torrent),
                     },
                 )
-            })
-            .inspect_err(|e| {
-                if !quiet && e.is::<crate::torrent::Stalled>() {
-                    eprintln!("{}", crate::torrent::Stalled::HINT);
-                }
             })?;
             Ok(match outcome {
                 TorrentOutcome::Downloaded => Outcome::Saved(None),

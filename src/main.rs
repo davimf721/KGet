@@ -1089,6 +1089,17 @@ impl Args {
 // Entry point
 // ============================================================================
 
+/// What the terminal shows for an error: its line, and after it what only
+/// the command line can say (the message of a torrent that got no data
+/// names no option, because the apps show it as it is).
+fn error_lines(e: &(dyn Error + 'static)) -> Vec<String> {
+    let mut lines = vec![format!("Error: {}", redact_urls_in_text(&e.to_string()))];
+    if e.is::<kget::torrent::Stalled>() {
+        lines.push(kget::torrent::Stalled::HINT.to_string());
+    }
+    lines
+}
+
 fn main() {
     let code = match real_main() {
         Ok(code) => code,
@@ -1097,7 +1108,9 @@ fn main() {
                 eprintln!("Download cancelled; run the same command again to resume.");
                 130
             } else {
-                eprintln!("Error: {}", redact_urls_in_text(&e.to_string()));
+                for line in error_lines(e.as_ref()) {
+                    eprintln!("{line}");
+                }
                 1
             }
         }
@@ -1619,6 +1632,23 @@ fn detach_owned_console() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The hint of the command line comes after the line of the error, and
+    /// only for the error it is about.
+    #[test]
+    fn the_hint_of_a_stalled_torrent_comes_after_its_error() {
+        let stalled: BoxError = Box::new(kget::torrent::Stalled {
+            secs: 600,
+            has_data: false,
+        });
+        let lines = error_lines(stalled.as_ref());
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[0].starts_with("Error: No data from any peer for 10 min"));
+        assert!(lines[1].contains("--torrent-stall-timeout"));
+
+        let other: BoxError = "no such file".into();
+        assert_eq!(error_lines(other.as_ref()), ["Error: no such file"]);
+    }
 
     fn parse(args: &[&str]) -> Args {
         Args::try_parse_from(std::iter::once("kget").chain(args.iter().copied()))
