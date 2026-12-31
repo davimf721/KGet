@@ -46,6 +46,36 @@ La mayoría de las herramientas de descarga son demasiado simples (clones de wge
 
 ---
 
+## Historial de descargas
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../docs/downloads/history-dark.svg">
+  <img src="../docs/downloads/history-light.svg" width="100%" alt="Descargas de KGet desde marzo de 2025: total acumulado en crates.io de KGet y de KelpsGet, su nombre anterior, y descargas de cada release en GitHub">
+</picture>
+
+Ahora en crates.io: [![Descargas de KGet en crates.io](https://img.shields.io/crates/d/Kget?label=KGet&color=257de0)](https://crates.io/crates/Kget)
+[![Descargas de KelpsGet en crates.io](https://img.shields.io/crates/d/kelpsget?label=KelpsGet&color=f47230)](https://crates.io/crates/kelpsget)
+
+<details>
+<summary>Qué se cuenta</summary>
+
+- **Descargas, no personas:** una persona puede descargar varias veces, y los espejos y bots también cuentan.
+- **crates.io:** KGet se llamaba KelpsGet hasta mayo de 2025, y cada nombre tiene su propia cuenta allí.
+  [Mes a mes](../docs/downloads/crates-io.csv).
+- **GitHub:** programas descargados de las [releases](https://github.com/davimf721/KGet/releases). GitHub guarda solo el
+  total de cada archivo, así que no hay historial por fecha. Quedan fuera los checksums, los manifiestos de paquetes y,
+  desde la 1.9.1, los archivos que descargan las pruebas del propio proyecto (la mayoría de los programas de Windows y
+  Linux): GitHub cuenta juntas las pruebas y las personas.
+  [Cada release, con la cuenta completa de GitHub](../docs/downloads/github-releases.csv).
+- **No incluido:** Homebrew compila KGet desde el código fuente, que GitHub no cuenta. Scoop descarga los programas de
+  Windows de arriba.
+
+`python3 scripts/download-history.py` actualiza la imagen.
+
+</details>
+
+---
+
 ## Características
 
 ### Protocolos de Descarga
