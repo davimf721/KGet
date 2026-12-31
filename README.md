@@ -369,6 +369,8 @@ kget --sha256 abc123def456... https://example.com/file.iso
 kget --checksum sha512:9f86d08… https://example.com/file.iso
 kget --checksum-url https://example.com/file.iso.sha256 https://example.com/file.iso
 
+# The file is checked as <file>.part and gets its name only if the checksum is right (HTTP, WebDAV, FTP, SFTP)
+
 # Auto-extract after download
 kget --extract https://example.com/archive.tar.gz
 

@@ -112,6 +112,16 @@ fn put_back(aside: &Path, to: &Path) -> Result<()> {
     Err(ErrorKind::AlreadyExists.into())
 }
 
+/// Remove the file `path` if it has the mark `mark`. Any other file stays.
+pub(crate) fn remove_marked(path: &Path, mark: Option<&str>) -> Result<()> {
+    let aside = aside_path(path);
+    rename_new(path, &aside)?;
+    if is_the_file(&aside, mark) {
+        return std::fs::remove_file(&aside);
+    }
+    put_back(&aside, path)
+}
+
 /// [`replace_marked`] where two files cannot swap names.
 fn replace_in_steps(from: &Path, to: &Path, mark: &str) -> Result<bool> {
     let aside = aside_path(to);
@@ -335,6 +345,8 @@ pub(crate) mod tests {
         Swapped,
         /// The other file has its name again
         SwappedBack,
+        /// The checksum of the file that gets this name is being checked
+        Checking,
         /// The empty file has the name
         Reserved,
     }
