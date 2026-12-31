@@ -226,9 +226,12 @@ mod tests {
             ("gui_history.rs", include_str!("gui_history.rs")),
             ("gui_login.rs", include_str!("gui_login.rs")),
             ("gui_pattern.rs", include_str!("gui_pattern.rs")),
+            ("gui_privacy.rs", include_str!("gui_privacy.rs")),
             ("gui_rules.rs", include_str!("gui_rules.rs")),
+            ("gui_saved.rs", include_str!("gui_saved.rs")),
             ("gui_settings.rs", include_str!("gui_settings.rs")),
             ("gui_torrent.rs", include_str!("gui_torrent.rs")),
+            ("gui_tray.rs", include_str!("gui_tray.rs")),
             ("gui_update.rs", include_str!("gui_update.rs")),
             ("gui_when_done.rs", include_str!("gui_when_done.rs")),
             ("gui_zip.rs", include_str!("gui_zip.rs")),
@@ -236,10 +239,18 @@ mod tests {
             // Git may check the files out with CRLF on Windows.
             let code = code.replace("\r\n", "\n");
             let code = code.split("#[cfg(test)]\nmod tests").next().unwrap();
+            // The arrow that `action_text` takes away is never drawn.
+            let code = code.replace("strip_prefix(\"→ \")", "");
             for c in code.chars().filter(|c| !c.is_ascii()) {
                 if !draws(&ctx, &c.to_string()) {
                     missing.push((file, c));
                 }
+            }
+        }
+        // In the errors of the library, which the window shows as they are.
+        for c in ['–', '—', '…'] {
+            if !draws(&ctx, &c.to_string()) {
+                missing.push(("library", c));
             }
         }
         assert!(missing.is_empty(), "{missing:?}");
