@@ -240,14 +240,25 @@ impl Service {
         let thread = std::thread::Builder::new()
             .name("kget-daemon-persist".into())
             .spawn(move || {
+                let mut upkeep = Upkeep::default();
                 while !flag.load(Ordering::SeqCst) {
                     let event = match rx.recv_timeout(Duration::from_millis(200)) {
-                        Ok(ev) => ev,
+                        Ok(ev) => {
+                            upkeep.event();
+                            ev
+                        }
                         Err(RecvTimeoutError::Timeout) => {
                             // The events stopped: once, not after each one.
-                            let _ = crate::guard::catch(|| {
-                                tidy_at_rest(&crate::guard::lock(&store), &manager);
+                            let failed = crate::guard::catch(|| {
+                                upkeep.rest(&crate::guard::lock(&store), &manager)
                             });
+                            if failed.unwrap_or(false) {
+                                // Once for each failure, not for each pause.
+                                logger.warn(
+                                    "the upkeep of jobs.db failed; \
+                                     it is tried again after the next change, and on stop",
+                                );
+                            }
                             continue;
                         }
                         Err(RecvTimeoutError::Disconnected) => break,
@@ -294,7 +305,7 @@ impl Service {
                     .warn(&format!("cannot save job {}: {e}", info.id));
             }
         }
-        store.tidy();
+        let _ = store.tidy();
     }
 
     /// Answer one method call.
@@ -1340,12 +1351,28 @@ fn redact_urls_in(text: &str) -> String {
         .join(" ")
 }
 
-/// Put the file of the store in order when the queue has nothing left to do:
-/// the upkeep disturbs no download then. Called when no event came for a
-/// moment, so that many changes in a row are followed by one upkeep.
-fn tidy_at_rest(store: &JobStore, manager: &JobManager) {
-    if manager.wait_idle(Some(Duration::ZERO)) {
-        store.tidy();
+/// The upkeep of the store's file, done when no event came for a moment: many
+/// changes in a row are followed by one upkeep, and one that failed (the
+/// disk is full) is not tried again at every pause, five times a second, but
+/// after the next event. The stop of the daemon tries in any case.
+#[derive(Default)]
+struct Upkeep {
+    failed: bool,
+}
+
+impl Upkeep {
+    fn event(&mut self) {
+        self.failed = false;
+    }
+
+    /// Put the file in order when the queue has nothing left to do: the
+    /// upkeep disturbs no download then. True when it failed just now.
+    fn rest(&mut self, store: &JobStore, manager: &JobManager) -> bool {
+        if self.failed || !manager.wait_idle(Some(Duration::ZERO)) {
+            return false;
+        }
+        self.failed = !store.tidy();
+        self.failed
     }
 }
 
@@ -1457,10 +1484,11 @@ mod tests {
         }
         assert!(store.load_all().unwrap().is_empty());
         assert_eq!(store.upkeep(), (true, 0), "an upkeep for each removal");
-        tidy_at_rest(&store, &m);
+        let mut upkeep = Upkeep::default();
+        assert!(!upkeep.rest(&store, &m));
         assert_eq!(store.upkeep(), (false, 1));
         // Nothing changed since: nothing to do.
-        tidy_at_rest(&store, &m);
+        assert!(!upkeep.rest(&store, &m));
         assert_eq!(store.upkeep(), (false, 1));
 
         // The same after a change of state; and not while a job is waited for.
@@ -1472,9 +1500,31 @@ mod tests {
         };
         store.save(&job(500, "paused")).unwrap();
         mirror(&store, &m, &changed).unwrap();
+        upkeep.event();
         assert_eq!(store.upkeep(), (true, 1));
-        tidy_at_rest(&store, &m);
+        assert!(!upkeep.rest(&store, &m));
         assert_eq!(store.upkeep(), (false, 2));
+
+        // An upkeep that fails (a full disk) says so once and is not tried
+        // again at every pause: after the next event, and when the store is
+        // closed.
+        store.refuse_upkeeps(4);
+        store.save(&job(500, "paused")).unwrap();
+        mirror(&store, &m, &changed).unwrap();
+        upkeep.event();
+        let said: Vec<bool> = (0..50).map(|_| upkeep.rest(&store, &m)).collect();
+        assert_eq!(said.iter().filter(|failed| **failed).count(), 1);
+        assert!(said[0]);
+        assert_eq!(store.upkeep(), (true, 3), "tried again without an event");
+        upkeep.event();
+        assert!(
+            upkeep.rest(&store, &m),
+            "the next event lets it try, and it fails again"
+        );
+        assert_eq!(store.upkeep(), (true, 4));
+        upkeep.event();
+        assert!(!upkeep.rest(&store, &m));
+        assert_eq!(store.upkeep(), (false, 5));
     }
 
     fn service() -> (Service, tempfile::TempDir) {

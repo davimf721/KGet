@@ -73,11 +73,13 @@ pub struct JobStore {
     tidies: bool,
     #[cfg(test)]
     tidied: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    refuses: std::sync::atomic::AtomicUsize,
 }
 
 impl Drop for JobStore {
     fn drop(&mut self) {
-        self.tidy();
+        let _ = self.tidy();
     }
 }
 
@@ -110,6 +112,8 @@ impl JobStore {
             tidies: true,
             #[cfg(test)]
             tidied: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            refuses: std::sync::atomic::AtomicUsize::new(0),
         };
         store.migrate()?;
         // Completed jobs saved by KGet 1.9 or older (or with the setting off),
@@ -208,17 +212,30 @@ impl JobStore {
     /// was done only when the daemon started. Done when the queue has nothing
     /// left to do and when the daemon stops, and only after a row of a
     /// completed job was written over or deleted.
-    pub(crate) fn tidy(&self) {
+    ///
+    /// False when it could not be done (the file is busy, the disk is full):
+    /// it is still to do, and the caller decides when to try again.
+    pub(crate) fn tidy(&self) -> bool {
         if !self.tidies || !self.untidy.swap(false, Ordering::Relaxed) {
-            return;
+            return true;
         }
         #[cfg(test)]
-        self.tidied.fetch_add(1, Ordering::Relaxed);
-        if self.conn.execute_batch("VACUUM").is_err() {
-            // Busy: the next time.
+        let refused =
+            self.tidied.fetch_add(1, Ordering::Relaxed) < self.refuses.load(Ordering::Relaxed);
+        #[cfg(not(test))]
+        let refused = false;
+        let done = !refused && self.conn.execute_batch("VACUUM").is_ok();
+        if !done {
             self.untidy.store(true, Ordering::Relaxed);
         }
         self.empty_log();
+        done
+    }
+
+    /// The first `n` upkeeps fail, as with a full disk.
+    #[cfg(test)]
+    pub(crate) fn refuse_upkeeps(&self, n: usize) {
+        self.refuses.store(n, Ordering::Relaxed);
     }
 
     /// Whether the file waits for its upkeep, and how many it had.
