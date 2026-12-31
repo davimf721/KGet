@@ -57,7 +57,7 @@ error) y `xdg-utils` (para abrir archivos y carpetas).
 
 ## La ventana principal
 
-<!-- SCREENSHOT: desktop-sidebar.png: the sidebar with the filters, Rules & Tags, Settings and the queue status at the bottom -->
+<img src="../docs/images/desktop-sidebar.png" alt="La barra lateral: los filtros con sus contadores, Rules &amp; Tags, Settings y el estado de la cola" width="180">
 
 La barra lateral, a la izquierda, tiene:
 
@@ -146,7 +146,7 @@ Los patrones fueron una contribución de [yehia2amer](https://github.com/yehia2a
 
 ## Las tarjetas de descarga
 
-<!-- SCREENSHOT: desktop-cards.png: cards in several states (downloading with the speed graph, completed with SHA256, failed with its error) -->
+![Tarjetas de descarga: descargando con el gráfico de velocidad, completada con su SHA256, fallida con su error y en pausa](../docs/images/desktop-cards.png)
 
 Cada descarga es una tarjeta con su nombre, su tipo (TORRENT, ISO, TURBO), su estado y su enlace. Una descarga en
 curso muestra la barra de progreso, el porcentaje, un pequeño gráfico de velocidad, la velocidad y el tiempo
@@ -175,7 +175,7 @@ la cola hasta esa hora. Una descarga programada que vuelve
 [después de reiniciar](#descargas-sin-terminar-después-de-reiniciar) aparece como Paused: Resume mantiene la hora si
 todavía no llegó.
 
-<!-- SCREENSHOT: desktop-bandwidth.png: the bottom of the sidebar with a limit, its profile and the Metered network switch -->
+<img src="../docs/images/desktop-bandwidth.png" alt="La parte inferior de la barra lateral: límite de 2.0 MB/s del perfil Daytime, cuándo cambia y la opción Metered network" width="180">
 
 El pie de la barra lateral muestra el límite de velocidad vigente: "No speed limit", "Limit 2.0 MB/s" con el perfil
 horario vigente, y cuándo cambia la próxima vez. En modo de red medida, muestra "Metered network: 256 KB/s" o
@@ -192,7 +192,7 @@ En Windows, y en los escritorios Linux con bandeja, KGet pone un icono en la ban
 cuántas descargas están activas y tiene **Open KGet**, **Pause All** y **Quit KGet**; un clic izquierdo abre la
 ventana.
 
-<!-- SCREENSHOT: desktop-tray.png: the tray menu with the active count, Open KGet, Pause All and Quit KGet -->
+![El menú de la bandeja en Xfce: 2 descargas activas, Open KGet, Pause All y Quit KGet](../docs/images/desktop-tray.png)
 
 Cerrar la ventana entonces mantiene KGet en la bandeja, y las descargas siguen (una notificación lo avisa la primera
 vez). **Quit KGet** cierra la app. Cuando las descargas se ejecutan en la app y alguna está en curso o en cola, la
@@ -205,7 +205,7 @@ La app muestra una notificación del sistema cuando una descarga termina o falla
 
 ## Historial
 
-<!-- SCREENSHOT: desktop-history.png: the history with the search field and More Filters open -->
+![El historial con el campo de búsqueda y los filtros adicionales abiertos](../docs/images/desktop-history.png)
 
 **History**, en la barra lateral, lista las descargas registradas, de la más nueva a la más antigua, con los filtros de
 `kget --history`. Muestra como máximo 500 a la vez y avisa "(first 500 shown)" cuando hay más.
@@ -237,7 +237,7 @@ Mac) el archivo ocupa su tamaño completo, así que elige una carpeta en otro si
 Los archivos no elegidos se pueden borrar cuando terminan la descarga y el compartir: la pieza compartida hace falta
 para sembrar o verificar el torrent de nuevo.
 
-<!-- SCREENSHOT: desktop-torrent-files.png: the Choose Files window with some files ticked -->
+![La ventana Choose Files con algunos archivos del torrent marcados](../docs/images/desktop-torrent-files.png)
 
 La tarjeta de un torrent en curso muestra los peers, la velocidad de subida y la proporción. **Swarm** abre los
 detalles (**Hide Swarm** los cierra): peers, seeders y leechers, velocidades, descargado y subido, proporción,
@@ -253,7 +253,7 @@ solo; no hay que pulsar nada.
 **Rules & Tags** muestra y cambia las reglas inteligentes, como `kget --rules`. Ordenan las descargas en carpetas y
 les ponen etiquetas por dominio, extensión, categoría, protocolo, tipo MIME, patrón de URL o tamaño.
 
-<!-- SCREENSHOT: desktop-rules.png: the rules list and the New rule form -->
+![La lista de reglas y el formulario New rule](../docs/images/desktop-rules.png)
 
 - **Organize downloads** activa o desactiva las reglas; **Built-in rules** activa las reglas que trae KGet, listadas
   debajo de las tuyas y aplicadas después de ellas.
@@ -283,7 +283,7 @@ comando.
 
 ## Settings
 
-<!-- SCREENSHOT: desktop-settings.png: the Settings tab -->
+![La pestaña Settings](../docs/images/desktop-settings.png)
 
 **Settings** reúne opciones que la línea de comandos guarda con `kget --save-config`, y dos de la propia app:
 
@@ -314,7 +314,7 @@ Cuando un servidor rechaza el inicio de sesión (o pide uno), la descarga falla 
 escribe usuario y contraseña y pulsa **Log In**, y la descarga vuelve a empezar con ellos. El botón **Log In** de la
 tarjeta abre la ventana otra vez.
 
-<!-- SCREENSHOT: desktop-login.png: the Log In window with a user name filled in and the keychain box -->
+![La ventana Log In con un usuario escrito y la casilla del keychain](../docs/images/desktop-login.png)
 
 - **Save the password in the system keychain** guarda la contraseña (en el Administrador de credenciales de Windows,
   o en el Secret Service en Linux) cuando el servidor la acepta. Usa la misma entrada que `kget --credentials add`,
@@ -366,7 +366,7 @@ Sin el daemon, las descargas se ejecutan en la app ("Downloads run in this app")
 
 ## Cuando termine la cola
 
-<!-- SCREENSHOT: desktop-when-done.png: the When the queue finishes window with Shut down chosen, and the countdown with Cancel -->
+![La ventana When the queue finishes con Shut down elegido y la cuenta atrás con Cancel](../docs/images/desktop-when-done.png)
 
 Con el daemon, el pie de la barra lateral dice qué hace el daemon cuando no quede ninguna descarga en cola,
 programada, en curso o en pausa: "When done: nothing", "When done: shut down (once)". **Change** abre la ventana
