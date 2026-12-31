@@ -478,6 +478,17 @@ pub fn parse_ytdlp_line(line: &str) -> VideoEvent {
 /// is cancelled, before they are stopped at once.
 const STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// For a live stream alone, the field `kget_live` gets the second in which
+/// the recording started; no other video has the field.
+const LIVE_START: &str = "%(is_live&live|)s%(epoch>%S)s:^live(?P<kget_live>.+)$";
+
+/// The name of the file. yt-dlp puts the date and the minute in the title of
+/// a live stream, and takes a file that already has the name for the whole
+/// video: a stream that was paused and recorded again in the same minute
+/// ended as complete, with the first recording alone. With the second in
+/// the name, each recording of a live stream has a file of its own.
+const OUTPUT_TEMPLATE: &str = "%(title)s%(kget_live&_{}|)s.%(ext)s";
+
 /// Download a video URL using yt-dlp and return the path of the saved file.
 ///
 /// stdout is parsed into [`VideoEvent`]s; stderr is drained on a separate
@@ -515,7 +526,7 @@ where
     let bin = ytdlp_binary().ok_or_else(ytdlp_not_found_message)?;
     let output_dir = crate::utils::expand_tilde(output_dir);
     std::fs::create_dir_all(&output_dir)?;
-    let template = Path::new(&output_dir).join("%(title)s.%(ext)s");
+    let template = Path::new(&output_dir).join(OUTPUT_TEMPLATE);
 
     let ffmpeg = ffmpeg_binary();
     let format = if ffmpeg.is_some() {
@@ -528,6 +539,8 @@ where
     let mut cmd = Command::new(&bin);
     cmd.arg("-f")
         .arg(format)
+        .arg("--parse-metadata")
+        .arg(LIVE_START)
         .arg("-o")
         .arg(&template)
         .arg("--no-playlist")

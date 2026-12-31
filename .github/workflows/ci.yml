@@ -60,6 +60,22 @@ jobs:
         run: cargo test --all-targets
       - name: Doctests
         run: cargo test --doc
+      # The fake programs of video_cancel_tests show that the processes end;
+      # what is left in the folder, and what Resume does, comes from the real
+      # yt-dlp and ffmpeg. After the other tests, and yt-dlp only on the PATH
+      # of this step, so that no other test finds it. Already built above.
+      - name: Live stream with the real yt-dlp and ffmpeg
+        if: runner.os == 'Linux'
+        env:
+          KGET_LIVE_TEST_REQUIRED: "1"
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
+          python3 -m venv "$RUNNER_TEMP/yt-dlp"
+          "$RUNNER_TEMP/yt-dlp/bin/pip" install --quiet yt-dlp==2026.8.19
+          export PATH="$RUNNER_TEMP/yt-dlp/bin:$PATH"
+          yt-dlp --version
+          cargo test --test live_stream_cancel_tests -- --nocapture
       - name: Native torrent feature
         if: runner.os != 'Linux'
         run: cargo check --features torrent-native

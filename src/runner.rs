@@ -499,6 +499,8 @@ pub(crate) fn run_job_with(
     let creds = Arc::new(credential_resolver(job, ctx, reporter));
     let started = std::time::Instant::now();
     let mut content_sha: Option<String> = None;
+    // The file that a job which did not complete left with its final name
+    let mut closed: Option<PathBuf> = None;
     let mut skipped = false;
     // `--no-clobber` kept an existing file: it was not downloaded, so it is
     // neither checked nor removed, and no checksum is claimed for it.
@@ -537,8 +539,10 @@ pub(crate) fn run_job_with(
             if result.is_err()
                 && let Some(path) = name.chosen()
             {
-                // Saved, but its checksum could not be found.
+                // Saved, but its checksum could not be found; or a live
+                // stream that was stopped and closed its recording.
                 named(&path);
+                closed = Some(path);
             }
             result.and_then(|outcome| {
                 // Before `dedupe_after`, which may put a link to an older
@@ -594,6 +598,7 @@ pub(crate) fn run_job_with(
             FileCheck {
                 sha256: content_sha,
                 checked,
+                closed: closed.filter(|_| proto == Protocol::Video),
             },
         );
     }
@@ -754,6 +759,8 @@ struct FileCheck {
     sha256: Option<String>,
     /// A checksum asked for was checked.
     checked: bool,
+    /// The recording that a live stream closed when it was stopped
+    closed: Option<PathBuf>,
 }
 
 /// History entry for a finished job (best-effort; never fails the download).
@@ -800,7 +807,13 @@ fn record_history(
             (EntryStatus::Completed, None)
         }
         Ok(Outcome::HandedOff) => (EntryStatus::HandedOff, None),
-        Err(_) if cancelled => (EntryStatus::Cancelled, None),
+        Err(_) if cancelled => {
+            // The stopped recording of a live stream is a file to open.
+            if let Some(p) = check.closed.as_deref().filter(|p| p.is_file()) {
+                entry.set_saved_file(p);
+            }
+            (EntryStatus::Cancelled, None)
+        }
         Err(e) => (EntryStatus::Failed, Some(e.to_string())),
     };
     // Duration (and so the average speed) includes checksum verification.
@@ -1146,6 +1159,9 @@ fn dispatch(
                 &job.quality,
                 cancel,
                 |ev| match ev {
+                    // Known also when the download is stopped: a live stream
+                    // that is asked to stop closes its file with this name.
+                    VideoEvent::Saved(path) if name.noted(&path) => {}
                     VideoEvent::Progress(p) if jsonl => {
                         let mut e = crate::guard::lock(&meter).progress(0, None);
                         if let JsonEvent::Progress {
@@ -1623,6 +1639,13 @@ impl FinalName {
     }
 
     /// The path [`Self::save`] gave.
+    /// An engine that names its own file (yt-dlp) says the name it got.
+    /// Always false, for a `match` guard that only takes note.
+    fn noted(&self, path: &str) -> bool {
+        *crate::guard::lock(&self.chosen) = Some(PathBuf::from(path));
+        false
+    }
+
     fn chosen(&self) -> Option<PathBuf> {
         crate::guard::lock(&self.chosen).clone()
     }
