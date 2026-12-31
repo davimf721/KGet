@@ -317,8 +317,7 @@ class Extension:
         self.process = subprocess.Popen(
             [str(kget), "native-host", "manifest.json", FIREFOX_ID], env=env,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            # A hidden console of its own, as browsers do. Windows Installer
-            # closes it with a Ctrl+C, which every program of the console gets.
+            # A hidden console of its own, as browsers do.
             creationflags=subprocess.CREATE_NO_WINDOW if WINDOWS else 0,
         )
 
@@ -362,7 +361,6 @@ class Round:
     alone = False
     own_folder = True  # the update must leave no other file in it
     may_need_restart = False  # of Windows, to finish the update
-    closes_extension = False  # the installer ends the kget of the browser
     browser = False
     browser_refused = None  # the code, if it cannot update with the extension on
 
@@ -616,11 +614,7 @@ class Round:
             pid = self.open_app()
             if self.click_update(pid):
                 updated, code = self.result(300)
-                answers = extension.answers()
-                if self.closes_extension:
-                    print(f"    kget native-host still answers: {answers}", flush=True)
-                else:
-                    check(answers, "kget native-host still answers")
+                check(extension.answers(), "kget native-host still answers")
                 if self.browser_refused:
                     good = updated is False and code == self.browser_refused
                     check(good, f"updated: {updated}, {code} (expected False, {self.browser_refused})")
@@ -747,7 +741,6 @@ class Msi(Round):
     title = "Windows installer"
     refused_early = False
     may_need_restart = True
-    closes_extension = True
 
     def __init__(self, *args):
         super().__init__(*args)
@@ -770,6 +763,44 @@ class Msi(Round):
             yield
         finally:
             run("reg", "delete", key, "/v", "DisableMSI", "/f")
+
+    def updates_with_extension(self):
+        """Windows Installer would close the kget of the browser, so KGet does
+        not start it: it says so before the download or, when the browser is
+        opened after that, once the app has quit."""
+        code = self.browser_refused
+        for what, late in (("on", False), ("on after the download", True)):
+            print(f"-- the update, with the browser extension {what}", flush=True)
+            before = self.listing()
+            extension = None if late else Extension(self.kget, self.env)
+            try:
+                pid = self.open_app()
+                screen = Screen(pid)
+                if late:
+                    if not screen.click("Update") or not screen.says("Restart to Update", 300):
+                        continue
+                    extension = Extension(self.kget, self.env)
+                check(extension.answers(), "kget native-host answers")
+                if late:
+                    if not screen.click("Restart to Update"):
+                        continue
+                    self.app_quits(pid)
+                    updated, got = self.result(300)
+                    check(updated is False and got == code, f"not updated: {got} (expected {code})")
+                    pid = self.reopened(self.old)
+                elif not screen.click("Update"):
+                    continue
+                self.says_why(pid, code)
+                named = f"kget.exe (PID {extension.process.pid})"
+                check(any(named in line for line in Screen(pid).look()), f"the window names {named}")
+                check(pid in apps() and has_window(pid), "the app is open")
+                check(extension.answers(), "kget native-host still answers")
+                self.is_at(self.old)
+                self.nothing_left(before)
+            finally:
+                if extension:
+                    extension.close()
+                self.close_all()
 
     def remove(self):
         powershell(
@@ -873,8 +904,8 @@ if WINDOWS:
         "msi": Msi,
         "scoop": Scoop,
         "standalone-browser": with_extension(Standalone),
-        "msi-browser": with_extension(Msi),
-        # Scoop updates no program that is running.
+        # Neither is updated while a kget runs.
+        "msi-browser": with_extension(Msi, "update_in_use"),
         "scoop-browser": with_extension(Scoop, "update_in_use"),
     }
 else:

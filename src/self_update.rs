@@ -16,7 +16,9 @@
 //!
 //! On Windows a running executable cannot be replaced or removed, so the
 //! package managers (Scoop, winget, cargo) and the `.msi` are started in
-//! their own window and `kget update` exits right away; a standalone
+//! their own window and `kget update` exits right away. The `.msi` (also
+//! through winget) is not started while another `kget` or `kget-gui` of the
+//! same installation is open: Windows Installer would close it. A standalone
 //! `kget.exe` is renamed to `kget.exe.old` (or `kget.exe.old.N` when that
 //! one is still in use, for example by the tray app; all are removed by the
 //! next `kget update`) and the new one takes its name. Every file is
@@ -596,6 +598,166 @@ fn fail<T>(message: impl Into<String>) -> Result<T, UpdateFailed> {
     Err(UpdateFailed(message.into()))
 }
 
+/// Code of the errors about [`others_open`].
+pub(crate) const IN_USE: &str = "update_in_use";
+/// A program that is ending may take this long to be gone.
+const ENDING: Duration = Duration::from_secs(2);
+
+/// Why [`execute_steps`] did not update.
+#[derive(Debug)]
+pub(crate) enum NotUpdated {
+    /// Another `kget` of the installation is open ([`others_open`])
+    InUse(String),
+    Failed(UpdateFailed),
+}
+
+impl From<UpdateFailed> for NotUpdated {
+    fn from(e: UpdateFailed) -> Self {
+        Self::Failed(e)
+    }
+}
+
+/// A `kget` or `kget-gui` that is running.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Running {
+    pid: u32,
+    name: String,
+    /// `None` when Windows does not tell, for example for another user's
+    exe: Option<PathBuf>,
+}
+
+/// The other programs open from the installation of `exe`, as a message that
+/// says what to close; `None` when there are none. Windows Installer closes
+/// them without asking, and sends a Ctrl+C to everything in their terminal.
+/// `skip`: processes that do not count, besides this one.
+pub(crate) fn others_open(exe: &Path, skip: &[u32]) -> Result<Option<String>, UpdateFailed> {
+    let exe = std::fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf());
+    let deadline = std::time::Instant::now() + ENDING;
+    loop {
+        let running = running_kgets().map_err(|e| {
+            UpdateFailed(format!(
+                "cannot see whether another KGet is open: {e}; nothing was changed"
+            ))
+        })?;
+        let others = of_the_installation(&exe, running, skip);
+        if others.is_empty() {
+            return Ok(None);
+        }
+        if std::time::Instant::now() >= deadline {
+            let daemon = crate::daemon::DaemonPaths::resolve()
+                .ok()
+                .and_then(|paths| paths.read_pid());
+            return Ok(Some(close_them(&others, daemon)));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// Those in the folder of `exe`. One whose folder is not known counts: the
+/// installer would close it too if it is from there.
+fn of_the_installation(exe: &Path, running: Vec<Running>, skip: &[u32]) -> Vec<Running> {
+    let folder = |exe: &Path| {
+        let path = exe.to_string_lossy().replace('\\', "/").to_lowercase();
+        let path = path.trim_start_matches("//?/");
+        path.rsplit_once('/').map(|(folder, _)| folder.to_string())
+    };
+    let ours = folder(exe);
+    running
+        .into_iter()
+        .filter(|r| r.pid != std::process::id() && !skip.contains(&r.pid))
+        .filter(|r| r.exe.as_deref().is_none_or(|exe| folder(exe) == ours))
+        .collect()
+}
+
+fn close_them(others: &[Running], daemon: Option<u32>) -> String {
+    let list: Vec<_> = others
+        .iter()
+        .map(|r| {
+            let user = match r.exe {
+                Some(_) => "",
+                None => ", maybe of another user",
+            };
+            format!("{} (PID {}{user})", r.name, r.pid)
+        })
+        .collect();
+    let mut message = format!(
+        "KGet was not updated, because the installer would close what is still open: {}. Close it \
+         and update again.",
+        list.join(", ")
+    );
+    let is_daemon = |r: &&Running| Some(r.pid) == daemon;
+    if let Some(r) = others.iter().find(is_daemon) {
+        message += &format!(
+            " PID {} is the daemon: stop it with kget daemon stop; its downloads go on when it \
+             starts again.",
+            r.pid
+        );
+    }
+    let is_kget = |r: &&Running| r.name.eq_ignore_ascii_case("kget.exe");
+    if others.iter().filter(is_kget).any(|r| !is_daemon(&r)) {
+        message += " A kget.exe that you did not open may be the browser extension's: close the \
+                    browser.";
+    }
+    message
+}
+
+#[cfg(windows)]
+fn running_kgets() -> std::io::Result<Vec<Running>> {
+    use std::io::Error;
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
+    let mut found = Vec::new();
+    // SAFETY: an all-zero PROCESSENTRY32W is valid.
+    let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+    entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+    // SAFETY: the handle is checked, used and closed here; `entry` has its
+    // size set, as these calls ask.
+    unsafe {
+        let all = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if all == INVALID_HANDLE_VALUE {
+            return Err(Error::last_os_error());
+        }
+        let mut more = Process32FirstW(all, &mut entry);
+        if more == 0 {
+            let e = Error::last_os_error();
+            CloseHandle(all);
+            return Err(e);
+        }
+        while more != 0 {
+            let name = &entry.szExeFile;
+            let len = name.iter().position(|c| *c == 0).unwrap_or(name.len());
+            found.push((entry.th32ProcessID, String::from_utf16_lossy(&name[..len])));
+            more = Process32NextW(all, &mut entry);
+        }
+        CloseHandle(all);
+    }
+    Ok(found
+        .into_iter()
+        .filter(|(_, name)| {
+            ["kget.exe", "kget-gui.exe"]
+                .iter()
+                .any(|n| name.eq_ignore_ascii_case(n))
+        })
+        // One that ended stays in the list while somebody holds its handle.
+        .filter(|(pid, _)| crate::app_update::is_running(*pid))
+        .map(|(pid, name)| Running {
+            pid,
+            name,
+            exe: crate::app_update::executable_of(pid)
+                .map(|exe| std::fs::canonicalize(&exe).unwrap_or(exe)),
+        })
+        .collect())
+}
+
+/// Elsewhere a running program does not get in the way of the update.
+#[cfg(not(windows))]
+fn running_kgets() -> std::io::Result<Vec<Running>> {
+    Ok(Vec::new())
+}
+
 /// What [`execute`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
@@ -620,11 +782,34 @@ pub fn execute(
     jsonl: bool,
     status: &dyn Fn(String),
 ) -> Result<Outcome, UpdateFailed> {
+    execute_steps(steps, release, proxy, jsonl, status).map_err(|e| match e {
+        NotUpdated::InUse(message) => UpdateFailed(message),
+        NotUpdated::Failed(e) => e,
+    })
+}
+
+/// [`execute`], which tells an installation in use from other failures.
+pub(crate) fn execute_steps(
+    steps: &[Step],
+    release: &LatestRelease,
+    proxy: &ProxyConfig,
+    jsonl: bool,
+    status: &dyn Fn(String),
+) -> Result<Outcome, NotUpdated> {
     let test = cfg!(test) || std::env::var_os(crate::system_open::TEST_ENV).is_some();
     // Another download server only for tests: outside them the checksum
     // would come from that same server and prove nothing.
     let custom_server =
         test && std::env::var_os(crate::update::UPDATE_URL_ENV).is_some_and(|v| !v.is_empty());
+    // winget runs the same installer.
+    let nothing_open = || {
+        let probe = Probe::current()
+            .map_err(|e| UpdateFailed(format!("cannot find the kget executable: {e}")))?;
+        match others_open(&probe.exe, &[])? {
+            Some(message) => Err(NotUpdated::InUse(message)),
+            None => Ok(()),
+        }
+    };
     let mut outcome = Outcome::Updated;
     let sums = std::cell::OnceCell::new();
     let fetch = |asset: &str, dir: &Path| -> Result<tempfile::NamedTempFile, UpdateFailed> {
@@ -654,11 +839,11 @@ pub fn execute(
     for (i, step) in steps.iter().enumerate() {
         if let Step::Replace { asset, target } = step {
             if test && !test_may_replace(target, std::env::var_os(EXE_ENV).as_deref()) {
-                return fail(format!(
+                fail(format!(
                     "{} is set, so kget update replaces only the file {EXE_ENV} names, not {}",
                     crate::system_open::TEST_ENV,
                     target.display()
-                ));
+                ))?;
             }
             let dir = target
                 .parent()
@@ -688,6 +873,7 @@ pub fn execute(
             }
             Step::WingetOrMsi { asset } => {
                 refuse_in_test(test, step)?;
+                nothing_open()?;
                 let mut via_winget = false;
                 if winget_has_package() {
                     let args: Vec<String> = ["upgrade", "--id", WINGET_ID, "-e"]
@@ -715,6 +901,8 @@ pub fn execute(
                         msi.to_string_lossy().into_owned(),
                         "/passive".to_string(),
                     ];
+                    // Again: the download may have taken long.
+                    nothing_open()?;
                     status(format!(
                         "Starting the installer: msiexec {}",
                         args.join(" ")
@@ -774,9 +962,9 @@ pub fn execute(
                 }
                 refuse_in_test(test, step)?;
                 if app_is_running(bundle) {
-                    return fail(
+                    fail(
                         "The KGet app is open: quit it (KGet menu, Quit) and run kget update again",
-                    );
+                    )?;
                 }
                 let work = tempfile::tempdir()
                     .map_err(|e| UpdateFailed(format!("cannot create a temporary folder: {e}")))?;
@@ -1509,6 +1697,137 @@ fn start_in_new_console(program: &str, args: &[String]) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn running(pid: u32, name: &str, exe: Option<&str>) -> Running {
+        Running {
+            pid,
+            name: name.into(),
+            exe: exe.map(PathBuf::from),
+        }
+    }
+
+    #[test]
+    fn only_the_others_of_the_installation_are_in_the_way() {
+        let exe = Path::new(r"\\?\C:\Program Files\KGet\kget.exe");
+        let all = vec![
+            running(
+                std::process::id(),
+                "kget.exe",
+                Some(r"C:\Program Files\KGet\kget.exe"),
+            ),
+            running(10, "kget.exe", Some(r"\\?\C:\Program Files\KGet\kget.exe")),
+            running(
+                11,
+                "KGET-GUI.EXE",
+                Some(r"c:\program files\kget\KGET-GUI.EXE"),
+            ),
+            running(
+                12,
+                "kget-gui.exe",
+                Some(r"C:\Program Files\KGet\kget-gui.exe"),
+            ),
+            // Other copies: by hand, Scoop, one whose folder starts the same,
+            // and the copy that updates the app.
+            running(20, "kget.exe", Some(r"C:\Users\ana\Downloads\kget.exe")),
+            running(
+                21,
+                "kget.exe",
+                Some(r"C:\Users\ana\scoop\apps\kget\1.10.0\kget.exe"),
+            ),
+            running(22, "kget.exe", Some(r"C:\Program Files\KGet2\kget.exe")),
+            running(
+                23,
+                "kget-gui.exe",
+                Some(r"C:\Program Files\KGet\old\kget-gui.exe"),
+            ),
+            running(30, "kget.exe", None),
+        ];
+        // 12 is the app that asked for the update.
+        let pids: Vec<_> = of_the_installation(exe, all.clone(), &[12])
+            .iter()
+            .map(|r| r.pid)
+            .collect();
+        assert_eq!(pids, [10, 11, 30]);
+        let elsewhere = all.into_iter().filter(|r| r.pid / 10 == 2).collect();
+        assert_eq!(of_the_installation(exe, elsewhere, &[]), []);
+    }
+
+    #[test]
+    fn says_what_to_close_and_how() {
+        let gui = running(11, "kget-gui.exe", Some("x"));
+        let daemon = running(12, "kget.exe", Some("x"));
+        let hidden = running(13, "kget.exe", None);
+
+        let message = close_them(&[gui.clone(), daemon.clone()], Some(12));
+        assert!(
+            message.contains("kget-gui.exe (PID 11), kget.exe (PID 12)."),
+            "{message}"
+        );
+        assert!(
+            message.contains("PID 12 is the daemon: stop it with kget daemon stop"),
+            "{message}"
+        );
+        assert!(!message.contains("browser"), "{message}");
+
+        let message = close_them(std::slice::from_ref(&gui), Some(12));
+        assert!(
+            !message.contains("daemon") && !message.contains("browser"),
+            "{message}"
+        );
+
+        let message = close_them(&[daemon, hidden], None);
+        assert!(
+            message.contains("kget.exe (PID 13, maybe of another user)"),
+            "{message}"
+        );
+        assert!(
+            !message.contains("daemon") && message.contains("close the browser"),
+            "{message}"
+        );
+    }
+
+    /// The real list. The other kget is a copy of this test program.
+    #[cfg(windows)]
+    #[test]
+    fn finds_another_kget_of_the_same_folder_and_not_of_another() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("kget.exe");
+        std::fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
+        assert_eq!(others_open(&exe, &[]).unwrap(), None);
+        let mut other = Command::new(&exe)
+            .args([
+                "--exact",
+                "self_update::tests::waits_to_be_ended",
+                "--ignored",
+            ])
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = other.id();
+        let found = others_open(&exe, &[]);
+        let skipped = others_open(&exe, &[pid]);
+        let elsewhere = others_open(&dir.path().join("other").join("kget.exe"), &[]);
+        other.kill().unwrap();
+        other.wait().unwrap();
+        // `other` still holds its handle here: it ended, so it does not count.
+        let ended = others_open(&exe, &[]);
+        let message = found.unwrap().expect("not found");
+        assert!(
+            message.contains(&format!("kget.exe (PID {pid})")),
+            "{message}"
+        );
+        assert_eq!(skipped.unwrap(), None);
+        assert_eq!(elsewhere.unwrap(), None);
+        assert_eq!(ended.unwrap(), None);
+    }
+
+    /// Not a test: the other kget of the one above.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "started by finds_another_kget_of_the_same_folder_and_not_of_another"]
+    fn waits_to_be_ended() {
+        std::thread::sleep(Duration::from_secs(60));
+    }
 
     #[test]
     fn the_desktop_app_is_never_replaced_by_the_command_line_tool() {
