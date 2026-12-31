@@ -11,12 +11,15 @@ import SwiftUI
 
 struct SettingsView: View {
     @EnvironmentObject var downloadManager: DownloadManager
+    @EnvironmentObject var updates: UpdateManager
     @State private var downloadPath: String = ""
     @State private var showNotifications: Bool = true
     @State private var speedLimit: String = ""
     @State private var useAdvancedByDefault: Bool = false
     @State private var verifyISOIntegrity: Bool = true
     @State private var autoExtract: Bool = false
+    @State private var autoReferer = true
+    @State private var asksToClean = false
     @State private var videoQuality: String = "best"
     @State private var ytdlpPath: String = ""
     private let videoQualities = ["best", "1080p", "720p", "480p", "360p", "audio"]
@@ -32,7 +35,7 @@ struct SettingsView: View {
             aboutTab
                 .tabItem { Label("About", systemImage: "info.circle") }
         }
-        .frame(width: 540, height: 380)
+        .frame(width: 540, height: 500)
         .onAppear {
             downloadPath    = downloadManager.defaultDownloadPath.path
             verifyISOIntegrity  = downloadManager.verifyISOIntegrity
@@ -42,14 +45,38 @@ struct SettingsView: View {
             autoExtract         = downloadManager.autoExtract
             videoQuality        = downloadManager.videoQuality
             ytdlpPath           = downloadManager.ytdlpPath
+            autoReferer         = downloadManager.autoReferer
+            downloadManager.syncSharedSettings()
         }
+        // Changed by another program (`kget config set`).
+        .onChange(of: downloadManager.speedLimitKBPerSecond) { v in speedLimit = v }
+        .onChange(of: downloadManager.ytdlpPath)             { v in ytdlpPath = v }
+        .onChange(of: downloadManager.autoReferer)           { v in autoReferer = v }
         .onChange(of: verifyISOIntegrity)   { v in downloadManager.verifyISOIntegrity = v;      downloadManager.saveSettings() }
         .onChange(of: showNotifications)    { v in downloadManager.showNotifications = v;        downloadManager.saveSettings() }
         .onChange(of: useAdvancedByDefault) { v in downloadManager.useAdvancedByDefault = v;    downloadManager.saveSettings() }
-        .onChange(of: speedLimit)           { v in downloadManager.speedLimitKBPerSecond = v;   downloadManager.saveSettings() }
+        .onChange(of: speedLimit) { v in
+            guard v != downloadManager.speedLimitKBPerSecond else { return }
+            downloadManager.speedLimitKBPerSecond = v
+            downloadManager.sharedSettingChanged(.limit)
+        }
         .onChange(of: autoExtract)          { v in downloadManager.autoExtract = v;             downloadManager.saveSettings() }
         .onChange(of: videoQuality)         { v in downloadManager.videoQuality = v;            downloadManager.saveSettings() }
-        .onChange(of: ytdlpPath)            { v in downloadManager.ytdlpPath = v;               downloadManager.saveSettings() }
+        .onChange(of: ytdlpPath) { v in
+            guard v != downloadManager.ytdlpPath else { return }
+            downloadManager.ytdlpPath = v
+            downloadManager.sharedSettingChanged(.ytdlp)
+        }
+        .onChange(of: autoReferer) { v in
+            guard v != downloadManager.autoReferer else { return }
+            downloadManager.autoReferer = v
+            downloadManager.sharedSettingChanged(.referer)
+        }
+    }
+
+    private func hideSecrets(_ on: Bool) {
+        downloadManager.hideLinkSecrets = on
+        downloadManager.sharedSettingChanged(.hideSecrets)
     }
 
     // MARK: - General Tab
@@ -68,10 +95,23 @@ struct SettingsView: View {
                                 .lineLimit(1)
                                 .truncationMode(.middle)
                                 .frame(maxWidth: 200, alignment: .trailing)
+                                .help(downloadPath)
                             Button("Choose…") { selectDownloadFolder() }
                                 .buttonStyle(.bordered)
                                 .controlSize(.small)
                         }
+                    }
+                    SettingNoticeRow(notice: downloadManager.folderNotice, isFolder: true)
+                }
+
+                GlassSection(header: "Download Queue") {
+                    GlassRow(
+                        icon: "tray.full.fill",
+                        iconColor: .green,
+                        title: downloadManager.queueStatus,
+                        subtitle: downloadManager.queueDetails ?? "Downloads go on in it while KGet is closed"
+                    ) {
+                        QueueServiceButton().controlSize(.small)
                     }
                 }
 
@@ -84,6 +124,17 @@ struct SettingsView: View {
                         subtitle: "Get a notification when each download finishes"
                     ) {
                         Toggle("", isOn: $showNotifications).labelsHidden()
+                    }
+                }
+
+                GlassSection(header: "Updates") {
+                    GlassRow(
+                        icon: "arrow.down.app.fill",
+                        iconColor: .accentColor,
+                        title: "Check for updates automatically",
+                        subtitle: "Once a day, when KGet opens. Nothing is installed without asking"
+                    ) {
+                        Toggle("Check for updates automatically", isOn: $updates.checksAutomatically).labelsHidden()
                     }
                 }
 
@@ -112,24 +163,49 @@ struct SettingsView: View {
 
                     GlassDivider()
 
-                    GlassRow(icon: "speedometer", iconColor: .purple, title: "Speed limit (KB/s)") {
+                    GlassRow(icon: "speedometer", iconColor: .purple, title: "Speed limit (KB/s)",
+                             subtitle: "The downloads in the queue share this limit") {
                         TextField("0 = unlimited", text: $speedLimit)
                             .textFieldStyle(.roundedBorder)
                             .frame(width: 110)
                             .font(.system(size: 12, design: .monospaced))
                     }
+                    SettingNoticeRow(notice: downloadManager.settingNotices[.limit])
                 }
 
-                // ISO Files section
-                GlassSection(header: "ISO Files") {
+                // Privacy section
+                GlassSection(header: "Privacy") {
                     GlassRow(
-                        icon: "checkmark.shield.fill",
-                        iconColor: .green,
-                        title: "Auto-verify integrity",
-                        subtitle: "Calculate SHA256 checksum after downloading .iso files"
+                        icon: "hand.raised.fill",
+                        iconColor: .blue,
+                        title: "Send Referer automatically",
+                        subtitle: "Gives servers the address of their own site; some mirrors refuse downloads without it"
                     ) {
-                        Toggle("", isOn: $verifyISOIntegrity).labelsHidden()
+                        Toggle("Send Referer automatically", isOn: $autoReferer).labelsHidden()
                     }
+                    SettingNoticeRow(notice: downloadManager.settingNotices[.referer])
+                    GlassRow(
+                        icon: "lock.shield.fill",
+                        iconColor: .green,
+                        title: "Hide secrets in links",
+                        subtitle: "Shows and saves *** in place of a token, key or password in a link. The cost: such a "
+                            + "file cannot be downloaded again from the history; you copy its link from the site again. "
+                            + "Turning it off does not bring back old links."
+                    ) {
+                        Toggle("Hide secrets in links", isOn: Binding(
+                            get: { downloadManager.hideLinkSecrets },
+                            // There is no way back from the cleaning.
+                            set: { if $0 { asksToClean = true } else { hideSecrets(false) } }
+                        )).labelsHidden()
+                    }
+                    .alert("Hide secrets in links?", isPresented: $asksToClean) {
+                        Button("Hide and Clean", role: .destructive) { hideSecrets(true) }
+                        Button("Cancel", role: .cancel) {}
+                    } message: {
+                        Text("This also removes the secrets from the links already in the history, now. It cannot be "
+                            + "undone: to download one of those files again, you need its link from the site.")
+                    }
+                    SettingNoticeRow(notice: downloadManager.settingNotices[.hideSecrets])
                 }
 
                 // Video section
@@ -154,6 +230,7 @@ struct SettingsView: View {
                             TextField("/opt/homebrew/bin/yt-dlp", text: $ytdlpPath)
                                 .textFieldStyle(.roundedBorder)
                                 .frame(width: 170)
+                                .help(ytdlpPath)
                             Button("Choose…") {
                                 let panel = NSOpenPanel()
                                 panel.canChooseFiles = true
@@ -161,7 +238,32 @@ struct SettingsView: View {
                                 panel.allowsMultipleSelection = false
                                 if panel.runModal() == .OK, let url = panel.url { ytdlpPath = url.path }
                             }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
                         }
+                    }
+                    SettingNoticeRow(notice: downloadManager.settingNotices[.ytdlp])
+                }
+
+                GlassSection(header: "After Download") {
+                    GlassRow(
+                        icon: "archivebox.fill",
+                        iconColor: .indigo,
+                        title: "Auto-extract archives",
+                        subtitle: "Unzip/untar .zip, .tar.gz, .7z files after download"
+                    ) {
+                        Toggle("", isOn: $autoExtract).labelsHidden()
+                    }
+
+                    GlassDivider()
+
+                    GlassRow(
+                        icon: "checkmark.shield.fill",
+                        iconColor: .green,
+                        title: "Auto-verify ISO files",
+                        subtitle: "Calculate SHA256 checksum after downloading .iso files"
+                    ) {
+                        Toggle("", isOn: $verifyISOIntegrity).labelsHidden()
                     }
                 }
 
@@ -181,18 +283,6 @@ struct SettingsView: View {
                         .frame(height: 140)
                         .padding(.horizontal, 12)
                         .padding(.bottom, 8)
-                    }
-                }
-
-                // Archives section
-                GlassSection(header: "Archives") {
-                    GlassRow(
-                        icon: "archivebox.fill",
-                        iconColor: .indigo,
-                        title: "Auto-extract archives",
-                        subtitle: "Unzip/untar .zip, .tar.gz, .7z files after download"
-                    ) {
-                        Toggle("", isOn: $autoExtract).labelsHidden()
                     }
                 }
 
@@ -217,7 +307,7 @@ struct SettingsView: View {
             )
             .ignoresSafeArea()
 
-            VStack(spacing: 0) {
+            ScrollView { VStack(spacing: 0) {
                 Spacer(minLength: 18)
 
                 // Floating glass icon
@@ -264,7 +354,17 @@ struct SettingsView: View {
                         .overlay { Capsule().strokeBorder(Color.secondary.opacity(0.20), lineWidth: 0.5) }
                 }
 
-                Spacer(minLength: 10)
+                Spacer(minLength: 8)
+
+                VStack(spacing: 6) {
+                    if let text = updates.noticeText {
+                        Text(text).font(.caption).multilineTextAlignment(.center)
+                    }
+                    HStack(spacing: 8) { UpdateActions(offersLater: false) }.controlSize(.small)
+                }
+                .padding(.horizontal, 30)
+
+                Spacer(minLength: 8)
 
                 Text("A fast, modern download manager built with Rust and SwiftUI")
                     .font(.callout)
@@ -289,7 +389,7 @@ struct SettingsView: View {
                     .foregroundStyle(.tertiary)
 
                 Spacer(minLength: 10)
-            }
+            } }
         }
     }
 
@@ -347,7 +447,32 @@ struct SettingsView: View {
         if panel.runModal() == .OK, let url = panel.url {
             downloadPath = url.path
             downloadManager.defaultDownloadPath = url
-            downloadManager.saveSettings()
+            downloadManager.sharedSettingChanged(.folder)
+        }
+    }
+}
+
+/// Under a setting the download queue does not use yet.
+struct SettingNoticeRow: View {
+    @EnvironmentObject var downloadManager: DownloadManager
+    let notice: SettingNotice?
+    var isFolder = false
+
+    var body: some View {
+        if let notice {
+            HStack(spacing: 10) {
+                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                    .accessibilityHidden(true)
+                Text(notice.message)
+                    .font(.caption)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 8)
+                if notice.canRestart {
+                    RestartQueueButton(useFolder: isFolder)
+                }
+            }
+            .controlSize(.small)
+            .padding(.horizontal, 14).padding(.bottom, 11)
         }
     }
 }
@@ -430,7 +555,8 @@ struct GlassRow<Trailing: View>: View {
             }
 
             Spacer()
-            trailing
+            // Before the labels, which can wrap; a button would be cut.
+            trailing.layoutPriority(1)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 11)
@@ -459,8 +585,34 @@ struct NewDownloadSheet: View {
     @State private var verifyChecksum = false
     @State private var expectedSHA256 = ""
     @State private var validationError: String?
+    @State private var answer = UrlPattern.none
+    @State private var answeredLink = ""
+    @State private var usesPattern = true
 
-    var isISO: Bool { url.lowercased().hasSuffix(".iso") }
+    /// Never the answer for an earlier link.
+    private var pattern: UrlPattern {
+        guard usesPattern, UrlPattern.isLikely(url) else { return .none }
+        return answeredLink == url ? answer : .checking
+    }
+    private var patternLinks: [String]? {
+        if case .links(let links) = pattern { return links }
+        return nil
+    }
+    private var canStart: Bool {
+        guard !url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+        if case .invalid = pattern { return false }
+        return pattern != .checking && !(patternLinks != nil && patternProblem != nil)
+    }
+    private var patternProblem: String? {
+        patternLinks == nil ? nil : downloadManager.patternProblem(folder: outputPath)
+    }
+
+    /// The one file to download, if the link does not stand for several.
+    private var singleLink: String {
+        if case .one(let link) = pattern { return link }
+        return url
+    }
+    var isISO: Bool { patternLinks == nil && singleLink.lowercased().hasSuffix(".iso") }
 
     var body: some View {
         VStack(spacing: 20) {
@@ -493,6 +645,11 @@ struct NewDownloadSheet: View {
                         TextField("https://…", text: $url).textFieldStyle(.plain).font(.system(size: 13))
                     }
                     .padding(.horizontal, 14).padding(.vertical, 10)
+
+                    if UrlPattern.isLikely(url) {
+                        GlassDivider()
+                        UrlPatternRow(pattern: pattern, isOn: $usesPattern)
+                    }
                 }
 
                 GlassSection(header: "Save to") {
@@ -509,6 +666,11 @@ struct NewDownloadSheet: View {
                     GlassRow(icon: "bolt.fill", iconColor: .orange, title: "Turbo mode",
                              subtitle: "Download in parallel chunks") {
                         Toggle("", isOn: $useAdvancedMode).labelsHidden()
+                    }
+
+                    if ZipPreview.isAvailable(for: url) {
+                        GlassDivider()
+                        ZipPreviewRow(link: url)
                     }
 
                     if isISO {
@@ -529,7 +691,7 @@ struct NewDownloadSheet: View {
                 }
             }
 
-            if let err = validationError ?? downloadManager.lastStartError {
+            if let err = patternProblem ?? validationError ?? downloadManager.lastStartError {
                 HStack(spacing: 6) {
                     Image(systemName: "exclamationmark.triangle.fill")
                     Text(err)
@@ -543,10 +705,10 @@ struct NewDownloadSheet: View {
                     .keyboardShortcut(.escape)
                     .buttonStyle(GlassButtonStyle())
                 Spacer()
-                Button("Download") { startDownload() }
+                Button(patternLinks.map { "Download \($0.count.formatted()) Files" } ?? "Download") { startDownload() }
                     .keyboardShortcut(.return)
                     .buttonStyle(.borderedProminent)
-                    .disabled(url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(!canStart)
             }
         }
         .padding(20)
@@ -562,6 +724,15 @@ struct NewDownloadSheet: View {
                clip.hasPrefix("http") || clip.hasPrefix("magnet:") || clip.hasPrefix("ftp:") {
                 url = clip
             }
+        }
+        .task(id: PatternQuery(link: url, isOn: usesPattern)) {
+            guard pattern == .checking else { return }
+            // Until the person stops typing.
+            guard (try? await Task.sleep(nanoseconds: 300_000_000)) != nil else { return }
+            let link = url, result = await downloadManager.expand(link)
+            guard !Task.isCancelled else { return }
+            answer = result
+            answeredLink = link
         }
         // Another link while the sheet is open replaces the one shown.
         .onChange(of: downloadManager.incomingLink) { link in
@@ -581,9 +752,22 @@ struct NewDownloadSheet: View {
         if panel.runModal() == .OK, let u = panel.url { outputPath = u.path }
     }
 
+    private struct PatternQuery: Equatable {
+        let link: String
+        let isOn: Bool
+    }
+
     private func startDownload() {
+        if let links = patternLinks {
+            if downloadManager.startDownloads(links, outputPath: outputPath, advanced: useAdvancedMode) {
+                dismiss()
+            } else {
+                validationError = downloadManager.lastStartError
+            }
+            return
+        }
         let ok = downloadManager.startDownload(
-            url: url, outputPath: outputPath,
+            url: singleLink, outputPath: outputPath,
             advanced: useAdvancedMode, verifyISO: verifyChecksum,
             expectedSHA256: expectedSHA256
         )
@@ -593,6 +777,6 @@ struct NewDownloadSheet: View {
 
 #if DEBUG
 #Preview {
-    SettingsView().environmentObject(DownloadManager.shared)
+    SettingsView().environmentObject(DownloadManager.shared).environmentObject(UpdateManager.shared)
 }
 #endif

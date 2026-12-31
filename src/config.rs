@@ -157,6 +157,10 @@ pub struct OptimizationConfig {
     /// build); `--http-version` overrides it for one run
     #[serde(skip_serializing_if = "Option::is_none")]
     pub http_version: Option<crate::http::HttpVersion>,
+    /// Send the URL's origin as `Referer` with HTTP file downloads when no
+    /// `Referer` header was given (default `true`); `--no-auto-referer`
+    /// turns it off for one run
+    pub auto_referer: bool,
 }
 
 impl Default for OptimizationConfig {
@@ -169,6 +173,7 @@ impl Default for OptimizationConfig {
             speed_limit: None,
             max_connections: 4,
             http_version: None,
+            auto_referer: true,
         }
     }
 }
@@ -205,8 +210,12 @@ pub struct TorrentConfig {
     pub enabled: bool,
     /// Default download directory (None = use current directory)
     pub download_dir: Option<String>,
-    /// Maximum number of peers to connect to
+    /// Not read while it is 50: KGet 1.9 and older saved that number for
+    /// everyone and never used it. See [`Self::peer_limit`].
     pub max_peers: usize,
+    /// Most peers one torrent connects to (`--max-peers`; None = 128)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_limit: Option<usize>,
     /// Maximum number of seeds to upload to
     pub max_seeds: usize,
     /// Custom listen port for incoming connections (None = random)
@@ -225,12 +234,31 @@ pub struct TorrentConfig {
     pub seed_time_secs: Option<u64>,
 }
 
+/// `max_peers` of a KGet that did not use it.
+const OLD_MAX_PEERS: usize = 50;
+
+impl TorrentConfig {
+    /// Most peers one torrent connects to, if the user chose a number.
+    pub fn peer_limit(&self) -> Option<usize> {
+        let edited = Some(self.max_peers).filter(|n| *n != OLD_MAX_PEERS);
+        // With 0 nothing would ever come.
+        self.peer_limit.or(edited).map(|n| n.max(1))
+    }
+
+    /// Choose the most peers one torrent connects to.
+    pub fn set_peer_limit(&mut self, limit: usize) {
+        self.max_peers = limit;
+        self.peer_limit = Some(limit);
+    }
+}
+
 impl Default for TorrentConfig {
     fn default() -> Self {
         Self {
             enabled: false,
             download_dir: None,
-            max_peers: 50,
+            max_peers: OLD_MAX_PEERS,
+            peer_limit: None,
             max_seeds: 25,
             port: None,
             dht_enabled: true,
@@ -322,6 +350,26 @@ impl DaemonConfig {
     }
 }
 
+/// What KGet shows and records about downloads.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PrivacyConfig {
+    /// Hide the secrets in the query of a link (`?token=...`,
+    /// `?X-Amz-Signature=...`) in messages, events, logs and the history; see
+    /// [`crate::privacy`]. A link saved without its secret cannot be
+    /// downloaded again from the history. On by default. The user name and
+    /// password of a URL are left out with either value.
+    pub hide_link_secrets: bool,
+}
+
+impl Default for PrivacyConfig {
+    fn default() -> Self {
+        Self {
+            hide_link_secrets: true,
+        }
+    }
+}
+
 /// Main configuration structure containing all KGet settings.
 ///
 /// This is the top-level configuration object that aggregates
@@ -379,6 +427,8 @@ pub struct Config {
     pub bandwidth: crate::bandwidth::BandwidthConfig,
     /// Desktop app (egui) settings
     pub gui: GuiConfig,
+    /// What is hidden in messages and in the history
+    pub privacy: PrivacyConfig,
 }
 
 impl Default for Config {
@@ -397,6 +447,7 @@ impl Default for Config {
             daemon: DaemonConfig::default(),
             bandwidth: Default::default(),
             gui: GuiConfig::default(),
+            privacy: PrivacyConfig::default(),
         }
     }
 }
@@ -446,6 +497,11 @@ pub fn set_config_dir_override(dir: Option<PathBuf>) {
 ///
 /// Honours [`set_config_dir_override`], then `KGET_CONFIG_DIR`; otherwise
 /// `<OS config dir>/kget`.
+///
+/// # Panics
+///
+/// If the last one would be used while `KGET_TEST` is set, which
+/// `.cargo/config.toml` of this repository does for everything cargo runs.
 pub fn config_dir() -> Result<PathBuf, io::Error> {
     if let Some(dir) = CONFIG_DIR_OVERRIDE
         .read()
@@ -457,9 +513,40 @@ pub fn config_dir() -> Result<PathBuf, io::Error> {
     if let Some(dir) = std::env::var_os("KGET_CONFIG_DIR").filter(|d| !d.is_empty()) {
         return Ok(PathBuf::from(dir));
     }
+    // A test that got here once cleaned the links of a real history, with no
+    // way back. Not an error: many callers go on without the directory.
+    #[cfg(test)]
+    return Ok(unit_test_dir());
+    #[cfg(not(test))]
+    if std::env::var_os(crate::system_open::TEST_ENV).is_some() {
+        refuse_real_config();
+    }
+    #[cfg(not(test))]
     dirs::config_dir()
         .map(|d| d.join("kget"))
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Not able to find config directory"))
+}
+
+#[cfg(not(test))]
+#[allow(clippy::panic)] // only under KGET_TEST: the test has to fail
+fn refuse_real_config() -> ! {
+    panic!(
+        "{} is set and KGET_CONFIG_DIR is not: a test must not open the real configuration and \
+         history of this computer. Give it a temporary directory; under `cargo run`, set \
+         KGET_CONFIG_DIR to a directory for tests",
+        crate::system_open::TEST_ENV
+    )
+}
+
+/// The configuration of the unit tests of this library: one directory for each
+/// run, in the temporary directory of the system.
+#[cfg(test)]
+fn unit_test_dir() -> PathBuf {
+    static DIR: std::sync::LazyLock<PathBuf> = std::sync::LazyLock::new(|| {
+        let dir = tempfile::Builder::new().prefix("kget-unit-").tempdir();
+        dir.unwrap().keep()
+    });
+    DIR.clone()
 }
 
 /// Held (shared) by every [`write_atomic`] in progress; taken exclusively by
@@ -537,7 +624,14 @@ impl Config {
     /// Returns `Config::default()` if the file doesn't exist. Missing fields use
     /// their defaults. A file that cannot be parsed is copied to
     /// `config.json.bak`, a warning is printed to stderr, and defaults are used.
+    ///
+    /// The process then follows its `privacy` section, as after
+    /// [`load_strict`](Self::load_strict) and [`save`](Self::save).
     pub fn load() -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        Self::read().inspect(Self::apply_privacy)
+    }
+
+    fn read() -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let config_path = Self::path()?;
         let Ok(config_str) = fs::read_to_string(&config_path) else {
             return Ok(Self::default());
@@ -566,6 +660,22 @@ impl Config {
     /// and for commands that save the file: a half-edited file (an editor
     /// truncates it before writing) must not wipe the rules.
     pub fn load_strict() -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        Self::read_strict().inspect(Self::apply_privacy)
+    }
+
+    /// `privacy.hide_link_secrets` as `config.json` has it now, `None` if the
+    /// file cannot be read. Writes nothing and prints nothing.
+    pub(crate) fn saved_hide_link_secrets() -> Option<bool> {
+        let config = Self::read_strict().ok()?;
+        Some(config.privacy.hide_link_secrets)
+    }
+
+    /// Make [`crate::privacy`] follow this configuration in this process.
+    pub fn apply_privacy(&self) {
+        crate::privacy::set_hide_link_secrets(self.privacy.hide_link_secrets);
+    }
+
+    fn read_strict() -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let config_path = Self::path()?;
         let config_str = match fs::read_to_string(&config_path) {
             Ok(s) => s,
@@ -574,6 +684,11 @@ impl Config {
         };
         if config_str.trim().is_empty() {
             return Err(format!("{} is empty", config_path.display()).into());
+        }
+        // Serde would read an array as the fields in order, `[]` as the defaults.
+        if !config_str.trim_start().starts_with('{') {
+            let path = config_path.display();
+            return Err(format!("invalid config {path}: it is not a JSON object").into());
         }
         serde_json::from_str(&config_str)
             .map_err(|e| format!("invalid config {}: {e}", config_path.display()).into())
@@ -591,6 +706,7 @@ impl Config {
         let config_path = Self::path()?;
         let config_str = serde_json::to_string_pretty(self)?;
         write_atomic(&config_path, config_str.as_bytes(), true)?;
+        self.apply_privacy();
         Ok(())
     }
 
@@ -616,7 +732,7 @@ impl Config {
         keys: &[&str],
         value: serde_json::Value,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        set_values_in(&Self::path()?, &[(keys, value)])
+        Self::set_values(&[(keys, value)])
     }
 
     /// [`set_value`](Self::set_value) for several settings in one write:
@@ -624,7 +740,14 @@ impl Config {
     pub fn set_values(
         changes: &[(&[&str], serde_json::Value)],
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        set_values_in(&Self::path()?, changes)
+        set_values_in(&Self::path()?, changes)?;
+        if changes
+            .iter()
+            .any(|(keys, _)| keys.first() == Some(&"privacy"))
+        {
+            Self::read_strict()?.apply_privacy();
+        }
+        Ok(())
     }
 
     /// The folder the desktop app starts in: `gui.download_dir`, else the
@@ -660,6 +783,8 @@ fn set_values_in(
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     use serde_json::{Map, Value};
 
+    // Reading, changing and writing are one step for other processes too.
+    let _lock = lock_for_update(path, std::time::Duration::from_secs(10))?;
     let text = match fs::read_to_string(path) {
         Ok(text) => text,
         Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
@@ -699,9 +824,51 @@ fn set_values_in(
     Ok(())
 }
 
+/// Hold `config.json.lock` (released on drop, also when the process dies), so
+/// that two processes changing a setting at the same time do not lose one.
+/// `path` itself cannot be the lock: each write replaces it.
+fn lock_for_update(path: &std::path::Path, max: std::time::Duration) -> io::Result<fs::File> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+    }
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".lock");
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path.with_file_name(name))?;
+    let deadline = std::time::Instant::now() + max;
+    while let Err(e) = fs2::FileExt::try_lock_exclusive(&lock) {
+        if e.raw_os_error() != fs2::lock_contended_error().raw_os_error() {
+            return Err(e);
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "another process keeps config.json locked",
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    Ok(lock)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_lock_that_is_never_released_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let short = std::time::Duration::from_millis(100);
+        let held = lock_for_update(&path, short).unwrap();
+        let err = lock_for_update(&path, short).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        drop(held);
+        lock_for_update(&path, short).unwrap();
+    }
 
     #[test]
     fn an_exit_waits_for_the_atomic_write_in_progress() {

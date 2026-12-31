@@ -6,6 +6,8 @@
 //! Every test uses its own config, runtime and download directories under
 //! the system temp dir (Unix sockets cannot live on every filesystem).
 
+mod common;
+
 use kget::daemon::DaemonPaths;
 use kget::daemon::client::DaemonClient;
 use kget::native_host::framing;
@@ -20,8 +22,6 @@ use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
-
-const BIN: &str = env!("CARGO_BIN_EXE_kget");
 
 /// Directories of one test.
 struct Dirs {
@@ -56,7 +56,7 @@ impl Dirs {
     }
 
     fn command(&self) -> Command {
-        let mut cmd = Command::new(BIN);
+        let mut cmd = common::command();
         cmd.env("KGET_CONFIG_DIR", &self.config)
             .env("KGET_RUNTIME_DIR", &self.runtime)
             .env("KGET_NATIVE_HOST_DIR", &self.host_dir)
@@ -449,7 +449,15 @@ fn install_writes_manifests_per_browser() {
     assert!(report.contains(&launcher.display().to_string()), "{report}");
     let script = std::fs::read_to_string(&launcher).unwrap();
     assert!(script.contains("native-host"));
-    assert!(script.contains(Path::new(BIN).file_name().unwrap().to_str().unwrap()));
+    assert!(
+        script.contains(
+            Path::new(common::kget().path())
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+        )
+    );
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -588,7 +596,7 @@ fn extension_manifest_is_valid() {
     // Minimal permissions; the rest are requested at runtime.
     assert_eq!(
         strings(&m["permissions"]),
-        ["contextMenus", "nativeMessaging", "storage"]
+        ["contextMenus", "nativeMessaging", "scripting", "storage"]
     );
     assert_eq!(
         strings(&m["optional_permissions"]),
@@ -596,6 +604,8 @@ fn extension_manifest_is_valid() {
     );
     assert_eq!(strings(&m["optional_host_permissions"]), ["<all_urls>"]);
     assert!(m.get("host_permissions").is_none());
+    // Media detection registers its script at runtime, after asking.
+    assert!(m.get("content_scripts").is_none());
     assert_eq!(
         m["browser_specific_settings"]["gecko"]["id"],
         DEFAULT_FIREFOX_EXTENSION_ID
@@ -621,6 +631,7 @@ fn extension_manifest_is_valid() {
         m["options_ui"]["page"].as_str().unwrap().to_string(),
         "background.js".to_string(),
         "lib.js".to_string(),
+        "content.js".to_string(),
     ];
     for v in m["icons"].as_object().unwrap().values() {
         files.push(v.as_str().unwrap().to_string());
@@ -636,8 +647,19 @@ fn extension_manifest_is_valid() {
 /// The extension's JS unit tests (`node --test`), when node is installed.
 #[test]
 fn extension_js_unit_tests() {
-    let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("browser-extension/tests/lib.test.js");
-    let Ok(out) = Command::new("node").arg("--test").arg(&tests).output() else {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("browser-extension/tests");
+    // From the folder, so that no new file is left out.
+    let tests: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.to_string_lossy().ends_with(".test.js"))
+        .collect();
+    assert!(!tests.is_empty(), "no tests in {}", dir.display());
+    let Ok(out) = Command::new("node").arg("--test").args(&tests).output() else {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "node not found: the CI has to run the extension's JS tests"
+        );
         eprintln!("node not found; skipping the extension's JS tests");
         return;
     };

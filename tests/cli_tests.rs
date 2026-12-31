@@ -2,6 +2,8 @@
 //!
 //! These tests verify the command-line interface behavior.
 
+mod common;
+
 use assert_cmd::Command;
 use predicates::prelude::*;
 
@@ -14,7 +16,7 @@ fn test_config_dir() -> std::path::PathBuf {
 
 /// Get the kget command for testing (never touches the real keychain)
 fn kget() -> Command {
-    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("kget"));
+    let mut cmd = Command::from_std(common::command());
     cmd.env("KGET_CONFIG_DIR", test_config_dir());
     cmd.env("KGET_KEYCHAIN", "off");
     cmd
@@ -22,7 +24,7 @@ fn kget() -> Command {
 
 /// kget with its own empty config directory.
 fn kget_in(dir: &std::path::Path) -> Command {
-    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("kget"));
+    let mut cmd = Command::from_std(common::command());
     cmd.env("KGET_CONFIG_DIR", dir);
     cmd.env("KGET_KEYCHAIN", "off");
     cmd
@@ -130,9 +132,9 @@ fn test_cli_torrent_flag() {
 #[cfg(unix)]
 #[test]
 fn test_cli_runs_with_a_one_mib_main_stack() {
-    let bin = assert_cmd::cargo::cargo_bin!("kget");
+    let bin = common::kget().path();
     for args in ["-h", "queue throttle -h", "--version"] {
-        let out = std::process::Command::new("sh")
+        let out = common::isolated("sh")
             .arg("-c")
             .arg(format!("ulimit -s 1024 && exec \"$0\" {args}"))
             .arg(bin)
@@ -273,6 +275,7 @@ fn test_version_format() {
 fn test_config_directory_creation() {
     use kget::Config;
 
+    common::isolate();
     // Loading config should not panic even if directory doesn't exist
     let result = Config::load();
     assert!(result.is_ok());
@@ -560,16 +563,19 @@ fn save_config_puts_proxy_password_in_keychain() {
             "--proxy-user",
             "me",
             "--proxy-pass",
-            "secret",
+            "pa55w0rd",
         ])
         .assert()
         .success()
         .stdout(predicate::str::contains(
             "Proxy password saved in the system keychain (http://me@proxy.local:3128)",
         ))
-        .stdout(predicate::str::contains("secret").not());
+        .stdout(predicate::str::contains("pa55w0rd").not());
     let text = std::fs::read_to_string(dir.path().join("config.json")).unwrap();
-    assert!(!text.contains("secret"), "password leaked into config.json");
+    assert!(
+        !text.contains("pa55w0rd"),
+        "password leaked into config.json"
+    );
 }
 
 #[test]
@@ -583,13 +589,13 @@ fn save_config_without_keychain_warns_and_drops_password() {
             "--proxy-user",
             "me",
             "--proxy-pass",
-            "secret",
+            "pa55w0rd",
         ])
         .assert()
         .success()
         .stderr(predicate::str::contains("proxy password not saved"));
     let text = std::fs::read_to_string(dir.path().join("config.json")).unwrap();
-    assert!(!text.contains("secret"));
+    assert!(!text.contains("pa55w0rd"));
 }
 
 #[test]
@@ -754,7 +760,7 @@ fn a_closed_stdout_ends_doctor_and_listings_quietly() {
         &["--rules", "list"],
     ];
     for args in runs {
-        let mut cmd = std::process::Command::new(assert_cmd::cargo::cargo_bin!("kget"));
+        let mut cmd = common::command();
         cmd.env("KGET_CONFIG_DIR", dir.path())
             .env("KGET_KEYCHAIN", "off")
             .env("KGET_TEST", "1")
@@ -964,7 +970,7 @@ fn history_survives_concurrent_processes() {
     // Several kget processes recording at the same time (each fails fast)
     let children: Vec<_> = (0..6)
         .map(|i| {
-            std::process::Command::new(assert_cmd::cargo::cargo_bin!("kget"))
+            common::command()
                 .env("KGET_CONFIG_DIR", dir.path())
                 .current_dir(dir.path())
                 .args([
@@ -1447,7 +1453,7 @@ fn kget_in_a_terminal(dir: &std::path::Path, args: &[&str]) -> (bool, String) {
             std::fs::File::from_raw_fd(slave),
         )
     };
-    let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin!("kget"))
+    let mut child = common::command()
         .env("KGET_CONFIG_DIR", dir)
         .env("KGET_KEYCHAIN", "off")
         .current_dir(dir)
@@ -1490,4 +1496,115 @@ fn turbo_text_output_has_no_debug_lines_in_a_terminal() {
         output.contains("Advanced download completed successfully!"),
         "{output}"
     );
+}
+
+/// KGE-166: the name comes in the answer, after the job chose what to protect.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_checksum_brings_back_the_file_the_server_named() {
+    use sha2::{Digest, Sha256};
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+    let server = MockServer::start().await;
+    let answer = ResponseTemplate::new(200)
+        .insert_header("Content-Disposition", "attachment; filename=\"f.bin\"")
+        .set_body_string("new");
+    Mock::given(path("/get"))
+        .respond_with(answer)
+        .mount(&server)
+        .await;
+
+    let config = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    // `get` is the name in the URL.
+    std::fs::write(dir.path().join("f.bin"), "first").unwrap();
+    std::fs::write(dir.path().join("get"), "another").unwrap();
+    let files = || {
+        let mut all: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|f| f.unwrap().path())
+            .map(|p| {
+                let name = p.file_name().unwrap().to_string_lossy().into_owned();
+                (name, std::fs::read_to_string(p).unwrap())
+            })
+            .collect();
+        all.sort();
+        all
+    };
+    let with = |f: &str| {
+        vec![
+            ("f.bin".to_string(), f.to_string()),
+            ("get".to_string(), "another".to_string()),
+        ]
+    };
+    let run = |args: &[&str]| {
+        kget_in(config.path())
+            .current_dir(dir.path())
+            .arg(format!("{}/get", server.uri()))
+            .args(args)
+            .assert()
+    };
+    let wrong = format!("sha256:{}", "0".repeat(64));
+    let missing = format!("{}/none.sha256", server.uri());
+    let folder = format!("{}/", dir.path().display());
+    for args in [
+        &["--checksum", wrong.as_str()][..],
+        &["--checksum", &wrong, "-O", &folder],
+        &["--checksum-url", &missing],
+    ] {
+        run(args).failure();
+        assert_eq!(files(), with("first"), "{args:?}");
+    }
+    let good = format!("sha256:{}", hex::encode(Sha256::digest(b"new")));
+    run(&["--checksum", &good]).success();
+    assert_eq!(files(), with("new"));
+}
+
+/// KGE-168: the file looks good in its folder, so the error must say more.
+#[test]
+fn an_unreadable_checksum_file_says_what_became_of_the_download() {
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let server = rt.block_on(async {
+        let server = MockServer::start().await;
+        for (at, body) in [("/f.bin", "new"), ("/other.sha256", "no checksums here")] {
+            Mock::given(path(at))
+                .respond_with(ResponseTemplate::new(200).set_body_string(body))
+                .mount(&server)
+                .await;
+        }
+        server
+    });
+    let config = tempfile::tempdir().unwrap();
+    for (sums, code) in [
+        (format!("{}/none", server.uri()), "sidecar"),
+        (format!("{}/other.sha256", server.uri()), "sidecar"),
+        ("http://127.0.0.1:9/none".to_string(), "network"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("f.bin");
+        let run = || {
+            let result = kget_in(config.path())
+                .arg(format!("{}/f.bin", server.uri()))
+                .args(["--jsonl", "--checksum-url", &sums, "-O"])
+                .arg(&out)
+                .assert()
+                .failure();
+            let text = String::from_utf8_lossy(&result.get_output().stdout).into_owned();
+            text.lines()
+                .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+                .find(|e| e["event"] == "error" || e["type"] == "error")
+                .unwrap_or_else(|| panic!("no error event: {text}"))
+        };
+        let error = run();
+        let message = error["message"].as_str().unwrap();
+        assert!(message.contains("kept, but NOT checked"), "{message}");
+        assert!(message.contains("f.bin"), "{message}");
+        assert_eq!(error["code"], code, "{message}");
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "new");
+
+        std::fs::write(&out, "first").unwrap();
+        let error = run();
+        let message = error["message"].as_str().unwrap();
+        assert!(message.contains("was there before is back"), "{message}");
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "first");
+    }
 }

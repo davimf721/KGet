@@ -4,4 +4,6 @@
 # system (open, xdg-open, explorer) unless KGET_OPEN_COMMAND says otherwise,
 # so no test starts KGet.app or another handler. See src/system_open.rs.
 # Under `cargo run`, set KGET_OPEN_COMMAND=system to try the real opener.
+# It also stops anything that would open the real configuration and history of
+# this computer: set KGET_CONFIG_DIR to a directory for tests (src/config.rs).
 KGET_TEST = "1"

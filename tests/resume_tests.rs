@@ -4,6 +4,8 @@
 //! A tiny blocking HTTP server is used instead of wiremock because these tests
 //! need to send bodies shorter than their `Content-Length`.
 
+mod common;
+
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -632,6 +634,48 @@ fn a_server_that_always_sends_bad_206s_fails_instead_of_looping() {
     assert!(!dir.path().join("f.bin").exists());
 }
 
+/// `file` from `start`, at most `cap` bytes, with `total` in `Content-Range`.
+fn capped(file: &[u8], start: usize, cap: usize, total: &str) -> Reply {
+    let end = file.len().min(start + cap);
+    let mut r = Reply::ok(&file[start..end]);
+    r.status = "206 Partial Content";
+    r.content_range = Some(format!("bytes {start}-{}/{total}", end - 1));
+    r
+}
+
+#[test]
+fn resume_restarts_when_a_range_without_total_ends_inside_the_part() {
+    let body = pattern(100_000);
+    let file = body.clone();
+    let srv = scripted(move |_, range| match start_of(range) {
+        Some(s) => capped(&file, s, 1000, "*"),
+        None => Reply::ok(&file),
+    });
+    let (result, ranges, _dir) = resume(&srv, &body[..50_000]);
+    assert_eq!(result.unwrap(), body);
+    assert_eq!(ranges, ["bytes=45904-", ""]);
+}
+
+#[test]
+fn resume_advances_when_the_server_caps_ranges_below_the_overlap() {
+    // 4096: the answer ends exactly where the `.part` does.
+    for cap in [1000, 4096] {
+        let body = pattern(50_000 + cap);
+        let file = body.clone();
+        let srv = scripted(move |_, range| {
+            capped(
+                &file,
+                start_of(range).unwrap(),
+                cap,
+                &file.len().to_string(),
+            )
+        });
+        let (result, ranges, _dir) = resume(&srv, &body[..50_000]);
+        assert_eq!(result.unwrap(), body);
+        assert_eq!(ranges, ["bytes=45904-", "bytes=50000-"]);
+    }
+}
+
 #[test]
 fn a_dropped_connection_in_the_overlap_keeps_the_part() {
     let body = pattern(100_000);
@@ -952,7 +996,7 @@ fn two_sigints_during_a_turbo_state_save_leave_a_valid_kget() {
     state_path.push(".kget");
     let state_path = std::path::PathBuf::from(state_path);
     let kget = |extra: &[&str]| {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_kget"));
+        let mut cmd = common::command();
         cmd.env("KGET_CONFIG_DIR", dir.path().join("config"))
             .env("KGET_KEYCHAIN", "off")
             .args(["-a", "-c", "-q"])

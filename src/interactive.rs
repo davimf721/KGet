@@ -574,7 +574,10 @@ fn cmd_info(s: &Session, url: Option<&str>) -> Result<(), BoxError> {
 
     println!("Status        {}", resp.status());
     if resp.url().as_str() != url {
-        println!("Final URL     {}", resp.url());
+        println!(
+            "Final URL     {}",
+            kget::queue::redact_url(resp.url().as_str())
+        );
     }
     println!("File name     {name}");
     println!(
@@ -639,7 +642,10 @@ fn print_history(entries: &[HistoryEntry], total: usize) {
             e.filename
         );
         if let Some(err) = &e.error {
-            println!("     └ {}", truncate(err, 70));
+            println!(
+                "     └ {}",
+                truncate(&kget::queue::redact_urls_in_text(err), 70)
+            );
         }
     }
     if total > entries.len() {
@@ -766,7 +772,10 @@ fn find_entry(reference: &str) -> Option<HistoryEntry> {
 fn cmd_retry(s: &mut Session, parts: &[&str]) -> Result<(), BoxError> {
     let reference = parts.first().copied().unwrap_or("last");
     let entry = find_entry(reference).ok_or_else(|| format!("No history entry '{reference}'"))?;
-    println!("Retrying {} …", entry.url);
+    if entry.link_secret_removed {
+        return Err(kget::KgetError::LinkSecretRemoved.into());
+    }
+    println!("Retrying {} …", kget::queue::redact_url(&entry.url));
     let mut a = parse_download_args(&parts[parts.len().min(1)..])?;
     a.urls = vec![entry.url.clone()];
     if a.output.is_none() {
@@ -981,7 +990,7 @@ fn show_config(config: &Config) {
         if config.proxy.enabled {
             format!(
                 "{} ({:?})",
-                config.proxy.url.as_deref().unwrap_or("(no URL)"),
+                kget::queue::redact_url(config.proxy.url.as_deref().unwrap_or("(no URL)")),
                 config.proxy.proxy_type
             )
         } else {
@@ -992,7 +1001,10 @@ fn show_config(config: &Config) {
         "  ytdlp-path    {}",
         config.ytdlp_path.as_deref().unwrap_or("auto-detect")
     );
-    println!("  max-peers     {}", config.torrent.max_peers);
+    match config.torrent.peer_limit() {
+        Some(limit) => println!("  max-peers     {limit}"),
+        None => println!("  max-peers     default"),
+    }
     println!("  max-seeds     {}", config.torrent.max_seeds);
     println!(
         "  torrent-port  {}",
@@ -1078,7 +1090,7 @@ fn cmd_config(parts: &[&str], config: &mut Config) -> Result<(), BoxError> {
                     }
                 }
                 "proxy-type" => config.proxy.proxy_type = ProxyType::parse(value),
-                "max-peers" => config.torrent.max_peers = parse_num(value, key)?,
+                "max-peers" => config.torrent.set_peer_limit(parse_num(value, key)?),
                 "max-seeds" => config.torrent.max_seeds = parse_num(value, key)?,
                 "torrent-port" => {
                     config.torrent.port = match value {
@@ -1108,6 +1120,11 @@ fn cmd_config(parts: &[&str], config: &mut Config) -> Result<(), BoxError> {
                 }
             }
             config.save()?;
+            let value = if key == "proxy" {
+                kget::queue::redact_url(value)
+            } else {
+                value.to_string()
+            };
             println!("Saved: {key} = {value}");
         }
         other => {
@@ -1282,11 +1299,8 @@ impl Completer for ReplHelper {
         ctx: &Context<'_>,
     ) -> rustyline::Result<(usize, Vec<Pair>)> {
         let before = &line[..pos];
-        let start = before
-            .rfind(char::is_whitespace)
-            .map(|i| i + 1)
-            .unwrap_or(0);
-        let word = &before[start..];
+        let word = before.rsplit(char::is_whitespace).next().unwrap_or(before);
+        let start = before.len() - word.len();
         let words: Vec<&str> = before[..start].split_whitespace().collect();
 
         let candidates = match words.as_slice() {
@@ -1394,9 +1408,10 @@ fn execute(s: &mut Session, parts: &[&str]) -> Result<bool, BoxError> {
             kget::rules::command(&args, &mut s.config, opts)?;
         }
         other => {
+            let start: String = other.chars().take(2).collect();
             let suggestion = COMMANDS
                 .iter()
-                .find(|c| c.starts_with(&other[..other.len().min(2)]))
+                .find(|c| c.starts_with(&start))
                 .map(|c| format!(" Did you mean '{c}'?"))
                 .unwrap_or_default();
             return Err(format!("Unknown command '{other}'.{suggestion} Type 'help'.").into());
@@ -1434,6 +1449,7 @@ pub fn interactive_mode() {
         .ok()
         .map(|d| d.join("repl_history.txt"));
     if let Some(f) = &history_file {
+        kget::privacy::clean_text_file(f);
         let _ = rl.load_history(f);
     }
 
@@ -1459,7 +1475,7 @@ pub fn interactive_mode() {
                 match execute(&mut session, &parts) {
                     Ok(true) => {}
                     Ok(false) => break,
-                    Err(e) => eprintln!("✗ {e}"),
+                    Err(e) => eprintln!("✗ {}", kget::queue::redact_urls_in_text(&e.to_string())),
                 }
             }
             Err(ReadlineError::Interrupted) => {
@@ -1478,6 +1494,7 @@ pub fn interactive_mode() {
             let _ = std::fs::create_dir_all(dir);
         }
         let _ = rl.save_history(f);
+        kget::privacy::clean_text_file(f);
     }
     println!("Goodbye!");
 }
@@ -1485,6 +1502,34 @@ pub fn interactive_mode() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unknown_command_in_any_alphabet_is_an_error() {
+        let mut s = Session::new(Config::default());
+        // "não" and "aé" have a character across byte 2.
+        for other in ["não", "aé", "é", "下载", "ação"] {
+            let e = execute(&mut s, &[other]).unwrap_err().to_string();
+            assert!(e.contains(&format!("Unknown command '{other}'")), "{e}");
+        }
+        let e = execute(&mut s, &["dowload"]).unwrap_err().to_string();
+        assert!(e.contains("Did you mean 'download'?"), "{e}");
+    }
+
+    #[test]
+    fn tab_completes_after_a_space_of_any_kind() {
+        let history = DefaultHistory::new();
+        let ctx = Context::new(&history);
+        let helper = ReplHelper {
+            files: FilenameCompleter::new(),
+        };
+        // Option+Space on a Mac types a no-break space (2 bytes).
+        for space in [" ", "\u{a0}", "\u{3000}"] {
+            let line = format!("config{space}sh");
+            let (start, found) = helper.complete(&line, line.len(), &ctx).unwrap();
+            assert_eq!(start, line.len() - 2, "{space:?}");
+            assert_eq!(found[0].replacement, "show ");
+        }
+    }
 
     #[test]
     fn parses_download_flags() {

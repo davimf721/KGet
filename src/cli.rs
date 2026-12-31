@@ -5,7 +5,7 @@
 //! arguments and launches modes.
 
 use crate::config::{Config, ProxyType};
-use crate::queue::{DownloadHistory, EntryStatus, HistoryQuery};
+use crate::queue::{DownloadHistory, EntryStatus, HistoryEntry, HistoryQuery};
 use crate::utils;
 use crate::ytdlp::ytdlp_binary;
 
@@ -35,6 +35,8 @@ pub struct ConfigOverrides {
     pub torrent_port: Option<u16>,
     /// Disable DHT
     pub no_dht: bool,
+    /// Do not send an origin `Referer` with HTTP downloads
+    pub no_auto_referer: bool,
 }
 
 impl ConfigOverrides {
@@ -63,7 +65,7 @@ impl ConfigOverrides {
             config.torrent.enabled = true;
         }
         if let Some(v) = self.max_peers {
-            config.torrent.max_peers = v;
+            config.torrent.set_peer_limit(v);
         }
         if let Some(v) = self.max_seeds {
             config.torrent.max_seeds = v;
@@ -73,6 +75,9 @@ impl ConfigOverrides {
         }
         if self.no_dht {
             config.torrent.dht_enabled = false;
+        }
+        if self.no_auto_referer {
+            config.optimization.auto_referer = false;
         }
     }
 
@@ -183,6 +188,8 @@ pub struct DoctorUpdate {
 /// Bandwidth profiles and metered mode from the config.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct DoctorBandwidth {
+    /// `bandwidth.limit`: the whole queue, while no profile is in force
+    pub limit: Option<u64>,
     pub profiles: Vec<DoctorProfile>,
     pub problems: Vec<String>,
     /// `limit` or `pause`
@@ -327,6 +334,7 @@ impl DoctorReport {
             },
             update,
             bandwidth: DoctorBandwidth {
+                limit: bw.limit.filter(|l| *l > 0),
                 profiles,
                 problems: bandwidth::profile_problems(bw),
                 metered_mode: match bw.metered.mode {
@@ -423,6 +431,12 @@ impl DoctorReport {
         }
         line(format!("Update:   {}", self.update.message));
         let bw = &self.bandwidth;
+        if bw.limit.is_some() {
+            line(format!(
+                "Limit:    {} for the whole queue",
+                format_rate(bw.limit)
+            ));
+        }
         if bw.profiles.is_empty() {
             line("Profiles: none (no global limit by time of day)".into());
         } else {
@@ -533,9 +547,20 @@ pub fn check_update(config: &Config, jsonl: bool) -> i32 {
 
 /// `kget update [--check]`: install the latest release the way this copy
 /// was installed (see [`crate::self_update`]). Returns the exit code.
+///
+/// A standalone binary is replaced only after a confirmation on the
+/// terminal; [`self_update_with`] can skip it.
 pub fn self_update(config: &Config, jsonl: bool, check_only: bool) -> i32 {
+    self_update_with(config, jsonl, check_only, false)
+}
+
+/// [`self_update`]; `yes` (`--yes`) replaces a standalone binary without
+/// asking. Without it, `jsonl` or a missing terminal leaves the binary as it
+/// is, with the error `confirmation_required`.
+pub fn self_update_with(config: &Config, jsonl: bool, check_only: bool, yes: bool) -> i32 {
     use crate::events::JsonEvent;
-    use crate::self_update::{self as su, Outcome};
+    use crate::self_update::{self as su, Outcome, Step};
+    use std::io::IsTerminal;
     let say = |message: String| {
         if jsonl {
             JsonEvent::Status { message }.emit();
@@ -602,6 +627,30 @@ pub fn self_update(config: &Config, jsonl: bool, check_only: bool) -> i32 {
             JsonEvent::Completed.emit();
         }
         return 0;
+    }
+    // Nobody but the user put that file there, so they decide (KGE-122).
+    let replaced: Vec<String> = steps
+        .iter()
+        .filter_map(|s| match s {
+            Step::Replace { target, .. } => Some(target.display().to_string()),
+            _ => None,
+        })
+        .collect();
+    if matches!(install, su::Install::Standalone { .. }) && !replaced.is_empty() && !yes {
+        let files = replaced.join(", ");
+        if jsonl || !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
+            return error(
+                "confirmation_required",
+                format!(
+                    "This update replaces {files}. Nothing was changed: run `kget update --yes` \
+                     to replace it without being asked."
+                ),
+                false,
+            );
+        }
+        if !crate::credentials::tty_confirm(&format!("Replace {files}? [y/N] ")) {
+            return error("cancelled", "Nothing was changed.".into(), false);
+        }
     }
     match su::execute(&steps, &release, &config.proxy, jsonl, &say) {
         Ok(Outcome::Updated) => {
@@ -722,10 +771,70 @@ impl HistoryFilter {
     }
 }
 
+/// What to tell the user about links that lost their secret in a cleaning, once.
+pub fn link_secrets_notice(count: u64) -> Option<String> {
+    let links = match count {
+        0 => return None,
+        1 => "the secret of 1 old link was".to_string(),
+        n => format!("the secrets of {n} old links were"),
+    };
+    Some(format!(
+        "Notice: for your safety, {links} removed from the KGet history (a token, signature or \
+         password in the link). They cannot be brought back: to download one of those files \
+         again, copy its link from the site. `kget config set privacy.hide_link_secrets false` \
+         keeps whole links from now on."
+    ))
+}
+
+/// Print [`link_secrets_notice`] to a person at a terminal, the first time.
+pub fn tell_link_secrets_cleaned() {
+    use std::io::IsTerminal;
+    if !std::io::stderr().is_terminal() {
+        return;
+    }
+    let count = DownloadHistory::link_secrets_cleaned().unwrap_or(0);
+    if let Some(notice) = link_secrets_notice(count) {
+        eprintln!("{notice}\n");
+        let _ = DownloadHistory::link_secrets_cleaned_seen(count);
+    }
+}
+
+/// `kget config privacy`: the setting, and how many links the user was not
+/// told about yet. `seen`: that many were told.
+pub fn privacy(seen: Option<u64>, json: bool) -> Result<(), BoxError> {
+    let hide_link_secrets = crate::Config::load_strict()?.privacy.hide_link_secrets;
+    if let Some(count) = seen.filter(|n| *n > 0) {
+        DownloadHistory::link_secrets_cleaned_seen(count)?;
+    }
+    let link_secrets_cleaned = DownloadHistory::link_secrets_cleaned()?;
+    if json {
+        crate::events::PrivacyEvent::Privacy {
+            hide_link_secrets,
+            link_secrets_cleaned,
+        }
+        .emit();
+        return Ok(());
+    }
+    println!("privacy.hide_link_secrets = {hide_link_secrets}");
+    if let Some(name) = crate::privacy::setting_in_doubt() {
+        println!(
+            "Warning: config.json has `{name}`, which is not a setting of KGet. If you meant \
+             `privacy.hide_link_secrets`, set it with `kget config set` and remove that name. \
+             Until then, the links saved by KGet 1.9 are not cleaned."
+        );
+    }
+    if let Some(notice) = link_secrets_notice(link_secrets_cleaned) {
+        println!("{notice}");
+    }
+    Ok(())
+}
+
 /// Print the history entries matching `query` (`kget --history`): a table,
 /// or with `json` a JSON array (one object per line when `jsonl` is also set).
 pub fn print_history(query: &HistoryQuery, json: bool, jsonl: bool) -> Result<(), BoxError> {
-    let entries = DownloadHistory::query(query)?;
+    let entries: Vec<_> = (DownloadHistory::query(query)?.into_iter())
+        .map(HistoryEntry::redacted)
+        .collect();
     if json && jsonl {
         for e in &entries {
             println!("{}", serde_json::to_string(e)?);
@@ -897,7 +1006,7 @@ mod tests {
         assert!(c.proxy.enabled);
         assert_eq!(c.proxy.proxy_type, ProxyType::Socks5);
         assert_eq!(c.optimization.speed_limit, None);
-        assert_eq!(c.torrent.max_peers, 7);
+        assert_eq!(c.torrent.peer_limit(), Some(7));
         assert!(!c.torrent.dht_enabled);
         // An empty override changes nothing.
         let same = ConfigOverrides::default().applied_to(&base);

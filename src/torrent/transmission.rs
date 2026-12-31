@@ -160,7 +160,10 @@ impl TorrentDownloader {
             TransClient::new(url)
         };
 
-        self.emit_status(format!("Adding torrent: {}", self.url));
+        self.emit_status(format!(
+            "Adding torrent: {}",
+            crate::queue::redact_url(&self.url)
+        ));
 
         // The daemon resolves relative paths from its own working directory.
         let _ = std::fs::create_dir_all(&self.output);

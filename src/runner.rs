@@ -36,7 +36,7 @@ use crate::metalink;
 use crate::optimization::Optimizer;
 use crate::organize::{Preempted, check_duplicate, dedupe_after, rules_for};
 use crate::protocol::{self, Protocol};
-use crate::queue::{DownloadHistory, EntryStatus, HistoryEntry};
+use crate::queue::{DownloadHistory, EntryStatus, HistoryEntry, redact_url, redact_urls_in_text};
 use crate::sftp::SftpDownloader;
 use crate::torrent::{TorrentCallbacks, TorrentJobOptions, TorrentOptions, TorrentOutcome};
 use crate::utils;
@@ -49,6 +49,8 @@ use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+
+use crate::download::NameStep;
 
 type BoxError = Box<dyn Error + Send + Sync>;
 
@@ -131,6 +133,10 @@ pub struct DownloadJob {
     /// configuration's `optimization.http_version`, else auto
     #[serde(skip_serializing_if = "Option::is_none")]
     pub http_version: Option<crate::http::HttpVersion>,
+    /// Send an origin `Referer` (`Some(false)` = `--no-auto-referer`);
+    /// `None` = the configuration's `optimization.auto_referer`
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_referer: Option<bool>,
 }
 
 impl Default for DownloadJob {
@@ -140,6 +146,13 @@ impl Default for DownloadJob {
 }
 
 impl DownloadJob {
+    /// A link of the job lost a secret when it was saved, so it cannot run
+    /// (see [`crate::privacy::link_secret_removed`]).
+    pub fn lost_link_secret(&self) -> bool {
+        let lost = crate::privacy::link_secret_removed;
+        lost(&self.url) || self.checksum_url.as_deref().is_some_and(lost)
+    }
+
     /// A job for `url` with default options.
     pub fn new(url: impl Into<String>) -> Self {
         Self {
@@ -171,6 +184,7 @@ impl DownloadJob {
             dedupe: false,
             torrent: TorrentJobOptions::default(),
             http_version: None,
+            auto_referer: None,
         }
     }
 
@@ -298,10 +312,15 @@ impl Reporter {
         Self::events(jsonl_stdout_sink(tag_url))
     }
 
+    /// Every event of a job goes through here (`--jsonl`, the queue, the
+    /// daemon): messages lose the credentials of the URLs in them.
     pub(crate) fn emit(&self, ev: &JsonEvent) {
-        if let Some(sink) = &self.events {
-            sink(ev);
+        let Some(sink) = &self.events else { return };
+        let mut ev = ev.clone();
+        if let JsonEvent::Error { message, .. } | JsonEvent::Status { message } = &mut ev {
+            *message = redact_urls_in_text(message);
         }
+        sink(&ev);
     }
 
     fn jsonl(&self) -> bool {
@@ -311,8 +330,10 @@ impl Reporter {
 
 /// Event sink printing each event to stdout as one JSON line (`kget --jsonl`).
 ///
-/// With `tag_url`, every line gets an extra `"url"` field (batch mode).
+/// With `tag_url`, every line gets an extra `"url"` field (batch mode),
+/// without its credentials.
 pub fn jsonl_stdout_sink(tag_url: Option<String>) -> EventSink {
+    let tag_url = tag_url.as_deref().map(redact_url);
     Arc::new(move |ev: &JsonEvent| match &tag_url {
         Some(url) => {
             let mut v: serde_json::Value = serde_json::from_str(&ev.to_line()).unwrap_or_default();
@@ -374,6 +395,30 @@ pub fn run_job(
     ctx: &RunContext,
     reporter: &Reporter,
 ) -> Result<Outcome, BoxError> {
+    run_job_with(
+        job,
+        ctx,
+        reporter,
+        &|_| None,
+        &|path| path.to_path_buf(),
+        &|_| {},
+    )
+}
+
+/// [`run_job`], with `place` called once the smart rules chose the folder and
+/// before anything is written: it may change the job's output, and returns
+/// what the job may replace there. `reserve` gets the name that the HTTP
+/// engine found out, before it writes, and returns the one to use. `named` is
+/// called when a file this job downloaded has its final name, before its
+/// checksum is known.
+pub(crate) fn run_job_with(
+    job: &DownloadJob,
+    ctx: &RunContext,
+    reporter: &Reporter,
+    place: &dyn Fn(&mut DownloadJob) -> Option<Placed>,
+    reserve: &dyn Fn(&Path) -> PathBuf,
+    named: &dyn Fn(&Path),
+) -> Result<Outcome, BoxError> {
     let proto = job.protocol();
     if let Some(flag) = &ctx.cancel_aware {
         flag.store(is_cancel_aware(proto), Ordering::SeqCst);
@@ -386,10 +431,37 @@ pub fn run_job(
             Ok((tags, run)) => (tags, run, Ok(())),
             Err(e) => (job.tags.clone(), None, Err(e)),
         };
+    let placed = match &rule_check {
+        Ok(()) => place(&mut job),
+        Err(_) => None,
+    };
+    if rule_check.is_ok()
+        && placed.is_none()
+        && needs_free_name(&job)
+        && let Some(file) = target_file(&job).filter(|file| file.exists())
+    {
+        let free = utils::numbered_path(&file, Path::exists);
+        job.output = Some(free.to_string_lossy().into_owned());
+    }
+    let name = FinalName {
+        overwrite: job.overwrite == OverwritePolicy::Overwrite,
+        placed,
+        chosen: Arc::default(),
+    };
     let job = &job;
     let ctx = &ruled_ctx;
+    if job.lost_link_secret() {
+        // Nothing is asked of the server, or added to the history.
+        let e = KgetError::LinkSecretRemoved;
+        reporter.emit(&JsonEvent::Error {
+            code: e.code(),
+            message: e.to_string(),
+            retryable: false,
+        });
+        return Err(e.into());
+    }
     reporter.emit(&JsonEvent::Started {
-        url: crate::queue::redact_url(&job.url),
+        url: redact_url(&job.url),
         protocol: proto.as_str().to_string(),
         advanced: job.advanced,
         output: job.output.clone().unwrap_or_default(),
@@ -415,6 +487,11 @@ pub fn run_job(
     // `--no-clobber` kept an existing file: it was not downloaded, so it is
     // neither checked nor removed, and no checksum is claimed for it.
     let mut kept = false;
+    // The saved file was there before the job, which did not create it
+    // (`kept_existing`). Wider than `kept`: an engine may also find the
+    // complete file and download nothing (`hf://`, torrents). In doubt,
+    // true: a client may delete the file of a job that says false.
+    let mut existed = false;
     // A checksum was computed (or checked by the engine) for this file.
     let mut checked = false;
     let job_started = std::time::SystemTime::now();
@@ -432,6 +509,7 @@ pub fn run_job(
         Err(e) => Err(e),
         Ok(Some(Preempted::Skipped(path))) => {
             skipped = true;
+            existed = true;
             Ok(Outcome::Saved(Some(path)))
         }
         Ok(Some(Preempted::Linked(path, sha))) => {
@@ -439,8 +517,25 @@ pub fn run_job(
             Ok(Outcome::Saved(Some(path)))
         }
         Ok(None) => {
-            let result = dispatch(job, ctx, reporter, proto, &creds, &mut kept);
-            result.and_then(|outcome| {
+            let mut first = None;
+            let result = FirstFile::keep(job, proto).and_then(|file| {
+                first = file;
+                dispatch(
+                    job, ctx, reporter, proto, &creds, &mut kept, &mut first, &name, reserve,
+                )
+            });
+            let result = result.and_then(|outcome| {
+                // Before `dedupe_after`, which may put a link to an older
+                // file in the place of the one this job downloaded.
+                if let Outcome::Saved(Some(path)) = &outcome {
+                    existed = kept || untouched_since(path, job_started);
+                    if !existed {
+                        named(path);
+                    }
+                    if let Some(first) = &mut first {
+                        first.saved(path);
+                    }
+                }
                 // Checksums and dedupe apply to single files, not hf:// directories.
                 if let Outcome::Saved(Some(path)) = &outcome
                     && path.is_file()
@@ -454,16 +549,22 @@ pub fn run_job(
                         || ((job.overwrite == OverwritePolicy::Skip || proto == Protocol::Video)
                             && (existing.as_deref() == Some(path.as_path())
                                 || untouched_since(path, job_started)));
+                    existed |= kept;
                     if kept {
                         note_kept(job, reporter, path);
                     } else {
-                        let verified = post_verify(job, ctx, reporter, proto, path)?;
+                        let verified =
+                            post_verify(job, ctx, reporter, proto, path, first.is_some())?;
                         checked = has_checksum(job);
                         content_sha = dedupe_after(job, reporter, path, verified);
                     }
                 }
                 Ok(outcome)
-            })
+            });
+            if let (Ok(_), Some(first)) = (&result, first) {
+                first.discard();
+            }
+            result
         }
     };
     // Offer to save / save accepted passwords once the progress output is done.
@@ -506,6 +607,7 @@ pub fn run_job(
                 reporter.emit(&JsonEvent::Saved {
                     path: p.to_string_lossy().into_owned(),
                     bytes,
+                    kept_existing: Some(existed),
                 });
                 // The rule's command, for a file this job saved or linked
                 // (not one --no-clobber kept or a skipped duplicate).
@@ -609,10 +711,17 @@ pub fn torrent_file_entries(
         .collect()
 }
 
-/// `progress` event derived from a torrent's swarm statistics.
+/// `progress` event derived from a torrent's swarm statistics. 100% means
+/// every byte is there, never a rounded 99.99%.
 fn torrent_progress(stats: &crate::events::TorrentStats) -> JsonEvent {
     let total = (stats.size > 0).then_some(stats.size);
-    let percent = total.map(|t| (stats.downloaded as f64 / t as f64 * 100.0).min(100.0));
+    let percent = total.map(|t| {
+        if stats.downloaded >= t {
+            100.0
+        } else {
+            (stats.downloaded as f64 / t as f64 * 100.0).min(99.9)
+        }
+    });
     let eta_secs = match total {
         Some(t) if t <= stats.downloaded => Some(0),
         Some(t) if stats.download_bps > 0 => Some((t - stats.downloaded) / stats.download_bps),
@@ -707,6 +816,102 @@ fn has_checksum(job: &DownloadJob) -> bool {
     job.sha256.is_some() || job.checksum.is_some() || job.checksum_url.is_some()
 }
 
+/// The file a job replaces, kept under a second name while its checksum can
+/// still fail: [`post_verify`] runs once the new file is in its place.
+/// Dropped, it brings the first file back, unless another program put a file
+/// there in the meantime.
+struct FirstFile {
+    file: PathBuf,
+    kept: PathBuf,
+    /// The [`file_mark`](crate::jobs::file_mark) of the file this job put
+    /// there
+    new: Option<String>,
+}
+
+impl FirstFile {
+    /// `None` when `job` replaces nothing or its engine checks the file
+    /// before it takes the place of the first one.
+    fn keep(job: &DownloadJob, proto: Protocol) -> Result<Option<Self>, BoxError> {
+        match target_file(job) {
+            Some(file) if Self::needed(job, proto) => Self::keep_file(file),
+            _ => Ok(None),
+        }
+    }
+
+    fn needed(job: &DownloadJob, proto: Protocol) -> bool {
+        let checked_later = job.checksum.is_some()
+            || job.checksum_url.is_some()
+            || (job.sha256.is_some() && !engine_checks_sha256(proto));
+        checked_later && job.overwrite == OverwritePolicy::Overwrite
+    }
+
+    fn keep_file(file: PathBuf) -> Result<Option<Self>, BoxError> {
+        Self::link(file).map_err(|e| format!("Cannot keep the existing file: {e}").into())
+    }
+
+    fn link(file: PathBuf) -> std::io::Result<Option<Self>> {
+        // Short, as `<name>.old` could be too long for the file system.
+        let name = file.file_name().unwrap_or_default().to_string_lossy();
+        let id = hex::encode(&<sha2::Sha256 as sha2::Digest>::digest(name.as_bytes())[..6]);
+        let kept = file.with_file_name(format!(".kget-{id}.old"));
+        // Left by a KGet that was killed. The file may have changed since, and
+        // nothing tells which one is good: keep both.
+        if kept.is_file() {
+            if !file.exists() {
+                std::fs::rename(&kept, &file)?;
+            } else if same_content(&kept, &file)? {
+                std::fs::remove_file(&kept)?;
+            } else {
+                std::fs::rename(&kept, utils::numbered_path(&file, Path::exists))?;
+            }
+        }
+        if !file.is_file() {
+            return Ok(None);
+        }
+        crate::dedupe::link_or_copy(&file, &kept)?;
+        Ok(Some(Self {
+            file,
+            kept,
+            new: None,
+        }))
+    }
+
+    /// The job saved its file as `path`, not checked yet.
+    fn saved(&mut self, path: &Path) {
+        if path == self.file {
+            self.new = crate::jobs::file_mark(path);
+        }
+    }
+
+    /// The new file is good.
+    fn discard(self) {
+        let _ = std::fs::remove_file(&self.kept);
+    }
+}
+
+fn same_content(a: &Path, b: &Path) -> std::io::Result<bool> {
+    if std::fs::metadata(a)?.len() != std::fs::metadata(b)?.len() {
+        return Ok(false);
+    }
+    let hash = |p| compute_checksum(p, &ChecksumAlgorithm::Sha256);
+    match (hash(a), hash(b)) {
+        (Ok(a), Ok(b)) => Ok(a == b),
+        (Err(e), _) | (_, Err(e)) => Err(std::io::Error::other(e.to_string())),
+    }
+}
+
+impl Drop for FirstFile {
+    fn drop(&mut self) {
+        let there = crate::jobs::file_mark(&self.file);
+        if there.is_none_or(|there| crate::jobs::is_marked(&there, self.new.as_deref())) {
+            let _ = std::fs::rename(&self.kept, &self.file);
+        } else {
+            // The first file itself, or one of another program.
+            let _ = std::fs::remove_file(&self.kept);
+        }
+    }
+}
+
 /// `path` was last modified more than two seconds before `since`, so it
 /// existed before the job (the margin covers coarse file system clocks,
 /// such as FAT's two seconds).
@@ -754,35 +959,27 @@ fn post_verify(
     reporter: &Reporter,
     proto: Protocol,
     path: &Path,
+    replaces: bool,
 ) -> Result<Option<String>, BoxError> {
     let mut expected = job.checksum.clone();
     if expected.is_none()
         && let Some(sidecar) = &job.checksum_url
     {
-        let client = crate::http::build_client(&ctx.config.proxy, &Default::default())?;
-        let resp = client.get(sidecar).send()?;
-        if !resp.status().is_success() {
-            return Err(Box::new(KgetError::SidecarError(format!(
-                "HTTP {} fetching {sidecar}",
-                resp.status()
-            ))));
-        }
-        let text = resp.text()?;
-        let name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        expected = parse_sidecar(&text, &name).or_else(|| {
-            parse_sidecar(
-                &text,
-                &utils::get_filename_from_url_or_default(&job.url, ""),
-            )
-        });
-        if expected.is_none() {
-            return Err(Box::new(KgetError::SidecarError(format!(
-                "No entry for '{name}' found in {sidecar}"
-            ))));
-        }
+        // Without its checksum the file may still be good, and large: it is
+        // kept, unless there was one before it, and the error says so.
+        let found = sidecar_checksum(job, ctx, sidecar, path).map_err(|e| {
+            let state = if replaces {
+                "The file that was there before is back; the downloaded one was not checked and is gone".into()
+            } else {
+                format!("The downloaded file was kept, but NOT checked: {}", path.display())
+            };
+            match e {
+                KgetError::SidecarError(m) => KgetError::SidecarError(format!("{m}. {state}")),
+                KgetError::Network(m) => KgetError::Network(format!("{m}. {state}")),
+                e => e,
+            }
+        })?;
+        expected = Some(found);
     }
     let typed_sha256 = job.sha256.as_ref().map(|h| h.trim().to_ascii_lowercase());
     let mut checks: Vec<(ChecksumAlgorithm, String)> = expected.into_iter().collect();
@@ -813,6 +1010,37 @@ fn post_verify(
         }
     }
     Ok(sha256)
+}
+
+/// The checksum that the file at the URL `sidecar` gives for `path`.
+fn sidecar_checksum(
+    job: &DownloadJob,
+    ctx: &RunContext,
+    sidecar: &str,
+    path: &Path,
+) -> Result<(ChecksumAlgorithm, String), KgetError> {
+    let client = crate::http::build_client(&ctx.config.proxy, &Default::default())?;
+    let resp = client.get(sidecar).send()?;
+    if !resp.status().is_success() {
+        return Err(KgetError::SidecarError(format!(
+            "HTTP {} fetching {}",
+            resp.status(),
+            redact_url(sidecar)
+        )));
+    }
+    let text = resp.text()?;
+    let name = utils::file_name_or(path, "");
+    parse_sidecar(&text, &name)
+        .or_else(|| {
+            let from_url = utils::get_filename_from_url_or_default(&job.url, "");
+            parse_sidecar(&text, &from_url)
+        })
+        .ok_or_else(|| {
+            KgetError::SidecarError(format!(
+                "No entry for '{name}' found in {}",
+                redact_url(sidecar)
+            ))
+        })
 }
 
 /// Compute `algo` of `path` and compare it with `want`; a mismatch removes
@@ -881,6 +1109,7 @@ fn event_status(reporter: &Reporter) -> impl Fn(String) + Send + Sync + 'static 
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn dispatch(
     job: &DownloadJob,
     ctx: &RunContext,
@@ -888,13 +1117,29 @@ fn dispatch(
     proto: Protocol,
     creds: &Arc<CredentialResolver>,
     kept: &mut bool,
+    first: &mut Option<FirstFile>,
+    name: &FinalName,
+    reserve: &dyn Fn(&Path) -> PathBuf,
 ) -> Result<Outcome, BoxError> {
     let config = &ctx.config;
-    let optimizer =
-        Optimizer::from_config(config.optimization.clone()).with_limiter(ctx.limiter.clone());
+    let optimizer = Optimizer::from_config(config.optimization.clone())
+        .with_auto_referer(job.auto_referer.unwrap_or(config.optimization.auto_referer))
+        .with_limiter(ctx.limiter.clone());
     let jsonl = reporter.jsonl();
     let quiet = reporter.quiet || jsonl;
     let status = event_status(reporter);
+    // HTTP and WebDAV. The server may choose another name than the one
+    // `first` is for.
+    let mut on_name = |path: &Path, step: NameStep| {
+        if step == NameStep::Start {
+            return Ok(reserve(path));
+        }
+        let path = name.choose(path);
+        if FirstFile::needed(job, proto) && first.as_ref().is_none_or(|f| f.file != path) {
+            *first = FirstFile::keep_file(path.clone())?;
+        }
+        Ok(path)
+    };
 
     match proto {
         Protocol::HuggingFace => {
@@ -971,7 +1216,7 @@ fn dispatch(
                             eprintln!("Note: {l}");
                         }
                     }
-                    VideoEvent::Log(l) if !quiet => println!("{l}"),
+                    VideoEvent::Log(l) if !quiet => println!("{}", redact_urls_in_text(&l)),
                     _ => {}
                 },
             )?;
@@ -1007,7 +1252,7 @@ fn dispatch(
             )
             .with_options(options)
             .with_credentials(creds.clone())
-            .download_to_path(Some(&status))?;
+            .download_to_path_with(Some(&status), &mut on_name)?;
             Ok(Outcome::Saved(Some(path)))
         }
         Protocol::Metalink => {
@@ -1034,6 +1279,7 @@ fn dispatch(
             .with_config(config.ftp.clone())
             .with_credentials(creds.clone())
             .with_cancel_token(ctx.cancel.clone())
+            .with_final_name(name.clone())
             .with_resume(job.resume || job.overwrite != OverwritePolicy::Overwrite);
             if let Some(cb) = event_progress(reporter) {
                 dl = dl.with_progress_callback(cb);
@@ -1043,7 +1289,7 @@ fn dispatch(
                 return Ok(Outcome::Saved(Some(absolute(&output))));
             }
             dl.download()?;
-            Ok(Outcome::Saved(Some(absolute(&output))))
+            Ok(Outcome::Saved(Some(name.path(absolute(&output)))))
         }
         Protocol::Sftp => {
             let output = utils::resolve_output_path(job.output.clone(), &job.url, "sftp_output");
@@ -1061,12 +1307,13 @@ fn dispatch(
             .with_key_path(config.sftp.key_path.clone())
             .with_credentials(creds.clone())
             .with_cancel_token(ctx.cancel.clone())
+            .with_final_name(name.clone())
             .with_resume(job.resume || job.overwrite != OverwritePolicy::Overwrite);
             if let Some(cb) = event_progress(reporter) {
                 dl = dl.with_progress_callback(cb);
             }
             dl.download()?;
-            Ok(Outcome::Saved(Some(absolute(&output))))
+            Ok(Outcome::Saved(Some(name.path(absolute(&output)))))
         }
         Protocol::Torrent => {
             let output_dir = job
@@ -1143,7 +1390,9 @@ fn dispatch(
                 let have_stats = have_stats.clone();
                 Arc::new(move |stats: crate::events::TorrentStats| {
                     have_stats.store(true, Ordering::Relaxed);
-                    if !stats.seeding {
+                    // Before the file list comes there is nothing to measure.
+                    let measured = stats.stall != Some(crate::events::TorrentStall::Metadata);
+                    if !stats.seeding && measured {
                         sink(&torrent_progress(&stats));
                     }
                     sink(&JsonEvent::TorrentStats(Box::new(stats)));
@@ -1199,6 +1448,7 @@ fn dispatch(
             downloader.set_extra_headers(job.headers.clone());
             downloader.set_cancel_token(ctx.cancel.clone());
             downloader.set_retries(job.retries);
+            downloader.set_final_name(name.clone());
             downloader.set_timeout_secs(job.timeout)?;
             if let Some(v) = job.http_version.or(config.optimization.http_version) {
                 downloader.set_http_version(v.ensure_available()?)?;
@@ -1213,7 +1463,7 @@ fn dispatch(
                 downloader.set_status_callback(event_status(reporter));
             }
             downloader.download()?;
-            Ok(Outcome::Saved(Some(output_abs)))
+            Ok(Outcome::Saved(Some(name.path(output_abs))))
         }
         Protocol::Http => {
             let options = DownloadOptions {
@@ -1229,17 +1479,14 @@ fn dispatch(
                 cancel: Some(ctx.cancel.clone()),
                 progress_callback: event_progress(reporter),
             };
-            let path = if jsonl {
-                crate::download_to_path(
-                    &job.url,
-                    config.proxy.clone(),
-                    optimizer,
-                    options,
-                    Some(&status),
-                )?
-            } else {
-                crate::download_to_path(&job.url, config.proxy.clone(), optimizer, options, None)?
-            };
+            let path = crate::download::download_to_path_with(
+                &job.url,
+                config.proxy.clone(),
+                optimizer,
+                options,
+                jsonl.then_some(&status as &(dyn Fn(String) + Send + Sync)),
+                &mut on_name,
+            )?;
 
             let is_iso = path
                 .extension()
@@ -1272,7 +1519,9 @@ fn transfer_options(
 ) -> crate::fetch::TransferOptions {
     crate::fetch::TransferOptions {
         proxy: ctx.config.proxy.clone(),
+        // Model hubs are APIs: no synthesized `Referer`.
         optimizer: Optimizer::from_config(ctx.config.optimization.clone())
+            .with_auto_referer(false)
             .with_limiter(ctx.limiter.clone()),
         cancel: ctx.cancel.clone(),
         retries: job.retries,
@@ -1309,6 +1558,89 @@ fn history_url(job: &DownloadJob, proto: Protocol) -> String {
     }
 }
 
+/// What a job of the queue may replace.
+#[derive(Clone)]
+pub(crate) struct Placed {
+    /// The file it is to write to
+    pub(crate) file: PathBuf,
+    /// The [`file_mark`](crate::jobs::file_mark) of the file it may replace
+    pub(crate) mark: Option<String>,
+    /// `overwrite` was asked for in the folder of a rule: that includes a
+    /// file whose name only the server tells
+    pub(crate) asked: bool,
+    /// Reserves a free name in the queue, next to the path it gets
+    pub(crate) free: Arc<dyn Fn(&Path) -> PathBuf + Send + Sync>,
+}
+
+/// Asked by the engines for the final path right before a complete file takes
+/// it. Whatever happened since the job started, a file that the job may not
+/// replace stays, and the new one gets a free name.
+#[derive(Clone)]
+pub(crate) struct FinalName {
+    /// Without the queue: to replace the file is the policy
+    overwrite: bool,
+    placed: Option<Placed>,
+    /// The last answer
+    chosen: Arc<Mutex<Option<PathBuf>>>,
+}
+
+impl FinalName {
+    pub(crate) fn choose(&self, path: &Path) -> PathBuf {
+        let path = match crate::jobs::file_mark(path) {
+            Some(there) if !self.may_replace(path, &there) => match &self.placed {
+                Some(placed) => (placed.free)(path),
+                None => utils::numbered_path(path, |p| p.exists() || crate::jobs::has_part(p)),
+            },
+            _ => path.to_path_buf(),
+        };
+        *self.chosen.lock().unwrap_or_else(|e| e.into_inner()) = Some(path.clone());
+        path
+    }
+
+    fn may_replace(&self, path: &Path, there: &str) -> bool {
+        let Some(placed) = &self.placed else {
+            return self.overwrite;
+        };
+        let key = |p: &Path| utils::name_key(Path::new(p.file_name().unwrap_or_default()));
+        crate::jobs::is_marked(there, placed.mark.as_deref())
+            || (placed.asked && key(path) != key(&placed.file))
+    }
+
+    /// The path the engine was told to use, else `path`.
+    fn path(&self, path: PathBuf) -> PathBuf {
+        let chosen = self.chosen.lock().unwrap_or_else(|e| e.into_inner());
+        chosen
+            .clone()
+            .map_or(path, |p| absolute(&p.to_string_lossy()))
+    }
+}
+
+/// The name of a job with [`OverwritePolicy::Rename`] must be free before the
+/// download starts. Only plain HTTP and WebDAV find a free one by themselves,
+/// and not when they continue a `.part`.
+pub(crate) fn needs_free_name(job: &DownloadJob) -> bool {
+    let engine_renames = match job.protocol() {
+        Protocol::Http => !job.advanced,
+        Protocol::WebDav => true,
+        _ => false,
+    };
+    job.overwrite == OverwritePolicy::Rename && (job.resume || !engine_renames)
+}
+
+/// The file `job` writes to, as far as its output and URL tell. `None` for the
+/// kinds that save into a folder.
+pub(crate) fn target_file(job: &DownloadJob) -> Option<PathBuf> {
+    let default_name = match job.protocol() {
+        Protocol::Http => "download",
+        Protocol::WebDav => "webdav_output",
+        Protocol::Ftp => "ftp_output",
+        Protocol::Sftp => "sftp_output",
+        _ => return None,
+    };
+    let path = utils::resolve_output_path(job.output.clone(), &job.url, default_name);
+    Some(absolute(&path))
+}
+
 fn absolute(p: &str) -> PathBuf {
     let p = PathBuf::from(p);
     if p.is_absolute() {
@@ -1321,6 +1653,406 @@ fn absolute(p: &str) -> PathBuf {
 // ============================================================================
 // Batch
 // ============================================================================
+
+/// Most URLs `--glob` may produce, for one URL or for a whole batch.
+pub const MAX_URL_EXPANSION_LIMIT: usize = 10_000;
+
+/// One piece of a URL under `--glob`.
+enum GlobPart {
+    Literal(String),
+    List(Vec<String>),
+    /// `count` values from `start`, `step` apart
+    Range {
+        start: u64,
+        step: u64,
+        count: usize,
+        descending: bool,
+        /// Zero-padded width of numbers
+        width: usize,
+        letters: bool,
+    },
+}
+
+impl GlobPart {
+    fn count(&self) -> usize {
+        match self {
+            GlobPart::Literal(_) => 1,
+            GlobPart::List(items) => items.len(),
+            GlobPart::Range { count, .. } => *count,
+        }
+    }
+
+    fn item(&self, i: usize) -> String {
+        match self {
+            GlobPart::Literal(s) => s.clone(),
+            GlobPart::List(items) => items[i].clone(),
+            GlobPart::Range {
+                start,
+                step,
+                descending,
+                width,
+                letters,
+                ..
+            } => {
+                // `i * step` never exceeds the distance between the ends.
+                let offset = i as u64 * step;
+                let value = if *descending {
+                    start - offset
+                } else {
+                    start + offset
+                };
+                if *letters {
+                    char::from(value as u8).to_string()
+                } else {
+                    format!("{value:0width$}")
+                }
+            }
+        }
+    }
+}
+
+/// Why a URL pattern cannot be expanded (see [`UrlPatternError`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum UrlPatternErrorKind {
+    /// More than [`MAX_URL_EXPANSION_LIMIT`] URLs
+    TooManyUrls,
+    /// The step is zero or not a number (`[1-9:0]`)
+    InvalidStep,
+    /// The ends of a letter range differ in case (`[a-Z]`)
+    MixedCase,
+    /// A number over 64 bits
+    NumberTooLarge,
+}
+
+/// A URL pattern that cannot be expanded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct UrlPatternError {
+    /// What is wrong
+    pub kind: UrlPatternErrorKind,
+    /// The text between the brackets, when one range is at fault
+    pub range: Option<String>,
+    /// The URL at fault, without its password, when several were expanded
+    pub url: Option<String>,
+}
+
+impl UrlPatternError {
+    fn too_many() -> Self {
+        UrlPatternError {
+            kind: UrlPatternErrorKind::TooManyUrls,
+            range: None,
+            url: None,
+        }
+    }
+
+    fn in_range(kind: UrlPatternErrorKind, range: &str) -> Self {
+        UrlPatternError {
+            kind,
+            range: Some(range.to_string()),
+            url: None,
+        }
+    }
+
+    /// Stable machine-readable code (the JSONL `error` event):
+    /// `too_many_urls` or `invalid_url_pattern`.
+    pub fn code(&self) -> &'static str {
+        match self.kind {
+            UrlPatternErrorKind::TooManyUrls => "too_many_urls",
+            _ => "invalid_url_pattern",
+        }
+    }
+}
+
+impl std::fmt::Display for UrlPatternError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(url) = &self.url {
+            write!(f, "{url}: ")?;
+        }
+        let range = self.range.as_deref().unwrap_or_default();
+        match self.kind {
+            UrlPatternErrorKind::TooManyUrls => write!(
+                f,
+                "the URL patterns give more than {MAX_URL_EXPANSION_LIMIT} URLs"
+            ),
+            UrlPatternErrorKind::InvalidStep => write!(f, "invalid step in range '{range}'"),
+            UrlPatternErrorKind::MixedCase => {
+                write!(f, "range '{range}' mixes upper and lower case")
+            }
+            UrlPatternErrorKind::NumberTooLarge => {
+                write!(f, "number too large in range '{range}'")
+            }
+        }
+    }
+}
+
+impl Error for UrlPatternError {}
+
+/// The pattern written between a pair of brackets or braces: `Ok(None)` when
+/// it is not one (it stays literal), an error when it is a range that cannot
+/// be expanded.
+fn parse_glob_group(content: &str) -> Result<Option<GlobPart>, UrlPatternError> {
+    let content = content.trim();
+    if content.contains(',') {
+        let items: Vec<String> = content
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+        return Ok((!items.is_empty()).then_some(GlobPart::List(items)));
+    }
+    let (range, step) = match content.split_once(':') {
+        Some((range, step)) => (range, Some(step.trim())),
+        None => (content, None),
+    };
+    let Some((from, to)) = range.split_once('-') else {
+        return Ok(None);
+    };
+    let (from, to) = (from.trim(), to.trim());
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let letter = |s: &str| s.len() == 1 && s.as_bytes()[0].is_ascii_alphabetic();
+    let letters = letter(from) && letter(to);
+    if !letters && !(digits(from) && digits(to)) {
+        return Ok(None);
+    }
+    let step =
+        match step {
+            None => 1,
+            Some(s) => s.parse::<u64>().ok().filter(|s| *s > 0).ok_or_else(|| {
+                UrlPatternError::in_range(UrlPatternErrorKind::InvalidStep, content)
+            })?,
+        };
+    let (start, end, width) = if letters {
+        let (a, b) = (from.as_bytes()[0], to.as_bytes()[0]);
+        if a.is_ascii_lowercase() != b.is_ascii_lowercase() {
+            return Err(UrlPatternError::in_range(
+                UrlPatternErrorKind::MixedCase,
+                content,
+            ));
+        }
+        (u64::from(a), u64::from(b), 0)
+    } else {
+        let number = |s: &str| {
+            s.parse::<u64>().map_err(|_| {
+                UrlPatternError::in_range(UrlPatternErrorKind::NumberTooLarge, content)
+            })
+        };
+        let padded = |s: &str| if s.starts_with('0') { s.len() } else { 0 };
+        (number(from)?, number(to)?, padded(from).max(padded(to)))
+    };
+    let count = (start.abs_diff(end) / step)
+        .checked_add(1)
+        .filter(|n| *n <= MAX_URL_EXPANSION_LIMIT as u64)
+        .ok_or_else(UrlPatternError::too_many)?;
+    Ok(Some(GlobPart::Range {
+        start,
+        step,
+        count: count as usize,
+        descending: start > end,
+        width,
+        letters,
+    }))
+}
+
+/// Byte range of an IPv6 literal host (`[::1]`), which is never a pattern.
+fn ipv6_host(url: &str) -> Option<std::ops::Range<usize>> {
+    let begin = url.find("://")? + 3;
+    let end = url[begin..]
+        .find(['/', '?', '#'])
+        .map_or(url.len(), |i| begin + i);
+    let host = url[begin..end].rfind('@').map_or(begin, |i| begin + i + 1);
+    let inner = url[host..end].strip_prefix('[')?;
+    let close = inner.find(']')?;
+    let address = inner[..close].split('%').next()?;
+    address.parse::<std::net::Ipv6Addr>().ok()?;
+    Some(host..host + close + 2)
+}
+
+/// Index of the bracket that closes the one at `open`.
+fn closing_bracket(bytes: &[u8], open: usize) -> Option<usize> {
+    let close = if bytes[open] == b'[' { b']' } else { b'}' };
+    let mut depth = 0usize;
+    let mut i = open;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i += 1;
+        } else if bytes[i] == bytes[open] {
+            depth += 1;
+        } else if bytes[i] == close {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn parse_glob(url: &str) -> Result<Vec<GlobPart>, UrlPatternError> {
+    let bytes = url.as_bytes();
+    let ipv6 = ipv6_host(url);
+    let mut parts = Vec::new();
+    let mut literal = String::new();
+    // Start of the not yet copied text.
+    let mut copied = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if let Some(host) = &ipv6
+            && i == host.start
+        {
+            i = host.end;
+            continue;
+        }
+        match bytes[i] {
+            b'\\' if matches!(bytes.get(i + 1), Some(b'[' | b']' | b'{' | b'}' | b'\\')) => {
+                literal.push_str(&url[copied..i]);
+                // Keep the escaped character, drop the backslash.
+                copied = i + 1;
+                i += 2;
+            }
+            b'[' | b'{' => {
+                let Some(close) = closing_bracket(bytes, i) else {
+                    i += 1;
+                    continue;
+                };
+                let content = &url[i + 1..close];
+                if content.contains('"') {
+                    // JSON, e.g. `?filter={"a":1,"b":2}`.
+                    i = close + 1;
+                } else if content.contains(['[', '{']) {
+                    i += 1;
+                } else if let Some(group) = parse_glob_group(content)? {
+                    literal.push_str(&url[copied..i]);
+                    parts.push(GlobPart::Literal(std::mem::take(&mut literal)));
+                    parts.push(group);
+                    i = close + 1;
+                    copied = i;
+                } else {
+                    i += 1;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    literal.push_str(&url[copied..]);
+    parts.push(GlobPart::Literal(literal));
+    Ok(parts)
+}
+
+/// Expand the patterns of one URL (`--glob`): ranges `[01-10]`, `[a-z]`,
+/// `[1-9:2]` and lists `[us,eu]` or `{us,eu}`; several patterns give every
+/// combination. `\[`, `\{` and `\\` stand for the character itself.
+///
+/// Only `http`, `https`, `ftp` and `sftp` URLs are touched; anything else
+/// (magnets, local paths) comes back unchanged.
+///
+/// # Errors
+///
+/// More than [`MAX_URL_EXPANSION_LIMIT`] URLs, or a range that cannot be
+/// expanded (step 0, mixed case, numbers over 64 bits).
+pub fn expand_url_patterns(url: &str) -> Result<Vec<String>, String> {
+    expand_url(url).map_err(|e| e.to_string())
+}
+
+/// [`expand_url_patterns`] with a typed error.
+fn expand_url(url: &str) -> Result<Vec<String>, UrlPatternError> {
+    let supported = url.split_once("://").is_some_and(|(scheme, _)| {
+        ["http", "https", "ftp", "sftp"]
+            .iter()
+            .any(|s| scheme.eq_ignore_ascii_case(s))
+    });
+    if !supported {
+        return Ok(vec![url.to_string()]);
+    }
+    let parts = parse_glob(url)?;
+    // The size of the product, before anything is built.
+    parts
+        .iter()
+        .try_fold(1usize, |total, part| {
+            total
+                .checked_mul(part.count())
+                .filter(|n| *n <= MAX_URL_EXPANSION_LIMIT)
+        })
+        .ok_or_else(UrlPatternError::too_many)?;
+    let mut urls = vec![String::new()];
+    for part in &parts {
+        if let GlobPart::Literal(text) = part {
+            urls.iter_mut().for_each(|u| u.push_str(text));
+        } else {
+            urls = urls
+                .iter()
+                .flat_map(|prefix| (0..part.count()).map(move |i| prefix.clone() + &part.item(i)))
+                .collect();
+        }
+    }
+    Ok(urls)
+}
+
+/// [`expand_url_patterns`] over a whole batch; the limit applies to the total.
+///
+/// # Errors
+///
+/// Same as [`expand_url_patterns`].
+pub fn expand_url_list(urls: &[String]) -> Result<Vec<String>, String> {
+    expand_urls(urls).map_err(|e| e.to_string())
+}
+
+/// [`expand_url_list`] with a typed error.
+fn expand_urls(urls: &[String]) -> Result<Vec<String>, UrlPatternError> {
+    let mut all = Vec::new();
+    for url in urls {
+        let expanded = expand_url(url).map_err(|e| UrlPatternError {
+            url: Some(redact_url(url)),
+            ..e
+        })?;
+        all.extend(expanded);
+        if all.len() > MAX_URL_EXPANSION_LIMIT {
+            return Err(UrlPatternError::too_many());
+        }
+    }
+    Ok(all)
+}
+
+/// The downloads described by `text` (one URL per line, with the patterns of
+/// [`expand_url_patterns`]), ready for [`run_job`] or
+/// [`JobManager`](crate::JobManager). Nothing is downloaded or created.
+///
+/// Options are copied from `template`. Every file gets its own destination
+/// inside `output_dir`, also when two URLs end in the same name. Without an
+/// explicit `template.output`, the smart rules of `config` choose a folder
+/// inside `output_dir`; with one, files go straight into `output_dir`.
+/// For several URLs, these are the destinations `kget --glob` uses. (For one
+/// URL, the CLI does as without `--glob`: `-O` may name the file.)
+///
+/// ```rust
+/// use kget::{Config, DownloadJob, expand_url_jobs};
+///
+/// let jobs = expand_url_jobs(
+///     "https://example.com/{us,eu}/file.zip",
+///     "downloads".as_ref(),
+///     &DownloadJob::default(),
+///     &Config::default(),
+/// )?;
+/// assert_eq!(jobs.len(), 2);
+/// assert_ne!(jobs[0].output, jobs[1].output);
+/// # Ok::<(), kget::UrlPatternError>(())
+/// ```
+///
+/// # Errors
+///
+/// More than [`MAX_URL_EXPANSION_LIMIT`] URLs in total, or a range that
+/// cannot be expanded; see [`UrlPatternErrorKind`].
+pub fn expand_url_jobs(
+    text: &str,
+    output_dir: &Path,
+    template: &DownloadJob,
+    config: &Config,
+) -> Result<Vec<DownloadJob>, UrlPatternError> {
+    let urls = expand_urls(&parse_url_list(text))?;
+    Ok(batch_jobs_with(&urls, output_dir, template, config))
+}
 
 /// URLs listed in a batch file: one per line, blank lines and `#` comments
 /// ignored.
@@ -1346,7 +2078,7 @@ fn batch_jobs_with(
     template: &DownloadJob,
     config: &Config,
 ) -> Vec<DownloadJob> {
-    let mut taken = std::collections::HashSet::new();
+    let mut names = utils::UniqueNames::default();
     urls.iter()
         .map(|url| {
             let mut job = template.clone();
@@ -1370,15 +2102,10 @@ fn batch_jobs_with(
                 Protocol::Http | Protocol::WebDav | Protocol::Ftp | Protocol::Sftp => {
                     let name = utils::get_filename_from_url_or_default(url, "download");
                     let path = if template.overwrite == OverwritePolicy::Overwrite {
-                        utils::unique_path(output_dir, &name, &mut taken)
+                        names.free(output_dir, &name)
                     } else {
                         // -c / --no-clobber must find the existing file under its own name
-                        let p = output_dir.join(&name);
-                        if taken.insert(p.clone()) {
-                            p
-                        } else {
-                            utils::unique_path(output_dir, &name, &mut taken)
-                        }
+                        names.first_or_free(output_dir, &name)
                     };
                     path.to_string_lossy().into_owned()
                 }
@@ -1387,6 +2114,18 @@ fn batch_jobs_with(
             job
         })
         .collect()
+}
+
+/// Error when `-O` names a file but several URLs need a folder.
+pub fn check_output_folder(output_dir: &Path) -> Result<(), BoxError> {
+    if output_dir.exists() && !output_dir.is_dir() {
+        return Err(format!(
+            "'{}' is an existing file: with several URLs, -O is the folder they are saved in",
+            output_dir.display()
+        )
+        .into());
+    }
+    Ok(())
 }
 
 /// Download `urls` into `output_dir`, `jobs` at a time, and return
@@ -1403,7 +2142,9 @@ pub fn run_urls(
     ctx: &RunContext,
     jsonl: bool,
 ) -> Result<(usize, usize), BoxError> {
-    std::fs::create_dir_all(output_dir)?;
+    check_output_folder(output_dir)?;
+    std::fs::create_dir_all(output_dir)
+        .map_err(|e| format!("Cannot create the folder '{}': {e}", output_dir.display()))?;
     let jobs = jobs.clamp(1, 64);
     if !jsonl {
         println!("Batch: {} URL(s) queued, {} at a time", urls.len(), jobs);
@@ -1432,11 +2173,12 @@ pub fn run_urls(
                 };
                 let r = run_job(job, ctx, &reporter)
                     .map(|_| ())
-                    .map_err(|e| e.to_string());
+                    .map_err(|e| redact_urls_in_text(&e.to_string()));
                 if !jsonl {
+                    let url = redact_url(&job.url);
                     match &r {
-                        Ok(()) => println!("[OK]   {}", job.url),
-                        Err(e) => eprintln!("[FAIL] {} — {}", job.url, e),
+                        Ok(()) => println!("[OK]   {url}"),
+                        Err(e) => eprintln!("[FAIL] {url} — {e}"),
                     }
                 }
                 r
@@ -1644,6 +2386,72 @@ pub fn wait_until(time: &str, quiet: bool) -> Result<(), BoxError> {
 mod tests {
     use super::*;
 
+    /// A KGet that was killed left its copy; the file may have changed since.
+    #[test]
+    fn a_copy_left_behind_never_costs_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("f.bin");
+        let mut job = DownloadJob::new("http://127.0.0.1:9/f.bin");
+        job.output = Some(file.to_string_lossy().into_owned());
+        job.checksum = Some((ChecksumAlgorithm::Md5, "00".into()));
+        let keep = || FirstFile::keep(&job, Protocol::Http).unwrap().unwrap();
+        let read = |name: &str| std::fs::read_to_string(dir.path().join(name)).ok();
+        let count = || std::fs::read_dir(dir.path()).unwrap().count();
+        // Killed: neither dropped nor discarded.
+        let killed = || std::mem::forget(keep());
+        // Files are replaced by a rename, never written in place.
+        let replace = |text: &str| {
+            let part = dir.path().join("f.bin.part");
+            std::fs::write(&part, text).unwrap();
+            std::fs::rename(&part, &file).unwrap();
+        };
+
+        // Killed before the new file came: the copy is the same file.
+        replace("v1");
+        killed();
+        drop(keep());
+        assert_eq!((read("f.bin").as_deref(), count()), (Some("v1"), 1));
+
+        // Replaced since: both are kept, and the current one comes back.
+        killed();
+        replace("v2");
+        let mut first = keep();
+        replace("bad");
+        first.saved(&file);
+        drop(first);
+        assert_eq!(read("f.bin").as_deref(), Some("v2"));
+        assert_eq!(read("f (1).bin").as_deref(), Some("v1"));
+        assert_eq!(count(), 2);
+
+        // Killed after the bad file was removed.
+        killed();
+        std::fs::remove_file(&file).unwrap();
+        drop(keep());
+        assert_eq!(read("f.bin").as_deref(), Some("v2"));
+        assert_eq!(count(), 2);
+    }
+
+    /// KGE-120: the event behind the JSONL output and the frontends.
+    #[test]
+    fn only_a_complete_torrent_is_100_percent() {
+        let percent = |downloaded, size| {
+            let stats = crate::events::TorrentStats {
+                downloaded,
+                size,
+                ..Default::default()
+            };
+            match torrent_progress(&stats) {
+                JsonEvent::Progress { percent, .. } => percent,
+                other => panic!("{other:?}"),
+            }
+        };
+        let size = 100_000_000_000;
+        assert_eq!(percent(size - 1, size), Some(99.9));
+        assert_eq!(percent(size, size), Some(100.0));
+        assert_eq!(percent(size / 2, size), Some(50.0));
+        assert_eq!(percent(0, 0), None);
+    }
+
     #[test]
     fn a_local_torrent_goes_to_the_history_as_an_absolute_path() {
         // cargo runs tests in the crate root, where Cargo.toml exists.
@@ -1786,6 +2594,247 @@ mod tests {
         let jobs = batch_jobs(&urls, dir, &DownloadJob::default());
         assert_ne!(jobs[0].output, jobs[1].output);
         assert_eq!(jobs[2].output.as_deref(), Some("out"));
+    }
+
+    fn glob(url: &str) -> Vec<String> {
+        expand_url_patterns(url).unwrap()
+    }
+
+    /// KGE-126: the list the apps, the daemon and the MCP server build on.
+    #[test]
+    fn url_jobs_have_their_own_destinations() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("f.zip"), b"mine").unwrap();
+        let config = Config {
+            rules_enabled: false,
+            ..Default::default()
+        };
+        let template = DownloadJob {
+            retries: 7,
+            ..Default::default()
+        };
+        let jobs = expand_url_jobs(
+            "# list\nhttps://h/{us,eu}/f.zip\n\nhttps://h/g[1-2]",
+            dir.path(),
+            &template,
+            &config,
+        )
+        .unwrap();
+        let got: Vec<_> = jobs
+            .iter()
+            .map(|j| (j.url.as_str(), j.output.clone().unwrap()))
+            .collect();
+        let at = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+        assert_eq!(
+            got,
+            [
+                ("https://h/us/f.zip", at("f (1).zip")),
+                ("https://h/eu/f.zip", at("f (2).zip")),
+                ("https://h/g1", at("g1")),
+                ("https://h/g2", at("g2")),
+            ]
+        );
+        assert!(jobs.iter().all(|j| j.retries == 7));
+    }
+
+    #[test]
+    fn url_jobs_follow_the_rules_unless_the_folder_is_explicit() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config {
+            rules_enabled: true,
+            rules: vec![
+                serde_json::from_value(serde_json::json!({
+                    "name": "zips",
+                    "match": { "extensions": ["zip"] },
+                    "action": { "folder": "Zips" }
+                }))
+                .unwrap(),
+            ],
+            ..Default::default()
+        };
+        let outputs = |template: &DownloadJob| -> Vec<_> {
+            expand_url_jobs("https://h/{a,b}/f.zip", dir.path(), template, &config)
+                .unwrap()
+                .into_iter()
+                .map(|j| PathBuf::from(j.output.unwrap()))
+                .collect()
+        };
+        let zips = dir.path().join("Zips");
+        assert_eq!(
+            outputs(&DownloadJob::default()),
+            [zips.join("f.zip"), zips.join("f (1).zip")]
+        );
+        let explicit = DownloadJob {
+            output: Some(dir.path().to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        assert_eq!(
+            outputs(&explicit),
+            [dir.path().join("f.zip"), dir.path().join("f (1).zip")]
+        );
+        assert!(!zips.exists(), "nothing is created");
+    }
+
+    #[test]
+    fn url_job_errors_are_typed() {
+        use UrlPatternErrorKind::*;
+        for (pattern, kind, code, range) in [
+            ("[1-5:0]", InvalidStep, "invalid_url_pattern", Some("1-5:0")),
+            ("[a-Z]", MixedCase, "invalid_url_pattern", Some("a-Z")),
+            (
+                "[1-99999999999999999999]",
+                NumberTooLarge,
+                "invalid_url_pattern",
+                Some("1-99999999999999999999"),
+            ),
+            ("[1-10001]", TooManyUrls, "too_many_urls", None),
+        ] {
+            let e = expand_url_jobs(
+                &format!("https://h/ok\nhttps://me:hunter2@h/{pattern}"),
+                Path::new("."),
+                &DownloadJob::default(),
+                &Config::default(),
+            )
+            .unwrap_err();
+            assert_eq!(
+                (e.kind, e.code(), e.range.as_deref()),
+                (kind, code, range),
+                "{pattern}"
+            );
+            let text = e.to_string();
+            assert!(e.url.is_some() && !text.contains("hunter2"), "{text}");
+        }
+    }
+
+    fn under(paths: &[&str]) -> Vec<String> {
+        paths.iter().map(|p| format!("https://h/{p}")).collect()
+    }
+
+    #[test]
+    fn glob_ranges_and_lists() {
+        for (pattern, want) in [
+            ("f[01-03]", &["f01", "f02", "f03"][..]),
+            ("f[1-5:2]", &["f1", "f3", "f5"]),
+            ("f[10-08]", &["f10", "f09", "f08"]),
+            ("f[3-1]", &["f3", "f2", "f1"]),
+            ("f[a-c]", &["fa", "fb", "fc"]),
+            ("f[C-A:2]", &["fC", "fA"]),
+            ("{us,eu}/f", &["us/f", "eu/f"]),
+            ("[a-b][1-2]", &["a1", "a2", "b1", "b2"]),
+            (
+                "f[18446744073709551614-18446744073709551615]",
+                &["f18446744073709551614", "f18446744073709551615"],
+            ),
+            (
+                "f[0-18446744073709551615:18446744073709551615]",
+                &["f0", "f18446744073709551615"],
+            ),
+        ] {
+            assert_eq!(
+                glob(&format!("https://h/{pattern}")),
+                under(want),
+                "{pattern}"
+            );
+        }
+    }
+
+    #[test]
+    fn glob_patterns_of_different_lengths() {
+        for (pattern, want) in [
+            ("[us,asia]/f[1-2]", ["us/f1", "us/f2", "asia/f1", "asia/f2"]),
+            ("[asia,us]/f[1-2]", ["asia/f1", "asia/f2", "us/f1", "us/f2"]),
+            ("[9-10]/f[1-2]", ["9/f1", "9/f2", "10/f1", "10/f2"]),
+            ("[10-9]/f[1-2]", ["10/f1", "10/f2", "9/f1", "9/f2"]),
+        ] {
+            assert_eq!(
+                glob(&format!("https://h/{pattern}")),
+                under(&want),
+                "{pattern}"
+            );
+            let zipped: Vec<String> = under(&want).iter().map(|u| format!("{u}.zip")).collect();
+            assert_eq!(
+                glob(&format!("https://h/{pattern}.zip")),
+                zipped,
+                "{pattern}"
+            );
+        }
+    }
+
+    #[test]
+    fn glob_leaves_other_text_alone() {
+        for input in [
+            "magnet:?xt=urn:btih:abc&dn=Show [01-03]",
+            "/tmp/Show [01-03].torrent",
+            "C:\\dir\\[1-2].meta4",
+            "file[1-2]",
+            "hf://org/repo[1-2]",
+            "http://[::1]/f",
+            "http://user@[2001:db8::1-2]:8080/f",
+            "https://h/f?filter={\"a\":1,\"b\":2}",
+            "https://h/f?filter=[{\"a\":[1,2]}]",
+            "https://h/f[abc]",
+            "https://h/f[]",
+            "https://h/f[1-]",
+            "https://h/f[-1-3]",
+            "https://h/f[1-2",
+            "https://h/a\\b",
+        ] {
+            // `[2001:db8::1-2]` is not an address, but not a range either.
+            assert_eq!(glob(input), [input], "{input}");
+        }
+        assert_eq!(
+            glob("http://[fe80::1%25eth0]:81/f[1-2]"),
+            [
+                "http://[fe80::1%25eth0]:81/f1",
+                "http://[fe80::1%25eth0]:81/f2"
+            ]
+        );
+    }
+
+    #[test]
+    fn glob_escapes() {
+        assert_eq!(
+            glob(r"https://h/a\[1-2]\{x,y}\\/f[1-2]"),
+            under(&[r"a[1-2]{x,y}\/f1", r"a[1-2]{x,y}\/f2"])
+        );
+    }
+
+    #[test]
+    fn glob_rejects_bad_ranges() {
+        for pattern in ["[1-5:0]", "[1-5:x]", "[a-Z]", "[1-99999999999999999999]"] {
+            assert!(
+                expand_url_patterns(&format!("https://h/{pattern}")).is_err(),
+                "{pattern}"
+            );
+        }
+    }
+
+    #[test]
+    fn glob_limit_is_an_error() {
+        assert_eq!(glob("https://h/[1-10000]").len(), 10_000);
+        assert_eq!(glob("https://h/[1-100]/[1-100]").len(), 10_000);
+        for pattern in [
+            "[1-10001]",
+            "[0-18446744073709551615]",
+            "[1-101]/[1-100]",
+            "[1-10000]/[1-10000]/[1-10000]/[1-10000]/[1-10000]/[1-10000]",
+        ] {
+            let err = expand_url_patterns(&format!("https://h/{pattern}")).unwrap_err();
+            assert!(err.contains("10000"), "{pattern}: {err}");
+        }
+        let batch = under(&["a[1-6000]", "b[1-6000]"]);
+        assert!(
+            expand_url_list(&batch).is_err(),
+            "the limit is for the batch"
+        );
+    }
+
+    #[test]
+    fn batch_lists_are_not_expanded_by_default() {
+        assert_eq!(
+            parse_url_list("https://h/f?ids=[1,2,3]\n# c\nhttps://h/p[1-2]"),
+            under(&["f?ids=[1,2,3]", "p[1-2]"])
+        );
     }
 
     #[test]

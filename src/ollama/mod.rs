@@ -234,14 +234,14 @@ pub fn fetch_manifest(
     base: &str,
     transfer: &TransferOptions,
 ) -> Result<(Manifest, Vec<u8>), KgetError> {
-    let client = crate::http::build_client(
+    let client = crate::http::build_download_client(
         &transfer.proxy,
         &crate::http::ClientOptions::with_timeout_secs(transfer.timeout),
     )?;
     let url = format!("{base}/v2/{}/{}/manifests/{}", r.namespace, r.model, r.tag);
     let req = crate::http::apply_headers(client.get(&url), &transfer.headers)
         .header(reqwest::header::ACCEPT, MANIFEST_ACCEPT);
-    let resp = req.send()?;
+    let resp = crate::http::send(&client, req)?;
     let status = resp.status();
     if status.as_u16() == 404 {
         return Err(KgetError::NotFound(format!(

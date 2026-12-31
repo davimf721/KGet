@@ -748,7 +748,8 @@ fn tty_prompt(text: &str) -> Option<String> {
     rpassword::prompt_password(text).ok()
 }
 
-fn tty_confirm(text: &str) -> bool {
+/// Ask a yes/no question on the terminal; anything but yes is no.
+pub(crate) fn tty_confirm(text: &str) -> bool {
     eprint!("{text}");
     let _ = std::io::stderr().flush();
     let mut answer = String::new();

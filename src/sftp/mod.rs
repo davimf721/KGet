@@ -64,6 +64,7 @@ use crate::config::ProxyConfig;
 use crate::credentials::{CredentialResolver, Target, ssh_key_is_encrypted};
 use crate::optimization::Optimizer;
 use crate::progress::{Throttle, create_progress_bar};
+use crate::queue::redact_url;
 use std::error::Error;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::ToSocketAddrs;
@@ -93,6 +94,7 @@ pub struct SftpDownloader {
     optimizer: Optimizer,
     key_path: Option<PathBuf>,
     resume: bool,
+    final_name: Option<crate::runner::FinalName>,
     progress_callback: Option<ByteProgressCallback>,
     credentials: Option<Arc<CredentialResolver>>,
     cancel: Option<Arc<AtomicBool>>,
@@ -123,6 +125,7 @@ impl SftpDownloader {
             optimizer,
             key_path: None,
             resume: true,
+            final_name: None,
             progress_callback: None,
             credentials: None,
             cancel: None,
@@ -151,6 +154,12 @@ impl SftpDownloader {
         self
     }
 
+    /// Asked for the final path once the file is complete.
+    pub(crate) fn with_final_name(mut self, name: crate::runner::FinalName) -> Self {
+        self.final_name = Some(name);
+        self
+    }
+
     /// Continue an existing `<file>.part` (default `true`).
     pub fn with_resume(mut self, resume: bool) -> Self {
         self.resume = resume;
@@ -175,8 +184,8 @@ impl SftpDownloader {
         if self.cancelled() {
             return Err(Box::new(crate::KgetError::Cancelled));
         }
-        let parsed =
-            Url::parse(&self.url).map_err(|e| format!("Invalid SFTP URL '{}': {}", self.url, e))?;
+        let parsed = Url::parse(&self.url)
+            .map_err(|e| format!("Invalid SFTP URL '{}': {e}", redact_url(&self.url)))?;
 
         if parsed.scheme() != "sftp" {
             return Err(format!("Expected sftp:// URL, got scheme '{}'", parsed.scheme()).into());
@@ -384,6 +393,8 @@ impl SftpDownloader {
             )
             .into());
         }
+        let name = self.final_name.as_ref();
+        let final_path = name.map_or(final_path.clone(), |n| n.choose(&final_path));
         std::fs::rename(&part, &final_path)?;
         if let Some(cb) = &self.progress_callback {
             cb(downloaded, Some(downloaded));
@@ -392,7 +403,7 @@ impl SftpDownloader {
         progress.finish_with_message("Download complete");
 
         if !self.quiet {
-            println!("Saved to '{}'", self.output);
+            println!("Saved to '{}'", final_path.display());
         }
 
         Ok(())

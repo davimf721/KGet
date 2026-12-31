@@ -18,10 +18,19 @@ let package = Package(
             ],
             sources: [
                 "KGetApp.swift",
+                "LinkSecrets.swift",
+                "SharedSettings.swift",
+                "QueueDownloads.swift",
+                "QueueService.swift",
+                "Quitting.swift",
+                "UrlPattern.swift",
                 "DownloadManager.swift",
+                "DaemonQueue.swift",
+                "UpdateManager.swift",
                 "ContentView.swift",
                 "MenuBarView.swift",
-                "SettingsView.swift"
+                "SettingsView.swift",
+                "ZipPreview.swift"
             ]
         ),
         // The share extension's link handling, without AppKit, so it can be

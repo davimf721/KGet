@@ -209,13 +209,16 @@ pub(crate) fn check_duplicate(
     let Some(dup) = dedupe::find_previous(&job.url) else {
         return Ok(None);
     };
-    let dest = absolute(Path::new(&utils::resolve_output_path(
+    let mut dest = absolute(Path::new(&utils::resolve_output_path(
         job.output.clone(),
         &job.url,
         "download",
     )));
     let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
     let same_place = canon(&dest) == canon(&dup.path);
+    if !same_place && job.overwrite == OverwritePolicy::Rename && dest.exists() {
+        dest = utils::numbered_path(&dest, Path::exists);
+    }
     let decision = if policy == DuplicatePolicy::Ask {
         ask_duplicate(&dup, same_place)
     } else {

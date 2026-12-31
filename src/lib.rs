@@ -93,11 +93,13 @@
 // Core modules
 pub mod advanced_download;
 pub mod app;
+pub mod app_update;
 pub mod bandwidth;
 pub mod builder;
 pub mod checksum;
 pub mod cli;
 pub mod config;
+pub mod config_set;
 pub mod credentials;
 pub mod daemon;
 pub mod dedupe;
@@ -115,6 +117,7 @@ pub mod metalink;
 pub mod native_host;
 pub mod optimization;
 pub mod organize;
+pub mod privacy;
 pub mod process;
 pub mod progress;
 pub mod protocol;
@@ -128,6 +131,7 @@ pub mod system_open;
 pub mod update;
 pub mod utils;
 pub mod when_done;
+pub mod zip_preview;
 
 // Protocol modules
 pub mod ftp;
@@ -156,6 +160,7 @@ pub use utils::{
     auto_extract, expand_tilde, get_filename_from_url_or_default, is_extractable, print,
     resolve_output_path, sanitize_filename,
 };
+pub use zip_preview::{ZipEntryInfo, ZipPreviewOptions, inspect_zip_target, preview_zip};
 
 // Re-exports: Protocol helpers
 pub use webdav::is_webdav_url;
@@ -173,6 +178,9 @@ pub use events::{DownloadEvent, JsonEvent};
 // Re-exports: Job service shared by every frontend (v1.8.0+)
 pub use jobs::{DownloadState, JobError, JobEvent, JobId, JobInfo, JobManager, JobProgress};
 pub use runner::{DownloadJob, Reporter, RunContext};
+
+// Re-exports: URL patterns (v1.10.0+)
+pub use runner::{UrlPatternError, UrlPatternErrorKind, expand_url_jobs};
 
 /// Create a [`DownloadBuilder`] for a single URL — the recommended API entry point.
 ///

@@ -5,6 +5,8 @@
 //! the system temp dir (Unix sockets cannot live on every filesystem), so the
 //! tests never touch the developer's config or a running daemon.
 
+mod common;
+
 use kget::daemon::DaemonPaths;
 use kget::daemon::client::DaemonClient;
 use kget::daemon::protocol::{SubmitParams, SubscribeParams, codes};
@@ -18,8 +20,6 @@ use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
-
-const BIN: &str = env!("CARGO_BIN_EXE_kget");
 
 /// Directories of one test daemon.
 struct Dirs {
@@ -51,7 +51,7 @@ impl Dirs {
     }
 
     fn command(&self) -> Command {
-        let mut cmd = Command::new(BIN);
+        let mut cmd = common::command();
         cmd.env("KGET_CONFIG_DIR", &self.config)
             .env("KGET_RUNTIME_DIR", &self.runtime)
             .env("KGET_KEYCHAIN", "off")
@@ -153,6 +153,7 @@ async fn submit_streams_events_until_completed() {
         let c = client(&dirs);
 
         let v = c.call("version", Value::Null).unwrap();
+        assert_eq!(v["torrent_native"], cfg!(feature = "torrent-native"));
         assert_eq!(v["protocol"], 1);
         // Unix sockets by default; Windows falls back to token-guarded TCP.
         let expected_transport = if cfg!(unix) { "unix" } else { "tcp" };
@@ -433,6 +434,7 @@ async fn queue_survives_a_restart() {
     mount(&server, "slow.bin", &body).await;
     mount(&server, "later.bin", b"later").await;
     let uri = server.uri();
+    let runtime = tokio::runtime::Handle::current();
 
     tokio::task::spawn_blocking(move || {
         let dirs = Dirs::new();
@@ -449,6 +451,16 @@ async fn queue_survives_a_restart() {
             .as_u64()
             .unwrap();
         wait_state(&c, a, &["running"]);
+        // Only the first request hangs: stop the daemon once it is out.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while runtime
+            .block_on(server.received_requests())
+            .unwrap()
+            .is_empty()
+        {
+            assert!(Instant::now() < deadline, "no request");
+            std::thread::sleep(Duration::from_millis(20));
+        }
         c.call("pause", json!({"id": b})).unwrap();
         daemon.shutdown(&dirs);
 
@@ -791,7 +803,6 @@ impl ClientRun {
     }
 
     /// Exit code, waiting at most `max`.
-    #[cfg(unix)]
     fn exit_code(&mut self, max: Duration) -> i32 {
         let deadline = Instant::now() + max;
         loop {
@@ -1666,5 +1677,689 @@ async fn when_done_shutdown_is_refused_in_tests_and_logged() {
         log.contains("ERROR") && log.contains("when-done sleep failed"),
         "{log}"
     );
+    daemon.shutdown(&dirs);
+}
+
+/// A completed job runs again as a new one, with what the daemon alone
+/// knows: the password and the headers, which clients see redacted.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_completed_job_can_be_repeated() {
+    let server = MockServer::start().await;
+    let answer = |body: &'static str, times| {
+        Mock::given(method("GET"))
+            .and(path("/f.bin"))
+            .and(wiremock::matchers::basic_auth("me", "pw"))
+            .and(wiremock::matchers::header("X-Token", "t"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(body))
+            .up_to_n_times(times)
+            .mount(&server)
+    };
+    answer("one", 1).await;
+    answer("two", 2).await;
+    answer("three", 1).await;
+    let url = server.uri().replace("http://", "http://me:pw@") + "/f.bin";
+
+    let dirs = Dirs::new();
+    let daemon = Daemon::start(&dirs, &[], &[]);
+    let c = client(&dirs);
+    let read = |name: &str| std::fs::read_to_string(dirs.downloads.join(name)).unwrap();
+    let ended = |job: Value| wait_state(&c, job["id"].as_u64().unwrap(), &["completed", "failed"]);
+    let repeat = |params: Value| ended(c.call("repeat", params).unwrap());
+
+    let first = ended(
+        c.call(
+            "submit",
+            json!({"url": url, "headers": {"X-Token": "t"}, "retries": 1}),
+        )
+        .unwrap(),
+    );
+    assert_eq!(first["state"], "completed", "{first:#}");
+    let id = first["id"].clone();
+
+    let second = repeat(json!({ "id": id }));
+    assert_eq!(second["state"], "completed", "{second:#}");
+    assert_ne!(second["id"], id);
+    assert_eq!(
+        (read("f.bin").as_str(), read("f (1).bin").as_str()),
+        ("one", "two")
+    );
+    let third = repeat(json!({"id": second["id"]}));
+    assert!(third["path"].as_str().unwrap().ends_with("f (2).bin"));
+
+    let replaced = repeat(json!({"id": id, "replace": true}));
+    assert_eq!(replaced["state"], "completed", "{replaced:#}");
+    assert_eq!(read("f.bin"), "three");
+    // The server has no more answers: the file stays.
+    let failed = repeat(json!({"id": id, "replace": true}));
+    assert_eq!(failed["state"], "failed", "{failed:#}");
+    assert_eq!(read("f.bin"), "three");
+
+    assert_eq!(c.get(id.as_u64().unwrap()).unwrap()["state"], "completed");
+    let code = |params: Value| c.call("repeat", params).unwrap_err().code;
+    assert_eq!(code(json!({"id": failed["id"]})), codes::INVALID_STATE);
+    assert_eq!(code(json!({"id": 999})), codes::JOB_NOT_FOUND);
+    daemon.shutdown(&dirs);
+}
+
+/// The checksum is checked once the new file is in place: a mismatch must not
+/// take the first file with it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replacement_that_fails_its_checksum_brings_the_first_file_back() {
+    use sha2::{Digest, Sha256};
+    let server = MockServer::start().await;
+    let good = hex::encode(Sha256::digest(b"good"));
+    let answer = |file: &'static str, body: String, times| {
+        Mock::given(method("GET"))
+            .and(path(file))
+            .respond_with(ResponseTemplate::new(200).set_body_string(body))
+            .up_to_n_times(times)
+            .mount(&server)
+    };
+    answer("/f.bin", "good".into(), 1).await;
+    answer("/f.bin", "other".into(), 1).await;
+    answer("/f.bin", "good".into(), 9).await;
+    answer("/g.bin", "good".into(), 9).await;
+    // The checksum file is gone when the job is repeated.
+    answer("/g.sha256", format!("{good}  g.bin"), 1).await;
+
+    let dirs = Dirs::new();
+    let daemon = Daemon::start(&dirs, &[], &[]);
+    let c = client(&dirs);
+    let run = |method: &str, params: Value| {
+        let id = c.call(method, params).unwrap()["id"].as_u64().unwrap();
+        wait_state(&c, id, &["completed", "failed"])
+    };
+    let files = || {
+        let mut all: Vec<_> = std::fs::read_dir(&dirs.downloads)
+            .unwrap()
+            .map(|f| f.unwrap().path())
+            .map(|p| {
+                (
+                    p.file_name().unwrap().to_owned(),
+                    std::fs::read_to_string(p).unwrap(),
+                )
+            })
+            .collect();
+        all.sort();
+        all
+    };
+    let uri = server.uri();
+    let f = run(
+        "submit",
+        json!({"url": format!("{uri}/f.bin"), "checksum": format!("sha256:{good}"), "retries": 1}),
+    );
+    let g = run(
+        "submit",
+        json!({"url": format!("{uri}/g.bin"), "checksum_url": format!("{uri}/g.sha256"), "retries": 1}),
+    );
+    let first: Vec<(std::ffi::OsString, String)> = vec![
+        ("f.bin".into(), "good".into()),
+        ("g.bin".into(), "good".into()),
+    ];
+    assert_eq!(files(), first);
+    for job in [&f, &g] {
+        let again = run("repeat", json!({"id": job["id"], "replace": true}));
+        assert_eq!(again["state"], "failed", "{again:#}");
+        assert_eq!(files(), first);
+    }
+    let again = run("repeat", json!({"id": f["id"], "replace": true}));
+    assert_eq!(again["state"], "completed", "{again:#}");
+    assert_eq!(files(), first, "nothing else is left in the folder");
+    daemon.shutdown(&dirs);
+}
+
+/// Clients open a connection per request: a long list of links must not wait
+/// for the daemon to look for each one.
+#[test]
+fn many_requests_in_a_row_are_answered_at_once() {
+    let dirs = Dirs::new();
+    let daemon = Daemon::start(&dirs, &[], &[]);
+    let c = client(&dirs);
+    let started = Instant::now();
+    for _ in 0..100 {
+        c.call("version", Value::Null).unwrap();
+    }
+    let took = started.elapsed();
+    // 5 s when each connection waits 50 ms to be accepted.
+    assert!(took < Duration::from_secs(3), "{took:?}");
+    daemon.shutdown(&dirs);
+}
+
+/// KGE-131: the client expands the pattern and submits one job per URL.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn queue_add_glob_queues_every_url_with_its_own_file() {
+    let server = MockServer::start().await;
+    for (name, body) in [("us/f.zip", "us"), ("eu/f.zip", "eu"), ("g[1-2]", "one")] {
+        mount(&server, name, body.as_bytes()).await;
+    }
+    let uri = server.uri();
+    tokio::task::spawn_blocking(move || {
+        let dirs = Dirs::new();
+        let daemon = Daemon::start(&dirs, &[], &[]);
+        std::fs::create_dir_all(&dirs.downloads).unwrap();
+        std::fs::write(dirs.downloads.join("f.zip"), b"mine").unwrap();
+        let url = format!("{uri}/{{us,eu}}/f.zip");
+        let (ok, out, err) = queue_cli(&dirs, &["add", "--glob", "--wait", &url]);
+        assert!(ok, "{out}{err}");
+        assert!(out.contains("2 of 2 downloads completed."), "{out}");
+        let read = |name: &str| std::fs::read_to_string(dirs.downloads.join(name)).unwrap();
+        assert_eq!(read("f.zip"), "mine", "never replaced");
+        assert_eq!(
+            (read("f (1).zip"), read("f (2).zip")),
+            ("us".into(), "eu".into())
+        );
+
+        // `-O` is the folder; one JSON line per job.
+        let folder = dirs.downloads.join("sub");
+        let args = [
+            "add",
+            "--glob",
+            "--json",
+            "-O",
+            folder.to_str().unwrap(),
+            &url,
+        ];
+        let (ok, out, err) = queue_cli(&dirs, &args);
+        assert!(ok, "{out}{err}");
+        let jobs: Vec<Value> = out
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let outputs: Vec<PathBuf> = jobs
+            .iter()
+            .map(|j| j["job"]["output"].as_str().unwrap().into())
+            .collect();
+        assert_eq!(outputs, [folder.join("f.zip"), folder.join("f (1).zip")]);
+
+        // Nothing is queued by a bad pattern, or without `--glob`.
+        let c = client(&dirs);
+        let count = c.list().unwrap().len();
+        let (ok, _, err) = queue_cli(&dirs, &["add", "--glob", &format!("{uri}/[1-5:0]")]);
+        assert!(!ok && err.contains("invalid step"), "{err}");
+        assert_eq!(c.list().unwrap().len(), count);
+        let (ok, out, err) = queue_cli(&dirs, &["add", &format!("{uri}/g[1-2]")]);
+        assert!(ok, "{out}{err}");
+        assert_eq!(c.list().unwrap().len(), count + 1);
+        daemon.shutdown(&dirs);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn via_daemon_glob_follows_every_job() {
+    let server = MockServer::start().await;
+    mount(&server, "f1.bin", b"one").await;
+    mount(&server, "f2.bin", b"two").await;
+    let uri = server.uri();
+    tokio::task::spawn_blocking(move || {
+        let dirs = Dirs::new();
+        let daemon = Daemon::start(&dirs, &[], &[]);
+        let run = |pattern: &str| {
+            let out = dirs
+                .command()
+                .args(["--glob", "--via-daemon", "--jsonl", "-O"])
+                .arg(dirs.downloads.join("out"))
+                .arg(format!("{uri}/{pattern}"))
+                .stdin(Stdio::null())
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+            (out.status.code(), jsonl_lines(&stdout))
+        };
+        let last_of = |events: &[Value], url: &str| {
+            let mine: Vec<&Value> = events.iter().filter(|e| e["url"] == url).collect();
+            assert_eq!(mine[0]["event"], "queued", "{events:?}");
+            assert!(mine.iter().all(|e| e["job_id"] == mine[0]["job_id"]));
+            mine.last().unwrap()["event"].as_str().unwrap().to_string()
+        };
+        let (code, events) = run("f[1-2].bin");
+        assert_eq!(code, Some(0), "{events:?}");
+        for n in 1..=2 {
+            assert_eq!(last_of(&events, &format!("{uri}/f{n}.bin")), "completed");
+        }
+        assert_eq!(
+            std::fs::read(dirs.downloads.join("out/f2.bin")).unwrap(),
+            b"two"
+        );
+
+        // One of them fails: so does the command, after the others ended.
+        let (code, events) = run("f[2-3].bin");
+        assert_eq!(code, Some(1), "{events:?}");
+        assert_eq!(last_of(&events, &format!("{uri}/f2.bin")), "completed");
+        assert_eq!(last_of(&events, &format!("{uri}/f3.bin")), "error");
+        daemon.shutdown(&dirs);
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn via_daemon_glob_ctrl_c_leaves_every_job_in_the_daemon() {
+    let dirs = Dirs::new();
+    let daemon = Daemon::start(&dirs, &[], &[]);
+    let c = client(&dirs);
+    let spec = time_spec_tomorrow();
+    let mut run = ClientRun::spawn(
+        &dirs,
+        &[
+            "--glob",
+            "--via-daemon",
+            "--jsonl",
+            "--at",
+            &spec,
+            "http://127.0.0.1:9/f[1-2].iso",
+        ],
+    );
+    let jobs = wait_jobs(&c, 2);
+    assert!(jobs.iter().all(|j| j["scheduled_at"].is_u64()), "{jobs:?}");
+    run.expect_line("\"queued\"");
+    run.expect_line("\"queued\"");
+    run.interrupt();
+    assert_eq!(run.exit_code(Duration::from_secs(5)), 130);
+    let rest: Vec<String> = run.lines.try_iter().collect();
+    let events = jsonl_lines(&rest.join("\n"));
+    assert_eq!(events.len(), 2, "{events:?}");
+    assert!(
+        events.iter().all(|e| e["event"] == "detached"),
+        "{events:?}"
+    );
+    assert_eq!(c.list().unwrap().len(), 2);
+    daemon.shutdown(&dirs);
+}
+
+/// Every submit is saved to disk, so a long list takes a while: Ctrl+C must
+/// not wait for its end.
+#[cfg(unix)]
+#[test]
+fn via_daemon_glob_ctrl_c_stops_a_long_list() {
+    let dirs = Dirs::new();
+    let daemon = Daemon::start(&dirs, &[], &[]);
+    let c = client(&dirs);
+    let spec = time_spec_tomorrow();
+    let url = "http://127.0.0.1:9/f[1-10000].iso";
+    let args = ["--glob", "--via-daemon", "--jsonl", "--at", &spec, url];
+    let mut run = ClientRun::spawn(&dirs, &args);
+    run.expect_line("\"queued\"");
+    run.interrupt();
+    assert_eq!(run.exit_code(Duration::from_secs(20)), 130);
+    let err = run.stderr();
+    let queued = c.list().unwrap().len();
+    assert!(queued < 10_000, "the whole list was queued");
+    assert!(
+        err.contains(&format!("Stopped: {queued} of 10000 URLs were queued.")),
+        "{err}"
+    );
+    daemon.shutdown(&dirs);
+}
+
+/// Another client (the macOS app's "Clear Completed") removes a finished job
+/// while the rest of a long list is still being submitted: the command reads
+/// the job's last event later, and must follow the others to their end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn glob_follows_the_others_when_a_finished_job_is_removed() {
+    const COUNT: usize = 1000;
+    let server = MockServer::start().await;
+    mount(&server, "f1.bin", b"one").await;
+    let url = format!("{}/f[1-{COUNT}].bin", server.uri());
+    tokio::task::spawn_blocking(move || {
+        for args in [
+            &["--glob", "--via-daemon", "--jsonl"][..],
+            &["queue", "add", "--glob", "--wait"],
+        ] {
+            let dirs = Dirs::new();
+            let daemon = Daemon::start(&dirs, &[], &[]);
+            let c = client(&dirs);
+            let mut run = ClientRun::spawn(&dirs, &[args, &[url.as_str()]].concat());
+            let first = run.lines.recv_timeout(Duration::from_secs(20)).unwrap();
+            wait_state(&c, 1, &["completed"]);
+            c.call("remove", json!({"id": 1})).unwrap();
+            assert!(c.list().unwrap().len() < COUNT - 1, "submitted too fast");
+            // The other URLs answer 404.
+            assert_eq!(run.exit_code(Duration::from_secs(120)), 1);
+            let lines: Vec<String> = std::iter::once(first).chain(run.lines.iter()).collect();
+            if args.contains(&"--jsonl") {
+                let events = jsonl_lines(&lines.join("\n"));
+                for id in 1..=COUNT {
+                    let last = events.iter().rfind(|e| e["job_id"] == id).unwrap();
+                    let expected = if id == 1 { "completed" } else { "error" };
+                    assert_eq!(last["event"], expected, "job {id}: {last}");
+                }
+            } else {
+                let last = lines.last().unwrap();
+                assert_eq!(last, &format!("1 of {COUNT} downloads completed."));
+            }
+            daemon.shutdown(&dirs);
+        }
+    })
+    .await
+    .unwrap();
+}
+
+/// `kget config set <key> <value> --json`: the exit code and the one line.
+fn config_set(dirs: &Dirs, key: &str, value: &str) -> (Option<i32>, Value) {
+    let mut cmd = dirs.command();
+    let out = cmd
+        .args(["config", "set", key, value, "--json"])
+        .output()
+        .unwrap();
+    let line = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(line.lines().count(), 1, "{line}");
+    (out.status.code(), serde_json::from_str(&line).unwrap())
+}
+
+/// KGE-155: what the macOS app calls to save its settings.
+#[test]
+fn config_set_keeps_the_rest_of_the_file_and_refuses_a_broken_one() {
+    let dirs = Dirs::new();
+    let file = dirs.config.join("config.json");
+    let read = || serde_json::from_str::<Value>(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    // No file yet, and no daemon.
+    let (code, event) = config_set(&dirs, "bandwidth.limit", "2097152");
+    assert_eq!(code, Some(0));
+    assert_eq!(
+        event,
+        json!({"v": 1, "event": "config", "key": "bandwidth.limit", "value": 2097152,
+               "daemon": "not_running"})
+    );
+    let before = json!({"from_the_future": {"a": [1]}, "rules_enabled": true,
+        "bandwidth": {"limit": 5, "metered": {"mode": "pause", "limit": 9}}});
+    std::fs::write(&file, before.to_string()).unwrap();
+    let tool = dirs.config.join("yt-dlp");
+    assert_eq!(
+        config_set(&dirs, "ytdlp_path", tool.to_str().unwrap()).0,
+        Some(0)
+    );
+    let (_, event) = config_set(&dirs, "bandwidth.limit", "");
+    assert_eq!(event["value"], Value::Null);
+    let mut expected = before;
+    expected["ytdlp_path"] = json!(tool);
+    expected["bandwidth"]["limit"] = Value::Null;
+    assert_eq!(read(), expected);
+
+    // Refused: an `error` event, exit code 1, and the file as it was.
+    let refused = |key, value, code| {
+        let before = std::fs::read(&file).unwrap();
+        let (exit, event) = config_set(&dirs, key, value);
+        assert_eq!(
+            (exit, &event["event"]),
+            (Some(1), &json!("error")),
+            "{event}"
+        );
+        assert_eq!(
+            (&event["v"], &event["code"]),
+            (&json!(1), &json!(code)),
+            "{event}"
+        );
+        assert_eq!(event["retryable"], false);
+        assert_eq!(std::fs::read(&file).unwrap(), before);
+    };
+    refused("proxy.password", "x", "config_unknown_key");
+    refused("bandwidth.limit", "-5", "config_invalid_value");
+    refused("daemon.download_dir", "relative", "config_invalid_value");
+    for broken in ["{ not json", "", "[]", r#"{"rules": 3}"#] {
+        std::fs::write(&file, broken).unwrap();
+        refused("bandwidth.limit", "1000", "config_unreadable");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode =
+            |m| std::fs::set_permissions(&dirs.config, std::fs::Permissions::from_mode(m)).unwrap();
+        std::fs::write(&file, "{}").unwrap();
+        mode(0o500);
+        // Root may write anyway.
+        if std::fs::write(dirs.config.join("probe"), b"").is_err() {
+            refused("bandwidth.limit", "1000", "config_write_failed");
+        }
+        mode(0o700);
+    }
+}
+
+/// A reader (the daemon, an app) never sees a half-written `config.json`.
+#[test]
+fn config_set_writes_the_file_in_one_step() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dirs = Dirs::new();
+    let file = dirs.config.join("config.json");
+    let filler = "x".repeat(4 << 20);
+    std::fs::write(&file, json!({"filler": filler}).to_string()).unwrap();
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let reader = scope.spawn(|| {
+            let mut limits = std::collections::BTreeSet::new();
+            while !done.load(Ordering::SeqCst) {
+                // On Windows, opening can fail while the file is replaced.
+                let Ok(text) = std::fs::read_to_string(&file) else {
+                    continue;
+                };
+                let v: Value = serde_json::from_str(&text).expect("a complete file");
+                assert_eq!(v["filler"].as_str().map(str::len), Some(filler.len()));
+                limits.insert(v["bandwidth"]["limit"].as_u64());
+            }
+            limits
+        });
+        for limit in 1..=5 {
+            let (code, event) = config_set(&dirs, "bandwidth.limit", &limit.to_string());
+            assert_eq!(code, Some(0), "{event}");
+        }
+        done.store(true, Ordering::SeqCst);
+        assert!(reader.join().unwrap().len() > 1, "the reader saw no change");
+    });
+    let names = std::fs::read_dir(&dirs.config).unwrap();
+    let names: Vec<_> = names.map(|e| e.unwrap().file_name()).collect();
+    assert!(
+        names.iter().all(|n| !n.to_string_lossy().ends_with(".tmp")),
+        "{names:?}"
+    );
+}
+
+/// The running daemon follows the limit at once, and says that the download
+/// folder needs a restart.
+#[test]
+fn config_set_says_what_the_running_daemon_did() {
+    let dirs = Dirs::new();
+    let daemon = Daemon::start(&dirs, &[], &[]);
+    let c = client(&dirs);
+    let limit = || c.call("throttle.get", Value::Null).unwrap()["limit"].clone();
+    assert_eq!(limit(), Value::Null);
+    for (value, expected) in [("1M", json!(1 << 20)), ("0", Value::Null)] {
+        let (_, event) = config_set(&dirs, "bandwidth.limit", value);
+        assert_eq!(
+            (&event["daemon"], &event["value"]),
+            (&json!("reloaded"), &expected)
+        );
+        assert_eq!(limit(), expected);
+    }
+    let tool = dirs.config.join("yt-dlp");
+    let (_, event) = config_set(&dirs, "ytdlp_path", tool.to_str().unwrap());
+    assert_eq!(event["daemon"], "reloaded", "{event}");
+
+    let folder = |dir: &std::path::Path| {
+        config_set(&dirs, "daemon.download_dir", dir.to_str().unwrap()).1["daemon"].clone()
+    };
+    assert_eq!(folder(&dirs.downloads), "reloaded", "already its folder");
+    let other = dirs.config.join("other");
+    assert_eq!(folder(&other), "restart_required");
+    let used = c.call("config.get", Value::Null).unwrap()["download_dir"].clone();
+    assert_eq!(used, json!(dirs.downloads.canonicalize().unwrap()));
+    daemon.shutdown(&dirs);
+}
+
+/// KGE-137: the switch in the macOS app.
+#[tokio::test(flavor = "multi_thread")]
+async fn config_set_turns_the_automatic_referer_off_and_on() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("data"))
+        .mount(&server)
+        .await;
+    let base = server.uri();
+    tokio::task::spawn_blocking(move || {
+        let dirs = Dirs::new();
+        let daemon = Daemon::start(&dirs, &[], &[]);
+        let c = client(&dirs);
+        for (file, change) in [
+            ("default", None),
+            ("off", Some(("false", false))),
+            ("on", Some(("", true))),
+        ] {
+            if let Some((value, stored)) = change {
+                let (code, event) = config_set(&dirs, "optimization.auto_referer", value);
+                assert_eq!(code, Some(0), "{event}");
+                assert_eq!(
+                    (&event["value"], &event["daemon"]),
+                    (&json!(stored), &json!("reloaded"))
+                );
+            }
+            let job = c
+                .submit(&SubmitParams::new(format!("{base}/{file}")))
+                .unwrap();
+            wait_state(&c, job["id"].as_u64().unwrap(), &["completed"]);
+        }
+        daemon.shutdown(&dirs);
+    })
+    .await
+    .unwrap();
+    let requests = server.received_requests().await.unwrap();
+    for (file, sent) in [("/default", true), ("/off", false), ("/on", true)] {
+        let mut of_file = requests.iter().filter(|r| r.url.path() == file).peekable();
+        assert!(of_file.peek().is_some(), "{file}");
+        assert!(
+            of_file.all(|r| r.headers.contains_key("referer") == sent),
+            "{file}"
+        );
+    }
+}
+
+/// An app may save its settings all at once.
+#[test]
+fn config_set_at_the_same_time_loses_nothing() {
+    let dirs = Dirs::new();
+    let file = dirs.config.join("config.json");
+    for round in 1..=10 {
+        let path = dirs.config.join(format!("p{round}"));
+        let path = path.to_str().unwrap();
+        let limit = round.to_string();
+        let settings = [
+            ("daemon.download_dir", path),
+            ("ytdlp_path", path),
+            ("bandwidth.limit", limit.as_str()),
+        ];
+        std::thread::scope(|scope| {
+            for (key, value) in settings {
+                let dirs = &dirs;
+                scope.spawn(move || assert_eq!(config_set(dirs, key, value).0, Some(0)));
+            }
+        });
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(v["daemon"]["download_dir"], path, "round {round}: {v}");
+        assert_eq!(v["ytdlp_path"], path, "round {round}: {v}");
+        assert_eq!(v["bandwidth"]["limit"], round, "round {round}: {v}");
+    }
+}
+
+/// `KGET_YTDLP_PATH` in the daemon's environment wins over the setting.
+#[test]
+fn config_set_says_when_the_environment_of_the_daemon_wins() {
+    let dirs = Dirs::new();
+    let old = dirs.config.join("yt-old");
+    let old = old.to_str().unwrap();
+    let daemon = Daemon::start(&dirs, &[("KGET_YTDLP_PATH", old)], &[]);
+    let new = dirs.config.join("yt-new");
+    let (code, event) = config_set(&dirs, "ytdlp_path", new.to_str().unwrap());
+    assert_eq!(
+        (code, &event["daemon"]),
+        (Some(0), &json!("failed")),
+        "{event}"
+    );
+    let why = event["daemon_message"].as_str().unwrap();
+    assert!(
+        why.contains("KGET_YTDLP_PATH") && why.contains(old),
+        "{why}"
+    );
+    let (_, event) = config_set(&dirs, "ytdlp_path", old);
+    assert_eq!(event["daemon"], "reloaded", "the same path: {event}");
+    daemon.shutdown(&dirs);
+}
+
+/// A daemon that does not answer is there, with the old setting; one that
+/// was killed (its socket file stays) is not.
+#[cfg(unix)]
+#[test]
+fn config_set_tells_a_frozen_daemon_from_none() {
+    let dirs = Dirs::new();
+    let daemon = Daemon::start(&dirs, &[], &[]);
+    let signal = |name: &str| {
+        let pid = daemon.child.id().to_string();
+        assert!(
+            Command::new("kill")
+                .args([name, &pid])
+                .status()
+                .unwrap()
+                .success()
+        );
+    };
+    signal("-STOP");
+    let (code, event) = config_set(&dirs, "bandwidth.limit", "2M");
+    signal("-CONT");
+    assert_eq!(
+        (code, &event["daemon"]),
+        (Some(0), &json!("failed")),
+        "{event}"
+    );
+    assert!(event["daemon_message"].is_string(), "{event}");
+    drop(daemon);
+    let (_, event) = config_set(&dirs, "bandwidth.limit", "3M");
+    assert_eq!(event["daemon"], "not_running", "{event}");
+}
+
+/// An error whose text has a link right after a curly quote is logged, and the
+/// queue is still saved afterwards.
+#[cfg(unix)]
+#[test]
+fn an_error_in_any_alphabet_does_not_stop_saving_the_queue() {
+    use std::os::unix::fs::PermissionsExt;
+    let dirs = Dirs::new();
+    let fake = dirs.config.join("yt-dlp");
+    let script = "#!/bin/sh\n[ \"$1\" = --version ] && echo 2026.01.01 && exit 0\n\
+                  echo 'ERROR: \u{201c}https://e.example/a\u{201d} is not available' >&2\nexit 1\n";
+    std::fs::write(&fake, script).unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let env = [("KGET_YTDLP_PATH", fake.to_str().unwrap())];
+    let daemon = Daemon::start(&dirs, &env, &[]);
+    let c = client(&dirs);
+    let video = c
+        .submit(&SubmitParams {
+            url: "https://www.youtube.com/watch?v=aaaaaaaaaaa".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    let failed = wait_state(&c, video["id"].as_u64().unwrap(), &["failed"]);
+    let error = failed["error"].to_string();
+    assert!(error.contains("\u{201c}https://e.example/a"), "{error}");
+
+    let later = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 86_400;
+    c.submit(&SubmitParams {
+        url: "https://e.example/later.bin".into(),
+        scheduled_at: Some(later),
+        ..Default::default()
+    })
+    .unwrap();
+    // Killed, so only what was saved along the way comes back.
+    std::thread::sleep(Duration::from_secs(1));
+    drop(daemon);
+
+    let daemon = Daemon::start(&dirs, &env, &[]);
+    let urls: Vec<_> = wait_jobs(&client(&dirs), 2)
+        .iter()
+        .map(|j| j["job"]["url"].as_str().unwrap_or_default().to_string())
+        .collect();
+    assert!(urls.iter().any(|u| u.ends_with("later.bin")), "{urls:?}");
     daemon.shutdown(&dirs);
 }

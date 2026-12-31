@@ -2,6 +2,8 @@
 //! duplicate detection / `--dedupe`, and rule suggestions (heuristic and the
 //! opt-in AI path against a fake Messages API — never the real network).
 
+mod common;
+
 use assert_cmd::Command;
 use kget::Config;
 use kget::protocol::Protocol;
@@ -13,7 +15,7 @@ use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 fn kget_in(dir: &Path) -> Command {
-    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("kget"));
+    let mut cmd = Command::from_std(common::command());
     cmd.env("KGET_CONFIG_DIR", dir);
     cmd.env("KGET_KEYCHAIN", "off");
     cmd.env_remove("ANTHROPIC_API_KEY");
@@ -413,6 +415,7 @@ fn rules_cli_add_list_test_enable_remove() {
 
 #[test]
 fn v1_database_gains_tags_column() {
+    common::isolate();
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("history.db");
     {
@@ -604,6 +607,8 @@ async fn duplicate_policies() {
     assert_eq!(dup["action"], "skip");
     assert_eq!(dup["v"], 1);
     assert!(dup["path"].as_str().unwrap().ends_with("data.bin"));
+    let saved = ev.iter().find(|e| e["event"] == "saved").unwrap();
+    assert_eq!(saved["kept_existing"], true, "not this job's file");
     assert!(ev.iter().any(|e| e["event"] == "completed"));
     assert_eq!(
         gets(&server.received_requests().await.unwrap(), "data.bin"),
@@ -625,6 +630,8 @@ async fn duplicate_policies() {
         ev.iter()
             .any(|e| e["event"] == "duplicate" && e["action"] == "link")
     );
+    let saved = ev.iter().find(|e| e["event"] == "saved").unwrap();
+    assert_eq!(saved["kept_existing"], false, "the job made the link");
     let linked = work.path().join("copy/data.bin");
     assert_eq!(std::fs::read(&linked).unwrap(), b"0123456789");
     assert_eq!(
@@ -1325,7 +1332,7 @@ async fn ctrl_c_during_the_command_stops_it_and_its_children() {
         ],
     );
     let url = format!("{}/file.bin", server.uri());
-    let mut kget = std::process::Command::new(assert_cmd::cargo::cargo_bin!("kget"))
+    let mut kget = common::command()
         .env("KGET_CONFIG_DIR", cfg.path())
         .env("KGET_KEYCHAIN", "off")
         .current_dir(work.path())

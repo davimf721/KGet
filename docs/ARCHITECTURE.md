@@ -21,6 +21,8 @@ commands and events instead of reimplementing download behavior.
 | `src/mcp/` | MCP server for AI agents (see below) |
 | `src/native_host/` | Native-messaging host between the browser extension and the daemon |
 | `src/error.rs` | `KgetError` typed enum with `From` impls for `reqwest::Error`, `io::Error`, `Box<dyn Error>` |
+| `src/self_update.rs` | `kget update`: finds out how KGet was installed and plans the update for it |
+| `src/app_update.rs` | Update of an open desktop app: `support`, `start` and `last_result` for the app, and the hidden mode (`--wait-pid`) that downloads, waits for the app to quit, puts the new version in place and opens it again |
 | `src/events.rs` | `DownloadEvent` channel variants (`Progress`, `Status`, `Completed`, `Error`) and `JsonEvent`, the versioned `--jsonl` protocol (see below) |
 | `src/http.rs` | Shared reqwest client construction: proxy (HTTP/HTTPS/SOCKS5, never silently bypassed), timeouts, user agent |
 | `src/protocol.rs` | `detect(url)` → `Protocol` routing used by every frontend |
@@ -49,7 +51,8 @@ commands and events instead of reimplementing download behavior.
 - Batch download (`--batch`), scheduling (`--at "HH:MM"`), header injection (`-H`)
 
 **macOS native app** (`macos-app/`):
-- SwiftUI shell that spawns `kget-bin` (the Rust binary renamed)
+- SwiftUI shell around `kget-bin` (the Rust binary renamed): new downloads go to the daemon over its socket
+  (`QueueDownloads.swift`); without a daemon, the app spawns `kget-bin` for each one
 - Runs `kget-bin <url> --jsonl` and consumes the JSONL protocol; it never parses human-readable text
 - `DownloadManager.swift` drives the Rust process
 - `ContentView.swift` — `NavigationSplitView` main UI
@@ -67,7 +70,7 @@ commands and events instead of reimplementing download behavior.
 - Tabs beside the downloads: History (`src/gui_history.rs`, `history.db` with the `kget --history` filters) and Rules & Tags (`src/gui_rules.rs`, the smart rules in `config.json`, read with the `kget --rules add` parser)
 - Torrents (`src/gui_torrent.rs`): file choice from `torrent::list_files` (the `--select` numbers) and the swarm panel from the `torrent_stats` event
 
-**FFI bindings** (`crates/kget-ffi`): UniFFI bindings (Swift, Kotlin) over `JobManager`, generated with `scripts/gen-bindings.sh`.
+**FFI bindings** (`crates/kget-ffi`): UniFFI bindings (Swift, Kotlin) over `JobManager`, generated with `scripts/gen-bindings.sh`. `mobile/ios` is the smallest iOS app over them; its README lists what the bindings still lack.
 
 **Browser extension** (`browser-extension/`): Manifest V3 extension for Chromium browsers and Firefox; talks to the daemon through `kget native-host`.
 
@@ -90,12 +93,12 @@ the browser extension's native host.
 - **Bandwidth:** every job of a `JobManager` shares one `RateLimiter`
   (`src/bandwidth.rs`), a token bucket whose limit can change mid-transfer.
   The same timer thread applies the time-of-day profile in force
-  (`config.bandwidth.profiles`); metered mode (`throttle.set`, saved in the
+  (`config.bandwidth.profiles`), else the fixed `bandwidth.limit`; metered mode (`throttle.set`, saved in the
   `settings` table of `jobs.db`) overrides it or pauses the queue.
 - **Config:** `config.reload` rereads `config.json` and hands it to
   `JobManager::set_config` (rules, tags, bandwidth and profiles for jobs
-  started from then on); `kget daemon reload`, `kget --rules ...` and the
-  desktop app call it after saving. The `daemon` section (download folder,
+  started from then on); `kget daemon reload`, `kget --rules ...`,
+  `kget config set` and the desktop app call it after saving. The `daemon` section (download folder,
   path policy, concurrency) stays as the daemon started, and a file that does
   not parse changes nothing (`Config::load_strict`).
 - **Limits:** outputs stay inside `daemon.download_dir` unless
@@ -107,7 +110,7 @@ the browser extension's native host.
 `kget mcp` speaks the Model Context Protocol on stdin/stdout. It uses a running
 daemon when there is one, so downloads outlive the agent session; otherwise it
 runs them on an in-process `JobManager`. Every write, and every file read by
-`verify_checksum`, is confined to `--root` (default: the daemon's download
+`verify_checksum` and `preview_zip`, is confined to `--root` (default: the daemon's download
 directory).
 
 ## Target Architecture
@@ -151,7 +154,9 @@ event also has the `url` it belongs to.
 | `progress` | `bytes`, `total`, `percent`, `speed_bps`, `eta_secs`, `progress` | Throttled to ~5/s |
 | `status` | `message` | Human text for logs only; never match on it |
 | `files` / `file_progress` | `files` | Torrent contents and per-file progress |
-| `torrent_stats` | peers, speeds, `ratio`, `seeding`, trackers | Swarm statistics, about once per second |
+| `zip_preview` | `files`, `size`, `compressed_size`, `entries` | The one line of `--preview-zip` |
+| `url_list` | `count`, `urls`, `outputs` (same order as `urls`) | The one line of `--expand-url`; a bad pattern is an `error` with code `invalid_url_pattern` or `too_many_urls`, and `-O` naming an existing file (with several URLs) one with `output_is_a_file` |
+| `torrent_stats` | peers, speeds, `ratio`, `seeding`, trackers, `stall` and `stalled_secs` (why nothing comes) | Swarm statistics, about once per second (one event only while the files on disk are checked) |
 | `rule` | `name`, `output`, `tags` | A smart rule matched (before `started`) |
 | `duplicate` | `kind` (`url` \| `content`), `action`, `path`, `existing_id`, `sha256` | The download duplicates an earlier one |
 | `phase` | `phase` (`verifying` \| `extracting`), `algorithm` (verifying only) | Post-transfer phase started |
@@ -163,7 +168,8 @@ event also has the `url` it belongs to.
 The `code` of `error` comes from `KgetError::code`: `network`, `io`,
 `checksum_mismatch`, `protocol`, `cancelled`, `http_<status>` (`http_404`,
 `http_401`…), `sidecar`, `auth_failed` (the FTP or SFTP server refused the
-login; HTTP and WebDAV use `http_401`) or `error`. New codes may be added, so
+login; HTTP and WebDAV use `http_401`), `link_secret_removed` (the link was
+saved without its secret, `?token=***`; see below) or `error`. New codes may be added, so
 treat an unknown one like `error`.
 
 `kget --via-daemon --jsonl` relays the daemon job's download events in the
@@ -175,10 +181,56 @@ and adds two `DaemonJobEvent`s about the job itself:
 | `queued` | `job_id`, `scheduled_at` (Unix seconds or `null`) | First line: the daemon accepted the job |
 | `detached` | `job_id`, `state`, `scheduled_at` (while still waiting) | Last line on Ctrl+C (exit 130); the job stays in the daemon |
 
+With `--glob`, there is one job per URL: every line, these two included, also
+has the `url` and `job_id` it belongs to, and each job has its own last line.
+
 Without a detach, the stream always ends with `completed` or `error`. A job
 that ends without a download event of its own (cancelled or paused before it
 started, removed from the queue) gets a final `error`: a cancel has code
 `cancelled`, as in a local download; a pause has `paused`, a removal `removed`.
+
+`kget config set <key> <value> --json` prints one line:
+
+| Event | Fields | Meaning |
+|-------|--------|---------|
+| `config` | `key`, `value` (`null` = the default; always `true` or `false` for `optimization.auto_referer` and `privacy.hide_link_secrets`), `daemon`, `daemon_message` (only with `failed`) | The setting was saved (exit 0) |
+
+`daemon` is `reloaded` (it uses the setting now), `not_running`,
+`restart_required` (saved, used after a restart: always so for a new
+`daemon.download_dir`) or `failed` (saved, but the daemon does not use it:
+it did not answer, or it was started with `KGET_YTDLP_PATH`, which wins). When nothing was saved, the line is an `error` (exit 1) with the code
+`config_unreadable`, `config_unknown_key`, `config_invalid_value` or
+`config_write_failed`.
+
+`kget config privacy --json` prints one line, for the notice an app shows once
+after old links were cleaned:
+
+| Event | Fields | Meaning |
+|-------|--------|---------|
+| `privacy` | `hide_link_secrets`, `link_secrets_cleaned` | The setting, and how many saved links lost their secret and the user was not told about (0 = nothing to say). After telling, run `kget config privacy --seen <that number>` |
+
+### Secrets in links
+
+`src/privacy.rs` hides the values of parameters such as `token`, `key` or
+`X-Amz-Signature` (`redact_url` and `redact_urls_in_text` in `src/queue.rs` use
+it) while `privacy.hide_link_secrets` is on. The whole link stays only where a
+download needs it: in memory, and in `jobs.db` and `gui-downloads.json` until
+the download completes. `link_secret_removed` in a history entry or a job means
+that **the saved link** lost its secret; a job the daemon still has whole says
+`false` and can be repeated, although its `url` is shown with `***`. For a lost
+link, `submit` and `repeat` answer with the RPC error -32009 and
+`data.code = "link_secret_removed"`.
+
+The cleaning of links saved whole has no way back, so `history.db` and `jobs.db`
+read `config.json` again right before it and leave everything as it is when the
+file cannot be read. Any process that opens the history does it: the app, the
+CLI or the daemon. The `notes` table of `history.db` keeps the count, the last
+row that was looked at and the version of the rules (`RULES_VERSION`: raise it
+with every new name, and all rows are cleaned again). Triggers lower that row
+when a process, even an older KGet, writes at or below it. A `.kget` file next
+to a partial download has the link with `***` and an HMAC of the whole one, with
+a key of this computer (`link-marks.key` in the config directory), so two links
+that look the same do not continue each other's data.
 
 Versioning: new event types and new fields are additive and keep `"v": 1`;
 consumers must ignore events and fields they do not know. `"v"` is bumped only
@@ -187,6 +239,9 @@ meaning). When a frontend needs information that is only in a `status`
 message, add a structured event or field instead of parsing the text — the
 `phase` event replaced the macOS app's `"SHA256"`/`"Calculating"` string match
 this way (the app keeps that match only as a fallback for older binaries).
+
+`tests/contract/` lists the events, daemon methods and fields that frontends rely on,
+and `tests/contract_tests.rs` fails when one is removed, renamed or changes type.
 
 ## Feature Flags
 
@@ -211,12 +266,13 @@ careful use of background sessions, app groups, file providers, and share sheet
 handoff.
 
 For Windows and Linux, the desktop app is the egui GUI (`src/gui.rs`), released as
-the `kget-gui` executable; installers are planned for 1.9 (see the [roadmap](ROADMAP.md)).
+the `kget-gui` executable and, since 1.9, in the Windows `.msi`, the `.deb` and the AppImage
+(see [DESKTOP.md](DESKTOP.md#install)).
 
 ## Near-Term Refactor Order
 
 1. Keep shrinking `src/main.rs` until it only parses CLI args and launches modes.
-2. ~~Move queue state from individual UIs into an app service.~~ Done in 1.8 (`JobManager`), except the macOS app, which still keeps its own download list.
+2. ~~Move queue state from individual UIs into an app service.~~ Done in 1.8 (`JobManager`); the macOS app uses the daemon's queue since 1.10.
 3. ~~Replace ad hoc text parsing between SwiftUI and Rust with JSONL events.~~ Done (1.7.1; verification/extraction `phase` events in 1.8).
 4. Split protocol traits from concrete implementations.
 5. ~~Store queue/history in SQLite with schema migrations.~~ Done in 1.8 (`history.db`, `jobs.db`).

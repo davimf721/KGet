@@ -1,6 +1,6 @@
 [package]
 name = "Kget"
-version = "1.9.1"
+version = "1.10.0"
 edition = "2024"
 description = "A powerful and versatile download manager and library"
 authors = ["Davi Moreira Fuzatto <davimoreiraf@gmail.com>"]
@@ -98,9 +98,9 @@ http3 = ["reqwest/http3"]
 # `kget tui`: full-screen terminal UI driven by the job manager. Pure Rust
 # (ratatui + crossterm, no system libraries), so it is on by default.
 tui = ["dep:ratatui"]
-gui = ["eframe", "egui", "rfd", "arboard", "image", "egui_extras", "torrent-native", "notify-rust", "tray-icon", "zbus"]
+gui = ["eframe", "dep:ab_glyph", "egui", "rfd", "arboard", "image", "egui_extras", "torrent-native", "notify-rust", "tray-icon", "zbus"]
 torrent-transmission = ["transmission-rpc"]
-torrent-native = ["librqbit"]
+torrent-native = ["librqbit", "dep:futures-util"]
 
 [dependencies.eframe]
 version = "0.33.3"
@@ -123,13 +123,18 @@ version = "0.25.9"
 features = ["png", "jpeg", "ico"]
 optional = true
 
+# Checks a font of the system before egui, which draws with it, takes it
+[dependencies.ab_glyph]
+version = "0.2"
+optional = true
+
 [dependencies.egui_extras]
 version = "0.33.3"
 features = ["all_loaders"]
 optional = true
 
 [target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies.notify-rust]
-version = "4.11"
+version = "4.19"
 optional = true
 
 # System tray of the egui app (src/gui_tray.rs). On Linux it uses the KSNI
@@ -147,16 +152,23 @@ default-features = false
 features = ["ksni"]
 
 # Asks the session bus whether a tray host is running before the window
-# closes to the tray (stock GNOME has none). Same zbus that ksni uses.
+# closes to the tray (stock GNOME has none). tray-icon and egui still bring
+# zbus 5 with them (RUSTSEC-2026-0724).
 [target.'cfg(target_os = "linux")'.dependencies.zbus]
-version = "5"
+version = "6.9"
 optional = true
 default-features = false
-features = ["async-io", "blocking-api"]
+features = ["default-rt", "proxy"]
 
 [dependencies.librqbit]
 version = "9.0.1"
 optional = true
+
+# To read the peers that the DHT names (librqbit already brings it).
+[dependencies.futures-util]
+version = "0.3"
+optional = true
+default-features = false
 
 [dev-dependencies]
 tempfile = "3.10"
@@ -168,9 +180,12 @@ predicates = "3.1"
 hex = "0.4"
 urlencoding = "2.1"
 serde_json = "1.0"
+# A local TLS server with a certificate made on the spot (http.rs tests).
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_System_Console", "Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_System_Power", "Win32_System_JobObjects", "Win32_Security", "Win32_System_Threading"] }
+windows-sys = { version = "0.61.2", features = ["Win32_System_Console", "Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_System_Power", "Win32_System_JobObjects", "Win32_Security", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_Storage_FileSystem"] }
 windows-native-keyring-store = { version = "1.1.0", optional = true, default-features = false }
 
 # Stop a rule's command and everything it started (process group) at its
@@ -184,7 +199,7 @@ apple-native-keyring-store = { version = "1.0.2", optional = true, features = ["
 # Secret Service over zbus with RustCrypto: no libdbus/OpenSSL, so musl and
 # cross builds keep working.
 [target.'cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))'.dependencies]
-zbus-secret-service-keyring-store = { version = "1.0.1", optional = true, features = ["crypto-rust"] }
+zbus-secret-service-keyring-store = { version = "2.0", optional = true, features = ["crypto-rust"] }
 
 # Smaller target/ and faster builds: backtraces keep file and line for KGet's own
 # code, dependencies carry no debug info. To inspect KGet's variables in a debugger,

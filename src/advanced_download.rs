@@ -70,6 +70,8 @@ use crate::error::KgetError;
 use crate::guard;
 use crate::http::{self, ClientOptions, HttpVersion};
 use crate::optimization::Optimizer;
+use crate::privacy::{is_saved_link, saved_link};
+use crate::queue::{redact_url, redact_urls_in_text};
 use indicatif::{ProgressBar, ProgressStyle};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -189,6 +191,9 @@ struct ChunkState {
 pub(crate) struct ResumeState {
     version: u32,
     url: String,
+    /// See [`saved_link`]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    url_mark: Option<String>,
     pub(crate) total_size: u64,
     etag: Option<String>,
     last_modified: Option<String>,
@@ -211,10 +216,11 @@ impl ResumeState {
         crate::config::write_atomic(path, &json, false)
     }
 
-    /// The state is reused only if the remote resource is the same.
+    /// The state is reused only if the remote resource is the same. The URL
+    /// is saved without its credentials (KGet 1.9.2 and older kept them).
     fn matches(&self, url: &str, remote: &RemoteInfo) -> bool {
         self.version == STATE_VERSION
-            && self.url == url
+            && is_saved_link(&self.url, self.url_mark.as_deref(), url)
             && Some(self.total_size) == remote.size
             && (self.etag.is_none() || self.etag == remote.etag)
             && (self.last_modified.is_none() || self.last_modified == remote.last_modified)
@@ -319,9 +325,8 @@ async fn probe(
             .map(str::to_string)
     };
 
-    if let Ok(response) = http::apply_headers_async(client.head(url), headers)
-        .send()
-        .await
+    let head = http::apply_headers_async(client.head(url), headers);
+    if let Ok(response) = http::send_async(&client.client, head).await
         && response.status().is_success()
     {
         let size = header(&response, reqwest::header::CONTENT_LENGTH)
@@ -341,10 +346,9 @@ async fn probe(
     }
 
     // HEAD failed or was inconclusive: probe with a 1-byte range request.
-    let response = http::apply_headers_async(client.get(url), headers)
-        .header(reqwest::header::RANGE, "bytes=0-0")
-        .send()
-        .await?;
+    let get = http::apply_headers_async(client.get(url), headers)
+        .header(reqwest::header::RANGE, "bytes=0-0");
+    let response = http::send_async(&client.client, get).await?;
     let status = response.status();
     if status == reqwest::StatusCode::PARTIAL_CONTENT {
         let total = header(&response, reqwest::header::CONTENT_RANGE)
@@ -459,6 +463,7 @@ pub struct AdvancedDownloader {
     extra_headers: Vec<(String, String)>,
     resume_policy: ResumePolicy,
     max_retries: u32,
+    final_name: Option<crate::runner::FinalName>,
     timeout_secs: u64,
     http_version: HttpVersion,
 }
@@ -499,7 +504,7 @@ impl AdvancedDownloader {
         proxy_config: ProxyConfig,
         optimizer: Optimizer,
     ) -> Result<Self, BoxError> {
-        let client = http::build_async_client(&proxy_config, &ClientOptions::default())?;
+        let client = http::build_async_download_client(&proxy_config, &ClientOptions::default())?;
         Ok(Self {
             client,
             url,
@@ -516,6 +521,7 @@ impl AdvancedDownloader {
             extra_headers: Vec::new(),
             resume_policy: ResumePolicy::default(),
             max_retries: http::DEFAULT_RETRIES,
+            final_name: None,
             timeout_secs: http::DEFAULT_TIMEOUT_SECS,
             http_version: HttpVersion::Auto,
         })
@@ -636,8 +642,13 @@ impl AdvancedDownloader {
     /// Fails when the proxy is enabled but invalid.
     pub fn set_http_version(&mut self, version: HttpVersion) -> Result<(), BoxError> {
         self.http_version = version;
-        self.client = http::build_async_client(&self.proxy, &self.client_options())?;
+        self.client = http::build_async_download_client(&self.proxy, &self.client_options())?;
         Ok(())
+    }
+
+    /// Asked for the final path once the file is complete.
+    pub(crate) fn set_final_name(&mut self, name: crate::runner::FinalName) {
+        self.final_name = Some(name);
     }
 
     /// Maximum consecutive failed attempts per chunk without progress (default 3).
@@ -648,7 +659,7 @@ impl AdvancedDownloader {
     /// Connect / per-read timeout in seconds (default 60, 0 = no read timeout).
     pub fn set_timeout_secs(&mut self, secs: u64) -> Result<(), BoxError> {
         self.timeout_secs = secs;
-        self.client = http::build_async_client(&self.proxy, &self.client_options())?;
+        self.client = http::build_async_download_client(&self.proxy, &self.client_options())?;
         Ok(())
     }
 
@@ -661,7 +672,7 @@ impl AdvancedDownloader {
             cb(msg.to_string());
         }
         if !self.quiet_mode {
-            println!("{}", msg);
+            println!("{}", redact_urls_in_text(msg));
         }
     }
 
@@ -675,7 +686,7 @@ impl AdvancedDownloader {
     /// A message for the person at the terminal, never sent to callbacks.
     fn log(&self, msg: &str) {
         if !self.quiet_mode {
-            println!("{}", msg);
+            println!("{}", redact_urls_in_text(msg));
         }
     }
 
@@ -744,7 +755,7 @@ impl AdvancedDownloader {
 
         let part = self.part_path();
         let state_path = self.state_path();
-        let state = match ResumeState::load(&state_path) {
+        let mut state = match ResumeState::load(&state_path) {
             Some(s)
                 if self.resume_policy != ResumePolicy::AlwaysRestart
                     && part.exists()
@@ -772,7 +783,8 @@ impl AdvancedDownloader {
                 let single = self.mirrors.is_empty();
                 ResumeState {
                     version: STATE_VERSION,
-                    url: self.url.clone(),
+                    url: String::new(),
+                    url_mark: None,
                     total_size,
                     etag: remote.etag.clone().filter(|_| single),
                     last_modified: remote.last_modified.clone().filter(|_| single),
@@ -788,6 +800,7 @@ impl AdvancedDownloader {
                 }
             }
         };
+        (state.url, state.url_mark) = saved_link(&self.url);
         state.save(&state_path)?;
 
         let file = File::options().read(true).write(true).open(&part)?;
@@ -828,6 +841,11 @@ impl AdvancedDownloader {
         Ok(())
     }
 
+    /// Request headers for one source URL.
+    fn headers_for(&self, url: &str) -> Vec<(String, String)> {
+        http::download_headers(url, &self.extra_headers, self.optimizer.auto_referer())
+    }
+
     /// Probe the main URL; an HTTP/3 failure falls back to HTTP/2 / HTTP/1.1.
     fn probe_main(&self) -> Result<(Conn, RemoteInfo), BoxError> {
         let rt = runtime()?;
@@ -838,18 +856,19 @@ impl AdvancedDownloader {
             client: self.client.clone(),
             h3,
         };
-        match rt.block_on(probe(&conn, &self.url, &self.extra_headers)) {
+        let headers = self.headers_for(&self.url);
+        match rt.block_on(probe(&conn, &self.url, &headers)) {
             Ok(info) => Ok((conn, info)),
             Err(e) if h3 => {
                 self.send_status(&format!(
                     "HTTP/3 connection failed ({e}); falling back to HTTP/2 / HTTP/1.1"
                 ));
-                let client = http::build_async_client(
+                let client = http::build_async_download_client(
                     &self.proxy,
                     &self.client_options().with_http_version(HttpVersion::Auto),
                 )?;
                 let conn = Conn { client, h3: false };
-                let info = rt.block_on(probe(&conn, &self.url, &self.extra_headers))?;
+                let info = rt.block_on(probe(&conn, &self.url, &headers))?;
                 Ok((conn, info))
             }
             Err(e) => Err(e),
@@ -868,7 +887,7 @@ impl AdvancedDownloader {
             let probes = runtime()?.block_on(async {
                 let mut set = JoinSet::new();
                 for (i, url) in self.mirrors.iter().cloned().enumerate() {
-                    let (client, headers) = (client.clone(), self.extra_headers.clone());
+                    let (client, headers) = (client.clone(), self.headers_for(&url));
                     set.spawn(async move {
                         let r = probe(&client, &url, &headers).await;
                         (i, url, r)
@@ -887,9 +906,12 @@ impl AdvancedDownloader {
                         found.push((url, info, client.clone()));
                     }
                     Ok(_) => self.send_status(&format!(
-                        "Skipping mirror {url}: different size or no range support"
+                        "Skipping mirror {}: different size or no range support",
+                        redact_url(&url)
                     )),
-                    Err(e) => self.send_status(&format!("Skipping mirror {url}: {e}")),
+                    Err(e) => {
+                        self.send_status(&format!("Skipping mirror {}: {e}", redact_url(&url)))
+                    }
                 }
             }
             self.send_status(&format!(
@@ -918,7 +940,7 @@ impl AdvancedDownloader {
                     };
                     let opts = self.client_options().with_http_version(pref);
                     for _ in 1..conns {
-                        match http::build_async_client(&self.proxy, &opts) {
+                        match http::build_async_download_client(&self.proxy, &opts) {
                             Ok(client) => clients.push(Conn {
                                 client,
                                 h3: pref == HttpVersion::Http3,
@@ -1040,7 +1062,9 @@ impl AdvancedDownloader {
             self.send_status("Integrity check passed - file is not corrupted");
         }
 
-        std::fs::rename(part, &self.output_path)?;
+        let path = PathBuf::from(&self.output_path);
+        let name = self.final_name.as_ref();
+        std::fs::rename(part, name.map_or(path.clone(), |n| n.choose(&path)))?;
         self.send_status("Advanced download completed successfully!");
         Ok(())
     }
@@ -1419,8 +1443,10 @@ impl Engine {
             return false;
         }
         src.alive.store(false, Ordering::Release);
-        self.dl
-            .send_status(&format!("Mirror dropped: {} ({reason})", src.url));
+        self.dl.send_status(&format!(
+            "Mirror dropped: {} ({reason})",
+            redact_url(&src.url)
+        ));
         true
     }
 
@@ -1528,11 +1554,11 @@ impl Engine {
         if start >= end {
             return Ok(());
         }
-        let mut req = http::apply_headers_async(client.get(&src.url), &self.dl.extra_headers)
-            .header(
-                reqwest::header::RANGE,
-                format!("bytes={}-{}", start, end - 1),
-            );
+        let headers = self.dl.headers_for(&src.url);
+        let mut req = http::apply_headers_async(client.get(&src.url), &headers).header(
+            reqwest::header::RANGE,
+            format!("bytes={}-{}", start, end - 1),
+        );
         // If-Range: if the file changed on the server it answers 200 instead of 206
         if let Some(v) = src.remote.if_range() {
             req = req.header(reqwest::header::IF_RANGE, v);
@@ -1540,7 +1566,7 @@ impl Engine {
         let sent = tokio::select! {
             biased;
             _ = rx.wait_for(|s| *s) => return Err(ChunkError::Fatal(Box::new(KgetError::Cancelled))),
-            r = req.send() => r,
+            r = http::send_async(&client.client, req) => r,
         };
         let mut resp = sent.map_err(|e| ChunkError::Transient(e.to_string()))?;
         let status = resp.status();
@@ -1700,6 +1726,7 @@ mod tests {
         ResumeState {
             version: STATE_VERSION,
             url: "u".into(),
+            url_mark: None,
             total_size: total,
             etag: None,
             last_modified: None,
