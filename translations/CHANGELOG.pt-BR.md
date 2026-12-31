@@ -7,6 +7,418 @@ Todas as mudanças notáveis neste projeto serão documentadas neste arquivo.
 O formato é baseado em [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 e este projeto adere ao [Versionamento Semântico](https://semver.org/spec/v2.0.0.html).
 
+## [1.10.0] - 2026-12-27
+
+**Leia antes de atualizar.** Na primeira vez que o KGet 1.10.0 abre o histórico, ele remove segredos como `?token=...`
+dos links que já estão guardados lá. **Isso não pode ser desfeito.** Para manter esses links, feche o KGet e coloque a
+linha `"privacy": {"hide_link_secrets": false}` no `config.json` antes de atualizar; onde fica esse arquivo, e os outros
+passos, estão nas Notas de atualização abaixo. O KGet 1.9 não tem um comando para isso.
+**A 1.10.0 também corrige uma perda de arquivos que afeta as versões 1.8.0 a 1.9.3:** um download da fila em segundo
+plano podia substituir outro arquivo de mesmo nome, ou se misturar com ele. As Notas de atualização dizem quais
+arquivos conferir.
+Também há novidades: os apps de macOS, Windows e Linux se atualizam pela própria janela, os downloads do app de macOS
+continuam com a janela fechada, links com padrão e o conteúdo de um ZIP aparecem antes do download, e os torrents não
+ficam mais parados em 0% sem explicação.
+
+### Adicionado
+- **Listar as URLs de um padrão:** `kget --expand-url "https://example.com/f[01-10].zip"` mostra
+  as URLs que o `--glob` baixaria, sem baixar. Com `--jsonl` é um evento `url_list` com o
+  caminho de cada arquivo, para apps que usam a CLI. Na biblioteca, `expand_url_jobs` devolve
+  os downloads e `UrlPatternError` diz o que está errado. Usa os padrões do `--glob`,
+  contribuição de [yehia2amer](https://github.com/yehia2amer)
+  ([#14](https://github.com/davimf721/KGet/pull/14)).
+- **App do macOS, um só conjunto de ajustes:** a pasta de downloads, o limite de velocidade e o caminho
+  do yt-dlp escolhidos em Settings agora também são gravados no `config.json`, então a fila de downloads
+  e a extensão do navegador usam os mesmos. O limite de velocidade é dividido entre todos os downloads
+  da fila. Se a fila ainda não pode salvar na pasta escolhida, a tela avisa e oferece reiniciá-la; os
+  downloads dela pausam e continuam.
+- **Padrões de URL na fila do daemon:** `kget queue add --glob "https://example.com/f[01-10].zip"`
+  e `kget --glob --via-daemon` põem na fila um job por URL. O `-O` passa a ser a pasta, e nenhum
+  arquivo é substituído. Usa os padrões do `--glob`, contribuição de
+  [yehia2amer](https://github.com/yehia2amer) ([#14](https://github.com/davimf721/KGet/pull/14)).
+- **Servidor MCP:** a nova ferramenta `preview_zip`, só de leitura, lista os arquivos de um ZIP, de uma
+  URL ou de um arquivo dentro da pasta permitida, sem baixá-lo. `download` aceita `auto_referer`. A
+  prévia de ZIP e o `Referer` automático são contribuição de [yehia2amer](https://github.com/yehia2amer)
+  ([#16](https://github.com/davimf721/KGet/pull/16), [#13](https://github.com/davimf721/KGet/pull/13)).
+- **App de desktop (Windows e Linux): ver o conteúdo de um ZIP antes de baixar.** Para um link `http` ou `https` de
+  um `.zip`, **Show Files…** lista o nome e o tamanho de cada arquivo e o total. Usa a prévia de ZIP, contribuição
+  de [yehia2amer](https://github.com/yehia2amer) ([#16](https://github.com/davimf721/KGet/pull/16)).
+- **App do macOS, `Referer` automático:** Settings > Downloads > Privacy tem uma chave para desligá-lo, nos
+  downloads do app e do daemon. `kget config set optimization.auto_referer false` faz o mesmo.
+  O `Referer` automático foi contribuído por [yehia2amer](https://github.com/yehia2amer)
+  ([#13](https://github.com/davimf721/KGet/pull/13)).
+- **App do macOS: ver o conteúdo de um ZIP antes de baixar.** Para um link `http` ou `https` de um
+  `.zip`, a janela New Download tem **Show Files…**, com o nome e o tamanho de cada arquivo e o
+  total. Usa a prévia de ZIP, contribuição de [yehia2amer](https://github.com/yehia2amer)
+  ([#16](https://github.com/davimf721/KGet/pull/16)).
+- **Interface de terminal:** um padrão de URL como `f[01-10].zip` ou `{a,b}.zip` mostra quantos
+  links vai adicionar e pede confirmação. `z` lista os arquivos dentro do ZIP selecionado sem
+  baixá-lo; Tab faz o mesmo com o link que está sendo digitado. As duas partem do trabalho de
+  [yehia2amer](https://github.com/yehia2amer) ([#14](https://github.com/davimf721/KGet/pull/14),
+  [#16](https://github.com/davimf721/KGet/pull/16)).
+- **App do macOS, fila de downloads:** o app agora mostra a fila do daemon, com os downloads adicionados pelo
+  `kget queue add` ou pela extensão do navegador, e permite pausar, retomar, cancelar e remover cada um. Eles
+  continuam com a janela fechada, e o ícone da barra de menus mostra quantos estão em andamento. Se a fila parar ou
+  não iniciar, o app diz o motivo e oferece iniciá-la.
+- **App do macOS, Delete File Also** nunca apaga um arquivo que já existia antes do download, que nesse caso não
+  baixou nada.
+- **App de desktop (Windows e Linux), Referer automático:** Settings tem a chave **Send Referer automatically**,
+  ligada por padrão. O `Referer` automático foi contribuído por [yehia2amer](https://github.com/yehia2amer)
+  ([#13](https://github.com/davimf721/KGet/pull/13)).
+- **App do macOS, atualizações:** o KGet agora se atualiza pelo próprio app. Ele procura uma versão nova uma vez por
+  dia, ou em KGet > Check for Updates..., e depois do clique em Update baixa a versão nova, confere o arquivo e pede
+  para reiniciar. Os downloads ativos pausam e continuam na versão nova; se algo falhar, a versão atual permanece. A
+  busca diária pode ser desligada em Settings > General.
+- **App de desktop (Windows e Linux): atualizar o KGet pela própria janela.** O aviso de versão nova tem o botão
+  **Update**: a versão nova é baixada e conferida enquanto você continua usando o KGet, e **Restart to Update** faz a
+  troca e abre o app de novo. Quando a atualização vem de outro lugar, como o AUR, **How to Update** mostra o comando.
+- **App do macOS, links com padrão:** um link como `https://example.com/f[01-10].zip` abre New Download, que mostra
+  quantos arquivos ele gera e a lista; Download põe todos na fila. Uma chave baixa o link exatamente como está
+  escrito. Os padrões foram contribuídos por [yehia2amer](https://github.com/yehia2amer)
+  ([#14](https://github.com/davimf721/KGet/pull/14)).
+- **App de desktop (Windows e Linux), links com padrão:** um link como `https://example.com/f[01-10].zip` mostra
+  quantos arquivos ele gera e a lista antes de começar; Download adiciona todos. Uma caixa baixa o link exatamente
+  como está escrito. Os padrões foram contribuídos por [yehia2amer](https://github.com/yehia2amer)
+  ([#14](https://github.com/davimf721/KGet/pull/14)).
+- **`kget config set CHAVE VALOR`** grava `daemon.download_dir`, `ytdlp_path` ou `bandwidth.limit` no
+  `config.json`, mantém o resto do arquivo e avisa o daemon em execução. Com `--json`, imprime uma
+  linha que diz se o daemon já segue o ajuste ou precisa reiniciar.
+- **Limite de velocidade para a fila toda:** `bandwidth.limit` vale quando nenhum perfil de horário
+  está em vigor e o modo de rede limitada está desligado. Os downloads em andamento seguem na hora.
+- **Repetir um download concluído:** programas que usam o daemon podem pedir (`repeat`) que ele baixe de novo um
+  job concluído com as mesmas opções e os mesmos cabeçalhos. O primeiro arquivo é mantido e o novo vira
+  `nome (1)`; com `replace: true`, o arquivo novo toma o lugar dele quando estiver completo.
+- **Baixar de novo no app do macOS:** clique com o botão direito num download concluído da fila. Para um arquivo
+  comum a opção é **Download Again and Replace File**, e o arquivo novo só toma o lugar do primeiro quando estiver
+  completo. Para um vídeo, um torrent ou um modelo de IA ela é **Download Again**; um vídeo que ainda está na pasta
+  não é baixado duas vezes. Se a opção não aparecer depois de uma atualização, reinicie a fila quando o app oferecer.
+- **App do macOS, sair com downloads em andamento:** o app agora pergunta o que fazer: continuar em segundo
+  plano, pausar ou não sair. Sem nada baixando, ele sai direto. Enquanto ainda há links indo para a fila,
+  ele mostra quantos faltam e quantos se perdem ao sair agora. Os downloads que rodam no próprio app param e
+  continuam quando o KGet abre de novo; a pergunta avisa quando um deles precisa que o link seja adicionado outra
+  vez, porque os dados de login não são guardados.
+- **App do macOS, o serviço da fila de downloads:** Settings e o painel da barra de menus mostram se o serviço em
+  segundo plano está rodando, a versão dele e se outro programa o iniciou, com um botão **Restart Queue**. Os downloads
+  pausam e depois continuam. Depois de uma atualização do app, um serviço ainda na versão antiga reinicia sozinho
+  quando foi o app que o iniciou e nada está baixando; nos outros casos, o KGet oferece reiniciar. Se outro programa
+  o iniciou, o KGet pergunta antes.
+- **App do macOS, depois de uma atualização:** na primeira vez que uma versão nova abre, a janela avisa uma vez, com
+  **What's New**. Em Settings > Downloads, as opções de arquivos compactados e de ISO agora ficam juntas em **After
+  Download**, e caminhos longos não cortam mais os botões ao lado.
+- **Os apps dizem por que um torrent está parado:** depois de 15 segundos sem dados, o card do app do Mac e do app para
+  Windows/Linux mostra o motivo e há quanto tempo (nenhum peer encontrado, nenhum peer responde, esperando um peer), e a
+  última velocidade não fica mais na tela. Diagnóstico de [Zaick99](https://github.com/Zaick99).
+
+### Alterado
+- **App de desktop (Windows e Linux):** os nomes dos botões agora são os mesmos do app do macOS (**Show in Folder**,
+  **Download Again**, **Copy Error**), **History** fica na seção Library da barra lateral, e o texto pequeno está mais
+  fácil de ler no tema claro.
+- **A prévia de ZIP pode ser cancelada:** a nova função `preview_zip` da biblioteca para na hora
+  quando o sinal de cancelar é ligado, mesmo se o servidor não responde. Usa a prévia que é
+  contribuição de [yehia2amer](https://github.com/yehia2amer) ([#16](https://github.com/davimf721/KGet/pull/16)).
+- **App do macOS, os downloads vão para a fila:** um download iniciado no app agora entra na fila do daemon, em
+  segundo plano, com turbo, SHA-256, extração, qualidade de vídeo e torrent como antes. Três rodam ao mesmo tempo (dá
+  para mudar) e continuam com a janela fechada. A lista e o progresso estão lá quando o app abre de novo. Se o nome do
+  arquivo já existe, o novo é salvo como `nome (1)`.
+- Se a fila não iniciar, não puder salvar na pasta escolhida ou tiver sido aberta por um `kget` sem suporte a torrent,
+  o app baixa sozinho, como antes, e diz o motivo.
+- **App de desktop (Windows e Linux):** sem o daemon, o app faz 8 downloads por vez e os outros esperam como Queued.
+  Antes, todos rodavam ao mesmo tempo.
+- **App do macOS, links na tela:** a lista de downloads, o histórico e o aviso da área de transferência mostram os
+  links sem usuário e senha, e **Copy URL** copia assim. Os campos de texto continuam mostrando o que você digita.
+- **Listas longas entram no daemon muito mais rápido:** um padrão de 1.000 links na interface de
+  terminal entra na fila em alguns segundos, em vez de mais de um minuto, e cada link novo não demora
+  mais que o anterior. No nosso teste em um Mac, 10.000 links levaram cerca de 15 segundos.
+- **Um download que não pôde ser conferido avisa:** quando o arquivo de `--checksum-url` não pode ser lido,
+  o erro agora diz o que aconteceu com o download: mantido sem conferir, ou descartado porque o arquivo que
+  já existia voltou. Antes ele ficava na pasta sem nenhum aviso.
+- **App do macOS:** os mesmos nomes do app de Windows e Linux (**Retry**, **Download Again**, **Remove**), os tamanhos
+  usam a mesma base das velocidades (1 KB são 1024 bytes), então o Finder mostra números um pouco maiores, e uma
+  fila que não funciona aparece antes do aviso de versão nova, o que deixa mais espaço para a lista.
+
+### Corrigido
+- **App de desktop (Windows e Linux):** nomes de arquivo em chinês, japonês, coreano, árabe e outras escritas não
+  aparecem mais como quadrados; eles são desenhados com uma fonte do sistema. Alguns ícones que também eram quadrados
+  saíram.
+- **App de desktop (Windows e Linux):** os filtros do histórico têm largura para a leitura, os horários são os do seu
+  fuso, e nomes longos não passam mais por cima do estado. A janela de login não fica mais da altura do app, o botão
+  que desfaz o desligamento está sempre à vista, e nomes de links magnet mostram espaços e não "+".
+- **`--glob` e `--batch` com muitas URLs terminadas no mesmo nome** começam na hora; escolher os
+  nomes demorava mais a cada URL. No macOS e no Windows, nomes que só mudam em maiúsculas e
+  minúsculas não dividem mais o mesmo arquivo.
+- **`--preview-zip` em servidores que exigem `Referer`:** agora envia o mesmo `Referer` automático
+  dos downloads (`optimization.auto_referer`; desligado com `--no-auto-referer`). O `Referer`
+  automático é contribuição de [yehia2amer](https://github.com/yehia2amer)
+  ([#13](https://github.com/davimf721/KGet/pull/13)).
+- **Dois downloads na fila com o mesmo nome de arquivo** não gravam mais no mesmo arquivo no daemon
+  quando as regras inteligentes estão ligadas ou os nomes só mudam em maiúsculas e minúsculas.
+- **App do macOS, Delete File Also** apaga só o arquivo que aquele download salvou. Antes, um download que não tinha
+  terminado podia apagar um arquivo mais antigo com o mesmo nome.
+- **O `kget update` mantém o app e os recursos que você escolheu.** Um `kget-gui` copiado à mão é
+  reconhecido como o app, então a atualização dele é o novo `kget-gui`, e não o `kget` de linha de
+  comando. Depois de um `cargo install`, a atualização mantém os recursos com que o KGet foi
+  instalado, como `gui` ou `torrent-native`.
+- **App de desktop (Windows e Linux), conteúdo cortado na borda direita:** o painel da URL era mais largo que a janela
+  em qualquer tamanho; por isso **Download** e o campo SHA256 ficavam cortados, e **Tags** sumia na janela estreita. O
+  painel agora cabe, e as opções passam para uma segunda linha quando preciso. Sem downloads, a mensagem volta a ficar
+  no meio e mostra os cinco tipos de link. No card de um download, um nome longo não passa mais por baixo dos botões
+  ([#100](https://github.com/davimf721/KGet/issues/100)).
+- **App do macOS, link repetido:** adicionar de novo um link com senha que ainda está baixando não inicia mais um
+  segundo download.
+- **Um checksum que falha não custa mais o arquivo substituído:** quando um download substitui um
+  arquivo e o checksum não confere, ou o arquivo de checksums não pode ser lido, o primeiro arquivo
+  volta, também quando só o servidor informa o nome. Antes ele era perdido.
+- **Downloads de mesmo nome:** dois links com o mesmo nome de arquivo, adicionados na interface de
+  terminal ou no app de desktop antes de o primeiro terminar, gravavam no mesmo arquivo. Agora o
+  segundo recebe um nome livre (`nome (1).ext`), como no daemon.
+- **Uma pasta escrita de duas formas:** o mesmo acontecia, também no daemon, quando um download
+  usava uma pasta e o outro um link simbólico para ela. O primeiro terminava com o conteúdo do outro.
+- **Barra lateral em janela pequena (app de desktop, Windows e Linux):** no menor tamanho da janela, Rules & Tags e
+  Settings ficavam embaixo do botão de tema e das opções seguintes. Agora as seções ficam mais próximas e rolam quando
+  ainda assim não cabem.
+- **`--max-peers` não fazia nada no cliente de torrent embutido:** agora limita os peers de cada torrent. Sem ele, o
+  limite continua em 128. O `max_peers` de 50 que versões antigas gravaram no `config.json` não conta como escolha.
+- **Peers de torrent por IPv6:** o cliente embutido agora aceita conexões também por IPv6, não só por IPv4.
+- **Links magnet parados em 0%:** um peer que estava ocupado quando o KGet pedia a lista de arquivos nunca era
+  consultado de novo, e o download esperava para sempre. Agora o KGet pergunta outra vez, até quatro vezes, e depois
+  de 5 minutos sem resposta termina com um erro claro. Contribuição de [Zaick99](https://github.com/Zaick99).
+- **Dois torrents ao mesmo tempo:** todo torrent queria a porta 6881, e o segundo falhava. Agora o KGet usa a primeira
+  porta livre de 6881 a 6889 e, depois, qualquer uma livre. A porta escolhida nas configurações continua sendo a única
+  usada. Contribuição de [Zaick99](https://github.com/Zaick99).
+- **Torrents que param e não voltam:** quando um peer parava de enviar no meio, ou demorava mais de 10 segundos para
+  responder, o download podia ficar em 0 B/s. Agora o KGet espera mais pela vez, conecta de novo quando é seguro e
+  diz por que está esperando (`stall` no evento `torrent_stats` do `--jsonl`, e na interface de terminal).
+  Diagnóstico de [Zaick99](https://github.com/Zaick99).
+- **App de macOS, nome do arquivo:** quando um download começa com outro nome de arquivo, como
+  `arquivo (1).zip`, porque o dele está ocupado, a lista mostra o arquivo certo na hora. Ela
+  podia mostrar o arquivo do outro download até o novo pausar ou terminar.
+- **App do macOS:** Esc na pergunta sobre remover um download agora só cancela; antes podia tirar o download da lista.
+  Um erro longo pode ser lido inteiro (aponte para ele), selecionado e copiado (**Copy Error** no menu), o painel da
+  barra de menus mostra o andamento de um checksum, e um download com falha no histórico não diz mais "Zero KB".
+- **Um download podia substituir o arquivo de outro, também nas versões 1.8.0 a 1.9.3:** acontecia na fila em segundo
+  plano, com dois links de mesmo nome de arquivo: pausar o primeiro, deixar o segundo terminar e retomar o primeiro,
+  que era gravado por cima do arquivo do segundo. Se você fez isso, confira esses arquivos. Agora um download pausado
+  guarda o seu nome, dois programas que adicionam downloads no mesmo instante nunca recebem o mesmo, e um download
+  HTTP, FTP, SFTP ou WebDAV não mexe no arquivo que já está lá, a não ser que seja o seu ou que a substituição tenha
+  sido pedida. Em uma fila salva por uma versão anterior, um download que encontra no disco um arquivo com o seu nome
+  ganha outro nome. Um caso raro fica para a 1.10.1: um arquivo que outro programa cria com o mesmo nome quase no
+  instante em que o KGet dá ao download o nome final ainda é substituído. Também pode ser substituído um arquivo
+  gravado ali depois que o download começou, se o serviço em segundo plano for morto enquanto o download ainda está
+  conectando.
+- **Com uma regra inteligente que escolhe a pasta, um download turbo, FTP ou SFTP podia substituir um arquivo que já
+  estava lá, também nas versões 1.8.0 a 1.9.3:** acontecia na fila em segundo plano, sem pausa nem falha, quando a
+  pasta tinha um arquivo de mesmo nome. Com a soma de verificação errada, o arquivo antigo podia ser apagado. Se você
+  usa regras que escolhem a pasta, confira esses arquivos. Agora o download ganha um nome livre, como `arquivo
+  (1).zip`, como o download HTTP simples já fazia. O mesmo vale para um repetido salvo como link e para quem usa a
+  biblioteca com `OverwritePolicy::Rename`.
+- **Dois downloads de mesmo nome de arquivo ao mesmo tempo podiam misturar os dados, também nas versões 1.8.0 a
+  1.9.3:** acontecia na fila em segundo plano, com uma regra inteligente que escolhe a pasta e downloads HTTP simples:
+  os dois gravavam em um só arquivo parcial, então um terminava como concluído com o conteúdo errado e o outro
+  falhava. Se você fez isso, baixe esses arquivos de novo. Agora a fila reserva o nome antes de gravar qualquer coisa,
+  também quando é o servidor que o informa.
+- **Um arquivo de FTP ou SFTP podia receber dados de outro, também nas versões 1.8.0 a 1.9.3:** quando um download era
+  cancelado ou falhava no meio, outro de mesmo nome de arquivo, de outro servidor, podia continuar o arquivo parcial
+  dele e terminar como concluído, com o conteúdo errado. Acontecia se o segundo fosse pausado, ou o serviço em segundo
+  plano reiniciado, antes de ele começar; com uma regra inteligente que escolhe a pasta, podia acontecer sem pausa
+  nenhuma. Se isso pode ter acontecido com você, compare a soma de verificação (checksum) do arquivo com a que o site
+  publica, ou baixe-o de novo. Um download que ainda não gravou nada agora sempre começa do início, e um cancelado ou
+  com falha guarda o seu nome enquanto o arquivo parcial existir.
+
+### Segurança
+- **Esconder segredos em links, nos apps:** uma opção em **Privacy**, ligada por padrão. Um download cujo link foi
+  guardado sem o segredo fica marcado no histórico, e o **Download Again** diz por que precisa do link e oferece
+  **Paste Link**. Depois da atualização, os apps dizem uma vez quantos links antigos foram limpos. Ligar a opção pede
+  confirmação, porque limpa os links guardados na hora, sem volta.
+- **Segredos em links ficam escondidos em tudo:** o KGet mostra e grava `***` no lugar de um token, assinatura, chave
+  ou senha do link (`?token=...`, `?X-Amz-Signature=...`) em mensagens, eventos `--jsonl`, logs, títulos e no
+  histórico. O download usa o link inteiro. Um link guardado assim não pode ser baixado de novo pelo histórico, por
+  segurança: o KGet avisa, e você copia o link do site outra vez. A opção é `privacy.hide_link_secrets`, ligada por
+  padrão.
+- **Senhas digitadas no modo interativo não são gravadas:** o `repl_history.txt`, com os comandos para as setas do
+  teclado, não guarda mais a senha nem o segredo de um link.
+- **Linux, D-Bus:** com uma mensagem D-Bus malformada, outro programa do mesmo usuário podia cortar o acesso do KGet às
+  senhas salvas no sistema, e o do app de desktop às notificações (RUSTSEC-2026-0724). Os dois usos agora têm uma versão
+  corrigida da biblioteca `zbus`. O ícone da bandeja e o suporte a leitores de tela do app de desktop ainda esperam uma.
+
+### Desenvolvimento
+- **O CI não baixa mais os schemas do winget e do Scoop para conferir os manifestos:** eles ficam em
+  `packaging/schemas/`, e uma queda do servidor de arquivos do GitHub não reprova o job.
+  `scripts/package-schemas.sh` confere e atualiza os arquivos.
+- O contrato em `tests/contract/` tem os eventos, campos e códigos de erro novos desta versão, e os testes agora falham
+  quando um evento ou campo é adicionado ao `--jsonl` ou a um download da fila sem entrar na lista.
+- `mobile/ios/run-device.sh`: compila o pequeno app de iPhone dos bindings, instala em um iPhone ligado por
+  cabo, com um Apple ID gratuito, e diz em português o que falta. Agora com um projeto do Xcode.
+- `mobile/ios`: o menor app de iPhone sobre os bindings do `kget-ffi`, com um script que o compila, baixa um
+  arquivo no simulador de iOS e o compara. O README lista o que ainda falta nos bindings para um app de verdade.
+- Testes de contrato para o `--jsonl` e o daemon: remover, renomear ou mudar o tipo de um campo ou método que os
+  aplicativos usam agora faz os testes falharem; adicionar não. A lista fica em `tests/contract/`.
+- A resposta `version` do daemon tem um campo novo, `torrent_native`.
+- **JSONL e daemon:** o evento `saved` e um job nas respostas do daemon têm um campo novo, `kept_existing`: verdadeiro
+  quando o arquivo já existia antes do job, que não baixou nada.
+- O CI roda os testes unitários da feature `torrent-native` e falha se algum deles abrir algo com o sistema.
+- **Atualizar o app aberto no Windows e no Linux:** `kget::app_update` agora funciona em todos os
+  sistemas. `support()` diz se o app consegue atualizar esta instalação ou qual comando mostrar,
+  `start()` faz a atualização com os mesmos eventos do macOS, e `last_result()` conta ao app que
+  abre em seguida como ela terminou. Novos códigos de `error`: `update_no_permission`,
+  `update_bad_checksum` e `update_no_pkexec`.
+- O `release.sh` para quando o `SECURITY.md` não lista como suportada a versão que vai sair.
+- Testes de contrato para as mensagens entre a extensão do navegador e o `kget native-host`; os testes da extensão usam
+  a mesma lista, em `tests/contract/native-host-v1.json`.
+
+### Notas de atualização
+- **Leia antes de atualizar: os links antigos do histórico são limpos, e não tem volta.** Na primeira vez que esta
+  versão abre o histórico, ela remove os segredos (tokens, assinaturas, chaves, senhas) dos links já guardados: no
+  `history.db`, no `history.json.bak`, no `history.json.corrupt`, nos downloads concluídos e no log do daemon, e nos
+  comandos digitados no modo interativo (`repl_history.txt`). O motivo é que quem lesse esses arquivos poderia usar os
+  links. Um item antigo cujo link precisa do segredo não pode mais ser baixado de novo pelo histórico. Não fica cópia,
+  porque ela teria os segredos. O KGet avisa uma vez quantos links limpou. **Os downloads que falharam ou foram
+  cancelados também são limpos**, se estiverem só no histórico: termine-os antes de atualizar, ou copie os links.
+  Links sem segredo e downloads que ainda estão em uma fila não mudam.
+- **Para manter os links antigos, desligue a opção antes de atualizar.** Feche o KGet, pare o daemon
+  (`kget daemon stop`) e coloque `"privacy": {"hide_link_secrets": false}` dentro das chaves de fora do `config.json`,
+  com uma vírgula antes da próxima configuração (sem ela, o KGet ignora o arquivo inteiro). O arquivo fica em
+  `~/Library/Application Support/kget/config.json` no macOS, `~/.config/kget/config.json` no Linux e
+  `%APPDATA%\kget\config.json` no Windows; se não existir, crie com `{"privacy": {"hide_link_secrets": false}}`. Copie
+  os nomes exatamente; se o KGet achar um nome parecido, ou este no lugar errado, não limpa nada até você corrigir.
+  Atualize logo em seguida: o KGet 1.9 não conhece essa opção, e o `--save-config` ou o `config set` do modo interativo
+  regravam o arquivo sem ela. Depois de atualizar, `kget config set privacy.hide_link_secrets false` faz o mesmo, mas só
+  para os links novos.
+- **Confira os seus arquivos se você usou a fila em segundo plano nas versões 1.8.0 a 1.9.3.** Nos casos
+  abaixo, um arquivo podia ser perdido ou terminar com o conteúdo errado, e o KGet não avisava:
+  - **Regras que escolhem a pasta:** um download turbo, FTP ou SFTP podia substituir um arquivo de mesmo nome que já
+    estava nessa pasta, mesmo um que não veio do KGet. Com a soma de verificação errada, o arquivo antigo podia ser
+    apagado.
+  - **Regras que escolhem a pasta, dois downloads ao mesmo tempo:** dois downloads HTTP simples com o mesmo nome de
+    arquivo podiam misturar os dados. Um terminava como concluído com o conteúdo errado, e o outro falhava.
+  - **Um download pausado:** ao ser retomado, podia substituir o arquivo pronto de outro com o mesmo nome de arquivo.
+  - **Um download FTP ou SFTP:** podia continuar o arquivo parcial de outro com o mesmo nome de arquivo que foi
+    cancelado ou falhou, e terminar como concluído com o conteúdo errado. Acontecia se o download fosse pausado, ou o
+    serviço em segundo plano reiniciado, antes de ele começar. Com regras que escolhem a pasta, podia acontecer sem
+    pausa nenhuma.
+
+  Esta versão corrige todos eles, mas não recupera nem conserta esses arquivos. Para conferir um arquivo, compare a
+  soma de verificação (checksum) dele com a que o site publica, se houver; se não houver, ou se for diferente, baixe o
+  arquivo de novo. Um arquivo que foi substituído só volta com um novo download ou um backup. Dois casos raros ficam
+  para a 1.10.1. Um arquivo de mesmo nome ainda pode ser substituído se outro programa o criar quase no instante em que
+  o KGet dá ao download o nome final, ou se ele for gravado ali depois que o download começou e o serviço em segundo
+  plano for morto enquanto o download ainda está conectando. Os detalhes estão em Corrigido.
+- **Regras que executam um comando:** o `{url}` agora vem com `***` no lugar do segredo do link. Um script que o usava
+  para baixar o arquivo de novo precisa do link de outro lugar, ou da opção desligada.
+- **Apps de desktop:** a 1.9.3 ainda não se atualiza pela própria janela, então instale esta versão à mão uma vez. No
+  macOS, baixe o DMG e arraste o KGet para Aplicativos. No Windows e no Linux, baixe o arquivo do seu sistema ou rode
+  `kget update`. As próximas versões chegam pela janela do app.
+- **Daemon:** se você usa o `kget daemon`, reinicie-o depois de atualizar: `kget daemon stop` e depois `kget daemon`. Um
+  daemon que ainda roda a 1.9 continua gravando links inteiros no histórico.
+- **Biblioteca (quebra código):** `Config`, `TorrentConfig`, `BandwidthConfig`, `TorrentStats`, `JobInfo`,
+  `HistoryEntry` e `cli::DoctorBandwidth` têm campos públicos novos, e o `JsonEvent::Saved` também (`kept_existing`).
+  No `JobInfo`, o que diz qual arquivo o job pode substituir é o `replaces`; use `None` ao montá-lo à mão. Código que
+  monta um deles campo a campo, ou que usa `Saved` em um `match` sem `..`, não compila mais. O `KgetError` tem uma
+  variante nova, `LinkSecretRemoved`, e o `UpdateEvent` também, `UpdateReady`: um `match` neles sem um braço `_` também
+  não compila mais.
+
+## [1.9.3] - 2026-12-26
+
+**Atualização de segurança: todos devem atualizar.** Ela corrige duas falhas, descritas em Segurança, abaixo:
+o KGet mostrava e gravava a senha de uma URL como `https://usuario:senha@host/arquivo` (se você usou uma assim, troque
+essa senha) e, com `--hf-cache`, um servidor malicioso podia criar ou apagar arquivos fora do cache.
+No Windows com Scoop, vindo da 1.9.1 ou da 1.9.2, rode `scoop update kget` em vez de `kget update`.
+Se você usa o `kget daemon`, reinicie-o depois de atualizar: `kget daemon stop` e então `kget daemon`.
+
+### Corrigido
+- **`kget update` com o Scoop:** a partir do PowerShell 7, ele dizia que a atualização seguia em uma janela nova, mas o
+  Scoop parava ali com "Hash check failed!" e a versão antiga ficava. Na 1.9.1 e na 1.9.2, rode `scoop update kget`.
+- **App de desktop (Linux e Windows):** um nome longo de arquivo ou pasta com acentos, ou em outro
+  alfabeto, podia derrubar a janela. Agora o corte respeita os caracteres.
+- **Modo interativo:** um comando desconhecido como `não`, ou Tab depois de um espaço inseparável,
+  não derruba mais o `kget --interactive`.
+- **Hugging Face:** um nome de revisão em outro alfabeto não derruba mais o
+  download e, na biblioteca, `HfRef::parse` devolve um erro para um texto assim em vez de um panic.
+- **Daemon:** uma mensagem de erro com um link logo depois de aspas curvas ou de uma letra acentuada
+  fazia o daemon parar de salvar a fila, e os downloads seguintes se perdiam se ele fosse encerrado
+  à força.
+
+### Segurança
+- **Senhas em URLs eram mostradas e gravadas:** o usuário e a senha de uma URL como
+  `https://usuario:senha@host/arquivo` se repetiam nas mensagens de erro (um login recusado, por exemplo), no
+  terminal, no `--jsonl`, nos erros do daemon e do histórico de downloads, no arquivo `.kget` de um download parcial e
+  no progresso que o servidor MCP envia a um agente de IA. Agora ficam fora de tudo isso. Só afeta quem escreveu uma
+  senha dentro de uma URL.
+- **O que esta versão limpa:** o histórico de downloads (`history.db`), na primeira vez que é aberto, e os downloads
+  concluídos da fila do daemon (`jobs.db`), quando o daemon inicia.
+- **O que ela não consegue limpar:** logs e saídas de terminal salvos, o histórico do seu shell, backups, um histórico
+  danificado guardado como `history.db.corrupt` e o que um agente de IA já recebeu. O arquivo `.kget` de um download
+  parcial antigo só é limpo quando o download é retomado; se você desistiu dele, apague os arquivos `.part` e `.kget`.
+  Itens na fila, pausados, com falha ou cancelados mantêm a senha em `jobs.db`, porque precisam dela para recomeçar;
+  `kget queue cancel <id>` (se ainda não terminou) e `kget queue remove <id>` a apagam. Se uma senha sua esteve numa
+  URL, troque-a.
+- **`daemon.log` e `daemon.log.1` antigos:** também podem ter senhas, e esta versão não os limpa. Se você usou senha em
+  URL com o daemon, pare-o, apague os dois arquivos e troque a senha.
+- **Downloads não terminados do app de desktop (Linux e Windows):** os nomes e os textos de erro gravados em
+  `gui-downloads.json` pela 1.9.0 à 1.9.2 podem ter uma senha. Eles são limpos quando a janela abre com o daemon
+  desligado.
+- **`--hf-cache` com um servidor malicioso:** o KGet usava o id de commit enviado pelo servidor do Hugging Face como
+  nome de pasta, sem conferir. Um servidor malicioso podia fazer o KGet criar ou apagar arquivos fora do cache e, no
+  Windows ou num sistema de arquivos sem links simbólicos, gravar um arquivo com o conteúdo que quisesse. Afeta da
+  1.8.0 à 1.9.2, só com `--hf-cache` (ou `hf_cache` no daemon e na biblioteca), e pesa mais se `HF_ENDPOINT` ou
+  `KGET_HF_ENDPOINT` aponta para um espelho que você não controla. Agora o id precisa ser um id de commit de verdade.
+
+### Desenvolvimento
+- O CI roda um `kget update` de verdade no Windows: da 1.9.1 para a última release, com um `kget.exe` solto, o `.msi` e
+  o Scoop, tanto com a 1.9.1 publicada como com o código do pull request.
+
+## [1.9.2] - 2026-12-25
+
+### Adicionado
+- **`Referer` automático:** downloads de arquivos por HTTP e HTTPS enviam a origem da URL
+  (`scheme://host[:port]/`) como `Referer`, para espelhos que recusam pedidos sem ele. Um
+  `Referer` informado com `-H` tem prioridade; `--no-auto-referer` ou
+  `optimization.auto_referer: false` desativa o envio.
+  Contribuição de [yehia2amer](https://github.com/yehia2amer) ([#13](https://github.com/davimf721/KGet/pull/13)).
+- **Extensão do navegador, detecção de mídia:** desativada por padrão. Quando ativada (com
+  acesso aos sites concedido), o popup lista os arquivos de vídeo e áudio da página com um
+  botão de download que envia a página como referrer. Streams `blob:` não são listados.
+  Contribuição de [yehia2amer](https://github.com/yehia2amer) ([#19](https://github.com/davimf721/KGet/pull/19)).
+- **Padrões em URLs:** com `--glob`, `[01-10]`, `[a-z]`, `[1-9:2]` e `{us,eu}` em URLs http,
+  https, ftp e sftp viram vários downloads, também em arquivos de `--batch`. Mais de 10000
+  URLs é um erro antes de qualquer download; `\[` e `\{` representam colchetes e chaves literais.
+  Contribuição de [yehia2amer](https://github.com/yehia2amer) ([#14](https://github.com/davimf721/KGet/pull/14)).
+- **Prévia de ZIP:** `kget --preview-zip <URL|arquivo>` lista os arquivos de um ZIP, inclusive
+  ZIP64, lendo apenas o diretório central (requisições HTTP `Range` para arquivos remotos).
+  Com `--jsonl`, imprime um evento `zip_preview`.
+  Contribuição de [yehia2amer](https://github.com/yehia2amer) ([#16](https://github.com/davimf721/KGet/pull/16)).
+
+### Alterado
+- **`kget update` pergunta antes de trocar um binário solto:** um `kget` copiado à mão só é
+  trocado depois de uma confirmação no terminal. `--yes` (`-y`) pula a pergunta; sem terminal,
+  ou com `--jsonl`, nada é trocado sem o `--yes`.
+
+### Corrigido
+- **O progresso do torrent não mostra mais 100% enquanto os arquivos são conferidos:** a barra,
+  os eventos do `--jsonl` e a linha `PROGRESS:` ficam em 0%, com o status "Checking files...",
+  até o download começar. No app de desktop, a barra podia ficar em 100% até o fim.
+- **Erro claro quando o `-O` é um arquivo que já existe e há várias URLs** (`--glob`,
+  `--batch`): diz qual é o arquivo e que ali o `-O` é uma pasta.
+- **`--preview-zip` com servidores que respondem 416 ou 304:** arquivos pequenos em servidores
+  como o WEBrick, que recusam um intervalo maior que o arquivo, também são listados.
+- **Extensão do navegador, detecção de mídia:** o popup lê a lista de mídia detectada ao abrir e quando ela muda, e
+  não mais a cada evento de progresso de um download. Um script de detecção registrado por outra versão da extensão
+  agora é trocado.
+- **Extensão do navegador:** o popup se reconecta quando o navegador encerra o script de segundo plano da extensão.
+
+### Segurança
+- **Um redirecionamento não revela mais a URL anterior:** quando um servidor mandava o download
+  para outro host, esse host recebia a URL anterior inteira como `Referer`, mesmo com um token
+  na query. Agora recebe no máximo a origem (`scheme://host[:port]/`), inclusive de um `Referer`
+  informado com `-H`, e nada quando o redirecionamento vai de `https` para `http`.
+
+### Desenvolvimento
+- O workflow de release atualiza sozinho o bucket do Scoop (`davimf721/scoop-kget`) depois da release no GitHub, como o
+  tap do Homebrew. Ele precisa do segredo `SCOOP_BUCKET_TOKEN` (veja `packaging/README.md`); sem ele, o passo é pulado
+  com um aviso.
+- O CI e o workflow de release baixam os contêineres do Ubuntu 22.04 e do Arch Linux de `mirror.gcr.io`, o cache do
+  Docker Hub mantido pelo Google (mesmos digests), em vez de `public.ecr.aws`, cuja cota para downloads anônimos fazia
+  jobs falharem com "Data limit exceeded".
+
 ## [1.9.1] - 2026-12-18
 
 ### Adicionado
@@ -737,7 +1149,7 @@ downloads são os mesmos da 1.8.0.
   - Badge ISO para arquivos ISO com verificação automática de integridade
   - Barra de progresso multi-segmento mostrando conexões paralelas (C1, C2, C3, C4)
   - Barra de progresso de verificação com tema roxo e animação de escudo
-  - Indicador de conexões (⚡ 4x) para modo turbo
+  - Indicador de conexões (4x) para modo turbo
   - Exibição de velocidade e ETA em tempo real
   - Estado vazio com ícones de protocolo
   - Entrada de URL em linha única com controles integrados

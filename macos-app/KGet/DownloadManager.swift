@@ -22,9 +22,14 @@ private enum Constants {
 // MARK: - JSONL Events
 
 /// One line of `kget --jsonl` output (protocol version 1).
-private struct KEvent {
+struct KEvent {
     let event: String
     let raw: [String: Any]
+
+    init(event: String, raw: [String: Any]) {
+        self.event = event
+        self.raw = raw
+    }
 
     init?(line: String) {
         guard let data = line.data(using: .utf8),
@@ -44,9 +49,10 @@ private struct KEvent {
 
 // MARK: - Formatters
 
-private struct Formatters {
+struct Formatters {
+    /// 1 KB is 1024 bytes, as in the speeds and the speed limit.
     static func formatBytes(_ bytes: Int64) -> String {
-        ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+        ByteCountFormatter.string(fromByteCount: bytes, countStyle: .binary)
     }
     
     static func formatSpeed(_ bytesPerSecond: Double) -> String {
@@ -74,7 +80,7 @@ private struct Formatters {
 
 // MARK: - Filename Extractor
 
-private struct FilenameExtractor {
+struct FilenameExtractor {
     static func extract(from urlString: String) -> String {
         urlString.hasPrefix("magnet:") ? extractFromMagnet(urlString) : extractFromURL(urlString)
     }
@@ -246,9 +252,51 @@ class DownloadManager: ObservableObject {
     @Published var autoExtract = false
     @Published var videoQuality = "best"
     @Published var ytdlpPath = ""
+    /// Send the address of the file's own site as `Referer`.
+    @Published var autoReferer = true
+    @Published var hideLinkSecrets = true { didSet { LinkSecrets.areHidden = hideLinkSecrets } }
+    /// Links cleaned that the person was not told about.
+    @Published var cleanedLinks = 0
+    /// The file that needs its link again (see LinkSecrets.swift).
+    @Published var needsLinkFor: String?
     @Published var historyEntries: [HistoryEntry] = []
     @Published var clipboardDetectedURL: String?
     @Published var diagnostics = ""
+    /// The daemon's queue (DaemonQueue.swift). Its jobs are in `downloads`,
+    /// with a `queueJobId`.
+    @Published var queueState = DaemonQueue.State.off
+    /// Why the last action on a queue job failed.
+    @Published var queueError: String?
+    let queue = DaemonQueue()
+    /// Jobs to remove once they stop, and whether to delete their file too.
+    var queueRemovals: [UInt64: Bool] = [:]
+    /// Jobs whose `repeat` has no answer yet.
+    var repeatingJobs: Set<UInt64> = []
+    /// New downloads on their way to the daemon (QueueDownloads.swift).
+    var unconfirmed: [UUID: UnconfirmedDownload] = [:]
+    /// Jobs seen while answers were on their way (QueueDownloads.swift).
+    var unknownJobs: Set<UInt64> = []
+    /// A torrent runs in the app because this daemon cannot download it.
+    @Published var queueLacksTorrent = false
+    /// State changes seen per job, to notice an answer older than them.
+    var queueRevisions: [UInt64: Int] = [:]
+
+    /// Settings the daemon shares (SharedSettings.swift) that it does not use,
+    /// and why.
+    @Published var settingNotices: [SharedSetting: SettingNotice] = [:]
+    @Published var restartingQueue = false
+
+    /// The daemon that answers now (QueueService.swift).
+    @Published var queueDaemon: QueueDaemon?
+    var appVersion = DownloadManager.bundleVersion
+    var confirmQueueRestart: () -> Bool = DownloadManager.confirmRestart
+    /// The daemon a restart was to stop.
+    var restartedFrom: String?
+    var restartedOldQueue = false
+    /// Counts the changes, to notice an answer older than the last one.
+    var settingEdits: [SharedSetting: Int] = [:]
+    var settingDelay: TimeInterval = 0.6
+    let settingWrites = DispatchQueue(label: "kget.settings.writes", qos: .userInitiated)
 
     // Main queue only.
     private var processes: [UUID: Process] = [:]
@@ -256,6 +304,8 @@ class DownloadManager: ObservableObject {
     private var stderrBuffers: [UUID: Data] = [:]
     private var lastStderrError: [UUID: String] = [:]
     private var cancellables = Set<AnyCancellable>()
+    /// Tests use one of their own.
+    var pasteboard = NSPasteboard.general
     private var clipboardChangeCount = NSPasteboard.general.changeCount
     private var clipboardTimer: Timer?
     /// Downloads whose resume or retry waits for the interrupted process to exit,
@@ -268,6 +318,7 @@ class DownloadManager: ObservableObject {
         defaultDownloadPath = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first!
         loadSettings()
         startClipboardMonitoring()
+        connectQueueCallbacks()
     }
     
     // MARK: - Public API
@@ -281,9 +332,11 @@ class DownloadManager: ObservableObject {
         }
 
         // Only an active download blocks a new one; finished items can be downloaded again.
+        // The queue gives links back without the user and password. A row that
+        // only has *** may be another file: that one is downloaded.
         if let existing = downloads.first(where: {
-            DownloadValidator.normalize($0.url) == normalizedURL
-                && [.pending, .downloading, .verifying, .extracting, .paused].contains($0.status)
+            [.pending, .downloading, .verifying, .extracting, .paused].contains($0.status)
+                && Self.isSurelySameLink(normalizedURL, $0.wholeURL ?? $0.url)
         }) {
             selectedDownloadId = existing.id
             lastStartError = "This download is already in the list."
@@ -308,17 +361,18 @@ class DownloadManager: ObservableObject {
         )
         
         let download = createDownload(from: config)
-        
+
         DispatchQueue.main.async {
             self.downloads.insert(download, at: 0)
             self.selectedDownloadId = download.id
+            self.submit([download])
         }
-        
-        executeDownload(download, advanced: config.effectiveAdvanced)
         return true
     }
     
     func cancelDownload(_ download: Download) {
+        if let job = download.queueJobId { return queueAction("cancel", job) }
+        if unconfirmed[download.id]?.step == .waiting { unconfirmed[download.id] = nil }
         updateStatus(for: download.id, to: .cancelled)
         DispatchQueue.main.async { self.pendingRelaunch.remove(download.id) }
         terminateProcess(for: download.id)
@@ -326,6 +380,7 @@ class DownloadManager: ObservableObject {
 
     /// Pause = SIGINT: kget saves its resume state (.part / .kget) and exits.
     func pauseDownload(_ download: Download) {
+        if let job = download.queueJobId { return queueAction("pause", job) }
         DispatchQueue.main.async {
             guard let process = self.processes[download.id], process.isRunning,
                   let index = self.downloads.firstIndex(where: { $0.id == download.id }),
@@ -341,6 +396,7 @@ class DownloadManager: ObservableObject {
     /// download is still paused, so a double click or a repeated Resume All
     /// starts only one process.
     func resumeDownload(_ download: Download) {
+        if let job = download.queueJobId { return queueAction("resume", job) }
         DispatchQueue.main.async {
             guard let index = self.downloads.firstIndex(where: { $0.id == download.id }),
                   self.downloads[index].canResume else { return }
@@ -361,8 +417,12 @@ class DownloadManager: ObservableObject {
     }
 
     func retryDownload(_ download: Download) {
+        if download.linkSecretRemoved { return needsLinkFor = download.filename }
+        if let job = download.queueJobId { return queueAction("resume", job) }
         DispatchQueue.main.async {
-            guard let index = self.downloads.firstIndex(where: { $0.id == download.id }),
+            // The daemon may still take it (cancelled before its answer).
+            guard self.unconfirmed[download.id] == nil,
+                  let index = self.downloads.firstIndex(where: { $0.id == download.id }),
                   [.failed, .cancelled, .completed].contains(self.downloads[index].status) else { return }
             self.downloads[index].status = .pending
             self.downloads[index].progress = 0
@@ -392,14 +452,29 @@ class DownloadManager: ObservableObject {
         executeDownload(current, advanced: current.isAdvanced, extraArgs: ["-c"])
     }
     
+    /// With `deleteFile`, deletes only what this download is known to have
+    /// saved: another file may already have the name it would get.
     func deleteDownload(_ download: Download, deleteFile: Bool = false) {
+        // The caller's copy may be from before the daemon confirmed it.
+        guard let download = downloads.first(where: { $0.id == download.id }) else { return }
+        if let job = download.queueJobId {
+            return removeJob(job, status: download.status, deleteFile: deleteFile)
+        }
         cancelDownload(download)
-        if deleteFile { try? FileManager.default.removeItem(atPath: download.fullFilePath) }
+        if unconfirmed[download.id] != nil {
+            unconfirmed[download.id]?.deletesFile = deleteFile
+        } else if deleteFile, var saved = download.savedFile {
+            saved["state"] = "completed"
+            queueError = Self.deleteSavedFile(of: saved)
+        }
         DispatchQueue.main.async { self.downloads.removeAll { $0.id == download.id } }
     }
     
     func clearCompleted() {
-        downloads.removeAll { [.completed, .cancelled, .failed].contains($0.status) }
+        let finished = downloads.filter { [.completed, .cancelled, .failed].contains($0.status) }
+        downloads.removeAll { $0.queueJobId == nil && [.completed, .cancelled, .failed].contains($0.status) }
+        // The daemon's jobs leave the list when it removes them.
+        finished.filter { $0.queueJobId != nil }.forEach { deleteDownload($0) }
     }
 
     func cancelSelectedDownload() {
@@ -415,9 +490,12 @@ class DownloadManager: ObservableObject {
         deleteDownload(download, deleteFile: false)
     }
 
-    func copyURL(_ download: Download) {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(download.url, forType: .string)
+    /// Without the user and password: a copied link is often sent to others.
+    func copyURL(_ download: Download) { copyText(UrlPattern.shown(download.wholeURL ?? download.url)) }
+
+    func copyText(_ text: String) {
+        pasteboard.clearContents()
+        pasteboard.setString(text, forType: .string)
     }
 
     func copySHA256(_ download: Download) {
@@ -446,7 +524,7 @@ class DownloadManager: ObservableObject {
     /// Load the history through `kget --history --json` (stored in SQLite
     /// since KGet 1.8), so the app never depends on the storage format.
     func loadHistory() {
-        guard let binaryPath = BinaryLocator.findKgetBinary() else {
+        guard let binaryPath = kgetBinaryPath() else {
             loadLegacyHistoryFile()
             return
         }
@@ -520,7 +598,11 @@ class DownloadManager: ObservableObject {
     /// Download, as in the Linux and Windows app.
     func offerLink(_ url: URL) {
         guard let text = Self.linkText(from: url) else { return }
-        incomingLink = DownloadValidator.normalize(text)
+        offerInSheet(DownloadValidator.normalize(text))
+    }
+
+    func offerInSheet(_ link: String) {
+        incomingLink = link
         showNewDownloadSheet = true
         // NSApp is nil outside the app (unit tests).
         guard let app = NSApp else { return }
@@ -577,6 +659,8 @@ class DownloadManager: ObservableObject {
         UserDefaults.standard.set(autoExtract, forKey: "autoExtract")
         UserDefaults.standard.set(videoQuality, forKey: "videoQuality")
         UserDefaults.standard.set(ytdlpPath, forKey: "ytdlpPath")
+        UserDefaults.standard.set(autoReferer, forKey: "autoReferer")
+        UserDefaults.standard.set(hideLinkSecrets, forKey: "hideLinkSecrets")
     }
 
     /// Run `kget --doctor` with the same environment used for downloads.
@@ -618,19 +702,25 @@ class DownloadManager: ObservableObject {
         }
     }
 
-    private func checkClipboard() {
-        let currentCount = NSPasteboard.general.changeCount
+    func checkClipboard() {
+        let currentCount = pasteboard.changeCount
         guard currentCount != clipboardChangeCount else { return }
         clipboardChangeCount = currentCount
-        guard let string = NSPasteboard.general.string(forType: .string) else { return }
+        guard let string = pasteboard.string(forType: .string) else { return }
         let trimmed = string.trimmingCharacters(in: .whitespacesAndNewlines)
         guard isDownloadableURL(trimmed) else { return }
-        guard !downloads.contains(where: { $0.url == trimmed }) else { return }
+        guard !downloads.contains(where: { Self.isSurelySameLink(trimmed, $0.wholeURL ?? $0.url) }) else { return }
         guard clipboardDetectedURL != trimmed else { return }
         DispatchQueue.main.async { self.clipboardDetectedURL = trimmed }
     }
 
     // MARK: - Private Helpers
+
+    func createDownload(url: String, outputPath: String, advanced: Bool) -> Download {
+        createDownload(from: DownloadConfiguration(
+            url: url, outputPath: outputPath, advanced: advanced, verifyISO: false,
+            verifyISOIntegrity: verifyISOIntegrity, expectedSHA256: nil))
+    }
 
     private func createDownload(from config: DownloadConfiguration) -> Download {
         let filename = DownloadValidator.isTorrentFile(config.url) && !config.url.contains("://")
@@ -692,6 +782,9 @@ class DownloadManager: ObservableObject {
         }
         videoQuality = UserDefaults.standard.string(forKey: "videoQuality") ?? "best"
         ytdlpPath = UserDefaults.standard.string(forKey: "ytdlpPath") ?? ""
+        autoReferer = UserDefaults.standard.object(forKey: "autoReferer") as? Bool ?? true
+        hideLinkSecrets = UserDefaults.standard.object(forKey: "hideLinkSecrets") as? Bool ?? true
+        LinkSecrets.areHidden = hideLinkSecrets
     }
     
     func verifyISOChecksum(_ download: Download) {
@@ -729,14 +822,34 @@ class DownloadManager: ObservableObject {
                     dl.progress = 100
                     dl.verificationProgress = 100
                 }
-                self?.sendNotification(title: "ISO Verification Complete", body: "SHA256: \(String(checksum?.prefix(16) ?? ""))...")
+                self?.sendNotification(title: "ISO Verification Complete", body: "SHA256: \(String(checksum?.prefix(16) ?? ""))…")
             }
         }
     }
     
+    /// Pauses every process the app runs (SIGINT, as Pause does) and calls
+    /// `done` when they are gone, or after 30 seconds.
+    func interruptAll(done: @escaping () -> Void) {
+        for index in downloads.indices where downloads[index].queueJobId == nil && downloads[index].isInFlight {
+            downloads[index].status = .paused
+            downloads[index].speed = ""
+            downloads[index].eta = ""
+        }
+        pendingRelaunch.removeAll()
+        processes.values.filter(\.isRunning).forEach { $0.interrupt() }
+        waitForProcesses(until: Date().addingTimeInterval(30), done: done)
+    }
+
+    private func waitForProcesses(until deadline: Date, done: @escaping () -> Void) {
+        if Date() >= deadline || !processes.values.contains(where: \.isRunning) { return done() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
+            self?.waitForProcesses(until: deadline, done: done)
+        }
+    }
+
     // MARK: - Download Execution
     
-    private func executeDownload(_ download: Download, advanced: Bool, extraArgs: [String] = []) {
+    func executeDownload(_ download: Download, advanced: Bool, extraArgs: [String] = []) {
         guard let binaryPath = kgetBinaryPath() else {
             updateDownload(download.id) { $0.status = .failed; $0.error = "kget binary not found" }
             return
@@ -788,7 +901,7 @@ class DownloadManager: ObservableObject {
         return args
     }
 
-    private func isArchiveFilename(_ name: String) -> Bool {
+    func isArchiveFilename(_ name: String) -> Bool {
         let n = name.lowercased()
         return n.hasSuffix(".zip") || n.hasSuffix(".tar.gz") || n.hasSuffix(".tgz")
             || n.hasSuffix(".tar.bz2") || n.hasSuffix(".tbz2")
@@ -796,13 +909,14 @@ class DownloadManager: ObservableObject {
             || n.hasSuffix(".7z")
     }
 
-    private func speedLimitBytesPerSecond() -> Int? {
+    func speedLimitBytesPerSecond() -> Int? {
         let trimmed = speedLimitKBPerSecond.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, let kb = Int(trimmed), kb > 0 else { return nil }
-        return kb * 1024
+        let bytes = kb.multipliedReportingOverflow(by: 1024)
+        return bytes.overflow ? nil : bytes.partialValue
     }
 
-    private func buildEnvironment() -> [String: String] {
+    func buildEnvironment() -> [String: String] {
         var env = ProcessInfo.processInfo.environment
 
         // GUI apps get a minimal PATH from launchd; add the usual install
@@ -883,10 +997,15 @@ class DownloadManager: ObservableObject {
     private func handleLine(_ line: String, downloadId: UUID) {
         guard let ev = KEvent(line: line),
               let index = downloads.firstIndex(where: { $0.id == downloadId }) else { return }
-        var dl = downloads[index]
+        Self.apply(ev, to: &downloads[index])
+    }
 
+    /// Shared by the app's own processes and the daemon's jobs, which report
+    /// the same events.
+    static func apply(_ ev: KEvent, to dl: inout Download) {
         switch ev.event {
         case "started":
+            dl.engineURL = ev.string("url")
             if dl.status == .pending { dl.status = .downloading }
         case "meta":
             if let total = ev.int64("total") {
@@ -959,11 +1078,19 @@ class DownloadManager: ObservableObject {
             if let ratio = ev.double("ratio") { parts.append(String(format: "ratio %.2f", ratio)) }
             if ev.bool("seeding") == true { parts.append("seeding") }
             dl.torrentStats = parts.joined(separator: " · ")
+            dl.stall = ev.string("stall")
+            dl.stalledSecs = ev.int64("stalled_secs") ?? 0
+            if dl.stallNotice != nil {
+                // Of the last data that came, minutes ago perhaps.
+                dl.speed = ""
+                dl.eta = ""
+            }
         case "verified":
             if ev.bool("ok") == true, let hash = ev.string("hash"), ev.string("algorithm") == "sha256" {
                 dl.sha256Checksum = hash
             }
         case "saved":
+            dl.savedFile = ev.raw
             if let path = ev.string("path") { dl.fullFilePath = path }
             if let bytes = ev.int64("bytes") { dl.downloadedSize = Formatters.formatBytes(bytes) }
         case "completed":
@@ -973,7 +1100,6 @@ class DownloadManager: ObservableObject {
         default:
             break
         }
-        downloads[index] = dl
     }
 
     private func setupTerminationHandler(for process: Process, downloadId: UUID) {
@@ -1086,7 +1212,7 @@ class DownloadManager: ObservableObject {
 
     // MARK: - Notifications
     
-    private func sendNotification(title: String, body: String) {
+    func sendNotification(title: String, body: String) {
         guard showNotifications else { return }
         let content = UNMutableNotificationContent()
         content.title = title
@@ -1106,16 +1232,21 @@ struct TorrentFile: Identifiable {
     var downloaded: Int64
     var progress: Double
     
-    var sizeFormatted: String { ByteCountFormatter.string(fromByteCount: size, countStyle: .file) }
-    var downloadedFormatted: String { ByteCountFormatter.string(fromByteCount: downloaded, countStyle: .file) }
+    var sizeFormatted: String { Formatters.formatBytes(size) }
+    var downloadedFormatted: String { Formatters.formatBytes(downloaded) }
 }
 
 struct Download: Identifiable {
     let id: UUID
-    let url: String
+    var url: String
     var outputPath: String
     var fullFilePath: String
-    var status: DownloadStatus
+    var status: DownloadStatus {
+        didSet {
+            // Why it stood still before a pause or a failure says nothing after it.
+            if status != .downloading { stall = nil; stalledSecs = 0 }
+        }
+    }
     var progress: Double
     var speed: String
     var eta: String
@@ -1138,6 +1269,27 @@ struct Download: Identifiable {
     var verifyingAlgorithm: String?  // from `phase` events, e.g. "sha256"
     var reportsPhases: Bool          // the binary sends structured `phase` events
     var torrentStats: String?        // from `torrent_stats` events
+    var stall: String?               // why a torrent receives nothing, from `torrent_stats`
+    var stalledSecs: Int64 = 0       // for how long
+    var queueJobId: UInt64?          // set when the daemon runs it, not the app
+    var isSingleFile = false         // in the queue: not a torrent, video, model or Metalink
+    var handedOff = false            // the daemon gave it to the system's torrent app
+    var savedFile: [String: Any]?    // the app's own `saved` event: `path`, `kept_existing`
+    var scheduledAt: Date?           // the daemon starts it no earlier than this
+
+    /// The link as sent to the queue, whose `url` has *** in place of the
+    /// secrets. Only in memory.
+    var wholeURL: String?
+    var engineURL: String?           // from `started` events, without secrets
+    var linkSecretRemoved = false    // the queue no longer has the whole link
+
+    /// For the screen; `url` may have a user, a password and other secrets.
+    var shownURL: String {
+        if queueJobId != nil { return UrlPattern.shown(url) }
+        return engineURL ?? LinkSecrets.shown(url)
+    }
+
+    var copiesWithoutSecret: Bool { wholeURL == nil && queueJobId != nil && url.contains("***") }
 
     init(id: UUID, url: String, outputPath: String, fullFilePath: String, status: DownloadStatus,
          progress: Double, speed: String, eta: String, totalSize: String = "", downloadedSize: String = "",
@@ -1174,6 +1326,26 @@ struct Download: Identifiable {
         self.torrentStats = nil
     }
     
+    /// The file list of a magnet link did not come yet: no size, no percent.
+    var waitsForFiles: Bool { status == .downloading && stall == "metadata" }
+
+    /// Why the card stands still, for the person. Peers often take 15 seconds
+    /// to answer, so nothing is said before that. Same words as
+    /// `TorrentStall::text` in the engine.
+    var stallNotice: String? {
+        guard status == .downloading, let stall, stalledSecs >= 15 else { return nil }
+        let reason: String
+        switch stall {
+        case "metadata": reason = "Looking for peers that have this torrent"
+        case "no_peers": reason = "No peers found yet"
+        case "unreachable":
+            reason = "No peer can be reached; this network may block BitTorrent, or the peers are offline"
+        case "waiting": reason = "Connected, waiting for a peer to send data"
+        default: reason = "Waiting for data" // a reason newer than this app
+        }
+        return "\(reason) (\(Formatters.formatTime(Double(stalledSecs)))). KGet keeps trying."
+    }
+
     /// Real file name (from `Content-Disposition`/yt-dlp once the binary reports it).
     var filename: String {
         let name = (fullFilePath as NSString).lastPathComponent
@@ -1183,15 +1355,37 @@ struct Download: Identifiable {
 
     // Which controls apply, shared by the main window and the menu bar panel.
     // Torrents cannot pause: SIGINT keeps resume state only for HTTP transfers.
-    var canPause: Bool { status == .downloading && !isTorrent }
+    var canPause: Bool {
+        (status == .downloading || (status == .pending && queueJobId != nil)) && !isTorrent
+    }
     var canResume: Bool { status == .paused }
     /// Includes .pending, so a resume waiting on a slow-to-exit process can be cancelled.
-    var canCancel: Bool { [.pending, .downloading, .paused].contains(status) }
+    /// The daemon does not cancel a paused job: it is resumed or removed.
+    var canCancel: Bool {
+        [.pending, .downloading].contains(status) || (status == .paused && queueJobId == nil)
+    }
+    /// The daemon continues a job that stopped; one that finished runs again as
+    /// a new job (`isRepeatable`).
+    var canRestart: Bool {
+        [.failed, .cancelled].contains(status) || (status == .completed && queueJobId == nil)
+    }
+    /// What `canRestart` offers, in the menu.
+    var restartTitle: String { status == .completed ? "Download Again" : "Retry" }
+    /// The bar of the step under way.
+    var shownProgress: Double { status == .verifying ? verificationProgress : progress }
+    /// See `DownloadManager.canRepeat`.
+    var isRepeatable: Bool { status == .completed && queueJobId != nil && !handedOff }
+    /// "Starts at 14:30", for a job waiting for its time.
+    var startsAt: String? {
+        guard status == .pending, let scheduledAt, scheduledAt > Date() else { return nil }
+        let sameDay = Calendar.current.isDateInToday(scheduledAt)
+        return "Starts at " + scheduledAt.formatted(date: sameDay ? .omitted : .abbreviated, time: .shortened)
+    }
     /// Shown in the window's Active list and in the menu bar panel.
     var isInFlight: Bool { [.pending, .downloading, .paused, .verifying, .extracting].contains(status) }
     var fileSize: String? {
         guard let size = try? FileManager.default.attributesOfItem(atPath: fullFilePath)[.size] as? UInt64 else { return nil }
-        return ByteCountFormatter.string(fromByteCount: Int64(size), countStyle: .file)
+        return Formatters.formatBytes(Int64(size))
     }
 }
 
@@ -1241,9 +1435,12 @@ struct HistoryEntry: Codable, Identifiable {
     let createdAt: UInt64
     let finishedAt: UInt64?
     let error: String?
+    /// Nil from a kget older than 1.10.
+    let linkSecretRemoved: Bool?
 
     enum CodingKeys: String, CodingKey {
         case id, url, filename, status, error, sha256
+        case linkSecretRemoved = "link_secret_removed"
         case outputDir = "output_dir"
         case bytesTotal = "bytes_total"
         case expectedSha256 = "expected_sha256"
@@ -1256,8 +1453,9 @@ struct HistoryEntry: Codable, Identifiable {
     }
 
     var bytesFormatted: String? {
-        guard let bytes = bytesTotal else { return nil }
-        return ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+        // One that failed before its size was known has 0.
+        guard let bytes = bytesTotal, bytes > 0 || status == "completed" else { return nil }
+        return Formatters.formatBytes(bytes)
     }
 
     var statusColor: Color {

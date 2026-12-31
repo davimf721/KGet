@@ -34,6 +34,7 @@ use crate::config::ProxyConfig;
 use crate::error::KgetError;
 use crate::http::{self, ClientOptions};
 use crate::optimization::Optimizer;
+use crate::privacy::{is_saved_link, saved_link};
 use crate::progress::{Throttle, create_progress_bar};
 use crate::utils::{self, print};
 use crate::{DownloadOptions, OverwritePolicy};
@@ -176,9 +177,44 @@ pub fn download_to_path(
     options: DownloadOptions,
     status_callback: Option<&(dyn Fn(String) + Send + Sync)>,
 ) -> Result<PathBuf, Box<dyn Error + Send + Sync>> {
+    download_to_path_with(
+        target,
+        proxy,
+        optimizer,
+        options,
+        status_callback,
+        &mut |path, _| Ok(path.to_path_buf()),
+    )
+}
+
+/// When a [`NameHook`] is called.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NameStep {
+    /// The name is known, from the URL or the server, and nothing is written
+    Start,
+    /// The file is complete and about to take that name
+    Save,
+}
+
+/// Called with the path of the file. Returns the path to use instead.
+pub(crate) type NameHook<'a> =
+    dyn FnMut(&Path, NameStep) -> Result<PathBuf, Box<dyn Error + Send + Sync>> + 'a;
+
+/// [`download_to_path`], with `on_name` called when the name is known, as the
+/// server may choose it (not when it continues a `.part`), and again right
+/// before the complete file takes its place. An error stops the download.
+pub(crate) fn download_to_path_with(
+    target: &str,
+    proxy: ProxyConfig,
+    optimizer: Optimizer,
+    options: DownloadOptions,
+    status_callback: Option<&(dyn Fn(String) + Send + Sync)>,
+    on_name: &mut NameHook<'_>,
+) -> Result<PathBuf, Box<dyn Error + Send + Sync>> {
     let quiet_mode = options.quiet_mode;
     let max_attempts = options.retries.max(1);
-    let client = http::build_client(
+    let headers = http::download_headers(target, &options.extra_headers, optimizer.auto_referer());
+    let client = http::build_download_client(
         &proxy,
         &ClientOptions::with_timeout_secs(options.timeout_secs),
     )?;
@@ -218,7 +254,7 @@ pub fn download_to_path(
         match state {
             // No state: a `.part` from an older version, resumed as is.
             Ok(None) => {}
-            Ok(Some(s)) if s.url == target => {
+            Ok(Some(s)) if is_saved_link(&s.url, s.url_mark.as_deref(), target) => {
                 if let Some(prefix) = s.trusted_prefix() {
                     // Interrupted turbo download: the preallocated `.part`
                     // has holes, only its completed prefix is usable.
@@ -255,7 +291,7 @@ pub fn download_to_path(
         if cancelled() {
             return Err(Box::new(KgetError::Cancelled));
         }
-        let mut req = http::apply_headers(client.get(target), &options.extra_headers);
+        let mut req = http::apply_headers(client.get(target), &headers);
         if downloaded > 0 {
             req = req.header(reqwest::header::RANGE, format!("bytes={downloaded}-"));
             // If the file changed on the server it answers 200 instead of 206.
@@ -264,7 +300,7 @@ pub fn download_to_path(
             }
         }
 
-        let response = match req.send() {
+        let response = match http::send(&client, req) {
             Ok(r) => r,
             Err(e) => {
                 attempt += 1;
@@ -408,6 +444,9 @@ pub fn download_to_path(
                         server_filename.as_deref(),
                     )?
                 };
+                if !append {
+                    path = on_name(&path, NameStep::Start)?;
+                }
                 if !append && path.exists() {
                     match options.overwrite {
                         OverwritePolicy::Skip => {
@@ -602,6 +641,8 @@ pub fn download_to_path(
         return Err(e);
     }
 
+    let state_path = state_path_for(&final_path);
+    let final_path = on_name(&final_path, NameStep::Save)?;
     std::fs::rename(&part_path, &final_path).map_err(|e| {
         format!(
             "Failed to move {} to {}: {}",
@@ -610,7 +651,7 @@ pub fn download_to_path(
             e
         )
     })?;
-    let _ = std::fs::remove_file(state_path_for(&final_path));
+    let _ = std::fs::remove_file(state_path);
     Ok(final_path)
 }
 
@@ -631,6 +672,9 @@ pub(crate) fn state_path_for(final_path: &Path) -> PathBuf {
 pub(crate) struct SingleStreamState {
     #[serde(default)]
     pub(crate) url: String,
+    /// See [`saved_link`]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) url_mark: Option<String>,
     #[serde(default)]
     pub(crate) total_size: Option<u64>,
     #[serde(default)]
@@ -681,8 +725,10 @@ impl SingleStreamState {
             .as_deref()
             .and_then(parse_content_range_total)
             .or_else(|| resp.content_length().map(|l| l + offset));
+        let (url, url_mark) = saved_link(url);
         Self {
-            url: url.to_string(),
+            url,
+            url_mark,
             total_size,
             etag: header(reqwest::header::ETAG),
             last_modified: header(reqwest::header::LAST_MODIFIED),
@@ -755,7 +801,7 @@ pub fn part_path_for(final_path: &Path) -> PathBuf {
     final_path.with_file_name(name)
 }
 
-fn is_dir_like(output: &str) -> bool {
+pub(crate) fn is_dir_like(output: &str) -> bool {
     let p = Path::new(output);
     p.is_dir() || output.ends_with('/') || output.ends_with(std::path::MAIN_SEPARATOR)
 }

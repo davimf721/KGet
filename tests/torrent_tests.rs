@@ -758,6 +758,20 @@ mod selection_and_stats {
         }
     }
 
+    /// A daemon newer than this `kget` may have more reasons, an older one none.
+    #[test]
+    fn stats_of_another_version_are_still_read() {
+        let mut v = serde_json::to_value(TorrentStats::default()).unwrap();
+        v["stall"] = "a_new_reason".into();
+        let read: TorrentStats = serde_json::from_value(v.clone()).unwrap();
+        assert_eq!(read.stall, Some(kget::events::TorrentStall::Unknown));
+        let fields = v.as_object_mut().unwrap();
+        fields.remove("stall");
+        fields.remove("stalled_secs");
+        let read: TorrentStats = serde_json::from_value(v).unwrap();
+        assert_eq!(read, TorrentStats::default());
+    }
+
     #[test]
     fn files_event_marks_selection_only_when_given() {
         let plain = JsonEvent::Files {

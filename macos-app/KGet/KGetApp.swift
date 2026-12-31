@@ -12,11 +12,13 @@ import UserNotifications
 struct KGetApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
     @StateObject private var downloadManager = DownloadManager.shared
+    @StateObject private var updates = UpdateManager.shared
     
     var body: some Scene {
         WindowGroup {
             ContentView()
                 .environmentObject(downloadManager)
+                .environmentObject(updates)
                 .onOpenURL { url in
                     handleURL(url)
                 }
@@ -26,8 +28,11 @@ struct KGetApp: App {
                 .handlesExternalEvents(preferring: ["*"], allowing: ["*"])
         }
         .commands {
+            CommandGroup(after: .appInfo) {
+                Button("Check for Updates…") { updates.check() }
+            }
             CommandGroup(replacing: .newItem) {
-                Button("New Download...") {
+                Button("New Download…") {
                     downloadManager.showNewDownloadSheet = true
                 }
                 .keyboardShortcut("n", modifiers: .command)
@@ -35,15 +40,26 @@ struct KGetApp: App {
         }
         
         // Menu Bar Extra (always visible in menu bar)
-        MenuBarExtra("KGet", systemImage: "arrow.down.circle.fill") {
+        // The number of running downloads stays next to the icon, also with
+        // the window closed.
+        MenuBarExtra {
             MenuBarView()
                 .environmentObject(downloadManager)
+                .environmentObject(updates)
+        } label: {
+            let running = downloadManager.runningCount
+            HStack {
+                Image(systemName: "arrow.down.circle.fill")
+                if running > 0 { Text("\(running)") }
+            }
+            .accessibilityLabel(running == 0 ? "KGet" : "KGet, \(running) running")
         }
         .menuBarExtraStyle(.window)
         
         Settings {
             SettingsView()
                 .environmentObject(downloadManager)
+                .environmentObject(updates)
         }
     }
     
@@ -65,11 +81,31 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
             }
         }
         
+        DownloadManager.shared.startQueue()
+        DownloadManager.shared.resumeAfterUpdate()
+        UpdateManager.shared.appOpened()
+
         // Register for Services menu
         NSApp.servicesProvider = ServiceProvider.shared
         NSUpdateDynamicServices()
     }
     
+    private var isQuitting = false
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        // The restart for an update was already confirmed, and a question
+        // would hold back a logout or shutdown, which have a reason here.
+        let reason = NSAppleEventManager.shared().currentAppleEvent?.attributeDescriptor(forKeyword: kAEQuitReason)
+        if UpdateManager.shared.state == .restarting || reason != nil {
+            return DownloadManager.shared.queueAtQuit { sender.reply(toApplicationShouldTerminate: true) }
+        }
+        // Quit chosen again, in the Dock, with the question open.
+        if isQuitting { return .terminateCancel }
+        isQuitting = true
+        defer { isQuitting = false }
+        return DownloadManager.shared.quit(asking: QuitAlerts()) ? .terminateNow : .terminateCancel
+    }
+
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         return false // Keep running in menu bar
     }
@@ -95,7 +131,7 @@ class ServiceProvider: NSObject {
         
         for item in items {
             if let urlString = item.string(forType: .URL) ?? item.string(forType: .string) {
-                DownloadManager.shared.startDownload(url: urlString)
+                DownloadManager.shared.startOrList(urlString)
             }
         }
     }

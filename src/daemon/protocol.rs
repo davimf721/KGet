@@ -8,13 +8,14 @@
 //!
 //! | Method | Params | Result |
 //! |--------|--------|--------|
-//! | `version` | – | `{protocol, kget, pid, started_at, transport, download_dir, allow_outside_download_dir, methods}` |
+//! | `version` | – | `{protocol, kget, pid, started_at, transport, download_dir, allow_outside_download_dir, torrent_native, methods}` |
 //! | `auth` | `{token}` | `{ok: true}` — first request on the TCP transport |
 //! | `submit` | [`SubmitParams`] | job snapshot |
 //! | `list` | `{states?: [state], limit?}` | `{jobs: [job]}` |
 //! | `get` | `{id}` | job snapshot |
 //! | `wait` | `{id, timeout_secs?}` | `{finished, job}` |
 //! | `cancel` / `pause` / `resume` / `remove` | `{id}` | job snapshot |
+//! | `repeat` | [`RepeatParams`] | snapshot of the new job |
 //! | `subscribe` | `{ids?: [id], progress?: bool}` | `{subscribed: true}`, then `job.event` notifications |
 //! | `unsubscribe` | – | `{subscribed: false}` |
 //! | `history.query` | [`HistoryParams`] | `{entries: [entry], total}` |
@@ -48,6 +49,25 @@
 //! than [`SCHEDULE_MAX_AHEAD_SECS`] ahead (a timestamp in milliseconds is a
 //! common mistake). `cancel` before the time means the job never starts.
 //!
+//! **Repeating a completed job**: `repeat` queues a new job with the options
+//! of a completed one, which stays in the list; other states answer
+//! `INVALID_STATE` (`resume` continues those). It downloads again even if the
+//! URL is in the history. By default no existing file is touched: a file is
+//! saved next to the first one as `name (1).ext`, and a torrent, Metalink,
+//! video or model in a new folder, beside the first file or, for torrents and
+//! Metalink, which report no path, in the download directory of the job. With
+//! `replace: true` a file takes the place of the first one once it is complete
+//! and its checksum is right, and the other kinds run again in the same
+//! folder, like a new `submit` of the link: what is complete there may be
+//! kept. Models in the Ollama or Hugging Face stores always run again in
+//! place. A login written in the URL is only sure to be there until the daemon
+//! restarts; one saved in the keychain stays. A daemon without `repeat` does
+//! not list it in `methods` of `version`.
+//!
+//! ```json
+//! {"jsonrpc":"2.0","id":1,"method":"repeat","params":{"id":7,"replace":false}}
+//! ```
+//!
 //! **Bandwidth** (KGet 1.9): every job shares one global limit, set by the
 //! time-of-day profiles in `config.bandwidth` or by metered mode (see
 //! [`crate::bandwidth`]). `throttle.get` returns a
@@ -62,6 +82,11 @@
 //! `throttle.set` switches metered mode; it is saved and survives a restart.
 //! A job paused by metered mode in `pause` mode has `metered_pause: true` in
 //! its snapshot, and turning metered mode off resumes it.
+//!
+//! `kept_existing` in a finished job's snapshot (KGet 1.10) is true when the
+//! file at `path` was there before the job, which did not download it. A
+//! client that deletes files must do so only when it is false: null or
+//! absent (a job of an older version) means it is not known.
 //!
 //! **When the queue finishes** (KGet 1.9): `when_done.set` chooses what the
 //! daemon does once no job is left queued, scheduled, running or paused
@@ -119,6 +144,7 @@ pub const METHODS: &[&str] = &[
     "pause",
     "resume",
     "remove",
+    "repeat",
     "subscribe",
     "unsubscribe",
     "history.query",
@@ -161,6 +187,9 @@ pub mod codes {
     /// Set by the client, never sent by the daemon: it did not answer in
     /// time (it is stopped, frozen or overloaded)
     pub const TIMEOUT: i64 = -32008;
+    /// The link was saved without its secret (`JobInfo::link_secret_removed`,
+    /// or `***` in the link of a `submit`): it cannot be downloaded
+    pub const LINK_SECRET_REMOVED: i64 = -32009;
 }
 
 /// JSON-RPC error object.
@@ -193,6 +222,16 @@ impl RpcError {
     /// [`codes::INTERNAL_ERROR`]
     pub fn internal(message: impl fmt::Display) -> Self {
         Self::new(codes::INTERNAL_ERROR, message.to_string())
+    }
+
+    /// [`codes::LINK_SECRET_REMOVED`], with the code of the `error` event in
+    /// `data.code`
+    pub fn link_secret_removed() -> Self {
+        let e = crate::KgetError::LinkSecretRemoved;
+        Self {
+            data: Some(json!({ "code": e.code() })),
+            ..Self::new(codes::LINK_SECRET_REMOVED, e.to_string())
+        }
     }
 
     /// [`codes::METHOD_NOT_FOUND`]
@@ -391,6 +430,10 @@ pub struct SubmitParams {
     /// [module documentation](self) for the limits
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scheduled_at: Option<u64>,
+    /// `false` = do not send an origin `Referer` (`--no-auto-referer`);
+    /// absent = `optimization.auto_referer` in the daemon's configuration
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_referer: Option<bool>,
 }
 
 impl SubmitParams {
@@ -470,6 +513,7 @@ impl SubmitParams {
             seed_ratio: job.torrent.seed_ratio,
             seed_time_secs: job.torrent.seed_time_secs,
             scheduled_at: None,
+            auto_referer: job.auto_referer,
         }
     }
 }
@@ -512,6 +556,16 @@ pub struct ThrottleParams {
 pub struct IdParams {
     /// Job id
     pub id: JobId,
+}
+
+/// Parameters of `repeat`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RepeatParams {
+    /// Id of a completed job
+    pub id: JobId,
+    /// Replace the file it saved, instead of saving `name (1).ext`
+    #[serde(default)]
+    pub replace: bool,
 }
 
 /// Parameters of `wait`.
@@ -627,11 +681,14 @@ fn string_or_list<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Err
 // Redaction
 // ============================================================================
 
-/// A job snapshot safe to hand to clients: credentials removed from URLs and
+/// A job snapshot safe to hand to clients: credentials removed from URLs,
+/// secrets in their query hidden (see [`crate::privacy`]) and
 /// header values replaced by `"<redacted>"`.
 pub fn redact_info(info: &JobInfo) -> Value {
     let mut info = info.clone();
     info.job.url = crate::queue::redact_url(&info.job.url);
+    // A job saved by KGet 1.9.2 or older may have them in its error.
+    info.error = info.error.as_deref().map(crate::queue::redact_urls_in_text);
     info.job.checksum_url = info
         .job
         .checksum_url
@@ -696,7 +753,7 @@ mod tests {
 
     #[test]
     fn redaction_hides_secrets() {
-        let mut job = DownloadJob::new("sftp://me:secret@host/f");
+        let mut job = DownloadJob::new("sftp://me:pa55w0rd@host/f?token=pa55w0rd");
         job.headers = vec![("Authorization".into(), "Bearer t0ken".into())];
         let info = JobInfo {
             id: 1,
@@ -712,9 +769,12 @@ mod tests {
             handed_off: false,
             scheduled_at: None,
             metered_pause: false,
+            link_secret_removed: false,
+            kept_existing: None,
+            replaces: None,
         };
         let text = redact_info(&info).to_string();
-        assert!(!text.contains("secret"), "{text}");
+        assert!(!text.contains("pa55w0rd"), "{text}");
         assert!(!text.contains("t0ken"), "{text}");
         assert!(text.contains("Authorization"));
     }

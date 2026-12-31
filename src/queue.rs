@@ -11,7 +11,8 @@
 //! by KGet ≤ 1.7 is imported automatically and kept as `history.json.bak`; a
 //! database that cannot be read is moved aside to `history.db.corrupt`
 //! instead of being overwritten. Credentials embedded in URLs are never
-//! stored. The history keeps the most recent [`MAX_ENTRIES`] entries.
+//! stored, nor are secrets in their query unless the user asks for it (see
+//! [`crate::privacy`]). The history keeps the most recent [`MAX_ENTRIES`] entries.
 //!
 //! **File locations**
 //! - macOS:   `~/Library/Application Support/kget/history.db`
@@ -47,11 +48,14 @@
 //! }
 //! ```
 
+use crate::privacy::{
+    RULES_VERSION, hide_link_secrets, link_secret_removed, mask_link, mask_text, may_clean_links,
+};
 use crate::utils::get_filename_from_url_or_default;
 use rusqlite::types::Value;
 use rusqlite::{Connection, ErrorCode, OptionalExtension, Row, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -61,7 +65,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 pub const MAX_ENTRIES: usize = 10_000;
 
 /// Current database schema version (`PRAGMA user_version`).
-pub const SCHEMA_VERSION: i32 = 2;
+pub const SCHEMA_VERSION: i32 = 4;
 
 /// How long a writer waits for another process holding the database lock.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(15);
@@ -123,11 +127,12 @@ impl FromStr for EntryStatus {
 }
 
 /// A single record in the download history.
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct HistoryEntry {
     /// Unique hex identifier (timestamp in nanoseconds + process counter).
     pub id: String,
-    /// Source URL or magnet link (user name and password removed).
+    /// Source URL or magnet link (user name and password removed, and the
+    /// secrets in its query hidden).
     pub url: String,
     /// Filename extracted from the URL or Content-Disposition.
     pub filename: String,
@@ -163,6 +168,10 @@ pub struct HistoryEntry {
     /// Tags from `--tag` and the matching smart rule (lowercase).
     #[serde(default)]
     pub tags: Vec<String>,
+    /// `url` lost a secret it needs (`?token=***`): it cannot be downloaded
+    /// again from here (see [`crate::privacy::link_secret_removed`]).
+    #[serde(default)]
+    pub link_secret_removed: bool,
 }
 
 impl HistoryEntry {
@@ -182,9 +191,11 @@ impl HistoryEntry {
             (seq ^ std::process::id() as u64) & 0xffff
         );
         let filename = get_filename_from_url_or_default(url, "download");
+        let clean = redact_url(url);
         Self {
             id,
-            url: redact_url(url),
+            link_secret_removed: link_secret_removed(&clean),
+            url: clean,
             filename,
             output_dir: output_dir.to_string(),
             status: EntryStatus::Completed,
@@ -222,6 +233,17 @@ impl HistoryEntry {
     pub fn set_elapsed(&mut self, elapsed: Duration) {
         self.duration_ms = Some(elapsed.as_millis().min(u64::MAX as u128) as u64);
         self.created_at = unix_now().saturating_sub(elapsed.as_secs());
+    }
+
+    /// The entry to show or hand to another program: as [`redact_url`] and
+    /// [`redact_urls_in_text`] leave it. An entry saved with
+    /// `privacy.hide_link_secrets` off, or by KGet 1.9 and older, may still
+    /// have a whole link.
+    pub fn redacted(mut self) -> Self {
+        self.url = redact_url(&self.url);
+        self.error = self.error.as_deref().map(redact_urls_in_text);
+        self.link_secret_removed = link_secret_removed(&self.url);
+        self
     }
 
     /// Lowercase host of the URL without a leading `www.` (`None` for magnet
@@ -311,6 +333,21 @@ impl DownloadHistory {
     /// Number of entries matching `query` (ignores `limit`/`offset`).
     pub fn count(query: &HistoryQuery) -> Result<usize, BoxError> {
         HistoryStore::open_default()?.count(query)
+    }
+
+    /// [`HistoryStore::link_secrets_cleaned`] of the default database, which
+    /// is not created for this.
+    pub fn link_secrets_cleaned() -> Result<u64, BoxError> {
+        let path = Self::default_path();
+        if !path.is_file() && !path.with_file_name("history.json").is_file() {
+            return Ok(0);
+        }
+        HistoryStore::open(path)?.link_secrets_cleaned()
+    }
+
+    /// [`HistoryStore::link_secrets_cleaned_seen`] of the default database.
+    pub fn link_secrets_cleaned_seen(count: u64) -> Result<(), BoxError> {
+        HistoryStore::open_default()?.link_secrets_cleaned_seen(count)
     }
 
     /// Delete the entries matching `query`; returns how many were removed.
@@ -764,7 +801,33 @@ const MIGRATIONS: &[&str] = &[
     // v2: tags (stored as ",a,b,") and duplicate lookups by content hash
     "ALTER TABLE history ADD COLUMN tags TEXT NOT NULL DEFAULT '';
     CREATE INDEX IF NOT EXISTS history_sha256 ON history(sha256);",
+    // v3: no credentials in stored errors and URLs, see `remove_credentials`
+    "",
+    // v4: what was cleaned, see the `NOTE_*` keys (KGet 1.10)
+    "CREATE TABLE IF NOT EXISTS notes (
+        key    TEXT PRIMARY KEY,
+        value  INTEGER NOT NULL
+    );
+    CREATE TRIGGER IF NOT EXISTS history_added AFTER INSERT ON history BEGIN
+        UPDATE notes SET value = min(value, NEW.seq - 1) WHERE key = 'links_clean_to';
+    END;
+    CREATE TRIGGER IF NOT EXISTS history_changed AFTER UPDATE OF url, error ON history BEGIN
+        UPDATE notes SET value = min(value, NEW.seq - 1) WHERE key = 'links_clean_to';
+    END;",
 ];
+
+/// `notes`: rows up to this `seq` have no secret in their links. Not there
+/// while `privacy.hide_link_secrets` is off, or before the first cleaning.
+/// Triggers lower it for a row written at or below it: a `seq` is used again
+/// after the last rows are deleted, and a daemon of KGet 1.9 that still runs
+/// after the update writes whole links, but runs the triggers too.
+const NOTE_CLEAN_TO: &str = "links_clean_to";
+/// `notes`: the [`RULES_VERSION`] of the last cleaning.
+const NOTE_RULES: &str = "links_clean_rules";
+/// `notes`: links that lost their secret and the user was not told about.
+const NOTE_CLEANED: &str = "link_secrets_cleaned";
+/// `notes`: something was removed, but its bytes may still be in the file.
+const NOTE_REWRITE: &str = "rewrite_pending";
 
 const COLUMNS: &str = "id, url, filename, output_dir, status, bytes_total, sha256, \
      expected_sha256, created_at, finished_at, error, protocol, duration_ms, avg_speed, \
@@ -842,6 +905,8 @@ impl HistoryStore {
         };
         store.migrate()?;
         store.import_legacy_json()?;
+        store.clean_links()?;
+        store.finish_rewrite()?;
         Ok(store)
     }
 
@@ -863,10 +928,102 @@ impl HistoryStore {
         for sql in MIGRATIONS.iter().skip(version.max(0) as usize) {
             tx.execute_batch(sql)?;
         }
+        if (1..3).contains(&version) {
+            clean_rows(&tx, 0, strip_userinfo, strip_userinfo_in_text)?;
+            clean_old_json(
+                &self.path.with_file_name("history.json"),
+                strip_userinfo_in_text,
+            );
+            set_note(&tx, NOTE_REWRITE, 1)?;
+        }
         if version < SCHEMA_VERSION {
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         tx.commit()
+    }
+
+    /// Hide the secrets of the links that KGet 1.9 or older saved whole, or
+    /// this version while `privacy.hide_link_secrets` was off, here and in
+    /// what is left of `history.json`. Each row is looked at once.
+    fn clean_links(&mut self) -> rusqlite::Result<()> {
+        // With other rules every row is looked at again.
+        let done = |conn: &Connection| -> rusqlite::Result<Option<i64>> {
+            let same_rules = note(conn, NOTE_RULES)? == Some(RULES_VERSION);
+            Ok(note(conn, NOTE_CLEAN_TO)?.filter(|_| same_rules))
+        };
+        let cleaned_to = done(&self.conn)?;
+        // Without a new row the configuration is not even read.
+        let newest = |conn: &Connection| -> rusqlite::Result<i64> {
+            conn.query_row("SELECT coalesce(max(seq), 0) FROM history", [], |r| {
+                r.get(0)
+            })
+        };
+        if let Some(cleaned_to) = cleaned_to
+            && hide_link_secrets()
+            && cleaned_to >= newest(&self.conn)?
+        {
+            return Ok(());
+        }
+        if !may_clean_links() {
+            // Rows added from now on are whole: start over once it is on.
+            if cleaned_to.is_some() && !hide_link_secrets() {
+                (self.conn).execute("DELETE FROM notes WHERE key = ?1", [NOTE_CLEAN_TO])?;
+            }
+            return Ok(());
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Again under the write lock: another process may have done it.
+        let done = done(&tx)?.unwrap_or(0);
+        let hide = |url: &str| mask_link(&strip_userinfo(url));
+        let hide_in_text = |text: &str| mask_text(&strip_userinfo_in_text(text));
+        let (links, rows) = clean_rows(&tx, done, hide, hide_in_text)?;
+        if rows > 0 {
+            set_note(&tx, NOTE_REWRITE, 1)?;
+        }
+        if links > 0 {
+            let before = note(&tx, NOTE_CLEANED)?.unwrap_or(0);
+            set_note(&tx, NOTE_CLEANED, before + links)?;
+        }
+        clean_old_json(&self.path.with_file_name("history.json"), hide_in_text);
+        let newest = newest(&tx)?;
+        set_note(&tx, NOTE_CLEAN_TO, newest)?;
+        set_note(&tx, NOTE_RULES, RULES_VERSION)?;
+        tx.commit()
+    }
+
+    /// Get what was cleaned out of the bytes of the file too. While another
+    /// process is using it that is not possible; the next start tries again.
+    fn finish_rewrite(&mut self) -> rusqlite::Result<()> {
+        if note(&self.conn, NOTE_REWRITE)?.is_none() {
+            return Ok(());
+        }
+        self.conn.busy_timeout(Duration::from_secs(1))?;
+        let done = rewrite_file(&self.conn).unwrap_or(false);
+        self.conn.busy_timeout(BUSY_TIMEOUT)?;
+        if done {
+            (self.conn).execute("DELETE FROM notes WHERE key = ?1", [NOTE_REWRITE])?;
+        }
+        Ok(())
+    }
+
+    /// How many saved links lost their secret in a cleaning that the user was
+    /// not told about yet: 0 when there is nothing to say. Kept in the
+    /// database, as any KGet process may be the one that cleans it.
+    pub fn link_secrets_cleaned(&self) -> Result<u64, BoxError> {
+        Ok(note(&self.conn, NOTE_CLEANED)?.unwrap_or(0).max(0) as u64)
+    }
+
+    /// The user was told about `count` of
+    /// [`link_secrets_cleaned`](Self::link_secrets_cleaned). What was cleaned
+    /// since that number was read is still to be told.
+    pub fn link_secrets_cleaned_seen(&mut self, count: u64) -> Result<(), BoxError> {
+        self.conn.execute(
+            "UPDATE notes SET value = max(0, value - ?2) WHERE key = ?1",
+            params![NOTE_CLEANED, to_i64(count)],
+        )?;
+        Ok(())
     }
 
     /// Import `history.json` from KGet ≤ 1.7 (also covers an old binary
@@ -879,6 +1036,8 @@ impl HistoryStore {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Old links to clean, even when the rest already was.
+        tx.execute("DELETE FROM notes WHERE key = ?1", [NOTE_CLEAN_TO])?;
         // Read under the write lock so concurrent processes import once.
         let content = match std::fs::read_to_string(&json) {
             Ok(c) => c,
@@ -891,18 +1050,21 @@ impl HistoryStore {
                 Ok(v) => v,
                 Err(_) => {
                     let _ = std::fs::rename(&json, json.with_extension("json.corrupt"));
-                    return Ok(());
+                    clean_old_json(&json, strip_userinfo_in_text);
+                    return tx.commit();
                 }
             }
         };
         for mut e in entries {
             // Older versions could have stored credentials; never keep them.
-            e.url = redact_url(&e.url);
-            insert_row(&tx, &e, true)?;
+            e.url = strip_userinfo(&e.url);
+            e.error = e.error.as_deref().map(strip_userinfo_in_text);
+            insert_row(&tx, &e, &e.url, true)?;
         }
         prune(&tx)?;
         tx.commit()?;
         let _ = std::fs::rename(&json, json.with_extension("json.bak"));
+        clean_old_json(&json, strip_userinfo_in_text);
         let _ = std::fs::remove_file(json.with_extension("lock"));
         Ok(())
     }
@@ -918,7 +1080,13 @@ impl HistoryStore {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        insert_row(&tx, entry, false)?;
+        insert_row(&tx, entry, &redact_url(&entry.url), false)?;
+        // Saved clean: the next start need not look at it.
+        tx.execute(
+            "UPDATE notes SET value = value + 1 WHERE key = ?1 AND ?2 \
+             AND value + 1 = (SELECT max(seq) FROM history)",
+            params![NOTE_CLEAN_TO, hide_link_secrets()],
+        )?;
         prune(&tx)?;
         tx.commit()?;
         Ok(())
@@ -1008,17 +1176,18 @@ impl HistoryStore {
             let rows = stmt.query_map([], row_to_entry)?;
             rows.collect::<Result<Vec<_>, _>>()?
         };
-        let before: HashSet<String> = entries.iter().map(|e| e.id.clone()).collect();
+        let before: HashMap<String, HistoryEntry> =
+            entries.iter().map(|e| (e.id.clone(), e.clone())).collect();
         f(&mut entries);
         let after: HashSet<&str> = entries.iter().map(|e| e.id.as_str()).collect();
         {
             let mut del = tx.prepare("DELETE FROM history WHERE id = ?1")?;
-            for id in before.iter().filter(|id| !after.contains(id.as_str())) {
+            for id in before.keys().filter(|id| !after.contains(id.as_str())) {
                 del.execute([id])?;
             }
         }
-        for e in &entries {
-            insert_row(&tx, e, false)?;
+        for e in entries.iter().filter(|e| before.get(&e.id) != Some(e)) {
+            insert_row(&tx, e, &redact_url(&e.url), false)?;
         }
         prune(&tx)?;
         tx.commit()?;
@@ -1032,7 +1201,7 @@ impl HistoryStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute("DELETE FROM history", [])?;
         for e in entries {
-            insert_row(&tx, e, false)?;
+            insert_row(&tx, e, &redact_url(&e.url), false)?;
         }
         prune(&tx)?;
         tx.commit()?;
@@ -1047,7 +1216,7 @@ impl HistoryStore {
 fn finalise(entry: &mut HistoryEntry, status: EntryStatus, error: Option<String>) {
     entry.status = status;
     entry.finished_at = Some(unix_now());
-    entry.error = error;
+    entry.error = error.as_deref().map(redact_urls_in_text);
     if entry.avg_speed.is_none()
         && entry.status == EntryStatus::Completed
         && let (Some(bytes), Some(ms)) = (entry.bytes_total, entry.duration_ms)
@@ -1057,9 +1226,83 @@ fn finalise(entry: &mut HistoryEntry, status: EntryStatus, error: Option<String>
     }
 }
 
-/// Insert `e`; on an id clash, update it in place (or keep the stored row
+/// Rebuild the database file from its rows: what was updated or deleted
+/// stays readable in the free space of the pages, and in the write-ahead
+/// log, until something overwrites it. `false` if another connection kept the
+/// log from being emptied.
+fn rewrite_file(conn: &Connection) -> rusqlite::Result<bool> {
+    conn.execute_batch("VACUUM")?;
+    let busy: i64 = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
+    Ok(busy == 0)
+}
+
+fn note(conn: &Connection, key: &str) -> rusqlite::Result<Option<i64>> {
+    conn.query_row("SELECT value FROM notes WHERE key = ?1", [key], |r| {
+        r.get(0)
+    })
+    .optional()
+}
+
+fn set_note(conn: &Connection, key: &str, value: i64) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO notes (key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = ?2",
+        params![key, value],
+    )?;
+    Ok(())
+}
+
+/// Pass the links and errors saved after row `after` through `clean_url` and
+/// `clean_text`. KGet 1.9.2 and older kept the user name and password of a URL
+/// in the `error` of a failed download, and in the `url` when it was not
+/// valid; 1.9 and older, the secrets in its query. Returns how many links and
+/// how many rows changed.
+fn clean_rows(
+    conn: &Connection,
+    after: i64,
+    clean_url: impl Fn(&str) -> String,
+    clean_text: impl Fn(&str) -> String,
+) -> rusqlite::Result<(i64, i64)> {
+    let (mut links, mut changed) = (0, 0);
+    let mut rows = conn.prepare("SELECT seq, url, error FROM history WHERE seq > ?1")?;
+    let mut update = conn.prepare("UPDATE history SET url = ?2, error = ?3 WHERE seq = ?1")?;
+    let mut rows = rows.query([after])?;
+    while let Some(row) = rows.next()? {
+        let (seq, url, error): (i64, String, Option<String>) =
+            (row.get(0)?, row.get(1)?, row.get(2)?);
+        let clean = (clean_url(&url), error.as_deref().map(&clean_text));
+        if (&clean.0, &clean.1) != (&url, &error) {
+            update.execute(params![seq, clean.0, clean.1])?;
+            changed += 1;
+            links += i64::from(clean.0 != url);
+        }
+    }
+    Ok((links, changed))
+}
+
+/// Pass the files that the import of `json` (KGet 1.7) leaves next to it
+/// through `clean_text`.
+fn clean_old_json(json: &Path, clean_text: impl Fn(&str) -> String) {
+    for left in ["json.bak", "json.corrupt"] {
+        let path = json.with_extension(left);
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let clean = clean_text(&text);
+        if clean != text {
+            let _ = crate::config::write_atomic(&path, clean.as_bytes(), true);
+        }
+    }
+}
+
+/// Insert `e` with `url` as its link; on an id clash, update it in place (or keep the stored row
 /// when `ignore_existing`).
-fn insert_row(conn: &Connection, e: &HistoryEntry, ignore_existing: bool) -> rusqlite::Result<()> {
+fn insert_row(
+    conn: &Connection,
+    e: &HistoryEntry,
+    url: &str,
+    ignore_existing: bool,
+) -> rusqlite::Result<()> {
     let conflict = if ignore_existing {
         "DO NOTHING"
     } else {
@@ -1078,7 +1321,7 @@ fn insert_row(conn: &Connection, e: &HistoryEntry, ignore_existing: bool) -> rus
     ))?
     .execute(params![
         e.id,
-        redact_url(&e.url),
+        url,
         e.filename,
         e.output_dir,
         e.status.as_str(),
@@ -1101,9 +1344,11 @@ fn insert_row(conn: &Connection, e: &HistoryEntry, ignore_existing: bool) -> rus
 fn row_to_entry(r: &Row<'_>) -> rusqlite::Result<HistoryEntry> {
     let u = |v: Option<i64>| v.map(|n| n.max(0) as u64);
     let status: String = r.get(4)?;
+    let url: String = r.get(1)?;
     Ok(HistoryEntry {
         id: r.get(0)?,
-        url: r.get(1)?,
+        link_secret_removed: link_secret_removed(&url),
+        url,
         filename: r.get(2)?,
         output_dir: r.get(3)?,
         status: status.parse().unwrap_or(EntryStatus::Failed),
@@ -1205,23 +1450,103 @@ fn to_i64(v: u64) -> i64 {
     v.min(i64::MAX as u64) as i64
 }
 
-/// Remove the user name and password from a URL before storing it.
+/// A URL to show or store: without its user name and password, and with
+/// `***` for the secrets in its query while [`hide_link_secrets`] is on.
 ///
 /// ```rust
 /// use kget::queue::redact_url;
 ///
 /// assert_eq!(redact_url("sftp://me:secret@host/f"), "sftp://host/f");
 /// assert_eq!(redact_url("https://example.com/a"), "https://example.com/a");
+/// // Not a valid URL, but the password is one all the same.
+/// assert_eq!(redact_url("http://me:secret@host:99999/f"), "http://host:99999/f");
+/// assert_eq!(redact_url("https://host/f?token=abc&v=2"), "https://host/f?token=***&v=2");
 /// ```
 pub fn redact_url(raw: &str) -> String {
+    let url = strip_userinfo(raw);
+    if hide_link_secrets() {
+        mask_link(&url)
+    } else {
+        url
+    }
+}
+
+/// `raw` without its user name and password. The secrets in its query stay:
+/// for comparing links, not for showing or storing one.
+pub(crate) fn strip_userinfo(raw: &str) -> String {
     match url::Url::parse(raw) {
         Ok(mut u) if u.password().is_some() || !u.username().is_empty() => {
             let _ = u.set_password(None);
             let _ = u.set_username("");
             u.to_string()
         }
-        _ => raw.to_string(),
+        _ => match raw.split_once("://") {
+            Some((scheme, rest)) => format!("{scheme}://{}", &rest[userinfo_len(rest)..]),
+            None => without_bare_userinfo(raw).to_string(),
+        },
     }
+}
+
+/// `text` (an error or status message) with every URL in it as [`redact_url`]
+/// leaves it.
+///
+/// ```rust
+/// use kget::queue::redact_urls_in_text;
+///
+/// assert_eq!(
+///     redact_urls_in_text("HTTP error 401 for http://me:secret@host/f"),
+///     "HTTP error 401 for http://host/f"
+/// );
+/// assert_eq!(redact_urls_in_text("mail me@host at 10:30"), "mail me@host at 10:30");
+/// ```
+pub fn redact_urls_in_text(text: &str) -> String {
+    let text = strip_userinfo_in_text(text);
+    if hide_link_secrets() {
+        mask_text(&text)
+    } else {
+        text
+    }
+}
+
+pub(crate) fn strip_userinfo_in_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(i) = rest.find("://") {
+        let (before, url) = rest.split_at(i + 3);
+        out.push_str(before);
+        let end = url
+            .find(|c: char| c.is_whitespace() || "\"<>".contains(c))
+            .unwrap_or(url.len());
+        rest = &url[userinfo_len(&url[..end])..];
+    }
+    out.push_str(rest);
+    out.split_inclusive(|c: char| c.is_whitespace() || "(\"<>".contains(c))
+        .map(without_bare_userinfo)
+        .collect()
+}
+
+/// `me:secret@host/f`, a URL whose scheme was forgotten, from its host on.
+fn without_bare_userinfo(word: &str) -> &str {
+    let host_end = word.find(['/', '?', '#', '\\']).unwrap_or(word.len());
+    match word[..host_end].rfind('@') {
+        Some(at) if word[..at].contains(':') => &word[at + 1..],
+        _ => word,
+    }
+}
+
+/// Length of the `user:password@` that `rest`, a URL after its `://`, starts
+/// with.
+fn userinfo_len(rest: &str) -> usize {
+    let host_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..host_end];
+    let at = authority.rfind('@').or_else(|| {
+        // A `/`, `?` or `#` typed in the password ends the authority early;
+        // what follows the `:` is then no port.
+        let (_, port) = authority.rsplit_once(':')?;
+        let is_port = port.ends_with(']') || port.bytes().all(|b| b.is_ascii_digit());
+        if is_port { None } else { rest.rfind('@') }
+    });
+    at.map_or(0, |at| at + 1)
 }
 
 fn unix_now() -> u64 {
@@ -1258,4 +1583,130 @@ fn civil_date(days: u64) -> (u64, u64, u64) {
     let m = if mp < 10 { mp + 3 } else { mp - 9 }; // month [1, 12]
     let y = if m <= 2 { y + 1 } else { y };
     (y as u64, m, d)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_password_of_an_old_row_is_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.db");
+        // As KGet 1.9.2 wrote them: enough rows for free space in the pages,
+        // with some updated and some deleted.
+        {
+            let mut store = HistoryStore::open(&path).unwrap();
+            store
+                .conn
+                .pragma_update(None, "secure_delete", "OFF")
+                .unwrap();
+            for n in 0..60 {
+                let mut e = HistoryEntry::new("http://h/f", ".", None);
+                e.id = format!("id{n}");
+                store.insert(&e).unwrap();
+                let error = format!("HTTP error 401 for http://me:marked-pw@h/{n}");
+                store
+                    .conn
+                    .execute(
+                        "UPDATE history SET error = ?1, url = 'http://me:marked-pw@h:99999/f'
+                         WHERE id = ?2",
+                        params![error, e.id],
+                    )
+                    .unwrap();
+            }
+            store
+                .conn
+                .execute_batch(
+                    "UPDATE history SET error = error || ' again and again' WHERE seq % 3 = 0;
+                     DELETE FROM history WHERE seq % 5 = 0;
+                     PRAGMA user_version = 2;",
+                )
+                .unwrap();
+        }
+        assert!(files_with_password(dir.path()) > 0);
+        // Left by the import in an older version.
+        let bak = dir.path().join("history.json.bak");
+        let old = r#"[{"url":"http://me:marked-pw@h/f","error":"no"}]"#;
+        std::fs::write(&bak, old).unwrap();
+        let store = HistoryStore::open(&path).unwrap();
+        let old = std::fs::read_to_string(&bak).unwrap();
+        assert_eq!(old, r#"[{"url":"http://h/f","error":"no"}]"#);
+        let rows = store.all().unwrap();
+        assert_eq!(rows.len(), 48);
+        for row in rows {
+            assert_eq!(row.url, "http://h:99999/f");
+            assert!(row.error.unwrap().contains("401 for http://h/"));
+        }
+        // In the bytes, also while the database is open.
+        assert_eq!(files_with_password(dir.path()), 0);
+        drop(store);
+        assert_eq!(files_with_password(dir.path()), 0);
+        let version = HistoryStore::open(&path).unwrap().conn;
+        let version: i32 = version
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+    }
+
+    /// While another process reads the old rows they cannot be removed from
+    /// the log; the next start does it.
+    #[test]
+    fn cleaning_an_old_history_is_tried_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.db");
+        {
+            let mut store = HistoryStore::open(&path).unwrap();
+            let mut e = HistoryEntry::new("http://h/f", ".", None);
+            e.error = Some("x".into());
+            store.insert(&e).unwrap();
+            let old = "UPDATE history SET error = 'at http://me:marked-pw@h/f';
+                       PRAGMA user_version = 2;";
+            store.conn.execute_batch(old).unwrap();
+        }
+        let reader = Connection::open(&path).unwrap();
+        reader
+            .execute_batch("BEGIN; SELECT count(*) FROM history;")
+            .unwrap();
+        let store = HistoryStore::open(&path).unwrap();
+        assert_eq!(
+            store.all().unwrap()[0].error.as_deref(),
+            Some("at http://h/f")
+        );
+        drop(store);
+        reader.execute_batch("COMMIT").unwrap();
+        drop(reader);
+        drop(HistoryStore::open(&path).unwrap());
+        assert_eq!(files_with_password(dir.path()), 0);
+    }
+
+    fn files_with_password(dir: &Path) -> usize {
+        let files = std::fs::read_dir(dir).unwrap();
+        files
+            .filter(|file| {
+                let bytes = std::fs::read(file.as_ref().unwrap().path()).unwrap();
+                String::from_utf8_lossy(&bytes).contains("marked-pw")
+            })
+            .count()
+    }
+
+    #[test]
+    fn the_import_leaves_no_password_behind() {
+        let url = "http://me:marked-pw@h/f";
+        let good = serde_json::to_string(&[HistoryEntry {
+            url: url.into(),
+            ..HistoryEntry::new(url, ".", None)
+        }])
+        .unwrap();
+        for (text, left) in [
+            (good, "history.json.bak"),
+            (format!("[{{\"url\":\"{url}\""), "history.json.corrupt"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("history.json"), text).unwrap();
+            drop(HistoryStore::open(dir.path().join("history.db")).unwrap());
+            let left = std::fs::read_to_string(dir.path().join(left)).unwrap();
+            assert!(left.contains("http://h/f"), "{left}");
+        }
+    }
 }

@@ -19,11 +19,29 @@ A native macOS frontend for KGet built with SwiftUI, providing deep system integ
 - **History tab** — the latest 1,000 entries of the shared history, from `kget-bin --history --json`; hover to re-download
 - **Torrents** — per-file progress and a swarm summary (peers, upload speed, ratio) with the built-in client
 - **yt-dlp auto-detection** — video URLs routed through yt-dlp; quality picker in Settings
+- **Links with a pattern** — `file[01-10].zip` or `{a,b}.zip` shows how many files it stands for and their list before
+  the download, which goes to the queue. Patterns contributed by [yehia2amer](https://github.com/yehia2amer)
+  ([#14](https://github.com/davimf721/KGet/pull/14))
 - **WebDAV support** — `webdav://` and `webdavs://` auto-detected from URL scheme
 - **Auto-extract archives** — toggle in Settings → Downloads
 
 ### System Integration
-- **Menu bar icon** — always accessible; its panel lists the active downloads and takes a URL
+- **Download queue** — shows and controls the queue of the background daemon (`kget daemon`), shared with the command
+  line and the browser extension; the app starts the daemon when it opens, and sends it every new download. They go on with
+  the window closed. When you quit with downloads in progress, the app asks: continue in the background, pause them, or
+  cancel. **Download Again and Replace File**, in the menu of a completed download,
+  puts the new file in the place of the first one once it is complete. For a video, torrent or model the item is
+  **Download Again**, in the same folder: a video that is still there is not downloaded again, and the download ends as
+  completed with the old file. The app runs a download itself only when the daemon cannot take it, and says why
+- **Download queue service** — Settings and the menu bar panel show whether the daemon runs, its version and whether
+  another program started it, with **Restart Queue**. After an update, a daemon still on the old version restarts by
+  itself if the app started it and nothing is downloading; otherwise the app offers it, and asks first if another
+  program started it
+- **Menu bar icon** — always accessible, with the number of downloads running; its panel lists the active downloads and
+  takes a URL
+- **Updates** — looks for a new version once a day and with KGet > Check for Updates...; after a click on Update,
+  `kget-bin update --wait-pid` downloads and checks it, and replaces the app when you restart it. Active downloads
+  pause and go on in the new version. The app must be in a folder you can write to, such as Applications
 - **Share Extension** — share URLs from Safari (or any app) to KGet's New Download sheet
 - **URL scheme** — `kget://download?url=<encoded>` opens KGet with the link in the New Download sheet; the download
   starts when you click Download, never on its own
@@ -88,6 +106,7 @@ The Rust backend (`kget-bin`) handles:
 |------|---------|
 | `KGet/ContentView.swift` | Main `NavigationSplitView` UI, sidebar, download list |
 | `KGet/DownloadManager.swift` | ObservableObject driving Rust subprocess, clipboard monitor, history |
+| `KGet/DaemonQueue.swift` | JSON-RPC client of the daemon's socket; its jobs in the download list |
 | `KGet/MenuBarView.swift` | Menu bar extra: quick URL field and active downloads |
 | `KGet/SettingsView.swift` | Settings panel (turbo by default, speed limit, ISO verification, yt-dlp quality and path, auto-extract, diagnostics) |
 | `KGet/KGetApp.swift` | App entry point, URL scheme handler (`kget://download?url=`) |

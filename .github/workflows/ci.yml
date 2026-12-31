@@ -15,6 +15,9 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # Where the real updates start: the first release with `kget update`. Any
+  # later one works too, if it is older than the latest.
+  OLD_VERSION: 1.9.1
 
 jobs:
   rust:
@@ -24,9 +27,11 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
-    env:
-      # Never touch a real user configuration from tests
-      KGET_CONFIG_DIR: ${{ github.workspace }}/.kget-test-config
+    # Time limits in this file are several times the slowest run seen: they are
+    # there to end a job that hangs, not a slow one.
+    timeout-minutes: 60
+    # KGET_CONFIG_DIR is not set here on purpose: with KGET_TEST, a test that
+    # would open the real configuration of a developer stops and fails.
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -52,7 +57,30 @@ jobs:
       - name: Doctests
         run: cargo test --doc
       - name: Native torrent feature
+        if: runner.os != 'Linux'
         run: cargo check --features torrent-native
+      # .cargo/config.toml sets KGET_TEST, so kget refuses to open anything
+      # with the system. The xdg-open found first in PATH here is a second
+      # check: it writes down each call, and any call fails the step.
+      - name: Native torrent tests
+        if: runner.os == 'Linux'
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin"
+          export OPENED="$RUNNER_TEMP/opened.txt"
+          printf '#!/bin/sh\necho "$*" >> "$OPENED"\n' > "$RUNNER_TEMP/bin/xdg-open"
+          chmod +x "$RUNNER_TEMP/bin/xdg-open"
+          export PATH="$RUNNER_TEMP/bin:$PATH"
+          xdg-open self-check
+          grep -qx self-check "$OPENED"
+          rm "$OPENED"
+          cargo test --lib --features torrent-native
+          cargo test --test torrent_tests --features torrent-native
+          sleep 1 # a call made in the background may still be writing
+          if [ -e "$OPENED" ]; then
+            echo "::error::the tests opened something with the system:"
+            cat "$OPENED"
+            exit 1
+          fi
       - name: Transmission feature
         if: runner.os == 'Linux'
         run: cargo check --features torrent-transmission
@@ -98,8 +126,11 @@ jobs:
         run: ./scripts/check-windows-icon.ps1 -Exe target/debug/kget-gui.exe
       # The release builds the same installer from release binaries; here the
       # debug ones are enough to check what it installs and removes.
-      - name: Windows installer (build, silent install, uninstall)
+      # Building and installing are separate steps, so that a hang shows which
+      # of them it was even when the log is lost.
+      - name: Windows installer (build)
         if: runner.os == 'Windows'
+        timeout-minutes: 15
         shell: pwsh
         run: |
           cargo build --locked --bin kget
@@ -107,7 +138,19 @@ jobs:
           ./scripts/build-windows-installer.ps1 -Kget target/debug/kget.exe -KgetGui target/debug/kget-gui.exe -Out installer/KGet-ci.msi
           # Same files with a higher version, to test upgrades and downgrades.
           ./scripts/build-windows-installer.ps1 -Version 9.9.9 -Kget target/debug/kget.exe -KgetGui target/debug/kget-gui.exe -Out installer/KGet-ci-9.9.9.msi
-          ./scripts/test-windows-installer.ps1 -Msi installer/KGet-ci.msi -UpgradeMsi installer/KGet-ci-9.9.9.msi -UpgradeVersion 9.9.9
+      - name: Windows installer (silent install, uninstall)
+        if: runner.os == 'Windows'
+        timeout-minutes: 15
+        shell: pwsh
+        run: ./scripts/test-windows-installer.ps1 -Msi installer/KGet-ci.msi -UpgradeMsi installer/KGet-ci-9.9.9.msi -UpgradeVersion 9.9.9 -LogDir "$env:RUNNER_TEMP/msiexec-logs"
+      - name: Keep the msiexec logs
+        if: failure() && runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: msiexec-logs-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/msiexec-logs
+          if-no-files-found: ignore
+          retention-days: 7
       # The release reads the MSI's ProductCode for the winget manifest.
       - name: MSI ProductCode for winget
         if: runner.os == 'Windows'
@@ -132,14 +175,130 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw '7z could not extract Mesa' }
           ./scripts/gui-smoke-test.ps1 -Bin target/debug/kget-gui.exe -MesaDir (Join-Path $mesa 'x64')
 
+  windows-update-changes:
+    name: kget update changed?
+    runs-on: ubuntu-latest
+    outputs:
+      changed: ${{ steps.diff.outputs.changed }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: diff
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [ "$EVENT" != "pull_request" ]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # HEAD is the merge of the pull request into its base.
+          git diff --name-only "$BASE" HEAD > changed.txt
+          cat changed.txt
+          if grep -E '^(src/(app_update|self_update|update|cli|main|http|credentials|system_open|single_instance|gui|gui_update|bin/kget-gui)\.rs|scripts/(test-windows-update|build-windows-installer)\.ps1|scripts/(test-app-update\.py|build-linux-packages\.sh)|Cargo\.lock|\.github/workflows/ci\.yml)$|^(src/daemon|packaging/(windows|linux|scoop))/' changed.txt > /dev/null; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  # A real `kget update` from an older version to the latest release: a
+  # standalone kget.exe, the .msi and Scoop. Each one runs with the published
+  # old version and with this checkout built under the old version number.
+  windows-update:
+    name: kget update (Windows, real update)
+    needs: windows-update-changes
+    if: needs.windows-update-changes.outputs.changed == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # Not in bash: its Git perl cannot configure OpenSSL.
+      - name: Build this checkout as the old version
+        shell: pwsh
+        run: |
+          $toml = Get-Content -Raw Cargo.toml
+          $version = [regex] '(?m)^version = ".*"'
+          $toml = $version.Replace($toml, "version = `"$env:OLD_VERSION`"", 1)
+          [IO.File]::WriteAllText("$PWD/Cargo.toml", $toml)
+          cargo build --bin kget
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $reported = target/debug/kget.exe --version
+          if ($reported -ne "Kget $env:OLD_VERSION") { throw "kget --version printed '$reported'" }
+      - name: Installer with it
+        timeout-minutes: 15
+        shell: pwsh
+        run: |
+          $gui = Join-Path $env:RUNNER_TEMP 'kget-gui.exe'
+          Invoke-WebRequest "https://github.com/davimf721/KGet/releases/download/v$env:OLD_VERSION/kget-$env:OLD_VERSION-windows-x64-gui.exe" -OutFile $gui
+          ./scripts/build-windows-installer.ps1 -Version $env:OLD_VERSION -Kget target/debug/kget.exe -KgetGui $gui -Out installer/KGet-old.msi
+      - name: Update to the latest release
+        timeout-minutes: 15
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: ./scripts/test-windows-update.ps1 -OldVersion $env:OLD_VERSION -Kget target/debug/kget.exe -Msi installer/KGet-old.msi
+
+  # The open desktop app updates itself to the latest release and opens again;
+  # see scripts/test-app-update.py. The Linux one is app-update-linux.
+  app-update-windows:
+    name: App update (Windows, real update)
+    needs: windows-update-changes
+    if: needs.windows-update-changes.outputs.changed == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # Not in bash: its Git perl cannot configure OpenSSL.
+      - name: Build this checkout as the old version
+        shell: pwsh
+        run: |
+          $toml = Get-Content -Raw Cargo.toml
+          $version = [regex] '(?m)^version = ".*"'
+          $toml = $version.Replace($toml, "version = `"$env:OLD_VERSION`"", 1)
+          [IO.File]::WriteAllText("$PWD/Cargo.toml", $toml)
+          cargo build --features gui --bin kget --bin kget-gui
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          New-Item -ItemType Directory old | Out-Null
+          Copy-Item target/debug/kget.exe, target/debug/kget-gui.exe old
+          ./scripts/build-windows-installer.ps1 -Version $env:OLD_VERSION -Kget old/kget.exe -KgetGui old/kget-gui.exe -Out old/KGet-old.msi
+      # As in "Desktop app opens (Windows)" above.
+      - name: Software OpenGL
+        shell: pwsh
+        env:
+          MESA_URL: https://github.com/pal1000/mesa-dist-win/releases/download/26.3.1/mesa3d-26.3.1-release-msvc.7z
+          MESA_SHA256: 64e84cf13d67dd354640bf443ed0445e6a83afd06a5729f0750b3744d633b3f1
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP 'mesa.7z'
+          Invoke-WebRequest $env:MESA_URL -OutFile $archive -MaximumRetryCount 3 -RetryIntervalSec 5
+          $hash = (Get-FileHash $archive -Algorithm SHA256).Hash.ToLower()
+          if ($hash -ne $env:MESA_SHA256) { throw "Mesa checksum mismatch: $hash" }
+          7z x $archive "-o$(Join-Path $env:RUNNER_TEMP 'mesa')" -y | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw '7z could not extract Mesa' }
+      - name: Update the open app
+        timeout-minutes: 25
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GALLIUM_DRIVER: llvmpipe
+          PYTHONUTF8: "1"
+        run: python -B scripts/test-app-update.py --old-version $env:OLD_VERSION --files old --mesa "$env:RUNNER_TEMP/mesa/x64" standalone app-alone msi scoop standalone-browser msi-browser scoop-browser
+
   gui-linux:
     name: Desktop app (Linux, Ubuntu 22.04 container)
+    needs: windows-update-changes
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     # Same container and packages as the linux-x64-gui release job.
-    # ubuntu:22.04 from AWS's public mirror of the Docker official images
-    # (same image, same digest): anonymous pulls from Docker Hub hit its
-    # per-IP limit on shared runners (429 Too Many Requests).
-    container: public.ecr.aws/docker/library/ubuntu:22.04
+    # ubuntu:22.04 from Google's cache of Docker Hub (same image, same digest).
+    # Anonymous pulls on shared runners hit the limits of the two other
+    # sources: Docker Hub (429 Too Many Requests) and AWS's public.ecr.aws
+    # ("Data limit exceeded", a monthly quota).
+    container: mirror.gcr.io/library/ubuntu:22.04
     steps:
       - name: Install system packages
         env:
@@ -186,6 +345,24 @@ jobs:
         env:
           LIBGL_ALWAYS_SOFTWARE: "1"
         run: dbus-run-session -- xvfb-run -a -s "-screen 0 1280x1024x24" bash scripts/gui-smoke-test.sh target/debug/kget-gui
+      # A password saved by the last release must still be found, and the other
+      # way round, in a real keychain (GNOME Keyring).
+      - name: Saved passwords (GNOME Keyring, with the last release)
+        timeout-minutes: 10
+        env:
+          DEBIAN_FRONTEND: noninteractive
+          OLD: "1.9.3"
+        run: |
+          apt-get install -y --no-install-recommends gnome-keyring python3
+          mkdir -p "$RUNNER_TEMP/old" && cd "$RUNNER_TEMP/old"
+          for f in "kget-$OLD-linux-x64" "SHA256SUMS-$OLD.txt"; do
+            curl -fsSL --retry 3 -O "https://github.com/davimf721/KGet/releases/download/v$OLD/$f"
+          done
+          sha256sum --check --ignore-missing "SHA256SUMS-$OLD.txt"
+          chmod +x "kget-$OLD-linux-x64"
+          cd "$GITHUB_WORKSPACE"
+          cargo build --locked --bin kget
+          dbus-run-session -- python3 -B scripts/test-keychain-linux.py target/debug/kget "$RUNNER_TEMP/old/kget-$OLD-linux-x64"
       # The release builds the same packages from release binaries; debug ones
       # are enough to check how they install.
       - name: Linux packages (.deb, AppImage)
@@ -200,12 +377,72 @@ jobs:
           path: packages/*
           if-no-files-found: error
           retention-days: 3
+      # Last, because it changes the version in Cargo.toml.
+      - name: Build this checkout as the old version
+        if: needs.windows-update-changes.outputs.changed == 'true'
+        shell: bash
+        run: |
+          sed -i "0,/^version = \".*\"/s//version = \"$OLD_VERSION\"/" Cargo.toml
+          cargo build --features gui --bin kget-gui
+          cargo build --bin kget
+          bash scripts/build-linux-packages.sh "$OLD_VERSION" target/debug/kget target/debug/kget-gui old
+          cp target/debug/kget target/debug/kget-gui old/
+          strip --strip-unneeded old/kget old/kget-gui
+      - uses: actions/upload-artifact@v4
+        if: needs.windows-update-changes.outputs.changed == 'true'
+        with:
+          name: linux-old-ci
+          path: old/*
+          if-no-files-found: error
+          retention-days: 3
+
+  # A real update of the open app: a binary copied by hand, the AppImage and
+  # the .deb, as a normal user on a clean Ubuntu.
+  app-update-linux:
+    name: App update (Linux, clean Ubuntu 22.04)
+    needs: [windows-update-changes, gui-linux]
+    if: needs.windows-update-changes.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    container:
+      image: mirror.gcr.io/library/ubuntu:22.04
+      # To mount the AppImage (FUSE), as on a desktop.
+      options: --privileged
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-old-ci
+          path: old
+      - name: A desktop and a user
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends python3 ca-certificates sudo fuse3 policykit-1 dbus \
+            xvfb xauth x11-utils libgl1 libegl1 libgl1-mesa-dri libegl-mesa0 libx11-xcb1 libxcursor1 \
+            libxrandr2 libxi6 libxkbcommon-x11-0 libwayland-client0 libwayland-cursor0 libwayland-egl1 \
+            at-spi2-core gir1.2-atspi-2.0 python3-gi libglib2.0-bin
+          useradd --create-home --shell /bin/bash ana
+          echo 'ana ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/ana
+          mkdir -p /run/dbus
+          dbus-daemon --system --fork
+      - name: Update the open app
+        timeout-minutes: 15
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          LIBGL_ALWAYS_SOFTWARE: "1"
+          HOME: /home/ana
+        run: |
+          runuser -u ana -- dbus-run-session -- xvfb-run -a -s "-screen 0 1280x1024x24" \
+            python3 -B scripts/test-app-update.py --old-version "$OLD_VERSION" --files old standalone app-alone appimage deb
 
   linux-packages-test:
     name: Linux packages (install test, clean Ubuntu 22.04)
     needs: gui-linux
     runs-on: ubuntu-latest
-    container: public.ecr.aws/docker/library/ubuntu:22.04
+    timeout-minutes: 20
+    container: mirror.gcr.io/library/ubuntu:22.04
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -227,6 +464,8 @@ jobs:
           python3 -B scripts/changelog_test.py
           python3 -B scripts/changelog.py check
           python3 -B scripts/changelog.py preview
+      - name: Test release.sh
+        run: python3 -B scripts/release_test.py
 
   # Package-manager manifests (packaging/, scripts/package-manifests.py), filled
   # from fake release files the way release.yml fills them from the real ones.
@@ -265,37 +504,31 @@ jobs:
   package-manifests:
     name: Package manifests (winget and Scoop schemas)
     runs-on: ubuntu-latest
-    env:
-      # Official schemas at pinned commits, checked by SHA-256.
-      WINGET_SCHEMAS: https://raw.githubusercontent.com/microsoft/winget-cli/dafe5e7795c6b36e2a8cea86aa9fddec898df795/schemas/JSON/manifests/v1.28.0
-      SCOOP_SCHEMA: https://raw.githubusercontent.com/ScoopInstaller/Scoop/79669717fe3e53ba642ec073a45bbe53acb77b8e/schema.json
     steps:
       - uses: actions/checkout@v4
+      - name: Test the Scoop bucket update
+        run: python3 -B scripts/scoop_bucket_test.py
       - name: Fill the manifests from fake release files
         run: bash scripts/fake-release-manifests.sh fake out
-      - name: Check them against the winget and Scoop schemas
+      # The schemas are in the repository (packaging/schemas/), so a 503 from
+      # GitHub does not fail this job.
+      - name: Check the copy of the schemas
+        run: bash scripts/package-schemas.sh check
+      - name: Check the manifests against the schemas
         run: |
-          mkdir schemas
-          for kind in version installer defaultLocale; do
-            curl -fsSL --retry 3 -o "schemas/manifest.${kind}.1.28.0.json" "${WINGET_SCHEMAS}/manifest.${kind}.1.28.0.json"
-          done
-          curl -fsSL --retry 3 -o schemas/scoop.schema.json "$SCOOP_SCHEMA"
-          (cd schemas && sha256sum -c - <<'SUMS'
-          734c069c82470e3436d274fb381bfbe03e22f8fbfae2d2dd50df7dc055a3e061  manifest.defaultLocale.1.28.0.json
-          2caa4cd3a630c284b5ef750522e2e5861f751f376180b89cd29873eb30504ef4  manifest.installer.1.28.0.json
-          5c9fa37ebe70dd410114157d31e4d9e84451b2bb8890e1c4345b4c690406ee1a  manifest.version.1.28.0.json
-          64ec829c70758d3fba2c8c168a5901a64408a6493efda25f172b0fe4505caac0  scoop.schema.json
-          SUMS
-          )
           python3 -m venv venv
           venv/bin/pip install --quiet jsonschema==4.26.0 pyyaml==6.0.5
-          venv/bin/python -B scripts/check-package-manifests.py --out out --schemas schemas
+          venv/bin/python -B scripts/check-package-manifests.py --out out
       - uses: actions/upload-artifact@v4
         with:
           name: package-manifests-ci
           path: out
           include-hidden-files: true
           retention-days: 3
+      # Last, because it needs the network: only a real difference fails, an
+      # outage is a warning.
+      - name: Compare the copy of the schemas with its source
+        run: bash scripts/package-schemas.sh compare
 
   winget-validate:
     name: Package manifests (winget validate)
@@ -357,9 +590,9 @@ jobs:
     needs: [packaging-changes, gui-linux]
     if: needs.packaging-changes.outputs.changed == 'true'
     runs-on: ubuntu-latest
-    # From AWS's mirror of the Docker official images, like ubuntu:22.04 above
-    # (same image, same digest), to avoid Docker Hub's anonymous pull limit.
-    container: public.ecr.aws/docker/library/archlinux:latest
+    # From Google's cache of Docker Hub, like ubuntu:22.04 above (same image,
+    # same digest).
+    container: mirror.gcr.io/library/archlinux:latest
     steps:
       - name: Install base-devel and namcap
         run: pacman -Syu --noconfirm --needed base-devel namcap python git
@@ -434,8 +667,7 @@ jobs:
   ffi:
     name: FFI bindings (UniFFI, macOS)
     runs-on: macos-latest
-    env:
-      KGET_CONFIG_DIR: ${{ github.workspace }}/.kget-test-config
+    # No KGET_CONFIG_DIR here either: see the rust job.
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -450,6 +682,9 @@ jobs:
         run: ./scripts/gen-bindings.sh
       - name: Swift smoke test
         run: ./scripts/swift-smoke-test.sh
+      # Stand-ins for the tools of Apple: no iPhone and no account.
+      - name: Messages of the iPhone install script
+        run: ./mobile/ios/test-run-device.sh
 
   macos-app:
     name: macOS app (SwiftPM)
@@ -458,7 +693,15 @@ jobs:
       - uses: actions/checkout@v4
       - name: Build SwiftUI app
         run: cd macos-app && swift build -c release
+      # The app's queue is tested against a real daemon. Running it once first
+      # keeps macOS's check of a new binary out of the tests' time limits.
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build kget for the daemon tests
+        run: cargo build --bin kget && ./target/debug/kget --version
       - name: Test SwiftUI app
+        env:
+          KGET_TEST_BIN: ${{ github.workspace }}/target/debug/kget
         run: cd macos-app && swift test
 
   # Test DMG for pull requests: the same build as the release DMG
@@ -501,6 +744,7 @@ jobs:
     needs: macos-dmg-changes
     if: needs.macos-dmg-changes.outputs.changed == 'true'
     runs-on: macos-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/macos-dmg

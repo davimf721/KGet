@@ -1,5 +1,5 @@
 //! Settings tab of the desktop app: proxy, speed limit, connections, torrent
-//! port and the downloads folder.
+//! port, the automatic `Referer` and the downloads folder.
 //!
 //! Everything lives in `config.json`, the file the command line, the daemon
 //! and the other frontends read. Saving writes the settings of the tab in one
@@ -33,6 +33,8 @@ struct Saved {
     torrent_port: Option<u16>,
     folder: Option<String>,
     check_updates: bool,
+    auto_referer: bool,
+    hide_link_secrets: bool,
 }
 
 impl Saved {
@@ -58,6 +60,8 @@ impl Saved {
             torrent_port: config.torrent.port,
             folder: config.gui.download_dir.clone(),
             check_updates: config.gui.check_updates,
+            auto_referer: config.optimization.auto_referer,
+            hide_link_secrets: config.privacy.hide_link_secrets,
         }
     }
 }
@@ -75,12 +79,19 @@ struct SettingsForm {
     /// `2MB`, `500K` (per second); empty = no limit.
     speed_limit: String,
     connections: String,
-    /// Empty = the default (6881, forwarded with UPnP).
+    /// Empty = the first free one from 6881 to 6889, then any (forwarded
+    /// with UPnP). A port set here is the only one used.
     torrent_port: String,
     /// Empty = the default (the daemon's folder, else the OS one).
     folder: String,
     /// Look for a newer KGet once a day (`gui.check_updates`)
     check_updates: bool,
+    /// Send the site's own address as `Referer`
+    /// (`optimization.auto_referer`)
+    auto_referer: bool,
+    /// Show and save links without their secrets
+    /// (`privacy.hide_link_secrets`)
+    hide_link_secrets: bool,
 }
 
 /// A proxy URL split for the form; one that does not parse goes whole into
@@ -165,6 +176,8 @@ impl SettingsForm {
                 .unwrap_or_default(),
             folder: config.gui.download_dir.clone().unwrap_or_default(),
             check_updates: config.gui.check_updates,
+            auto_referer: config.optimization.auto_referer,
+            hide_link_secrets: config.privacy.hide_link_secrets,
         }
     }
 
@@ -320,6 +333,15 @@ impl SettingsForm {
         if self.check_updates != loaded.check_updates {
             changes.push((&["gui", "check_updates"], self.check_updates.into()));
         }
+        if self.auto_referer != loaded.auto_referer {
+            changes.push((&["optimization", "auto_referer"], self.auto_referer.into()));
+        }
+        if self.hide_link_secrets != loaded.hide_link_secrets {
+            changes.push((
+                &["privacy", "hide_link_secrets"],
+                self.hide_link_secrets.into(),
+            ));
+        }
         Ok(Plan {
             changes,
             password_for,
@@ -341,6 +363,8 @@ struct Plan {
 pub(super) struct Applied {
     /// The folder new downloads go to now.
     pub folder: String,
+    /// Secrets in links are hidden from now on: the history is cleaned.
+    pub cleans_links: bool,
 }
 
 /// State of the Settings tab.
@@ -357,6 +381,8 @@ pub(super) struct SettingsView {
     keychain: Option<Result<Keychain, String>>,
     /// Result of the last save
     notice: Option<(bool, String)>,
+    /// Asking before the save that cleans the links in the history
+    asks_to_clean: bool,
 }
 
 impl SettingsView {
@@ -367,6 +393,7 @@ impl SettingsView {
             has_password: false,
             keychain: None,
             notice: None,
+            asks_to_clean: false,
         }
     }
 
@@ -375,6 +402,7 @@ impl SettingsView {
     pub fn invalidate(&mut self) {
         self.loaded = None;
         self.form = None;
+        self.asks_to_clean = false;
     }
 
     fn keychain(&mut self) -> Result<&Keychain, String> {
@@ -485,6 +513,7 @@ impl SettingsView {
         }?;
         Some(Applied {
             folder: folder.to_string_lossy().into_owned(),
+            cleans_links: form.hide_link_secrets && !loaded_form.hide_link_secrets,
         })
     }
 
@@ -625,8 +654,12 @@ impl SettingsView {
                 ui.label("Listening port");
                 ui.add(
                     egui::TextEdit::singleline(&mut form.torrent_port)
-                        .hint_text("6881 (default)")
-                        .desired_width(80.0),
+                        .hint_text("automatic")
+                        .desired_width(120.0),
+                )
+                .on_hover_text(
+                    "Empty: the first free port from 6881 to 6889, then any free one. A port set \
+                     here is the only one used, so torrents run one at a time.",
                 );
                 ui.end_row();
             });
@@ -652,6 +685,29 @@ impl SettingsView {
             }
         });
 
+        section(ui, "Privacy");
+        ui.checkbox(&mut form.auto_referer, "Send Referer automatically");
+        ui.label(
+            egui::RichText::new(
+                "Tells a site that the download comes from its own address. Some sites refuse \
+                 downloads without it.",
+            )
+            .size(11.0)
+            .color(c.text_muted),
+        );
+        ui.add_space(4.0);
+        ui.checkbox(&mut form.hide_link_secrets, "Hide secrets in links");
+        ui.label(
+            egui::RichText::new(
+                "Shows and saves *** in place of a token, key or password in a link, so that \
+                 nobody who reads the history can use it. The cost: such a file cannot be \
+                 downloaded again from the history; you copy its link from the site again. \
+                 Turning it off keeps new links whole, and does not bring back the old ones.",
+            )
+            .size(11.0)
+            .color(c.text_muted),
+        );
+
         section(ui, "Updates");
         ui.checkbox(
             &mut form.check_updates,
@@ -667,7 +723,12 @@ impl SettingsView {
         ui.horizontal(|ui| {
             if ui.add_enabled(edited, egui::Button::new("Save")).clicked() {
                 self.form = Some(form.clone());
-                applied = self.save();
+                // There is no way back from the cleaning.
+                if form.hide_link_secrets && !base.hide_link_secrets {
+                    self.asks_to_clean = true;
+                } else {
+                    applied = self.save();
+                }
             } else if ui
                 .add_enabled(edited, egui::Button::new("Revert"))
                 .clicked()
@@ -686,8 +747,47 @@ impl SettingsView {
                 c.error
             }));
         }
+        if self.asks_to_clean {
+            match ask_to_clean(ui.ctx(), c) {
+                Some(true) => {
+                    self.asks_to_clean = false;
+                    applied = self.save();
+                }
+                Some(false) => self.asks_to_clean = false,
+                None => {}
+            }
+        }
         applied
     }
+}
+
+/// Before hiding secrets is turned on; true to go on. Cancel, Escape or a
+/// click outside leave everything as it is; nothing behind it can be clicked.
+fn ask_to_clean(ctx: &egui::Context, c: &Colors) -> Option<bool> {
+    let mut answer = None;
+    let modal = egui::Modal::new(egui::Id::new("hide_link_secrets")).show(ctx, |ui| {
+        ui.set_max_width(380.0);
+        ui.heading("Hide Secrets in Links?");
+        ui.add_space(6.0);
+        ui.label(
+            egui::RichText::new(
+                "This also removes the secrets from the links already in the history, now. \
+                 It cannot be undone: to download one of those files again, you need its \
+                 link from the site.",
+            )
+            .color(c.text_primary),
+        );
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            if ui.button("Hide and Clean").clicked() {
+                answer = Some(true);
+            }
+            if ui.button("Cancel").clicked() {
+                answer = Some(false);
+            }
+        });
+    });
+    answer.or(modal.should_close().then_some(false))
 }
 
 #[cfg(test)]
@@ -845,6 +945,145 @@ mod tests {
         );
         save_with(&mut view, |f| f.check_updates = true).unwrap();
         assert!(Config::load().unwrap().gui.check_updates);
+    }
+
+    /// The switch reaches the next download as in the app: saved, then sent
+    /// to the queue as `ConfigChanged`.
+    #[test]
+    fn switching_the_referer_off_reaches_the_next_download() {
+        use kget::app::{DownloadCommand, WorkerToGuiMessage};
+        let (_lock, dir) = config_dir();
+        let (addr, seen) = proxy_server(b"data");
+        let config = Config::load().unwrap();
+        assert!(SettingsForm::of(&config).auto_referer, "on by default");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (status_tx, status) = std::sync::mpsc::channel();
+        kget::app::spawn_download_worker_with_manager(
+            kget::jobs::JobManager::new(config),
+            rx,
+            status_tx,
+        );
+        let download = |id: u64| {
+            tx.send(DownloadCommand::Start {
+                id,
+                url: format!("http://{addr}/{id}.bin"),
+                output_path: dir.path().to_string_lossy().into_owned(),
+                is_advanced: false,
+                verify_iso: false,
+                expected_sha256: None,
+                scheduled_at: None,
+                options: Default::default(),
+            })
+            .unwrap();
+            loop {
+                match status.recv_timeout(std::time::Duration::from_secs(20)) {
+                    Ok(WorkerToGuiMessage::Completed { id: done, .. }) if done == id => break,
+                    Ok(WorkerToGuiMessage::Error { message, .. }) => panic!("{message}"),
+                    Ok(_) => {}
+                    Err(e) => panic!("download {id} did not finish: {e}"),
+                }
+            }
+            let heads = seen.lock().unwrap().clone();
+            let get = format!("GET /{id}.bin ");
+            let head = heads.iter().find(|h| h.starts_with(&get)).unwrap();
+            head.to_ascii_lowercase()
+                .contains(&format!("\r\nreferer: http://{addr}/\r\n"))
+        };
+
+        assert!(download(1), "sent by default");
+        let mut view = view();
+        for (id, on) in [(2, false), (3, true)] {
+            save_with(&mut view, |f| f.auto_referer = on).unwrap();
+            let config = Config::load().unwrap();
+            assert_eq!(config.optimization.auto_referer, on);
+            assert_eq!(SettingsForm::of(&config).auto_referer, on);
+            tx.send(DownloadCommand::ConfigChanged {
+                config: Box::new(config),
+            })
+            .unwrap();
+            assert_eq!(download(id), on, "download {id}");
+        }
+
+        // Changed in a terminal while the tab is open: not overwritten.
+        Config::set_value(&["optimization", "auto_referer"], false.into()).unwrap();
+        assert!(save_with(&mut view, |f| f.connections = "8".into()).is_none());
+        assert!(!Config::load().unwrap().optimization.auto_referer);
+        kget::config::set_config_dir_override(None);
+    }
+
+    #[test]
+    fn hiding_link_secrets_is_asked_before_it_cleans() {
+        use kget::queue::{DownloadHistory, EntryStatus, HistoryEntry};
+        let (_lock, _dir) = config_dir();
+        let mut view = view();
+        let off = save_with(&mut view, |f| {
+            assert!(f.hide_link_secrets, "on by default");
+            f.hide_link_secrets = false;
+        });
+        assert!(!off.unwrap().cleans_links);
+        let entry = HistoryEntry::new("https://example.com/a.zip?token=abc", ".", None);
+        DownloadHistory::append(entry, EntryStatus::Completed, None).unwrap();
+        let url = || DownloadHistory::load().entries()[0].url.clone();
+        assert!(url().ends_with("token=abc"));
+
+        // Every click finds its button by the text drawn.
+        let ctx = egui::Context::default();
+        let click = |view: &mut SettingsView, text: &str| {
+            let mut events = Vec::new();
+            let mut applied = None;
+            for step in 0..6 {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(900.0, 1200.0),
+                    )),
+                    events: std::mem::take(&mut events),
+                    ..Default::default()
+                };
+                let out = ctx.run(input, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        applied = view.show(ui, &Colors::light(), false).or(applied.take());
+                    });
+                });
+                let at = out.shapes.iter().find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text() == text => {
+                        Some(t.visual_bounding_rect().center())
+                    }
+                    _ => None,
+                });
+                if step == 2 || step == 3 {
+                    let pos = at.unwrap_or_else(|| panic!("no {text:?} drawn"));
+                    events.push(egui::Event::PointerMoved(pos));
+                    events.push(egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: step == 2,
+                        modifiers: Default::default(),
+                    });
+                }
+            }
+            applied
+        };
+        click(&mut view, "Hide secrets in links");
+        assert!(click(&mut view, "Save").is_none());
+        assert!(view.asks_to_clean);
+        assert!(click(&mut view, "Cancel").is_none());
+        assert!(!Config::load().unwrap().privacy.hide_link_secrets);
+        assert!(url().ends_with("token=abc"), "nothing is cleaned");
+
+        // What is behind the question does not take the click.
+        click(&mut view, "Save");
+        assert!(view.asks_to_clean);
+        assert!(click(&mut view, "Revert").is_none());
+        assert!(view.form.is_some(), "the change is still there");
+        assert!(!view.asks_to_clean, "a click outside is Cancel");
+        assert!(url().ends_with("token=abc"));
+
+        click(&mut view, "Save");
+        let applied = click(&mut view, "Hide and Clean").expect("saved");
+        assert!(applied.cleans_links);
+        assert!(Config::load().unwrap().privacy.hide_link_secrets);
+        assert!(url().ends_with("token=***"));
     }
 
     #[test]

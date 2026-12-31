@@ -117,6 +117,41 @@ pub struct TrackerStatus {
     pub message: Option<String>,
 }
 
+/// Why a torrent receives nothing (`stall` of a `torrent_stats` event). KGet
+/// keeps trying by itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TorrentStall {
+    /// Nobody sent the file list of the magnet link yet
+    Metadata,
+    /// No tracker, DHT node or peer named a peer
+    NoPeers,
+    /// Peers are known, but none is connected
+    Unreachable,
+    /// Peers are connected, but none sends data
+    Waiting,
+    /// A reason of a newer KGet
+    #[serde(other)]
+    Unknown,
+}
+
+impl TorrentStall {
+    /// One line in English for a person. The macOS app has a copy of these
+    /// words (`stallNotice` in `macos-app/KGet/DownloadManager.swift`): change
+    /// both.
+    pub fn text(self) -> &'static str {
+        match self {
+            Self::Metadata => "Looking for peers that have this torrent",
+            Self::NoPeers => "No peers found yet",
+            Self::Unreachable => {
+                "No peer can be reached; this network may block BitTorrent, or the peers are offline"
+            }
+            Self::Waiting => "Connected, waiting for a peer to send data",
+            Self::Unknown => "Waiting for data",
+        }
+    }
+}
+
 /// Swarm statistics of a torrent (`torrent_stats` event, about once per
 /// second while downloading and seeding).
 ///
@@ -161,6 +196,14 @@ pub struct TorrentStats {
     pub files_total: Option<usize>,
     /// Tracker states (empty when the backend does not report them)
     pub trackers: Vec<TrackerStatus>,
+    /// Why nothing comes: from the start while the file list of a magnet link
+    /// is missing ([`TorrentStall::Metadata`]), otherwise after 15 seconds
+    /// without data. `null` when data comes, while the files on disk are
+    /// checked, while seeding, and when the backend cannot tell.
+    pub stall: Option<TorrentStall>,
+    /// Seconds without data, counted across reconnections (`null` when
+    /// `stall` is)
+    pub stalled_secs: Option<u64>,
 }
 
 /// Progress of one file inside a torrent (`file_progress` event).
@@ -187,7 +230,7 @@ pub struct FileProgressEntry {
 /// {"v":1,"event":"phase","phase":"verifying","algorithm":"sha256"}
 /// {"v":1,"event":"verified","algorithm":"sha256","hash":"…","ok":true}
 /// {"v":1,"event":"phase","phase":"extracting"}
-/// {"v":1,"event":"saved","path":"/abs/x.iso","bytes":1048576}
+/// {"v":1,"event":"saved","path":"/abs/x.iso","bytes":1048576,"kept_existing":false}
 /// {"v":1,"event":"completed"}
 /// {"v":1,"event":"error","code":"http_404","message":"…","retryable":false}
 /// ```
@@ -197,6 +240,13 @@ pub struct FileProgressEntry {
 ///
 /// ```text
 /// {"v":1,"event":"update","current":"1.9.0","latest":"1.9.1","newer":true,"url":"https://github.com/…"}
+/// ```
+///
+/// `kget update --jsonl --wait-pid <pid>`, which the macOS app runs to update
+/// itself, prints that line, then `progress` and `phase`, then (KGet 1.10):
+///
+/// ```text
+/// {"v":1,"event":"update_ready","version":"1.10.1"}
 /// ```
 ///
 /// `kget --doctor --jsonl` prints one `doctor` line with the same facts as
@@ -252,7 +302,9 @@ pub enum JsonEvent {
     /// Per-file progress of a torrent (about once per second).
     FileProgress { files: Vec<FileProgressEntry> },
     /// Swarm statistics of a torrent: peers, speeds, ratio, seeding state
-    /// (about once per second).
+    /// (about once per second, but only once, with 0 bytes downloaded, while
+    /// the files already on disk are checked: on a large torrent that can
+    /// take minutes without any event).
     TorrentStats(Box<TorrentStats>),
     /// A post-transfer phase started: checksum verification (`algorithm` is
     /// the lowercase name, e.g. `"sha256"`) or archive extraction. The phase
@@ -292,8 +344,15 @@ pub enum JsonEvent {
         #[serde(skip_serializing_if = "Option::is_none")]
         sha256: Option<String>,
     },
-    /// The file was written to its final location.
-    Saved { path: String, bytes: u64 },
+    /// The file is at its final location. `kept_existing` is true when it
+    /// was there before the job, which downloaded nothing (KGet 1.10; absent
+    /// from older versions, where it is not known).
+    Saved {
+        path: String,
+        bytes: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kept_existing: Option<bool>,
+    },
     /// A matching rule's `run` command finished (after `saved`, before
     /// `completed`). `ok` is false when it could not start, exited with a
     /// non-zero status or ran out of time; the download still succeeded.
@@ -370,6 +429,90 @@ pub enum DaemonJobEvent {
     },
 }
 
+/// Result of `kget config set <key> <value> --json` (same `"v": 1`
+/// protocol); see [`crate::config_set`].
+///
+/// ```text
+/// {"v":1,"event":"config","key":"bandwidth.limit","value":2097152,"daemon":"reloaded"}
+/// ```
+///
+/// When nothing was saved, the line is an `error` event with the code
+/// `config_unreadable`, `config_unknown_key`, `config_invalid_value` or
+/// `config_write_failed`.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum ConfigEvent {
+    /// The setting was saved.
+    Config {
+        key: String,
+        /// As stored in `config.json`; `null` = the default. Always `true` or
+        /// `false` for `optimization.auto_referer`
+        value: serde_json::Value,
+        daemon: DaemonApply,
+        /// Why the daemon does not use it, for people (only with `failed`)
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        daemon_message: Option<String>,
+    },
+}
+
+/// What the running daemon did with a saved setting ([`ConfigEvent`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DaemonApply {
+    /// It uses the setting now.
+    Reloaded,
+    /// No daemon is running.
+    NotRunning,
+    /// It uses the setting only after a restart.
+    RestartRequired,
+    /// It does not use the setting: it did not reread `config.json`, or its
+    /// environment (`KGET_YTDLP_PATH`) wins.
+    Failed,
+}
+
+/// Result of `kget config privacy --json` (same `"v": 1` protocol).
+///
+/// ```text
+/// {"v":1,"event":"privacy","hide_link_secrets":true,"link_secrets_cleaned":12}
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum PrivacyEvent {
+    /// How the secrets in links are treated (see [`crate::privacy`]).
+    Privacy {
+        /// `privacy.hide_link_secrets` in `config.json`
+        hide_link_secrets: bool,
+        /// Links saved by an older KGet, or while the setting was off, that
+        /// lost their secret and the user was not told about. Tell once, then
+        /// run `kget config privacy --seen <this number>`
+        link_secrets_cleaned: u64,
+    },
+}
+
+impl PrivacyEvent {
+    /// Serialize to a single JSON line (including `"v":1`).
+    pub fn to_line(&self) -> String {
+        versioned_line(self)
+    }
+
+    /// Print the event to stdout as one line.
+    pub fn emit(&self) {
+        print_line(&self.to_line());
+    }
+}
+
+impl ConfigEvent {
+    /// Serialize to a single JSON line (including `"v":1`).
+    pub fn to_line(&self) -> String {
+        versioned_line(self)
+    }
+
+    /// Print the event to stdout as one line.
+    pub fn emit(&self) {
+        print_line(&self.to_line());
+    }
+}
+
 /// Result of `kget --check-update --jsonl` (same `"v": 1` protocol); see
 /// [`crate::update`].
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -382,6 +525,9 @@ pub enum UpdateEvent {
         newer: bool,
         url: String,
     },
+    /// `kget update --wait-pid`: the new macOS app is downloaded, checked and
+    /// ready to be put in place; see `app_update.rs` (KGet 1.10).
+    UpdateReady { version: String },
 }
 
 impl UpdateEvent {
@@ -392,6 +538,55 @@ impl UpdateEvent {
             latest: info.latest.clone(),
             newer: info.newer,
             url: info.url.clone(),
+        }
+    }
+
+    /// Serialize to a single JSON line (including `"v":1`).
+    pub fn to_line(&self) -> String {
+        versioned_line(self)
+    }
+
+    /// Print the event to stdout as one line.
+    pub fn emit(&self) {
+        print_line(&self.to_line());
+    }
+}
+
+/// Result of `kget --expand-url --jsonl` (same `"v": 1` protocol): the URLs
+/// a pattern stands for. Nothing is downloaded.
+///
+/// ```text
+/// {"v":1,"event":"url_list","count":2,"urls":["https://h/f1","https://h/f2"],"outputs":["/abs/f1","/abs/f2"]}
+/// ```
+///
+/// `outputs` has one item per URL, in the same order: the path that
+/// `kget --glob` would save it to (pass it with `-O`), a folder for sources
+/// with several files, or `null` when the source chooses the place
+/// (`ollama://`). A pattern that cannot be expanded is an `error` event with
+/// code `invalid_url_pattern` or `too_many_urls`; several URLs with `-O`
+/// naming an existing file, one with code `output_is_a_file`.
+///
+/// Unlike in the other events, the URLs keep the user name and password they
+/// were typed with, because an app needs them to download: do not log this
+/// line.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum UrlListEvent {
+    /// The expanded URLs.
+    UrlList {
+        count: usize,
+        urls: Vec<String>,
+        outputs: Vec<Option<String>>,
+    },
+}
+
+impl UrlListEvent {
+    /// The event for jobs from [`crate::expand_url_jobs`].
+    pub fn from_jobs(jobs: &[crate::DownloadJob]) -> Self {
+        UrlListEvent::UrlList {
+            count: jobs.len(),
+            urls: jobs.iter().map(|j| j.url.clone()).collect(),
+            outputs: jobs.iter().map(|j| j.output.clone()).collect(),
         }
     }
 

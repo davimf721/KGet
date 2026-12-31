@@ -16,6 +16,13 @@ echo "         KGet Automated Test Suite"
 echo "================================================"
 echo ""
 
+# The tests must never open the real configuration and history of this computer.
+if [ -z "${KGET_CONFIG_DIR:-}" ]; then
+    KGET_CONFIG_DIR="$(mktemp -d)" || exit 1
+    trap 'rm -rf "${KGET_CONFIG_DIR:?}"' EXIT
+fi
+export KGET_CONFIG_DIR
+
 # Track results
 PASSED=0
 FAILED=0

@@ -1,6 +1,6 @@
 <img width="1000" height="500" alt="KGet Banner" src="https://github.com/user-attachments/assets/d0888e3f-90a2-42d6-a9aa-b216dc36f1f4" />
 
-# KGet v1.9.1
+# KGet v1.10.0
 
 **Um gerenciador de downloads rápido e moderno escrito em Rust.**  
 HTTP/HTTPS · FTP/SFTP · WebDAV · BitTorrent · Metalink · yt-dlp · Hugging Face · Ollama · CLI · TUI · GUI · MCP · Biblioteca
@@ -8,11 +8,12 @@ HTTP/HTTPS · FTP/SFTP · WebDAV · BitTorrent · Metalink · yt-dlp · Hugging 
 [English](../README.md) | [Português](README.pt-BR.md) | [Español](README.es.md)
 
 
-> A **1.9** leva o app de desktop ao Linux e ao Windows, com um instalador para cada sistema em todo release: um `.msi`,
-> um AppImage e um `.deb`. A fila do daemon ganha downloads agendados, perfis de banda por horário, o modo rede
-> limitada e uma ação para quando a fila termina, e uma regra pode rodar um comando depois do download.
-> No macOS, Compartilhar > KGet funciona no Safari, e os links abrem na janela que já está aberta.
-> `kget --doctor --jsonl` entrega o diagnóstico a scripts. Veja o [CHANGELOG](CHANGELOG.pt-BR.md).
+> A **1.10** faz os apps de desktop para macOS, Windows e Linux se atualizarem pela própria janela. O app de macOS põe os
+> downloads na fila do daemon, e eles continuam com a janela fechada. Links com padrão (`f[01-10].zip`) e os arquivos de
+> dentro de um ZIP aparecem antes do download, e um torrent parado diz o motivo.
+> **Quem vem da 1.9:** segredos como `?token=...` são removidos dos links que já estão no histórico, e isso não pode ser
+> desfeito. Para mantê-los, [desligue a opção antes de atualizar](#segredos-em-links). Veja o
+> [CHANGELOG](CHANGELOG.pt-BR.md).
 
 ---
 
@@ -81,13 +82,14 @@ A maioria das ferramentas de download é simples demais (clones de wget com cone
 - **Eventos JSONL** (`--jsonl`) — eventos versionados (`"v":1`) legíveis por máquina para todos os protocolos
 
 ### Histórico e Persistência
-- **Histórico de downloads** — todo download gravado em SQLite (`history.db`, o `history.json` é migrado); busca com filtros, tags e `--json`
+- **Histórico de downloads** — todo download gravado em SQLite (`history.db`, o `history.json` é migrado); busca com
+  filtros, tags e `--json`
 - **Regras inteligentes** — organiza em pastas, adiciona tags, pula ou cria hard links para duplicados
 - **Daemon em segundo plano** — `kget daemon` + `kget queue …`: fila persistente que sobrevive a reinícios
 - **REPL interativo** (`--interactive`) — todas as opções de download da CLI, lote, retry, checksums, Tab para completar, histórico persistente, Ctrl+C para pausar
 
 ### GUIs
-- **App macOS nativo** — SwiftUI, sidebar `NavigationSplitView`, monitor de clipboard, drag-and-drop de URLs, sparkline de velocidade, aba de histórico, Share Extension, menu bar
+- **App macOS nativo** — SwiftUI, sidebar `NavigationSplitView`, monitor de clipboard, drag-and-drop de URLs, sparkline de velocidade, aba de histórico, conteúdo de um ZIP antes de baixar, Share Extension, menu bar
 - **GUI multiplataforma egui** (`kget-gui`, ou `kget --gui`) — design inspirado no Apple, modo escuro/claro adaptativo, navegação em sidebar, barra de progresso com shimmer
 - **Interface de terminal** (`kget tui`) — fila, detalhes e histórico em tela cheia em qualquer terminal
 - **Extensão de navegador** — Chrome, Edge, Brave, Firefox: envie links (ou todos os downloads) para o KGet
@@ -116,14 +118,14 @@ brew install davimf721/kget/kget --with-gui --with-torrent # todas as features o
 ### Binários prontos
 
 Baixe a versão mais recente em [Releases](https://github.com/davimf721/KGet/releases):
-- **App para macOS** — `KGet-1.9.1-macOS-Native.dmg` (app SwiftUI nativo para Apple Silicon, sem necessidade de Rust)
-- **Instalador para Windows** — `KGet-1.9.1-windows-x64.msi` (app desktop, atalho no menu Iniciar, `kget` no PATH opcional)
-- **Pacotes Linux** — `KGet-1.9.1-x86_64.AppImage` (qualquer distro) e `kget_1.9.1_amd64.deb` (Debian, Ubuntu); os dois precisam da glibc 2.35 ou mais nova
-- **App desktop sem instalar** — `kget-1.9.1-linux-x64-gui` / `.tar.gz` (Linux x86_64), `kget-1.9.1-windows-x64-gui.exe` / `.zip` (Windows x64)
-- **CLI para macOS** — `kget-1.9.1-macos-arm64` (Apple Silicon) / `kget-1.9.1-macos-x64` (Intel)
-- **CLI para Linux** — `kget-1.9.1-linux-x64`, `kget-1.9.1-linux-x64-static` (musl), `kget-1.9.1-linux-arm64`
-- **CLI para Windows** — `kget-1.9.1-windows-x64.exe` / `.zip`
-- Confira com `SHA256SUMS-1.9.1.txt`
+- **App para macOS** — `KGet-1.10.0-macOS-Native.dmg` (app SwiftUI nativo para Apple Silicon, sem necessidade de Rust)
+- **Instalador para Windows** — `KGet-1.10.0-windows-x64.msi` (app desktop, atalho no menu Iniciar, `kget` no PATH opcional)
+- **Pacotes Linux** — `KGet-1.10.0-x86_64.AppImage` (qualquer distro) e `kget_1.10.0_amd64.deb` (Debian, Ubuntu); os dois precisam da glibc 2.35 ou mais nova
+- **App desktop sem instalar** — `kget-1.10.0-linux-x64-gui` / `.tar.gz` (Linux x86_64), `kget-1.10.0-windows-x64-gui.exe` / `.zip` (Windows x64)
+- **CLI para macOS** — `kget-1.10.0-macos-arm64` (Apple Silicon) / `kget-1.10.0-macos-x64` (Intel)
+- **CLI para Linux** — `kget-1.10.0-linux-x64`, `kget-1.10.0-linux-x64-static` (musl), `kget-1.10.0-linux-arm64`
+- **CLI para Windows** — `kget-1.10.0-windows-x64.exe` / `.zip`
+- Confira com `SHA256SUMS-1.10.0.txt`
 
 ### Via crates.io
 
@@ -165,7 +167,26 @@ kget -a https://releases.ubuntu.com/24.04/ubuntu-24.04-desktop-amd64.iso
 
 # Modo silencioso
 kget -q https://example.com/arquivo.zip
+
+# Há um KGet mais novo? (o app consulta uma vez por dia; gui.check_updates desliga)
+kget --check-update
+
+# Atualizar o KGet do jeito que ele foi instalado (--check mostra o que ele faria)
+kget update
 ```
+
+O `kget update` descobre como o KGet foi instalado e o atualiza desse jeito: Homebrew, Scoop e `cargo install` rodam a
+própria atualização; o winget é usado quando tem o pacote, senão o `.msi` é baixado e aberto; o `.deb` é instalado com
+`sudo apt-get`; um AppImage, o app do macOS (DMG para Apple Silicon) e um binário copiado à mão são trocados no lugar.
+Para um binário copiado à mão, o KGet pergunta antes: `--yes` pula a pergunta e é necessário sem um terminal ou com
+`--jsonl`. Todo arquivo baixado é conferido antes com o `SHA256SUMS` da versão. Uma instalação do AUR fica com o seu
+helper do AUR, assim como tudo o que o `kget update` não instalou (uma compilação em `target/`, Nix, um pacote rpm, uma
+instalação global do Scoop, um `kget` dentro do AppImage ou do app de outro programa): ele diz o que rodar no lugar. No
+Windows, o instalador ou o gerenciador de pacotes abre na própria janela e o `kget` sai para poder ser trocado. O app do
+macOS também se atualiza: procura uma versão nova uma vez por dia (Settings > General desliga) ou em KGet > Check for
+Updates..., e só a baixa depois que você clica em Update. O
+[app de desktop para Windows e Linux](DESKTOP.pt-BR.md#a-janela-principal) faz o mesmo pela barra de status. O
+`cargo install` mantém os recursos (features do Cargo) com que o KGet foi instalado.
 
 ### Protocolos
 
@@ -219,6 +240,25 @@ Seleção, `--list-files` e `--seed-time` exigem o cliente nativo (`--features t
 Transmission suporta `--select` e `--seed-ratio`. Com `--jsonl`, eventos `torrent_stats` informam peers, seeders,
 velocidades, ratio e trackers.
 
+Num link magnet, o KGet pede a lista de arquivos aos peers até quatro vezes e desiste depois de 5 minutos sem resposta.
+Ele aceita peers na primeira porta livre de 6881 a 6889 (depois, em qualquer uma livre), então vários torrents rodam ao
+mesmo tempo; uma porta definida na configuração é a única usada. As duas coisas são contribuição de [Zaick99](https://github.com/Zaick99).
+
+Se um torrent não recebe nada por 15 segundos, o KGet diz por quê: nenhum peer encontrado, nenhum peer ao alcance, ou
+conectado, mas esperando um peer enviar. Com `--jsonl`, o motivo é o campo `stall` de `torrent_stats`. Um peer que fica
+1 minuto em silêncio é desconectado e tentado de novo mais tarde. Quando não chega nada de ninguém, o KGet também pode
+refazer todas as conexões, mas só se der para achar os peers sem o tracker (pela DHT ou pelo link magnet), e nunca em
+torrent privado. A maioria dos torrents tem trackers: esses recomeçam uma vez depois de 90 segundos de silêncio e,
+depois disso, no máximo uma vez a cada 30 minutos, porque cada recomeço também avisa os trackers. Sem trackers, o
+recomeço vem depois de 20 segundos se os peers estavam enviando, depois de 1 minuto se nunca enviaram, e então cada vez
+mais raro. Um peer que só estava baixando de você também é desconectado e precisa voltar.
+
+Dois limites do cliente embutido vêm do motor BitTorrent dele (librqbit); os dois foram diagnosticados por
+[Zaick99](https://github.com/Zaick99). Ele não tem conexão criptografada (MSE/PE), então não usa peers que só aceitam
+essa, e uma rede que reconhece o BitTorrent pode bloqueá-lo. E quando um peer para de enviar enquanto outros continuam,
+as partes pedidas a ele podem demorar a ser pedidas de novo, e o download pode ficar mais lento que em outros clientes.
+O Transmission (`KGET_TORRENT_BACKEND=transmission`) tem conexão criptografada.
+
 Com o cliente embutido, um arquivo que você não escolheu ainda pode aparecer na pasta do download, às vezes com o
 tamanho cheio: as peças de um torrent atravessam a fronteira entre arquivos, então a peça que ele divide com um arquivo
 escolhido também é gravada nele. Só essa peça ocupa espaço em sistemas de arquivos com arquivos esparsos (APFS, ext4,
@@ -240,11 +280,21 @@ kget --ytdlp --quality audio https://www.youtube.com/watch?v=dQw4w9WgXcQ
 # Qualidades: best, 1080p, 720p, 480p, 360p, audio
 ```
 
+O yt-dlp é procurado no `PATH` e depois em `/opt/homebrew/bin`, `/usr/local/bin`, `/opt/local/bin` e `~/.local/bin`
+(assim o app do macOS acha o do Homebrew quando é aberto pelo Dock). Defina `KGET_YTDLP_PATH=/caminho/do/yt-dlp` para
+usar um binário específico. O ffmpeg, de que o yt-dlp precisa para juntar o vídeo e o áudio dos melhores formatos, é
+procurado em `KGET_FFMPEG_PATH`, depois na pasta desse yt-dlp e depois nos mesmos lugares. Sem ele, o KGet baixa um
+formato que já vem num arquivo só, que pode ter qualidade menor. O daemon e os apps procuram o ffmpeg uma vez só, então
+reinicie-os depois de instalá-lo.
+
 ### Lote e agendamento
 
 ```bash
 # Lote — uma URL por linha, # = comentário
 kget --batch urls.txt -O ~/Downloads/
+
+# Padrões, só com --glob: [01-10], [a-z], [1-9:2], {us,eu}; -O é um diretório
+kget --glob "https://example.com/{us,eu}/part[01-20].zip" -O partes/
 
 # Agendar para as 23h de hoje (este terminal espera até lá)
 kget --at "23:00" -a https://example.com/arquivo-grande.iso
@@ -307,14 +357,14 @@ contagens agregadas, depois da sua confirmação. Sem `--duplicates`, o KGet per
 nos outros casos.
 
 A ação `run` de uma regra (`"run": ["programa", "arg", ...]` no `config.json`) roda um comando quando o arquivo já
-está no lugar, trocando `{path}`, `{name}`, `{url}` (sem usuário e senha) e `{size}` nos argumentos. Roda sem shell, sem
-stdin e com tempo limite (`run_timeout`, 600 segundos por padrão), para um arquivo que o job salvou: não para um
-download que falhou nem para um arquivo mantido pelo `--no-clobber`. Um código de saída diferente de zero é um aviso
-(e um evento `rule_command` no `--jsonl`, e uma linha no log do daemon); o download continua bem-sucedido. Só o
-`config.json` define o comando: jobs enviados pelo servidor MCP, pela extensão do navegador ou pelo daemon não podem.
-No Windows, um `.bat` ou `.cmd` roda pelo `cmd.exe`; aponte para um `.exe` para evitar isso. O comando roda na pasta
-do arquivo. O `{name}` vem do servidor e pode começar com `-`, que um programa pode tomar por opção: prefira o
-`{path}`, que é absoluto.
+está no lugar, trocando `{path}`, `{name}`, `{url}` (sem usuário e senha, e com `***` nos
+[segredos](#segredos-em-links)) e `{size}` nos argumentos. Roda sem shell, sem stdin e com tempo limite
+(`run_timeout`, 600 segundos por padrão), para um arquivo que o job salvou: não para um download que falhou nem para
+um arquivo mantido pelo `--no-clobber`. Um código de saída diferente de zero é um aviso (e um evento `rule_command` no
+`--jsonl`, e uma linha no log do daemon); o download continua bem-sucedido. Só o `config.json` define o comando: jobs
+enviados pelo servidor MCP, pela extensão do navegador ou pelo daemon não podem. No Windows, um `.bat` ou `.cmd` roda
+pelo `cmd.exe`; aponte para um `.exe` para evitar isso. O comando roda na pasta do arquivo. O `{name}` vem do servidor
+e pode começar com `-`, que um programa pode tomar por opção: prefira o `{path}`, que é absoluto.
 
 ### Senhas salvas (chaveiro)
 
@@ -331,6 +381,60 @@ As senhas vão para as Chaves do macOS, o Gerenciador de Credenciais do Windows 
 Os alvos são `esquema://usuario@host[:porta]` (sftp, ftp, webdav, webdavs ou uma URL de proxy),
 `ssh-key:///caminho/da/chave` para a frase da chave, ou `hf://token@huggingface.co`. `--save-config` também guarda
 ali a senha do proxy. Defina `KGET_KEYCHAIN=off` para desativar.
+
+### Segredos em links
+
+Alguns links levam um segredo depois do `?`: `?token=...`, `?key=...`, `?password=...`, `?X-Amz-Signature=...`. Quem tem
+o link consegue baixar o arquivo, então o KGet mostra e grava `***` no lugar do segredo: em mensagens, eventos
+`--jsonl`, logs, títulos, no histórico e nos comandos digitados no modo interativo. O download em si usa o link
+inteiro.
+
+**Um link guardado sem o segredo não pode ser baixado de novo pelo histórico.** O KGet avisa (código de erro
+`link_secret_removed`) em vez de tentar um link que não funciona: copie o link do site outra vez. Um download que não
+terminou, ou um que o daemon ainda tem na memória, mantém o link inteiro e continua normalmente. A fila do daemon
+(`jobs.db`) e a lista de downloads não terminados do app (`gui-downloads.json`) guardam o link em disco até o download
+terminar; só o seu usuário pode ler esses arquivos.
+
+**Atualizar do KGet 1.9 ou anterior limpa os links já guardados.** Na primeira vez que o KGet 1.10 abre o histórico,
+ele remove os segredos dos links antigos no `history.db`, no que sobrou do `history.json` (`history.json.bak`,
+`history.json.corrupt`), nos downloads concluídos e no log do daemon, e nos comandos digitados no modo interativo
+(`repl_history.txt`). **Os downloads que falharam ou foram cancelados também são limpos**, se estiverem só no
+histórico: para tentar de novo, copie o link do site. Só o que ainda está em uma fila mantém o link. **Isso não tem
+volta**, e não fica cópia, porque a cópia teria os segredos. O KGet avisa uma vez quantos links limpou.
+
+Para manter os links inteiros, desligue a opção **antes de atualizar**. O KGet 1.9 não tem um comando para isso:
+
+1. Feche o KGet e pare o daemon (`kget daemon stop`).
+2. Abra o `config.json` (crie se não existir) e coloque `"privacy": {"hide_link_secrets": false}` nele:
+   - macOS: `~/Library/Application Support/kget/config.json`
+   - Linux: `~/.config/kget/config.json`
+   - Windows: `%APPDATA%\kget\config.json`
+
+   ```json
+   {
+     "privacy": {"hide_link_secrets": false}
+   }
+   ```
+
+   Se o arquivo já tiver configurações, acrescente só a linha `"privacy"` dentro das chaves de fora, com uma vírgula
+   entre ela e a próxima configuração. Copie os nomes exatamente. Se o KGet achar um nome parecido, ou este no lugar
+   errado, não limpa nada até você corrigir, e o `kget config privacy` avisa.
+3. Atualize logo em seguida, sem usar o KGet 1.9 de novo: ele não conhece essa opção, e o `--save-config` ou o
+   `config set` do modo interativo regravam o arquivo sem ela.
+
+Com o KGet 1.10 instalado:
+
+```bash
+kget config set privacy.hide_link_secrets false   # guarda os links inteiros daqui em diante
+kget config set privacy.hide_link_secrets true    # volta a esconder; limpa também os guardados nesse meio-tempo
+kget config privacy                               # a opção e quantos links antigos foram limpos
+```
+
+Usuário e senha antes do host (`https://usuario:senha@host/`) nunca são mostrados nem ficam no histórico, com qualquer
+valor da opção. O segredo é reconhecido pelo nome do parâmetro: um que esteja no caminho do link, ou num parâmetro com
+nome incomum, não é escondido. Um link dentro de um parâmetro também é examinado, mas não um sem `/` ou codificado duas
+vezes. Um `key` que é nome de arquivo (`key=pub/a.iso`) continua. Um histórico danificado que o KGet separou
+(`history.db.corrupt`) não é limpo.
 
 ### HTTP/2 e HTTP/3
 
@@ -349,6 +453,7 @@ mensagem clara. Downloads Metalink buscam chunks de todos os mirrors ao mesmo te
 ```bash
 kget daemon                          # inicia o daemon em segundo plano (--foreground para ficar em primeiro plano)
 kget queue add -a https://example.com/grande.iso --wait   # enfileira um download e acompanha
+kget queue add --glob "https://example.com/parte[01-20].zip"   # um job por URL do padrão
 kget queue add https://example.com/grande.iso --at "03:00"   # começa às 03:00, mesmo com o terminal fechado
 kget queue throttle on --limit 500K   # rede limitada: limita a fila inteira (--pause pausa; off volta aos perfis)
 kget queue when-done shutdown        # desliga quando a fila terminar (sleep, command "<cmd>", off, cancel; --always)
@@ -373,7 +478,7 @@ claude mcp add kget -- kget mcp --root ~/Downloads/agente # restringe o agente a
 
 `kget mcp` fala o Model Context Protocol em stdin/stdout. Ferramentas: `download`, `download_status`,
 `list_downloads`, `cancel_download`, `pause_download`, `resume_download`, `search_history`, `verify_checksum`,
-`get_config`. Toda gravação (e todo arquivo lido por `verify_checksum`) fica dentro de `--root` (padrão: o diretório
+`preview_zip`, `get_config`. Toda gravação (e todo arquivo lido por `verify_checksum` ou `preview_zip`) fica dentro de `--root` (padrão: o diretório
 de downloads do daemon). Usa o daemon em execução, então os downloads sobrevivem à sessão do agente
 (`--start-daemon` inicia um; `--no-daemon` mantém tudo no próprio processo).
 
@@ -384,6 +489,10 @@ cards e veja o histórico, as regras e as configurações. Ele faz login em serv
 keychain do sistema), lista de novo os downloads inacabados depois de reiniciar e usa o daemon quando ele está
 rodando. Instale pelo `.msi` do Windows, pelo `.deb` ou AppImage do Linux, ou pelos executáveis `-gui` simples do
 release. O [guia do app de desktop](DESKTOP.pt-BR.md) explica cada parte dele.
+
+| Escuro | Claro |
+|---|---|
+| ![O app de desktop com downloads em andamento, tema escuro](../docs/images/desktop-main-dark.png) | ![A mesma janela no tema claro](../docs/images/desktop-main-light.png) |
 
 ### Interface de terminal
 
@@ -397,6 +506,10 @@ Teclas: `a` adiciona URL, `p`/Espaço pausa ou retoma, `c` cancela, `r` tenta de
 `1`/`2` fila ou histórico, `/` busca no histórico, `f` filtra por status, `?` ajuda, `q` sai. Incluída nos builds
 padrão (feature `tui`).
 
+Um padrão como `https://example.com/f[01-10].zip` ou `{a,b}.zip` (veja `--glob`) pede confirmação antes de adicionar
+todos os links; `t` adiciona o texto como um link só. `z` lista os arquivos dentro do ZIP selecionado sem baixá-lo, e
+Tab faz o mesmo com o link que está sendo digitado.
+
 ### Extensão de navegador
 
 ```bash
@@ -407,7 +520,7 @@ kget native-host uninstall
 
 Depois carregue `browser-extension/` como extensão sem empacotamento (Chrome, Edge, Brave, Chromium) ou como
 complemento temporário (Firefox 128+). Ela adiciona "Download with KGet" ao menu de contexto, um popup com progresso
-ao vivo e interceptação opcional dos downloads do navegador. Os downloads passam pelo daemon (iniciado
+ao vivo e, opcionalmente, interceptação dos downloads do navegador e detecção de mídia. Os downloads passam pelo daemon (iniciado
 automaticamente). Veja [browser-extension/README.md](../browser-extension/README.md).
 
 ### REPL Interativo
@@ -474,12 +587,14 @@ Rode `kget --help` para a lista completa.
 | `--save-credentials` | Salva no chaveiro as senhas usadas por este download |
 | `--credentials <ação> [alvo]` | `list`, `status`, `add <alvo>`, `delete <alvo>` |
 | `-H, --header "Nome: Valor"` | Header HTTP extra (repetível) |
+| `--no-auto-referer` | Não envia a origem da URL como `Referer` nos downloads HTTP e no `--preview-zip`; config: `optimization.auto_referer` |
 | `--sha256 <hash>` | Verificar SHA-256 após download |
 | `--checksum <alg:hex>` | Verificar com sha256, sha512, sha1, md5 ou blake3 |
 | `--checksum-url <url>` | Verificar contra um arquivo de checksums (GNU, BSD ou só hash) |
 | `--extract` | Auto-extrair arquivos após download |
 | `--at "HH:MM"` | Agendar download para horário local específico |
 | `--batch <arquivo\|->` | Baixar todas as URLs de um arquivo (ou stdin) |
+| `--glob` | Expande `[01-10]`, `[a-z]`, `[1-9:2]`, `{us,eu}` em URLs http/https/ftp/sftp (no máximo 10000; `\[` é literal; `-O` passa a ser um diretório) |
 | `-j, --jobs <n>` | Downloads simultâneos no modo lote; arquivos por vez em `hf://`/`ollama://` (padrão 4) |
 | `--include`, `--exclude <glob>` | `hf://`: só / pula arquivos que casam (repetível) |
 | `--revision <rev>` | `hf://`: branch, tag ou commit |
@@ -487,18 +602,20 @@ Rode `kget --help` para a lista completa.
 | `-t, --torrent` | Força torrent |
 | `--list-files` | Torrent: lista numerada de arquivos e sai (`torrent-native`) |
 | `--remux <formato>` | Copia um arquivo de mídia local para outro contêiner com ffmpeg, sem recodificar, mantendo todas as faixas (`-O` define a saída; `--no-clobber` preserva uma existente) |
+| `--expand-url` | Mostra as URLs que um padrão do `--glob` representa, sem baixar (com `--jsonl`, um evento `url_list` que também traz o caminho de cada arquivo). O usuário e a senha da URL aparecem: não guarde a saída em logs |
+| `--preview-zip` | Lista os arquivos de um ZIP remoto ou local sem baixá-lo (exige `Range` HTTP para arquivos acima de 8 MiB; respeita `-H`, proxy e `--timeout`; com `--jsonl`, um evento `zip_preview`) |
 | `--select <lista>`, `--select-glob <padrão>` | Torrent: baixa só alguns arquivos (repetível) |
 | `--seed-ratio <r>`, `--seed-time <d>` | Torrent: continua semeando até um ratio / por um tempo (`30m`, `2h`) |
-| `--max-peers`, `--max-seeds`, `--torrent-port`, `--no-dht` | Ajustes do cliente torrent |
+| `--max-peers`, `--max-seeds`, `--torrent-port`, `--no-dht` | Ajustes do cliente torrent; `--max-peers` vale por torrent (padrão: 128). `--save-config` salva o valor em `peer_limit`, que vence um `max_peers` editado à mão |
 | `--organize`, `--no-organize` | Aplica (ou ignora) as regras inteligentes neste download |
 | `--rules <ação> …` | `list`, `test <url>`, `add chave=valor…`, `remove <nome>`, `enable\|disable [nome\|builtins]`, `suggest` (`--ai`, `--apply`) |
 | `--tag <tag>` | Tag gravada no histórico (repetível); com `--history`: filtra por tag |
 | `--duplicates <política>` | Já baixado: `skip`, `ask`, `download`, `link` |
 | `--dedupe` | Cria hard link para conteúdo idêntico já presente no histórico |
-| `--via-daemon` | Roda o download pelo daemon em segundo plano |
+| `--via-daemon` | Roda o download pelo daemon em segundo plano (com `--glob`, um job por URL) |
 | `--doctor` | Imprime diagnósticos e sai |
 | `--check-update` | Diz se há uma versão nova do KGet (consulta o GitHub, no máximo 3 s; com `--jsonl`, um evento `update`) |
-| `update [--check]` | Atualiza o KGet do jeito que ele foi instalado (Homebrew, Scoop, winget/.msi, cargo, .deb, AppImage, app do macOS ou binário solto), conferindo o SHA256 de cada arquivo; `--check` só mostra os passos |
+| `update [--check] [--yes]` | Atualiza o KGet do jeito que ele foi instalado (Homebrew, Scoop, winget/.msi, cargo, .deb, AppImage, app do macOS ou binário solto), conferindo o SHA256 de cada arquivo; `--check` só mostra os passos; `--yes` troca um binário solto sem perguntar (obrigatório sem terminal ou com `--jsonl`) |
 | `--ftp`, `--sftp`, `--webdav` | Força FTP / SFTP / WebDAV |
 | `--ytdlp` | Rotear pelo yt-dlp (auto-detectado para sites de vídeo) |
 | `--quality <q>` | Qualidade yt-dlp: `best`, `1080p`, `720p`, `480p`, `360p`, `audio` |
@@ -512,6 +629,8 @@ Rode `kget --help` para a lista completa.
 | Subcomando | Descrição |
 |------------|-----------|
 | `kget daemon [--foreground] [status\|stop]` | Daemon de downloads em segundo plano |
+| `kget config set CHAVE VALOR [--json]` | Grava `daemon.download_dir`, `ytdlp_path`, `bandwidth.limit` (a fila toda), `optimization.auto_referer` ou `privacy.hide_link_secrets` (`true` ou `false`) no `config.json` e avisa o daemon em execução |
+| `kget config privacy [--seen QUANTOS] [--json]` | Se os [segredos em links](#segredos-em-links) são escondidos, e quantos links antigos perderam o seu |
 | `kget queue add\|list\|status\|cancel\|pause\|resume\|rm\|watch` | Gerencia a fila do daemon |
 | `kget mcp [--root DIR]` | Servidor MCP para agentes de IA (stdio) |
 | `kget tui [--daemon\|--local]` | Interface de terminal |
@@ -525,7 +644,7 @@ O KGet também é uma biblioteca Rust reutilizável. Adicione ao seu projeto:
 
 ```toml
 [dependencies]
-Kget = "1.9.1"
+Kget = "1.10.0"
 ```
 
 ### API Builder (recomendada)
@@ -600,8 +719,8 @@ Os binários de Linux e Windows são compilados no GitHub Actions; veja o [CONTR
 
 | Flag | Padrão | Adiciona |
 |------|--------|----------|
-| `keychain` | ✅ | Senhas salvas no chaveiro do sistema (Rust puro) |
-| `tui` | ✅ | Interface de terminal `kget tui` (ratatui, Rust puro) |
+| `keychain` | Sim | Senhas salvas no chaveiro do sistema (Rust puro) |
+| `tui` | Sim | Interface de terminal `kget tui` (ratatui, Rust puro) |
 | `gui` | | GUI egui, `torrent-native`, notificações |
 | `torrent-native` | | Cliente BitTorrent embutido (librqbit): seleção de arquivos, seed, estatísticas do swarm |
 | `torrent-transmission` | | Cliente RPC do Transmission |
@@ -628,9 +747,9 @@ cargo fuzz run url                  # fuzzing (cargo-fuzz, nightly; veja fuzz/)
 
 | Plataforma | CLI / TUI / daemon | GUI egui | App Nativo | Extensão de navegador |
 |------------|--------------------|----------|------------|-----------------------|
-| macOS | ✅ | ✅ | ✅ SwiftUI DMG | ✅ Navegadores Chromium, Firefox |
-| Linux | ✅ | ✅ | — | ✅ Navegadores Chromium, Firefox |
-| Windows | ✅ | ✅ | — | ✅ Navegadores Chromium, Firefox |
+| macOS | Sim | Sim | SwiftUI DMG | Navegadores Chromium, Firefox |
+| Linux | Sim | Sim | — | Navegadores Chromium, Firefox |
+| Windows | Sim | Sim | — | Navegadores Chromium, Firefox |
 
 ---
 
@@ -647,6 +766,11 @@ cargo fuzz run url                  # fuzzing (cargo-fuzz, nightly; veja fuzz/)
 - [Dev.to](https://dev.to/davimf7221/kelpsget-v014-modern-download-manager-in-rust-4b9f)
 - [r/rust](https://www.reddit.com/r/rust/comments/1kt69vh/after_5_months_of_development_i_finally_released/)
 - [PitchHut](https://www.pitchhut.com/project/kelpsget)
+
+## Contribuidores
+
+Obrigado a todos que já contribuíram com o KGet, entre eles [Zaick99](https://github.com/Zaick99),
+[yehia2amer](https://github.com/yehia2amer) e [gladson](https://github.com/gladson). O [CONTRIBUTORS.md](../CONTRIBUTORS.md) mostra o que cada pessoa trouxe.
 
 ## Licença
 

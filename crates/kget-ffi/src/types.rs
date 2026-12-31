@@ -6,7 +6,7 @@
 //! change for Swift/Kotlin callers, so keep these types small and stable.
 
 use kget::checksum::ChecksumAlgorithm;
-use kget::events::{JsonEvent, Phase, TorrentStats};
+use kget::events::{JsonEvent, Phase, TorrentStall, TorrentStats};
 use kget::jobs::{DownloadState, JobError, JobEvent, JobInfo, JobProgress};
 use kget::queue::{EntryStatus, HistoryEntry, HistoryQuery, HistorySort};
 use kget::runner::{self, DownloadJob};
@@ -462,6 +462,37 @@ pub struct TorrentStatsRecord {
     pub files_selected: Option<u64>,
     pub files_total: Option<u64>,
     pub trackers: Vec<TrackerRecord>,
+    /// Why nothing comes (`None` while data comes)
+    pub stall: Option<TorrentStallReason>,
+    /// Seconds without data
+    pub stalled_secs: Option<u64>,
+}
+
+/// Why a torrent receives nothing (mirrors `kget::events::TorrentStall`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum TorrentStallReason {
+    /// Nobody sent the file list of the magnet link yet
+    Metadata,
+    /// No peers found
+    NoPeers,
+    /// Peers are known, but none is connected
+    Unreachable,
+    /// Peers are connected, but none sends data
+    Waiting,
+    /// A reason of a newer KGet
+    Unknown,
+}
+
+impl From<TorrentStall> for TorrentStallReason {
+    fn from(s: TorrentStall) -> Self {
+        match s {
+            TorrentStall::Metadata => Self::Metadata,
+            TorrentStall::NoPeers => Self::NoPeers,
+            TorrentStall::Unreachable => Self::Unreachable,
+            TorrentStall::Waiting => Self::Waiting,
+            TorrentStall::Unknown => Self::Unknown,
+        }
+    }
 }
 
 impl From<TorrentStats> for TorrentStatsRecord {
@@ -484,6 +515,8 @@ impl From<TorrentStats> for TorrentStatsRecord {
             seed_time_limit_secs: s.seed_time_limit_secs,
             files_selected: s.files_selected.map(|n| n as u64),
             files_total: s.files_total.map(|n| n as u64),
+            stall: s.stall.map(Into::into),
+            stalled_secs: s.stalled_secs,
             trackers: s
                 .trackers
                 .into_iter()
@@ -814,7 +847,7 @@ fn download_event(id: u64, event: JsonEvent) -> JobEventRecord {
             existing_id,
             sha256,
         },
-        JsonEvent::Saved { path, bytes } => JobEventRecord::Saved { id, path, bytes },
+        JsonEvent::Saved { path, bytes, .. } => JobEventRecord::Saved { id, path, bytes },
         JsonEvent::RuleCommand {
             rule,
             program,

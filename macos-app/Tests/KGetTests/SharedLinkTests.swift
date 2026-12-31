@@ -2,7 +2,7 @@ import XCTest
 @testable import KGetShareLink
 
 /// Share > KGet: the shared item may come in several forms (KGE-114).
-final class SharedLinkTests: XCTestCase {
+final class SharedLinkTests: KGetTestCase {
     private let link = "https://example.com/files/a.iso?x=1&y=2"
 
     func testEveryFormOfASharedURLGivesTheLink() throws {

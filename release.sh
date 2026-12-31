@@ -124,6 +124,21 @@ check_changelog_fragments() {
     fi
 }
 
+# SECURITY.md promises fixes for the newest minor version only, so the row of
+# the one about to ship has to say so: "| 1.9.x | Yes |".
+check_supported_version() {
+    local minor="${VERSION%.*}.x"
+    if awk -F'|' -v minor="$minor" '
+        { gsub(/[[:space:]]/, "") }
+        $2 == minor && $3 == "Yes" { found = 1 }
+        END { exit !found }
+    ' SECURITY.md; then
+        ok "SECURITY.md lists ${minor} as supported"
+    else
+        problem "SECURITY.md does not list ${minor} as supported; update its table in the version-bump PR"
+    fi
+}
+
 check_version_files() {
     local plist key file stale
     check_version crates/kget-ffi/Cargo.toml "$(cargo_version crates/kget-ffi/Cargo.toml)"
@@ -148,6 +163,7 @@ check_version_files() {
         problem "CHANGELOG.md has no notes under '## [${VERSION}]'"
     fi
     check_changelog_fragments
+    check_supported_version
 
     # Visible version in the docs: worth fixing, but it does not break a release.
     for file in README.md translations/README.*.md; do
@@ -230,6 +246,24 @@ check_github() {
     fi
 }
 
+# Reminder only: every merged pull request from someone else should be linked
+# in CONTRIBUTORS.md.
+check_credits() {
+    local prs number login missing=0
+    if ! prs=$(gh pr list -R "$REPO" --state merged --limit 1000 --json number,author \
+        --jq '.[] | select((.author.is_bot | not) and .author.login != "'"${REPO%%/*}"'") | "\(.number) \(.author.login)"'); then
+        warn "Could not read the merged pull requests to check CONTRIBUTORS.md"
+        return
+    fi
+    while read -r number login; do
+        [ -n "$number" ] || continue
+        grep -qF "/pull/${number})" CONTRIBUTORS.md && continue
+        warn "PR #${number} by ${login} is not credited in CONTRIBUTORS.md"
+        missing=1
+    done <<< "$prs"
+    [ "$missing" = 1 ] || ok "CONTRIBUTORS.md credits every merged outside pull request"
+}
+
 check_crates_io() {
     local status
     # Anything but a clear "not found" counts as a failure.
@@ -276,6 +310,7 @@ info "Checking KGet ${VERSION}"
 check_version_files
 check_git
 check_github
+check_credits
 check_crates_io
 [ "$PROBLEMS" -eq 0 ] || die "${PROBLEMS} check(s) failed; nothing was started"
 
@@ -288,7 +323,7 @@ if $DRY_RUN; then
 fi
 
 echo
-echo "This publishes KGet ${VERSION} from ${HEAD_SHA}: GitHub release, crates.io and Homebrew tap."
+echo "This publishes KGet ${VERSION} from ${HEAD_SHA}: GitHub release, crates.io, Homebrew tap and Scoop bucket."
 echo "A version published to crates.io cannot be replaced."
 printf "Type '%s' to start the Release workflow: " "$VERSION"
 read -r answer || answer=""
