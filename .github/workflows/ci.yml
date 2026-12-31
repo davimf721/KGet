@@ -147,8 +147,9 @@ jobs:
         timeout-minutes: 15
         shell: pwsh
         run: ./scripts/test-windows-installer.ps1 -Msi installer/KGet-ci.msi -UpgradeMsi installer/KGet-ci-9.9.9.msi -UpgradeVersion 9.9.9 -LogDir "$env:RUNNER_TEMP/msiexec-logs"
+      # Also when the job reaches its limit, which counts as cancelled.
       - name: Keep the msiexec logs
-        if: failure() && runner.os == 'Windows'
+        if: (failure() || cancelled()) && runner.os == 'Windows'
         uses: actions/upload-artifact@v4
         with:
           name: msiexec-logs-${{ github.run_attempt }}
