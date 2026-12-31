@@ -351,7 +351,7 @@ jobs:
         timeout-minutes: 10
         env:
           DEBIAN_FRONTEND: noninteractive
-          OLD: "1.9.3"
+          OLD: "1.10.0"
         run: |
           apt-get install -y --no-install-recommends gnome-keyring python3
           mkdir -p "$RUNNER_TEMP/old" && cd "$RUNNER_TEMP/old"
