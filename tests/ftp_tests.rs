@@ -438,6 +438,36 @@ fn ftp_rename_without_the_queue_keeps_the_file_that_is_there() {
     assert!(!part.exists());
 }
 
+/// KGE-178: the complete file is still a `.part` while it is checked.
+#[test]
+fn ftp_killed_during_the_checksum_only_checks_again() {
+    let server = FtpServer::start(payload(), None);
+    let dir = TempDir::new().unwrap();
+    let out = dir.path().join("file.bin");
+    let url = server.url("file.bin");
+    common::kill_during_the_checksum(&url, &out, &["-c"]);
+    let sum = {
+        use sha2::Digest;
+        format!("sha256:{}", hex::encode(sha2::Sha256::digest(&*payload())))
+    };
+    let again = common::command()
+        .args(["-c", "-q", "--checksum", &sum, "-O"])
+        .arg(&out)
+        .arg(&url)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&again.stderr);
+    assert!(again.status.success(), "{stderr}");
+    assert!(std::fs::read(&out).unwrap() == *payload());
+    let offsets = server.offsets();
+    assert!(
+        offsets[1..].iter().all(|from| *from == SIZE as u64),
+        "downloaded again: {offsets:?}"
+    );
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
 #[test]
 fn ftp_cancel_stops_mid_file_and_keeps_the_partial_file() {
     let server = FtpServer::start(payload(), None);

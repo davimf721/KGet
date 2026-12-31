@@ -345,24 +345,30 @@ jobs:
         env:
           LIBGL_ALWAYS_SOFTWARE: "1"
         run: dbus-run-session -- xvfb-run -a -s "-screen 0 1280x1024x24" bash scripts/gui-smoke-test.sh target/debug/kget-gui
-      # A password saved by the last release must still be found, and the other
-      # way round, in a real keychain (GNOME Keyring).
-      - name: Saved passwords (GNOME Keyring, with the last release)
+      # A password saved by an older release must still be found, and the other
+      # way round, in a real keychain (GNOME Keyring). 1.9.3 is the last one that
+      # saves with zbus-secret-service-keyring-store 1; 1.10.0 has version 2.
+      - name: Saved passwords (GNOME Keyring, with older releases)
         timeout-minutes: 10
         env:
           DEBIAN_FRONTEND: noninteractive
-          OLD: "1.9.3"
+          OLD_VERSIONS: "1.9.3 1.10.0"
         run: |
           apt-get install -y --no-install-recommends gnome-keyring python3
           mkdir -p "$RUNNER_TEMP/old" && cd "$RUNNER_TEMP/old"
-          for f in "kget-$OLD-linux-x64" "SHA256SUMS-$OLD.txt"; do
-            curl -fsSL --retry 3 -O "https://github.com/davimf721/KGet/releases/download/v$OLD/$f"
+          for old in $OLD_VERSIONS; do
+            for f in "kget-$old-linux-x64" "SHA256SUMS-$old.txt"; do
+              curl -fsSL --retry 3 -O "https://github.com/davimf721/KGet/releases/download/v$old/$f"
+            done
+            sha256sum --check --ignore-missing "SHA256SUMS-$old.txt"
+            chmod +x "kget-$old-linux-x64"
           done
-          sha256sum --check --ignore-missing "SHA256SUMS-$OLD.txt"
-          chmod +x "kget-$OLD-linux-x64"
           cd "$GITHUB_WORKSPACE"
           cargo build --locked --bin kget
-          dbus-run-session -- python3 -B scripts/test-keychain-linux.py target/debug/kget "$RUNNER_TEMP/old/kget-$OLD-linux-x64"
+          for old in $OLD_VERSIONS; do
+            echo "== with $old"
+            dbus-run-session -- python3 -B scripts/test-keychain-linux.py target/debug/kget "$RUNNER_TEMP/old/kget-$old-linux-x64"
+          done
       # The release builds the same packages from release binaries; debug ones
       # are enough to check how they install.
       - name: Linux packages (.deb, AppImage)

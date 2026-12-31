@@ -16,6 +16,7 @@ commands and events instead of reimplementing download behavior.
 | `src/advanced_download.rs` | Resumable multi-connection HTTP downloader (`AdvancedDownloader`); splits the file into byte ranges and downloads them as tokio tasks with async reqwest on a shared runtime; idle connections split the range that would finish last; several mirrors at once; global `TokenBucket` throttle; `ResumePolicy` enum |
 | `src/builder.rs` | `DownloadBuilder` + `BatchBuilder` — fluent entry points (`kget::builder()`, `kget::batch()`); `.download()`, `.spawn()`, `.download_to_bytes()`, `.download_async()`; `BatchBuilder::download_all` runs on a rayon pool |
 | `src/runner.rs` | `run_job(DownloadJob, RunContext, Reporter)` — the dispatcher behind every frontend: protocol, resume, checksum, smart rules, history, extraction; `--batch` runs on a rayon pool (with `builder.rs`, the only direct uses of rayon) |
+| `src/place.rs` | Gives a complete `.part` its final name without covering a file that another program puts there at that moment (exclusive rename or swap of each system, and a reserved name where the disk has neither). `FinalName::save` in `runner.rs` is the only caller: every single-file engine saves through it. Only the download itself is ever called `<name>.part`, also if KGet is killed there: a file on its way out is `.kget-<id>.swap`, which the next job for that name removes or gives a visible name back |
 | `src/jobs.rs` | `JobManager` — in-process download queue with bounded concurrency, pause/resume and `JobEvent` subscribers |
 | `src/daemon/` | Background daemon: serves a `JobManager` over a local socket, persistent queue, client (see below) |
 | `src/mcp/` | MCP server for AI agents (see below) |
@@ -159,7 +160,7 @@ event also has the `url` it belongs to.
 | `torrent_stats` | peers, speeds, `ratio`, `seeding`, trackers, `stall` and `stalled_secs` (why nothing comes) | Swarm statistics, about once per second (one event only while the files on disk are checked) |
 | `rule` | `name`, `output`, `tags` | A smart rule matched (before `started`) |
 | `duplicate` | `kind` (`url` \| `content`), `action`, `path`, `existing_id`, `sha256` | The download duplicates an earlier one |
-| `phase` | `phase` (`verifying` \| `extracting`), `algorithm` (verifying only) | Post-transfer phase started |
+| `phase` | `phase` (`verifying` \| `extracting`), `algorithm` (verifying only) | Post-transfer phase started. HTTP, WebDAV, FTP and SFTP check the file while it is still `<file>.part`; the final path exists from `saved` on (from `extracting` with `--extract`) |
 | `verified` | `algorithm`, `hash`, `ok` | Checksum result |
 | `saved` | `path`, `bytes` | File in its final location |
 | `completed` | — | Job succeeded |

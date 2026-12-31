@@ -12,6 +12,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use wiremock::matchers::{method, path};
@@ -19,8 +20,24 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const VERSION: &str = "99.0.0";
 
+/// Starts one program at a time. macOS cannot create a pipe that is closed in
+/// other programs from the start: Rust marks it right after. A program that
+/// another test starts in between keeps the stdin of an update open, and the
+/// update does not see that it was cancelled.
+fn spawn(command: &mut Command) -> Child {
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    command.spawn().unwrap()
+}
+
 fn run(program: &str, args: &[&str]) {
-    let out = Command::new(program).args(args).output().unwrap();
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let out = spawn(&mut command).wait_with_output().unwrap();
     assert!(
         out.status.success(),
         "{program} {args:?}: {}",
@@ -145,7 +162,7 @@ impl Fixture {
 
     fn open_the_app(&self) -> Killed {
         let app = self.app.join("Contents/MacOS/KGet");
-        Killed(Command::new(app).spawn().unwrap())
+        Killed(spawn(&mut Command::new(app)))
     }
 
     fn update(&self, app_pid: u32) -> Killed {
@@ -154,7 +171,7 @@ impl Fixture {
             .arg(app_pid.to_string())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped());
-        Killed(c.spawn().unwrap())
+        Killed(spawn(&mut c))
     }
 
     fn installed_version(&self) -> String {
@@ -212,13 +229,11 @@ fn names(events: &[Value]) -> Vec<&str> {
 async fn the_open_app_is_replaced_once_it_quits_and_opened_again() {
     let f = Fixture::new(|h| h).await;
     let mut app = f.open_the_app();
-    let mut daemon = Killed(
+    let mut daemon = Killed(spawn(
         f.command(&f.app.join("Contents/MacOS/kget-bin"))
             .args(["daemon", "--foreground"])
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
+            .stderr(Stdio::null()),
+    ));
     let socket = f.root.path().join("config/daemon.sock");
     let deadline = Instant::now() + Duration::from_secs(40);
     while !socket.exists() {
@@ -307,7 +322,7 @@ async fn says_when_the_app_cannot_be_replaced_where_it_is() {
         .args(["update", "--jsonl", "--wait-pid", "1"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped());
-    let events = Killed(c.spawn().unwrap()).events("");
+    let events = Killed(spawn(&mut c)).events("");
     assert_eq!(events[0]["code"], "update_not_app", "{events:?}");
 }
 

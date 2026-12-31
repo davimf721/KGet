@@ -11,8 +11,11 @@
 //! 1. `KGET_YTDLP_PATH` (explicit path, highest priority)
 //! 2. `ytdlp_path` in `config.json`
 //! 3. every directory of `PATH`
-//! 4. `/opt/homebrew/bin`, `/usr/local/bin`, `/opt/local/bin`,
-//!    `~/.local/bin` and `~/Library/Python/*/bin`
+//! 4. on macOS and Linux: `/opt/homebrew/bin`, `/usr/local/bin`,
+//!    `/opt/local/bin`, `~/.local/bin` and `~/Library/Python/*/bin`;
+//!    on Windows: the folders of winget, Scoop, Chocolatey, pipx and
+//!    `pip --user`, because an app that was open during the installation
+//!    keeps the old `PATH`
 //!
 //! The search runs no external process and its result is cached.
 //!
@@ -43,6 +46,7 @@ const CANDIDATES: &[&str] = if cfg!(windows) {
     &["yt-dlp", "youtube-dl"]
 };
 
+#[cfg(not(windows))]
 const FALLBACK_DIRS: &[&str] = &["/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin"];
 
 /// Known video platform URL patterns.
@@ -85,23 +89,95 @@ fn is_executable(p: &Path) -> bool {
     }
 }
 
+/// Common install locations outside `PATH`.
+#[cfg(not(windows))]
+fn fallback_dirs() -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = FALLBACK_DIRS.iter().map(PathBuf::from).collect();
+    if let Some(home) = dirs::home_dir() {
+        // pipx / pip --user (Linux and macOS)
+        out.push(home.join(".local/bin"));
+        // pip --user on macOS: ~/Library/Python/3.x/bin
+        out.extend(subdirs(&home.join("Library/Python")).map(|d| d.join("bin")));
+    }
+    out
+}
+
+/// Common install locations outside `PATH`.
+#[cfg(windows)]
+fn fallback_dirs() -> Vec<PathBuf> {
+    windows_fallback_dirs(dirs::home_dir(), |name| {
+        std::env::var_os(name)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    })
+}
+
+/// The Windows install locations, with the home folder and the environment
+/// passed in.
+///
+/// A folder directly under `C:\ProgramData` is never guessed: any user of the
+/// computer can create one there and put a program in it. The shared folders
+/// of Scoop and Chocolatey count only when their variables name them.
+#[cfg(windows)]
+fn windows_fallback_dirs(
+    home: Option<PathBuf>,
+    var: impl Fn(&str) -> Option<PathBuf>,
+) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Some(local) = var("LOCALAPPDATA") {
+        let winget = local.join("Microsoft").join("WinGet");
+        out.push(winget.join("Links"));
+        // Where winget may not create links, the program stays in its package
+        // folder: yt-dlp.yt-dlp_*\yt-dlp.exe, yt-dlp.FFmpeg_*\ffmpeg-*\bin.
+        for package in subdirs(&winget.join("Packages")) {
+            let ours = package
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with("yt-dlp."));
+            if ours {
+                out.extend(subdirs(&package).map(|d| d.join("bin")));
+                out.push(package);
+            }
+        }
+    }
+    if let Some(files) = var("ProgramFiles") {
+        out.push(files.join("WinGet").join("Links"));
+    }
+    if let Some(scoop) = var("SCOOP").or_else(|| home.as_ref().map(|h| h.join("scoop"))) {
+        out.push(scoop.join("shims"));
+    }
+    if let Some(scoop) = var("SCOOP_GLOBAL") {
+        out.push(scoop.join("shims"));
+    }
+    if let Some(choco) = var("ChocolateyInstall") {
+        out.push(choco.join("bin"));
+    }
+    if let Some(home) = home {
+        // pipx
+        out.push(home.join(".local").join("bin"));
+    }
+    if let Some(roaming) = var("APPDATA") {
+        // pip --user: %APPDATA%\Python\Python3xx\Scripts
+        out.extend(subdirs(&roaming.join("Python")).map(|d| d.join("Scripts")));
+    }
+    out
+}
+
+/// The entries of `dir`; none if it cannot be read.
+fn subdirs(dir: &Path) -> impl Iterator<Item = PathBuf> {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+}
+
 /// Directories searched, in order: `PATH`, then common install locations.
 pub fn ytdlp_search_dirs() -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = std::env::var_os("PATH")
         .map(|p| std::env::split_paths(&p).collect())
         .unwrap_or_default();
 
-    out.extend(FALLBACK_DIRS.iter().map(PathBuf::from));
-    if let Some(home) = dirs::home_dir() {
-        // pipx / pip --user (Linux and macOS)
-        out.push(home.join(".local/bin"));
-        // pip --user on macOS: ~/Library/Python/3.x/bin
-        if let Ok(rd) = std::fs::read_dir(home.join("Library/Python")) {
-            for e in rd.flatten() {
-                out.push(e.path().join("bin"));
-            }
-        }
-    }
+    out.extend(fallback_dirs());
     let mut seen = std::collections::HashSet::new();
     out.retain(|d| !d.as_os_str().is_empty() && seen.insert(d.clone()));
     out
@@ -224,19 +300,33 @@ pub fn ytdlp_binary() -> Option<String> {
     CACHE.get_or_init(locate_ytdlp).clone()
 }
 
+/// How to install yt-dlp on this platform.
+pub const YTDLP_INSTALL_HINT: &str = if cfg!(windows) {
+    "winget install yt-dlp.yt-dlp, or: scoop install yt-dlp"
+} else if cfg!(target_os = "macos") {
+    "brew install yt-dlp, or: pipx install yt-dlp"
+} else {
+    "pipx install yt-dlp, or your distribution's package manager"
+};
+
 /// Error message listing the searched locations and how to fix it.
 pub fn ytdlp_not_found_message() -> String {
-    let extra = [
-        "/opt/homebrew/bin",
-        "/usr/local/bin",
-        "/opt/local/bin",
-        "~/.local/bin",
-    ];
+    let (searched, example) = if cfg!(windows) {
+        (
+            " the folders of winget, Scoop, Chocolatey, pipx and pip",
+            r"C:\path\to\yt-dlp.exe",
+        )
+    } else {
+        (
+            ": /opt/homebrew/bin, /usr/local/bin, /opt/local/bin, ~/.local/bin",
+            "/path/to/yt-dlp",
+        )
+    };
     format!(
-        "yt-dlp not found. Searched PATH and: {}\n\
-         Install with: brew install yt-dlp  (or: pipx install yt-dlp)\n\
-         Or set {YTDLP_PATH_ENV}=/path/to/yt-dlp",
-        extra.join(", ")
+        "yt-dlp not found. Searched PATH and{searched}\n\
+         Install with: {YTDLP_INSTALL_HINT}\n\
+         Or set {YTDLP_PATH_ENV}={example}\n\
+         If KGet was already open, restart it afterwards."
     )
 }
 
@@ -623,6 +713,69 @@ mod tests {
             cfg!(target_os = "macos")
         );
         assert_eq!(FFMPEG_INSTALL_HINT.contains("winget"), cfg!(windows));
+    }
+
+    #[test]
+    fn ytdlp_message_fits_the_platform() {
+        let msg = ytdlp_not_found_message();
+        assert!(msg.contains(YTDLP_INSTALL_HINT), "{msg}");
+        assert!(msg.contains(YTDLP_PATH_ENV), "{msg}");
+        assert_eq!(msg.contains("winget"), cfg!(windows), "{msg}");
+        assert_eq!(msg.contains("/opt/homebrew"), !cfg!(windows), "{msg}");
+        assert_eq!(msg.contains("brew install"), cfg!(target_os = "macos"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_install_folders() {
+        let tmp = tempfile::tempdir().unwrap();
+        let t = tmp.path();
+        let packages = t.join(r"local\Microsoft\WinGet\Packages");
+        let ytdlp = packages.join("yt-dlp.yt-dlp_Source");
+        let ffmpeg = packages.join(r"yt-dlp.FFmpeg_Source\ffmpeg-n8\bin");
+        let other = packages.join("Other.Tool_Source");
+        let pip = t.join(r"roaming\Python\Python313\Scripts");
+        for d in [&ytdlp, &ffmpeg, &other, &pip] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let base = |name: &str| match name {
+            "LOCALAPPDATA" => Some(t.join("local")),
+            "APPDATA" => Some(t.join("roaming")),
+            "ProgramFiles" => Some(t.join("files")),
+            "ProgramData" => Some(t.join("data")),
+            _ => None,
+        };
+        let home = t.join("home");
+
+        let dirs = windows_fallback_dirs(Some(home.clone()), base);
+        for d in [
+            t.join(r"local\Microsoft\WinGet\Links"),
+            ytdlp,
+            ffmpeg,
+            t.join(r"files\WinGet\Links"),
+            home.join(r"scoop\shims"),
+            home.join(r".local\bin"),
+            pip,
+        ] {
+            assert!(dirs.contains(&d), "{d:?} missing in {dirs:?}");
+        }
+        assert!(!dirs.contains(&other), "{dirs:?}");
+        // Any user can create folders in ProgramData: nothing is guessed there.
+        assert!(!dirs.iter().any(|d| d.starts_with(t.join("data"))));
+
+        // The variables of Scoop and Chocolatey say where they are.
+        let dirs = windows_fallback_dirs(Some(home.clone()), |name| match name {
+            "SCOOP" => Some(t.join("my-scoop")),
+            "SCOOP_GLOBAL" => Some(t.join("all-scoop")),
+            "ChocolateyInstall" => Some(t.join("choco")),
+            _ => base(name),
+        });
+        for d in [r"my-scoop\shims", r"all-scoop\shims", r"choco\bin"] {
+            assert!(dirs.contains(&t.join(d)), "{d} missing in {dirs:?}");
+        }
+        assert!(!dirs.contains(&home.join(r"scoop\shims")));
+
+        assert!(windows_fallback_dirs(None, |_| None).is_empty());
     }
 
     #[test]

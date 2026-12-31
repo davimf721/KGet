@@ -584,7 +584,7 @@ impl State {
         };
         let mut free = None;
         if foreign || taken(&key, file) {
-            let path = utils::numbered_path(file, |p| taken(&key_of(p), p) || p.exists());
+            let path = utils::numbered_path(file, |p| taken(&key_of(p), p) || utils::is_taken(p));
             key = key_of(&path);
             free = Some(path.to_string_lossy().into_owned());
         }
@@ -1458,7 +1458,6 @@ impl Inner {
         };
         // A panic anywhere in a download fails that job only: the slot is
         // freed and the queue keeps going (state locks recover from poison).
-        let before = std::cell::RefCell::new(None);
         let result = crate::guard::catch(|| {
             #[cfg(test)]
             tests::inject_panic(&job);
@@ -1471,9 +1470,14 @@ impl Inner {
                         .output
                         .as_deref()
                         .is_none_or(crate::download::is_dir_like));
+            let recover = |file: &Path| {
+                let own = (self.lock().jobs.get(&id)).and_then(|e| e.info.replaces.clone());
+                crate::place::recover(file, own.as_deref());
+            };
             let place = |job: &mut DownloadJob| {
                 let file = runner::target_file(job)?;
                 // Not under the lock: the disk may be slow.
+                recover(&file);
                 let folder = utils::real_folder(&file);
                 let there = file_mark(&file);
                 let mut st = self.lock();
@@ -1489,10 +1493,6 @@ impl Inner {
                 let mark = st.jobs.get(&id).and_then(|e| e.info.replaces.clone());
                 drop(st);
                 let file = runner::target_file(job).unwrap_or(file);
-                // Only what the job may replace is given back to it.
-                let own = (mark.clone())
-                    .filter(|own| there.as_deref().is_some_and(|m| is_marked(m, Some(own))));
-                before.replace(Some((file.clone(), own)));
                 let inner = self.clone();
                 let free = Arc::new(move |path: &Path| {
                     let folder = utils::real_folder(path);
@@ -1506,16 +1506,11 @@ impl Inner {
                 })
             };
             let reserve = |path: &Path| {
+                recover(path);
                 let folder = utils::real_folder(path);
                 let there = file_mark(path);
                 let mut st = self.lock();
-                let path = st.reserve(id, path, &folder, there.as_deref(), asked);
-                let mark = st.jobs.get(&id).and_then(|e| e.info.replaces.clone());
-                drop(st);
-                let own =
-                    mark.filter(|own| there.as_deref().is_some_and(|m| is_marked(m, Some(own))));
-                before.replace(Some((path.clone(), own)));
-                path
+                st.reserve(id, path, &folder, there.as_deref(), asked)
             };
             let named = |path: &Path| {
                 let name = path.file_name().unwrap_or_default();
@@ -1530,13 +1525,6 @@ impl Inner {
             runner::run_job_with(&job, &ctx, &reporter, &place, &reserve, &named)
         })
         .unwrap_or_else(|msg| Err(format!("Download thread panicked: {msg}").into()));
-        // The new file failed its checksum and the first one is back.
-        if let (Err(_), Some((file, Some(before)))) = (&result, before.into_inner())
-            && file_mark(&file).is_some_and(|mark| is_marked(&mark, Some(&before)))
-            && let Some(entry) = self.lock().jobs.get_mut(&id)
-        {
-            entry.info.replaces = Some(before);
-        }
         self.finish(id, result);
     }
 

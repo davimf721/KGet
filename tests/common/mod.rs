@@ -69,3 +69,35 @@ pub fn kget() -> Kget {
     });
     Kget(BIN)
 }
+
+/// Kill `kget <args> <url>` while it compares the checksum of the complete
+/// file, which is still `<out>.part` then. The server of the checksum never
+/// answers.
+pub fn kill_during_the_checksum(url: &str, out: &std::path::Path, args: &[&str]) {
+    let sums = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let sum = format!("http://{}/sum", sums.local_addr().unwrap());
+    let mut kget = command()
+        .args(args)
+        .args(["-q", "--checksum-url", &sum, "-O"])
+        .arg(out)
+        .arg(url)
+        .stdin(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    sums.set_nonblocking(true).unwrap();
+    let start = std::time::Instant::now();
+    let asked = loop {
+        if let Ok(asked) = sums.accept() {
+            break asked;
+        }
+        assert_eq!(kget.try_wait().unwrap(), None, "it ended first");
+        assert!(start.elapsed().as_secs() < 60, "no checksum was asked for");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    assert!(!out.exists(), "no final name before the checksum");
+    kget.kill().unwrap();
+    kget.wait().unwrap();
+    drop(asked);
+    assert!(!out.exists());
+    assert!(kget::download::part_path_for(out).exists());
+}

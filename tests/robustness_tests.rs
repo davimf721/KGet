@@ -692,6 +692,45 @@ fn simple_resume_416_with_oversized_part_restarts() {
     assert!(std::fs::read(&out).unwrap() == body);
 }
 
+/// KGE-178: the file is complete and still a `.part` while its checksum is
+/// compared. Run again, it is checked and saved, not downloaded again.
+#[test]
+fn a_download_killed_during_its_checksum_only_checks_again() {
+    let body = pattern(5 * MIB, 21);
+    let sum = {
+        use sha2::Digest;
+        format!("sha256:{}", hex::encode(sha2::Sha256::digest(&body)))
+    };
+    for engine in [&["-c"][..], &["-a"]] {
+        let srv = Server::start(Resource::new(body.clone(), Some("\"v1\""), None));
+        let dir = TempDir::new().unwrap();
+        let out = dir.path().join("f.bin");
+        let url = srv.url("f.bin");
+        common::kill_during_the_checksum(&url, &out, engine);
+        srv.clear_log();
+        let again = common::command()
+            .args(engine)
+            .args(["-q", "--checksum", &sum, "-O"])
+            .arg(&out)
+            .arg(&url)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&again.stderr);
+        assert!(again.status.success(), "{engine:?}: {stderr}");
+        assert!(std::fs::read(&out).unwrap() == body, "{engine:?}");
+        // Plain HTTP asks for what comes after the end, and gets a 416.
+        let after_the_end = format!("bytes={}-", body.len());
+        let ranges = srv.body_ranges();
+        assert!(
+            ranges.iter().all(|r| *r == after_the_end),
+            "{engine:?} downloaded again: {ranges:?}"
+        );
+        let files = std::fs::read_dir(dir.path()).unwrap().count();
+        assert_eq!(files, 1, "{engine:?}: nothing else is left");
+    }
+}
+
 // ── Stalled connections and timeouts ────────────────────────────────────────
 
 #[test]
