@@ -215,8 +215,14 @@ impl Service {
     /// Mirror every state change into the store until the handle is stopped.
     pub fn start_persistence(&self) -> Option<PersistHandle> {
         let store = self.inner.store.clone()?;
-        let (jobs, logger) = (store.clone(), self.inner.logger.clone());
+        // Not an owner of the store: the manager outlives the service, and the
+        // database is only joined with its write-ahead file, which may hold a
+        // secret of a link, when its last owner lets go.
+        let (jobs, logger) = (Arc::downgrade(&store), self.inner.logger.clone());
         self.inner.manager.set_saver(Arc::new(move |job| {
+            let Some(jobs) = jobs.upgrade() else {
+                return;
+            };
             // The job is read under this lock, as below: a newer state is
             // never replaced by an older one.
             let store = crate::guard::lock(&jobs);
