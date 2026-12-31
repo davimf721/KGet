@@ -6,10 +6,11 @@ mod common;
 use std::path::Path;
 
 /// Programs that are not written out in `Command::new`, and are not `kget`.
-const OTHER_PROGRAMS: [(&str, &str); 3] = [
+const OTHER_PROGRAMS: [(&str, &str); 4] = [
     ("app_update_tests.rs", "program"), // codesign, ditto...
     ("app_update_tests.rs", "app"),     // a shell script that waits
     ("sftp_tests.rs", "sshd"),
+    ("video_cancel_tests.rs", "itself"), // in the source of its fake yt-dlp
 ];
 
 /// What in `text` could start `kget` without `tests/common`. The other half
