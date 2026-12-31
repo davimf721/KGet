@@ -595,13 +595,17 @@ extension DownloadManager {
     /// Deletes only a file the daemon says this job created: a job may end
     /// with a file that was already there, and its `path` may be a folder
     /// with other things in it (torrents, models). Returns what to tell the
-    /// person when something was left in place.
-    static func deleteSavedFile(of snapshot: [String: Any]) -> String? {
+    /// person when something was left in place. `stoppedVideo`: its row is a
+    /// video, paused or cancelled; only a live stream has a file by then.
+    static func deleteSavedFile(of snapshot: [String: Any], stoppedVideo: Bool = false) -> String? {
         guard snapshot["state"] as? String == "completed", let path = snapshot["path"] as? String,
               let type = try? FileManager.default.attributesOfItem(atPath: path)[.type] as? FileAttributeType
         else { return nil }
         guard snapshot["kept_existing"] as? Bool == false, type == .typeRegular else {
             let name = (path as NSString).lastPathComponent
+            if stoppedVideo, snapshot["kept_existing"] as? Bool == nil, type == .typeRegular {
+                return "“\(name)” was not deleted, because it is the recording of a live stream that was stopped. You can delete it in Finder."
+            }
             return "“\(name)” was not deleted, because it may not come only from this download. You can delete it in Finder."
         }
         do {
@@ -687,8 +691,11 @@ extension DownloadManager {
         row.linkSecretRemoved = snapshot["link_secret_removed"] as? Bool ?? false
         row.isSingleFile = ["http", "ftp", "sftp", "webdav"].contains(snapshot["protocol"] as? String)
         row.handedOff = snapshot["handed_off"] as? Bool ?? false
+        row.isVideo = snapshot["protocol"] as? String == "video"
+        if saved == nil { row.forgetSavedFile() }
         if let saved {
             row.fullFilePath = saved
+            row.showsSavedFile = true
         } else if row.isSingleFile, !output.isEmpty {
             row.fullFilePath = output // may be "file (1).zip"
         }

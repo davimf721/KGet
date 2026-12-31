@@ -437,6 +437,8 @@ class DownloadManager: ObservableObject {
     /// previous process is still exiting after SIGINT, waits for it: its
     /// termination handler calls this again.
     private func relaunch(_ id: UUID) {
+        // Before the new run says it started: "Delete File" works until then.
+        if let index = downloads.firstIndex(where: { $0.id == id }) { downloads[index].forgetSavedFile() }
         if let process = processes[id], process.isRunning {
             pendingRelaunch.insert(id)
             return
@@ -465,7 +467,8 @@ class DownloadManager: ObservableObject {
             unconfirmed[download.id]?.deletesFile = deleteFile
         } else if deleteFile, var saved = download.savedFile {
             saved["state"] = "completed"
-            queueError = Self.deleteSavedFile(of: saved)
+            queueError = Self.deleteSavedFile(
+                of: saved, stoppedVideo: download.isVideo && [.paused, .cancelled].contains(download.status))
         }
         DispatchQueue.main.async { self.downloads.removeAll { $0.id == download.id } }
     }
@@ -1005,6 +1008,8 @@ class DownloadManager: ObservableObject {
     static func apply(_ ev: KEvent, to dl: inout Download) {
         switch ev.event {
         case "started":
+            dl.forgetSavedFile()
+            dl.isVideo = ev.string("protocol") == "video"
             dl.engineURL = ev.string("url")
             if dl.status == .pending { dl.status = .downloading }
         case "meta":
@@ -1091,6 +1096,7 @@ class DownloadManager: ObservableObject {
             }
         case "saved":
             dl.savedFile = ev.raw
+            dl.showsSavedFile = true
             if let path = ev.string("path") { dl.fullFilePath = path }
             if let bytes = ev.int64("bytes") { dl.downloadedSize = Formatters.formatBytes(bytes) }
         case "completed":
@@ -1275,6 +1281,8 @@ struct Download: Identifiable {
     var isSingleFile = false         // in the queue: not a torrent, video, model or Metalink
     var handedOff = false            // the daemon gave it to the system's torrent app
     var savedFile: [String: Any]?    // the app's own `saved` event: `path`, `kept_existing`
+    var showsSavedFile = false       // name, size and path are of the file the last run saved
+    var isVideo = false              // the engine downloads it with yt-dlp
     var scheduledAt: Date?           // the daemon starts it no earlier than this
 
     /// The link as sent to the queue, whose `url` has *** in place of the
@@ -1351,6 +1359,24 @@ struct Download: Identifiable {
         let name = (fullFilePath as NSString).lastPathComponent
         return name.isEmpty ? (URL(string: url)?.lastPathComponent ?? "download") : name
     }
+
+    /// A new run of this download: the file the last one saved is not its
+    /// file any more. Each recording of a live stream has a name of its own,
+    /// known only when it stops. Other downloads keep the path: it is where
+    /// they continue.
+    mutating func forgetSavedFile() {
+        guard showsSavedFile else { return }
+        showsSavedFile = false
+        savedFile = nil
+        guard isVideo else { return }
+        fullFilePath = ((fullFilePath as NSString).deletingLastPathComponent as NSString)
+            .appendingPathComponent(FilenameExtractor.extract(from: url))
+        downloadedSize = ""
+        totalSize = ""
+        expectedBytes = 0
+        progress = 0
+    }
+
     var fileExists: Bool { FileManager.default.fileExists(atPath: fullFilePath) }
 
     // Which controls apply, shared by the main window and the menu bar panel.
