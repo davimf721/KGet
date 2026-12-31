@@ -611,7 +611,7 @@ Rode `kget --help` para a lista completa.
 | `--preview-zip` | Lista os arquivos de um ZIP remoto ou local sem baixá-lo (exige `Range` HTTP para arquivos acima de 8 MiB; respeita `-H`, proxy e `--timeout`; com `--jsonl`, um evento `zip_preview`) |
 | `--select <lista>`, `--select-glob <padrão>` | Torrent: baixa só alguns arquivos (repetível) |
 | `--seed-ratio <r>`, `--seed-time <d>` | Torrent: continua semeando até um ratio / por um tempo (`30m`, `2h`) |
-| `--torrent-stall-timeout <d>` | Torrent: desiste (erro `torrent_stalled`, o que foi baixado fica) depois desse tempo sem receber nenhum dado (`30m`, `2h`; `0` espera para sempre). Padrão: 10 minutos sem nada baixado, 60 com algum dado. `KGET_TORRENT_STALL_TIMEOUT=<segundos>` vale para todo download, também no serviço e nos apps |
+| `--torrent-stall-timeout <d>` | Torrent: desiste (erro `torrent_stalled`, o que foi baixado fica) depois desse tempo sem receber nenhum dado (`30m`, `2h`; `0` espera para sempre). Padrão: 10 minutos sem nada baixado, 60 com algum dado. `KGET_TORRENT_STALL_TIMEOUT=<duração>` vale para todo download, também no serviço e nos apps |
 | `--max-peers`, `--max-seeds`, `--torrent-port`, `--no-dht` | Ajustes do cliente torrent; `--max-peers` vale por torrent (padrão: 128). `--save-config` salva o valor em `peer_limit`, que vence um `max_peers` editado à mão |
 | `--organize`, `--no-organize` | Aplica (ou ignora) as regras inteligentes neste download |
 | `--rules <ação> …` | `list`, `test <url>`, `add chave=valor…`, `remove <nome>`, `enable\|disable [nome\|builtins]`, `suggest` (`--ai`, `--apply`) |

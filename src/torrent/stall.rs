@@ -64,6 +64,10 @@ pub(super) struct Limits {
 /// has it, or nobody can be reached.
 pub(super) const GIVE_UP_EMPTY: Duration = Duration::from_secs(600);
 
+/// Two readings are a second apart. Longer than this, and the download did
+/// not run in between.
+const LOOK_GAP: Duration = Duration::from_secs(30);
+
 /// A torrent that has some data waits longer: its peers were there.
 pub(super) const GIVE_UP: Duration = Duration::from_secs(3600);
 
@@ -114,6 +118,8 @@ pub(super) struct Watch {
     /// Restarts in a row that brought nothing
     in_vain: u32,
     reason: Option<TorrentStall>,
+    /// The last time [`Watch::overdue`] was asked
+    looked: Instant,
 }
 
 impl Watch {
@@ -132,6 +138,7 @@ impl Watch {
             not_before: None,
             in_vain: 0,
             reason: None,
+            looked: now,
         }
     }
 
@@ -197,7 +204,15 @@ impl Watch {
 
     /// The seconds without a byte, once they are too many. `has_data`: the
     /// torrent has some of its data, from now or from an earlier run.
-    pub fn overdue(&self, has_data: bool, now: Instant) -> Option<u64> {
+    ///
+    /// Called at every reading. After a long time without one the count
+    /// starts again: the computer slept (the clock of Windows counts that
+    /// time), and the peers need a moment to be back.
+    pub fn overdue(&mut self, has_data: bool, now: Instant) -> Option<u64> {
+        if now - self.looked > LOOK_GAP {
+            self.last_byte = now;
+        }
+        self.looked = now;
         let limit = if has_data {
             self.limits.give_up
         } else {
@@ -212,34 +227,74 @@ impl Watch {
 mod tests {
     use super::*;
 
+    /// Ask once per second from `from` to `to`; the first second with an
+    /// answer, and the answer.
+    fn overdue_at(
+        watch: &mut Watch,
+        start: Instant,
+        has_data: bool,
+        (from, to): (u64, u64),
+    ) -> Option<(u64, u64)> {
+        (from..=to).find_map(|s| {
+            let secs = watch.overdue(has_data, start + Duration::from_secs(s))?;
+            Some((s, secs))
+        })
+    }
+
     #[test]
     fn a_torrent_gives_up_sooner_with_nothing_than_with_some_data() {
         let start = Instant::now();
-        let at = |secs| start + Duration::from_secs(secs);
         let mut watch = Watch::new(Limits::default(), false, start);
-        assert_eq!(watch.overdue(false, at(599)), None);
-        assert_eq!(watch.overdue(false, at(600)), Some(600));
-        assert_eq!(watch.overdue(true, at(3599)), None);
-        assert_eq!(watch.overdue(true, at(3600)), Some(3600));
+        assert_eq!(
+            overdue_at(&mut watch, start, false, (0, 700)),
+            Some((600, 600))
+        );
+        let mut watch = Watch::new(Limits::default(), false, start);
+        assert_eq!(
+            overdue_at(&mut watch, start, true, (0, 3700)),
+            Some((3600, 3600))
+        );
+
         // A byte, or a check of the files, starts the count again.
+        let mut watch = Watch::new(Limits::default(), false, start);
+        assert_eq!(overdue_at(&mut watch, start, false, (0, 500)), None);
         let reading = Reading {
             fetched: 1,
             live: 1,
             known: 1,
         };
-        watch.read(reading, at(500));
-        assert_eq!(watch.overdue(false, at(1000)), None);
-        watch.checking(at(1000));
-        assert_eq!(watch.overdue(false, at(1599)), None);
-        assert_eq!(watch.overdue(false, at(1600)), Some(600));
+        watch.read(reading, start + Duration::from_secs(500));
+        assert_eq!(overdue_at(&mut watch, start, false, (501, 1000)), None);
+        watch.checking(start + Duration::from_secs(1000));
+        assert_eq!(
+            overdue_at(&mut watch, start, false, (1001, 1700)),
+            Some((1600, 600))
+        );
 
         let mut limits = Limits::default();
         limits.give_up_after(30);
-        let watch = Watch::new(limits, false, start);
-        assert_eq!(watch.overdue(true, at(30)), Some(30));
+        let mut watch = Watch::new(limits, false, start);
+        assert_eq!(overdue_at(&mut watch, start, true, (0, 60)), Some((30, 30)));
         limits.give_up_after(0);
-        let watch = Watch::new(limits, false, start);
-        assert_eq!(watch.overdue(false, at(1_000_000)), None);
+        let mut watch = Watch::new(limits, false, start);
+        assert_eq!(overdue_at(&mut watch, start, false, (0, 5000)), None);
+    }
+
+    /// The clock of Windows counts the time that the computer slept. The
+    /// torrent that wakes up does not give up before it tried again.
+    #[test]
+    fn the_time_that_the_computer_slept_does_not_count() {
+        let start = Instant::now();
+        let mut watch = Watch::new(Limits::default(), false, start);
+        assert_eq!(overdue_at(&mut watch, start, true, (0, 100)), None);
+        // Two hours later, the next reading; then the whole limit again.
+        let woke = 100 + 7200;
+        assert_eq!(
+            overdue_at(&mut watch, start, true, (woke, woke + 3599)),
+            None
+        );
+        let then = overdue_at(&mut watch, start, true, (woke + 3600, woke + 3700));
+        assert_eq!(then, Some((woke + 3600, 3600)));
     }
 
     /// Read once per second, from second `from` to `to`, and restart when told

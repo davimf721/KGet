@@ -1636,10 +1636,13 @@ mod tests {
         );
         let (code, retryable) = crate::runner::error_code(error.as_ref(), false);
         assert_eq!((code.as_str(), retryable), ("torrent_stalled", true));
+        // The apps show the message as it is, and they have no options.
+        let message = error.to_string();
         assert!(
-            error.to_string().contains("--torrent-stall-timeout"),
-            "{error}"
+            !message.contains("--") && message.contains(" s: "),
+            "{message}"
         );
+        assert!(message.ends_with("try again to continue."), "{message}");
         assert_eq!(
             std::fs::read_to_string(dir.path().join("mine.txt")).unwrap(),
             "mine"

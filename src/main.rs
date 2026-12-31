@@ -1424,6 +1424,16 @@ fn run_cli(args: &Args, config: Config) -> Result<i32, BoxError> {
     // Ask for missing passwords on the terminal (never in --jsonl mode).
     ctx.credential_prompts = true;
 
+    if args.via_daemon && args.torrent_stall_timeout.is_some() {
+        // The daemon has no such parameter yet: without this, the option
+        // would be dropped, and "0" would still give up after ten minutes.
+        return Err(format!(
+            "--torrent-stall-timeout does not reach the daemon with --via-daemon; \
+             set {} where the daemon starts instead",
+            kget::torrent::STALL_TIMEOUT_ENV
+        )
+        .into());
+    }
     if args.glob && args.via_daemon && args.batch.is_some() {
         return Err("--glob with --via-daemon takes one URL, not a --batch file".into());
     }
