@@ -69,7 +69,7 @@
       },
       "path": null, "error": null, "handed_off": false, "scheduled_at": null,
       "metered_pause": false, "kept_existing": null, "link_secret_removed": false,
-      "replaces": null, "partial": null
+      "replaces": null
     },
     "events": [
       { "type": "event", "event": { "type": "state", "id": 7, "state": "running", "error": null } },

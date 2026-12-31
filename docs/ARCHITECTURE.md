@@ -88,9 +88,17 @@ the browser extension's native host.
   so a restarted daemon resumes them. A lock file keeps a single instance.
   Events are saved a moment after they happen, so two facts are written at
   once, before the job goes on: that its `.part` has data, and the mark of the
-  complete `.part` (`JobInfo::partial`) right before it gets the final name. A
+  complete `.part` right before it gets the final name (column `partial` of
+  `jobs.db`; it is not in `JobInfo` nor in what clients get). A
   rename keeps the mark, so a daemon that was killed knows its own files from
-  those of another program.
+  those of another program. A file of another program with the final name is
+  kept; a `.part` that is not the job's is not continued, and the job starts
+  again over it, as a new job does. The mark has the file number, which FAT and
+  exFAT on Linux give anew at each mount: after a power cut there, the job's
+  own `.part` looks like another one and the download starts from zero. A row
+  that an older KGet writes keeps the column as it was, so the mark holds the
+  row's `updated_at` too, and one that does not match is "not known", which is
+  how 1.10.0 treated every job.
 - **Scheduled jobs:** `submit` with `scheduled_at` (Unix seconds) keeps a job
   `queued` until that time without taking a slot; `JobManager` holds them in
   a time-ordered set and a timer thread starts them. The time is part of the

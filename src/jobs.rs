@@ -215,13 +215,6 @@ pub struct JobInfo {
     /// gets a free name. `None`: no file, as in jobs saved before KGet 1.10.
     #[serde(default)]
     pub replaces: Option<String>,
-    /// The job wrote data that it did not finish saving: an opaque mark of
-    /// its `.part`, up to date once that is complete. It tells a daemon that
-    /// was killed which files are the job's. `None`: nothing was written yet,
-    /// or the job completed. Empty: not known, as in a job that KGet 1.10.0
-    /// or older saved.
-    #[serde(default = "not_known")]
-    pub partial: Option<String>,
 }
 
 impl JobInfo {
@@ -347,8 +340,18 @@ impl fmt::Debug for JobManager {
     }
 }
 
+/// A job as the daemon keeps it on the disk: what clients see of it, and the
+/// mark of its partial data (see `Entry::partial`), which they do not.
+pub(crate) type Saved = (JobInfo, Option<String>);
+
+/// The mark of a job whose partial data nothing is known about: one that
+/// KGet 1.10.0 or older saved, or that [`JobManager::restore`] was given.
+pub(crate) fn not_known() -> Option<String> {
+    Some(String::new())
+}
+
 /// Saves the job that the function gives, at once.
-pub(crate) type Saver = Arc<dyn Fn(&dyn Fn() -> Option<JobInfo>) + Send + Sync>;
+pub(crate) type Saver = Arc<dyn Fn(&dyn Fn() -> Option<Saved>) + Send + Sync>;
 
 struct Inner {
     state: Mutex<State>,
@@ -675,6 +678,12 @@ struct Entry {
     cancel: Arc<AtomicBool>,
     /// Why the running job was asked to stop
     stop: Option<DownloadState>,
+    /// The job wrote data that it did not finish saving: an opaque mark of
+    /// its `.part`, up to date once that is complete. It tells a daemon that
+    /// was killed which files are the job's. `None`: nothing was written yet,
+    /// or the job completed. Empty: not known ([`not_known`]). Not a part of
+    /// [`JobInfo`], which code outside builds field by field.
+    partial: Option<String>,
 }
 
 impl Entry {
@@ -692,11 +701,6 @@ impl Entry {
             DownloadState::Queued | DownloadState::Running | DownloadState::Verifying => true,
         }
     }
-}
-
-/// [`JobInfo::partial`] of an older version.
-fn not_known() -> Option<String> {
-    Some(String::new())
 }
 
 /// The smart rules choose the folder of the job when it starts.
@@ -977,7 +981,6 @@ impl JobManager {
         let info = JobInfo {
             id,
             replaces,
-            partial: None,
             protocol: job.protocol(),
             job,
             state: DownloadState::Queued,
@@ -1005,6 +1008,7 @@ impl JobManager {
                     completed: None,
                     cancel: Arc::new(AtomicBool::new(false)),
                     stop: None,
+                    partial: None,
                 },
             );
             if st.enqueue(id, at) {
@@ -1025,7 +1029,13 @@ impl JobManager {
     /// when that time passed while no process was running.
     ///
     /// Returns `false` (and changes nothing) when the id is already in use.
-    pub fn restore(&self, mut info: JobInfo) -> bool {
+    pub fn restore(&self, info: JobInfo) -> bool {
+        self.restore_saved((info, not_known()))
+    }
+
+    /// [`JobManager::restore`], with the mark of the partial data that the
+    /// job had when it was saved.
+    pub(crate) fn restore_saved(&self, (mut info, partial): Saved) -> bool {
         let id = info.id;
         let queued = matches!(
             info.state,
@@ -1035,11 +1045,11 @@ impl JobManager {
         if queued {
             info.state = DownloadState::Queued;
             // Killed before it wrote anything: a `.part` is of another link.
-            info.job.resume = continues(&info) || (was_running && info.partial.is_some());
+            info.job.resume = continues(&info) || (was_running && partial.is_some());
             // Nor is one that took the place of the job's own.
             let part = runner::target_file(&info.job)
                 .and_then(|f| file_mark(&crate::download::part_path_for(&f)));
-            if let (true, Some(there), Some(noted)) = (was_running, part, &info.partial)
+            if let (true, Some(there), Some(noted)) = (was_running, part, &partial)
                 && is_another(&there, noted)
             {
                 info.job.resume = false;
@@ -1051,7 +1061,7 @@ impl JobManager {
         // Killed between the final name and the end of the job.
         if was_running
             && let Some(there) = runner::target_file(&info.job).and_then(|f| file_mark(&f))
-            && is_marked(&there, info.partial.as_deref())
+            && is_marked(&there, partial.as_deref())
         {
             info.replaces = Some(there);
         }
@@ -1079,6 +1089,7 @@ impl JobManager {
                     completed: None,
                     cancel: Arc::new(AtomicBool::new(false)),
                     stop: None,
+                    partial,
                 },
             );
             if queued {
@@ -1183,6 +1194,18 @@ impl JobManager {
     }
 
     /// Snapshots of every job, oldest first.
+    /// Job `id` as the daemon saves it.
+    pub(crate) fn saved(&self, id: JobId) -> Option<Saved> {
+        self.inner.saved(id)
+    }
+
+    /// Every job as the daemon saves it.
+    pub(crate) fn saved_all(&self) -> Vec<Saved> {
+        let st = self.inner.lock();
+        let all = st.jobs.values();
+        all.map(|e| (e.info.clone(), e.partial.clone())).collect()
+    }
+
     pub fn list(&self) -> Vec<JobInfo> {
         self.inner
             .lock()
@@ -1584,12 +1607,19 @@ impl Inner {
         // Some engines have no `.part` of that name: not known.
         let mark = file_mark(part).unwrap_or_default();
         if let Some(entry) = self.lock().jobs.get_mut(&id) {
-            entry.info.partial = Some(mark);
+            entry.partial = Some(mark);
         }
         let saver = crate::guard::lock(&self.saver).clone();
         if let Some(save) = saver {
-            save(&|| self.lock().jobs.get(&id).map(|e| e.info.clone()));
+            save(&|| self.saved(id));
         }
+    }
+
+    /// Job `id` as it is saved.
+    fn saved(&self, id: JobId) -> Option<Saved> {
+        let st = self.lock();
+        let entry = st.jobs.get(&id)?;
+        Some((entry.info.clone(), entry.partial.clone()))
     }
 
     fn on_event(&self, id: JobId, ev: &JsonEvent) {
@@ -1675,7 +1705,7 @@ impl Inner {
                             Outcome::Saved(None) => {}
                             Outcome::HandedOff => entry.info.handed_off = true,
                         }
-                        entry.info.partial = None;
+                        entry.partial = None;
                         (DownloadState::Completed, None)
                     }
                     (Err(_), Some(stop)) => (stop, None),
@@ -2083,15 +2113,8 @@ mod tests {
         // Another disk number, size and date: a restart, and the file grew.
         let number = mark.rsplit('-').next().unwrap();
         let earlier = format!("1-2-3-{number}");
-        for (partial, resumes) in [
-            (None, true), // saved by 1.10.0
-            (Some(json!(null)), false),
-            (Some(json!("")), true), // an engine with no such file
-            (Some(json!(earlier)), true),
-            (Some(json!("4-5-6-7")), false),
-        ] {
-            let m = JobManager::new(Config::default());
-            let mut saved = json!({
+        let saved = || -> JobInfo {
+            serde_json::from_value(json!({
                 "id": 1,
                 "job": { "url": "http://127.0.0.1:9/f.bin", "output": dir.path().join("f.bin") },
                 "protocol": "http",
@@ -2101,13 +2124,23 @@ mod tests {
                 "progress": JobProgress::default(),
                 "handed_off": false,
                 "scheduled_at": 4_102_444_800_u64, // it does not start
-            });
-            if let Some(partial) = &partial {
-                saved["partial"] = partial.clone();
-            }
-            assert!(m.restore(serde_json::from_value(saved).unwrap()));
+            }))
+            .unwrap()
+        };
+        for (partial, resumes) in [
+            (not_known(), true), // saved by 1.10.0, or an engine with no such file
+            (None, false),
+            (Some(earlier), true),
+            (Some("4-5-6-7".to_string()), false),
+        ] {
+            let m = JobManager::new(Config::default());
+            assert!(m.restore_saved((saved(), partial.clone())));
             assert_eq!(m.get(1).unwrap().job.resume, resumes, "{partial:?}");
         }
+        // Without a mark, as code outside restores: as KGet 1.10.0 did.
+        let m = JobManager::new(Config::default());
+        assert!(m.restore(saved()));
+        assert!(m.get(1).unwrap().job.resume);
     }
 
     #[test]

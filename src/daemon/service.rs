@@ -183,7 +183,7 @@ impl Service {
                 .ok()
                 .flatten()
                 .and_then(|v| serde_json::from_str::<WhenDone>(&v).ok());
-            (store.load_all().unwrap_or_default(), metered, when_done)
+            (store.load_marked().unwrap_or_default(), metered, when_done)
         };
         if let Some(setting) = when_done.filter(|w| w.action != WhenDoneAction::Off)
             && self.inner.when_done.set(setting).is_ok()
@@ -200,10 +200,10 @@ impl Service {
                 .info(&format!("metered mode is on ({})", state.mode.as_str()));
         }
         let mut n = 0;
-        for info in saved {
-            let id = info.id;
-            let state = info.state;
-            if self.inner.manager.restore(info) {
+        for job in saved {
+            let id = job.0.id;
+            let state = job.0.state;
+            if self.inner.manager.restore_saved(job) {
                 n += 1;
                 self.logger()
                     .info(&format!("restored job {id} (was {state})"));
@@ -226,8 +226,8 @@ impl Service {
             // The job is read under this lock, as below: a newer state is
             // never replaced by an older one.
             let store = crate::guard::lock(&jobs);
-            if let Some(info) = job()
-                && let Err(e) = store.save(&info)
+            if let Some((info, partial)) = job()
+                && let Err(e) = store.save_marked(&info, &partial)
             {
                 logger.warn(&format!("cannot save job {}: {e}", info.id));
             }
@@ -262,8 +262,8 @@ impl Service {
                                 id,
                                 // Started: it may have got another file name.
                                 event: JsonEvent::Saved { .. } | JsonEvent::Started { .. },
-                            } => match manager.get(*id) {
-                                Some(info) => store.save(&info),
+                            } => match manager.saved(*id) {
+                                Some((info, partial)) => store.save_marked(&info, &partial),
                                 None => Ok(()),
                             },
                             JobEvent::Download { .. } => Ok(()),
@@ -291,12 +291,12 @@ impl Service {
             return;
         };
         let store = store.lock().unwrap_or_else(|e| e.into_inner());
-        for mut info in self.inner.manager.list() {
+        for (mut info, partial) in self.inner.manager.saved_all() {
             let interrupted = !info.state.is_finished() || info.state == DownloadState::Paused;
             if active.contains(&info.id) && interrupted {
                 info.state = DownloadState::Queued;
             }
-            if let Err(e) = store.save(&info) {
+            if let Err(e) = store.save_marked(&info, &partial) {
                 self.logger()
                     .warn(&format!("cannot save job {}: {e}", info.id));
             }

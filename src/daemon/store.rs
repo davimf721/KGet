@@ -52,6 +52,10 @@ const MIGRATIONS: &[&str] = &[
         key    TEXT PRIMARY KEY,
         value  TEXT NOT NULL
     );",
+    // v4: the mark of a job's partial data (KGet 1.10.1), as JSON with the
+    // row's `updated_at`: `[time, mark]`. NULL, or another time (an older
+    // KGet wrote the row since, and it leaves this column alone): not known.
+    "ALTER TABLE jobs ADD COLUMN partial TEXT;",
 ];
 
 /// `settings` key of the metered-mode state.
@@ -91,9 +95,9 @@ impl JobStore {
         // and what is left in the file of jobs it deleted. Only a starting
         // daemon opens the queue.
         let hide = may_clean_links();
-        for info in store.load_all()? {
+        for (info, partial) in store.load_marked()? {
             if let Some(clean) = without_credentials(&info, hide) {
-                store.write(&clean)?;
+                store.write(&clean, &partial)?;
             }
         }
         if let Err(e) = store.conn.execute_batch("VACUUM") {
@@ -126,26 +130,37 @@ impl JobStore {
     /// of a completed one are not saved, nor the secrets in their query while
     /// [`hide_link_secrets`] is on.
     pub fn save(&self, info: &JobInfo) -> Result<(), BoxError> {
+        self.save_marked(info, &crate::jobs::not_known())
+    }
+
+    /// [`JobStore::save`], with the mark of the job's partial data.
+    pub(crate) fn save_marked(
+        &self,
+        info: &JobInfo,
+        partial: &Option<String>,
+    ) -> Result<(), BoxError> {
         let clean = without_credentials(info, hide_link_secrets());
-        self.write(clean.as_ref().unwrap_or(info))?;
+        self.write(clean.as_ref().unwrap_or(info), partial)?;
         if clean.is_some() {
             self.empty_log();
         }
         Ok(())
     }
 
-    fn write(&self, info: &JobInfo) -> Result<(), BoxError> {
+    fn write(&self, info: &JobInfo, partial: &Option<String>) -> Result<(), BoxError> {
+        let now = super::unix_now() as i64;
         self.conn.execute(
-            "INSERT INTO jobs (id, state, info, updated_at, scheduled_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)
+            "INSERT INTO jobs (id, state, info, updated_at, scheduled_at, partial)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT(id) DO UPDATE
-             SET state = ?2, info = ?3, updated_at = ?4, scheduled_at = ?5",
+             SET state = ?2, info = ?3, updated_at = ?4, scheduled_at = ?5, partial = ?6",
             params![
                 info.id as i64,
                 info.state.as_str(),
                 serde_json::to_string(info)?,
-                super::unix_now() as i64,
-                info.scheduled_at.map(|t| t as i64)
+                now,
+                info.scheduled_at.map(|t| t as i64),
+                serde_json::to_string(&(now, partial))?
             ],
         )?;
         Ok(())
@@ -188,12 +203,30 @@ impl JobStore {
     /// Every saved job, oldest id first. Rows that cannot be parsed (written
     /// by a newer, incompatible KGet) are skipped.
     pub fn load_all(&self) -> Result<Vec<JobInfo>, BoxError> {
-        let mut stmt = self.conn.prepare("SELECT info FROM jobs ORDER BY id")?;
-        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        Ok(self.load_marked()?.into_iter().map(|job| job.0).collect())
+    }
+
+    /// [`JobStore::load_all`], each job with the mark of its partial data.
+    pub(crate) fn load_marked(&self) -> Result<Vec<crate::jobs::Saved>, BoxError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT info, updated_at, partial FROM jobs ORDER BY id")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, Option<String>>(2)?,
+            ))
+        })?;
         let mut out = Vec::new();
-        for text in rows {
-            if let Ok(info) = serde_json::from_str::<JobInfo>(&text?) {
-                out.push(info);
+        for row in rows {
+            let (text, written, partial) = row?;
+            if let Ok(info) = serde_json::from_str::<JobInfo>(&text) {
+                let partial = partial
+                    .and_then(|p| serde_json::from_str::<(i64, Option<String>)>(&p).ok())
+                    .filter(|(noted, _)| *noted == written)
+                    .map_or_else(crate::jobs::not_known, |(_, mark)| mark);
+                out.push((info, partial));
             }
         }
         Ok(out)
@@ -283,8 +316,74 @@ mod tests {
             link_secret_removed: false,
             kept_existing: None,
             replaces: None,
-            partial: None,
         }
+    }
+
+    /// The mark of a job's partial data is in a column of its own, not in the
+    /// job that clients see. A queue that KGet 1.10.0 wrote gets the column,
+    /// and a row that 1.10.0 writes later (someone went back to it) is "not
+    /// known" again, as every job was for that version.
+    #[test]
+    fn the_mark_of_partial_data_survives_only_what_this_version_wrote() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("jobs.db");
+        let not_known = crate::jobs::not_known();
+        // What 1.10.0 runs to save a job: it names its columns.
+        let old_save = |conn: &Connection, id: i64, at: i64| {
+            let text = serde_json::to_string(&info(id as u64, DownloadState::Running)).unwrap();
+            conn.execute(
+                "INSERT INTO jobs (id, state, info, updated_at, scheduled_at)
+                 VALUES (?1, 'running', ?2, ?3, NULL)
+                 ON CONFLICT(id) DO UPDATE
+                 SET state = 'running', info = ?2, updated_at = ?3, scheduled_at = NULL",
+                params![id, text, at],
+            )
+            .unwrap();
+        };
+        {
+            let conn = Connection::open(&path).unwrap();
+            for sql in &MIGRATIONS[..3] {
+                conn.execute_batch(sql).unwrap();
+            }
+            conn.pragma_update(None, "user_version", 3).unwrap();
+            old_save(&conn, 1, 5);
+        }
+        {
+            let s = JobStore::open(&path).unwrap();
+            assert_eq!(s.schema_version().unwrap(), MIGRATIONS.len() as i32);
+            assert_eq!(s.load_marked().unwrap()[0].1, not_known);
+
+            let running = |id| info(id, DownloadState::Running);
+            s.save_marked(&running(1), &Some("9-8-7-6".into())).unwrap();
+            s.save_marked(&running(2), &None).unwrap();
+            s.save(&running(3)).unwrap();
+            let marks: Vec<_> = s.load_marked().unwrap().into_iter().map(|j| j.1).collect();
+            assert_eq!(marks, [Some("9-8-7-6".into()), None, not_known.clone()]);
+            // Nothing of it is in the job that clients get.
+            let text: String = s
+                .conn
+                .query_row("SELECT info FROM jobs WHERE id = 1", [], |r| r.get(0))
+                .unwrap();
+            assert!(
+                !text.contains("9-8-7-6") && !text.contains("partial"),
+                "{text}"
+            );
+        }
+        // Back to 1.10.0: it opens the newer database and saves as it always did.
+        {
+            let conn = Connection::open(&path).unwrap();
+            let version: i32 = conn
+                .pragma_query_value(None, "user_version", |r| r.get(0))
+                .unwrap();
+            assert!(version as usize > 3);
+            let later = super::super::unix_now() as i64 + 60;
+            old_save(&conn, 1, later);
+            old_save(&conn, 2, later);
+            old_save(&conn, 4, later);
+        }
+        let s = JobStore::open(&path).unwrap();
+        let marks: Vec<_> = s.load_marked().unwrap().into_iter().map(|j| j.1).collect();
+        assert_eq!(marks, vec![not_known; 4]);
     }
 
     #[test]
