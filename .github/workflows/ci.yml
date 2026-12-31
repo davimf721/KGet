@@ -96,14 +96,6 @@ jobs:
       - name: GUI build
         if: runner.os != 'macOS'
         run: cargo check --features gui
-      # Linux and Windows releases ship the desktop app as `kget-gui`; build it
-      # here too so a break shows up before release day. Linux is covered by
-      # the gui-linux job, in the same container the release uses.
-      # Unit tests of the desktop app (src/gui.rs, src/gui_tray.rs), whose
-      # tray code only compiles on Linux and Windows.
-      # Without gui above; this lints the Windows-only parts of the desktop app
-      # (tray message loop, windows_subsystem, error dialog). Linux does the
-      # same in the gui-linux job.
       # The fake programs of video_cancel_tests show that the processes end;
       # what is left in the folder, and what Resume does, comes from the real
       # yt-dlp and ffmpeg. The last step of Linux, so that a failure of the
@@ -125,6 +117,14 @@ jobs:
           export PATH="$RUNNER_TEMP/yt-dlp/bin:$PATH"
           yt-dlp --version
           cargo test --test live_stream_cancel_tests -- --nocapture
+      # Linux and Windows releases ship the desktop app as `kget-gui`; build it
+      # here too so a break shows up before release day. Linux is covered by
+      # the gui-linux job, in the same container the release uses.
+      # Unit tests of the desktop app (src/gui.rs, src/gui_tray.rs), whose
+      # tray code only compiles on Linux and Windows.
+      # Without gui above; this lints the Windows-only parts of the desktop app
+      # (tray message loop, windows_subsystem, error dialog). Linux does the
+      # same in the gui-linux job.
       - name: Clippy (gui)
         if: runner.os == 'Windows'
         run: cargo clippy --locked --all-targets --features gui -- -D warnings
