@@ -2,7 +2,8 @@
 //!
 //! Merges separate audio and video streams or converts transport stream (.ts)
 //! and fragmented MP4 containers into clean MP4/MKV files using direct stream copy
-//! (`-c copy`) without quality loss or re-encoding.
+//! (`-c copy`) without quality loss or re-encoding. Video, audio and subtitle
+//! tracks are kept; data tracks are not (see [`build_remux_args`]).
 //!
 //! ffmpeg is found as for yt-dlp ([`crate::ytdlp::locate_ffmpeg`]). Only local
 //! files are accepted. ffmpeg writes to a temporary directory next to the
@@ -61,10 +62,18 @@ pub fn build_remux_args(inputs: &[&Path], output: &Path, options: &RemuxOptions)
         args.push("-i".to_string());
         args.push(input.to_string_lossy().into_owned());
     }
-    // Keep every track of every input.
+    // Keep every video, audio and subtitle track of every input.
     for index in 0..inputs.len() {
         args.push("-map".to_string());
         args.push(index.to_string());
+    }
+    // Data tracks are left out: the timecode track (`tmcd`) of a camera or
+    // phone `.mov` makes ffmpeg fail for mp4 ("Could not find tag for codec
+    // none") and for mkv alike. ffmpeg still writes the timecode of an mp4
+    // from the metadata of the video track.
+    for index in 0..inputs.len() {
+        args.push("-map".to_string());
+        args.push(format!("-{index}:d"));
     }
     // Lossless direct stream copy
     args.push("-c".to_string());
@@ -221,6 +230,8 @@ mod tests {
                 "input.ts",
                 "-map",
                 "0",
+                "-map",
+                "-0:d",
                 "-c",
                 "copy",
                 "-movflags",
@@ -255,6 +266,10 @@ mod tests {
                 "0",
                 "-map",
                 "1",
+                "-map",
+                "-0:d",
+                "-map",
+                "-1:d",
                 "-c",
                 "copy",
                 "final.mkv"

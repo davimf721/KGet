@@ -1,5 +1,9 @@
 //! `--remux` against a fake ffmpeg (set through `KGET_FFMPEG_PATH`), so the
-//! file handling is tested without ffmpeg.
+//! file handling is tested without ffmpeg. One test needs what only the real
+//! ffmpeg knows (which tracks a container takes) and runs where it is
+//! installed.
+
+mod common;
 
 use std::path::{Path, PathBuf};
 use std::process::Command as Std;
@@ -56,15 +60,27 @@ fn fake_ffmpeg() -> &'static Path {
     })
 }
 
-/// `kget --remux mp4` run inside `dir`.
-fn remux(dir: &TempDir) -> Command {
-    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("kget"));
+/// `kget --remux <format>` run inside `dir` with `ffmpeg`.
+fn remux_with(dir: &TempDir, ffmpeg: &Path, format: &str) -> Command {
+    let mut cmd = Command::from_std(common::command());
     cmd.env("KGET_CONFIG_DIR", dir.path().join("config"))
-        .env("KGET_KEYCHAIN", "off")
-        .env("KGET_FFMPEG_PATH", fake_ffmpeg())
+        .env("KGET_FFMPEG_PATH", ffmpeg)
         .current_dir(dir.path())
-        .args(["--remux", "mp4"]);
+        .args(["--remux", format]);
     cmd
+}
+
+/// `kget --remux mp4` run inside `dir`, with the fake ffmpeg.
+fn remux(dir: &TempDir) -> Command {
+    remux_with(dir, fake_ffmpeg(), "mp4")
+}
+
+/// The ffmpeg of this computer, if it has one.
+fn real_ffmpeg() -> Option<PathBuf> {
+    let name = format!("ffmpeg{}", std::env::consts::EXE_SUFFIX);
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .map(|dir| dir.join(&name))
+        .find(|p| p.is_file())
 }
 
 fn read(dir: &TempDir, name: &str) -> String {
@@ -99,7 +115,8 @@ fn writes_the_output_and_keeps_every_track() {
     assert_eq!(read(&dir, "v.mp4"), "remuxed");
     let args = read(&dir, "args.log");
     assert!(args.starts_with("-nostdin\n-y\n-i\n"), "{args}");
-    assert!(args.contains("\n-map\n0\n-c\ncopy\n"), "{args}");
+    // Every track, less the data tracks.
+    assert!(args.contains("\n-map\n0\n-map\n-0:d\n-c\ncopy\n"), "{args}");
     assert!(args.ends_with("output.mp4"), "{args}");
     assert_eq!(files(&dir), ["args.log", "v.mp4", "v.ts"]);
 }
@@ -193,12 +210,8 @@ fn a_failure_shows_ffmpeg_output_and_leaves_files_alone() {
 fn a_format_that_is_not_an_extension_is_rejected() {
     let dir = with_input("v.ts");
     for format in ["a/b", "../mp4", ""] {
-        let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("kget"));
-        cmd.env("KGET_CONFIG_DIR", dir.path().join("config"))
-            .env("KGET_KEYCHAIN", "off")
-            .env("KGET_FFMPEG_PATH", fake_ffmpeg())
-            .current_dir(dir.path())
-            .args(["--remux", format, "v.ts"])
+        remux_with(&dir, fake_ffmpeg(), format)
+            .arg("v.ts")
             .assert()
             .failure()
             .stderr(predicate::str::contains("Invalid --remux format"));
@@ -222,4 +235,51 @@ fn urls_and_missing_files_are_rejected() {
             .stderr(predicate::str::contains(message));
     }
     assert!(!log.exists());
+}
+
+/// A `.mov` from a camera or a phone has a timecode track (`tmcd`), which is
+/// data: with every track mapped, ffmpeg refuses to write the mp4 and the mkv.
+#[test]
+fn a_file_with_a_data_track_is_remuxed_without_it() {
+    let Some(ffmpeg) = real_ffmpeg() else {
+        eprintln!("skipped: no ffmpeg on this computer");
+        return;
+    };
+    let dir = TempDir::new().unwrap();
+    let made = Std::new(&ffmpeg)
+        .current_dir(dir.path())
+        .args(["-v", "error", "-nostdin", "-f", "lavfi", "-i"])
+        .arg("testsrc=d=1:s=64x64:r=10")
+        .args(["-f", "lavfi", "-i", "sine=d=1"])
+        .args(["-timecode", "01:00:00:00", "-c:v", "mpeg4", "-c:a", "aac"])
+        .arg("in.mov")
+        .output()
+        .unwrap();
+    assert!(
+        made.status.success(),
+        "{}",
+        String::from_utf8_lossy(&made.stderr)
+    );
+    let tracks = |name: &str| {
+        // ffmpeg prints the streams of its input to the error output.
+        let seen = Std::new(&ffmpeg)
+            .current_dir(dir.path())
+            .args(["-hide_banner", "-nostdin", "-i", name])
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&seen.stderr).into_owned();
+        let count = |kind: &str| text.matches(&format!(": {kind}: ")).count();
+        (count("Video"), count("Audio"), text.contains("tmcd"))
+    };
+    assert_eq!(tracks("in.mov"), (1, 1, true), "the input has a data track");
+
+    for format in ["mp4", "mkv"] {
+        remux_with(&dir, &ffmpeg, format)
+            .arg("in.mov")
+            .assert()
+            .success();
+        let (video, audio, _) = tracks(&format!("in.{format}"));
+        assert_eq!((video, audio), (1, 1), "{format}");
+    }
+    assert_eq!(files(&dir), ["in.mkv", "in.mov", "in.mp4"]);
 }
