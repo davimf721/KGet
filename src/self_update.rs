@@ -821,14 +821,16 @@ pub(crate) fn check_sum(file: &Path, asset: &str, expected: &str) -> Result<(), 
 }
 
 /// Downloads `asset` into `dir` and checks it as [`execute`] does.
-/// `progress` gets the bytes so far and the total, and stops the download
-/// by returning `false`; `checking` is called
-/// between the download and the check.
+/// `go_on` is asked between the list of hashes and `asset`: `false` stops
+/// there, and `asset` is not requested. `progress` gets the bytes so far and
+/// the total, and stops the download by returning `false`; `checking` is
+/// called between the download and the check.
 pub(crate) fn fetch_release_file(
     release: &LatestRelease,
     proxy: &ProxyConfig,
     asset: &str,
     dir: &Path,
+    go_on: &dyn Fn() -> bool,
     progress: &mut dyn FnMut(u64, Option<u64>) -> bool,
     checking: &dyn Fn(),
 ) -> Result<Fetched, FetchFailed> {
@@ -839,6 +841,9 @@ pub(crate) fn fetch_release_file(
     let sums = release_sums(release, proxy, custom_server).map_err(other)?;
     let sha256 = expected_sum(&sums, asset).map_err(other)?.to_string();
     let url = asset_url(release, asset, custom_server).map_err(other)?;
+    if !go_on() {
+        return Err(other(UpdateFailed("the update was cancelled".into())));
+    }
     let file = download_to(&url, dir, proxy, progress).map_err(other)?;
     checking();
     check_sum(file.path(), asset, &sha256).map_err(FetchFailed::Checksum)?;
