@@ -23,7 +23,7 @@
         "select": { "indices": ["int"], "globs": ["string"] },
         "seed_ratio": "number|null", "seed_time_secs": "int|null"
       },
-      "auto_referer?": "bool"
+      "auto_referer?": "bool", "torrent_stall_timeout_secs?": "int"
     },
     "job": {
       "id": "int", "job": "@download_job", "protocol": "@protocol", "state": "@state",

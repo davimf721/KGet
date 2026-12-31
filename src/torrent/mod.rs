@@ -132,6 +132,88 @@ pub struct TorrentOptions {
     pub seed: SeedLimits,
 }
 
+/// A torrent got no data for too long and gave up (error code
+/// `torrent_stalled`). What it downloaded is kept, and running it again
+/// continues from there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stalled {
+    /// Seconds without a byte
+    pub secs: u64,
+    /// The torrent has some of its data
+    pub has_data: bool,
+}
+
+impl std::fmt::Display for Stalled {
+    /// Shown as it is by the apps, which have no command line: it names no
+    /// option. See [`Stalled::HINT`].
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let time = match self.secs {
+            0..60 => format!("{} s", self.secs),
+            secs => format!("{} min", secs / 60),
+        };
+        let what = if self.has_data {
+            "What was downloaded is kept"
+        } else {
+            "Nothing was downloaded"
+        };
+        write!(
+            f,
+            "No data from any peer for {time}: nobody who has this torrent can be reached now. \
+             {what}; try again to continue."
+        )
+    }
+}
+
+impl Stalled {
+    /// What the command line adds to the error.
+    pub const HINT: &'static str =
+        "To wait longer: --torrent-stall-timeout <duration> (30m, 2h; 0 waits forever).";
+}
+
+impl std::error::Error for Stalled {}
+
+/// Environment variable with the time without a byte after which a torrent
+/// gives up, written as for `--torrent-stall-timeout` (`30m`, `2h`, `90s`; a
+/// bare number is minutes; 0 = it waits forever). The option wins.
+pub const STALL_TIMEOUT_ENV: &str = "KGET_TORRENT_STALL_TIMEOUT";
+
+thread_local! {
+    /// See [`with_stall_timeout`].
+    static STALL_TIMEOUT: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Run `download` (a call of [`download_torrent`], in this thread) with
+/// `secs` without a byte as the time after which the torrent gives up;
+/// `None` leaves the defaults, 0 waits forever.
+pub(crate) fn with_stall_timeout<T>(secs: Option<u64>, download: impl FnOnce() -> T) -> T {
+    let before = STALL_TIMEOUT.replace(secs);
+    let done = download();
+    STALL_TIMEOUT.set(before);
+    done
+}
+
+/// What [`with_stall_timeout`] set for this thread, else the environment's.
+#[cfg_attr(not(feature = "torrent-native"), allow(dead_code))]
+pub(crate) fn stall_timeout() -> Option<u64> {
+    STALL_TIMEOUT.get().or_else(|| {
+        let value = std::env::var(STALL_TIMEOUT_ENV).ok()?;
+        stall_timeout_of(&value)
+    })
+}
+
+/// The seconds that `value` of [`STALL_TIMEOUT_ENV`] names. One that cannot
+/// be read is told once and changes nothing.
+fn stall_timeout_of(value: &str) -> Option<u64> {
+    match selection::parse_duration_secs(value) {
+        Ok(secs) => Some(secs),
+        Err(e) => {
+            static TOLD: std::sync::Once = std::sync::Once::new();
+            TOLD.call_once(|| eprintln!("Warning: {STALL_TIMEOUT_ENV} is ignored: {e}"));
+            None
+        }
+    }
+}
+
 /// Fetch the metadata of a magnet link or `.torrent` and return its files
 /// `(path inside the torrent, size)` in torrent order, without downloading
 /// (`kget --list-files`).
@@ -367,4 +449,31 @@ pub fn download_torrent(
 
     external::open_magnet_in_default_client(magnet)?;
     Ok(TorrentOutcome::HandedOff)
+}
+
+#[cfg(test)]
+mod stall_timeout_tests {
+    /// The variable is written as the option is; what cannot be read
+    /// changes nothing.
+    #[test]
+    fn the_variable_takes_what_the_option_takes() {
+        let of = super::stall_timeout_of;
+        assert_eq!(of("30m"), Some(1800));
+        assert_eq!(of("5s"), Some(5));
+        assert_eq!(of("2"), Some(120));
+        assert_eq!(of("0"), Some(0));
+        assert_eq!(of("soon"), None);
+        assert_eq!(of(""), None);
+    }
+
+    #[test]
+    fn the_message_counts_seconds_under_a_minute_and_names_no_option() {
+        let text = |secs, has_data| super::Stalled { secs, has_data }.to_string();
+        assert!(text(8, false).starts_with("No data from any peer for 8 s: "));
+        assert!(text(600, false).starts_with("No data from any peer for 10 min: "));
+        assert!(text(600, false).contains("Nothing was downloaded"));
+        assert!(text(3600, true).contains("What was downloaded is kept"));
+        assert!(!text(3600, true).contains("--"));
+        assert!(super::Stalled::HINT.contains("--torrent-stall-timeout"));
+    }
 }

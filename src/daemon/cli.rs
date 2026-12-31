@@ -893,6 +893,27 @@ fn scheduled_start(j: &Value) -> Option<u64> {
 
 fn print_job_line(j: &Value) {
     println!("{}", job_line(j));
+    if let Some(why) = waiting_line(j) {
+        println!("{why}");
+    }
+}
+
+/// Why a running torrent gets nothing, and for how long: a line under its
+/// row in `kget queue list`. The apps show the same.
+fn waiting_line(j: &Value) -> Option<String> {
+    let torrent = &j["progress"]["torrent"];
+    let why: crate::events::TorrentStall = serde_json::from_value(torrent["stall"].clone()).ok()?;
+    if j["state"] != "running" {
+        return None;
+    }
+    let time = torrent["stalled_secs"]
+        .as_u64()
+        .map(|secs| match secs {
+            0..60 => format!(" ({secs} s)"),
+            _ => format!(" ({} min)", secs / 60),
+        })
+        .unwrap_or_default();
+    Some(format!("{:>5}  {}{time}", "", why.text()))
 }
 
 /// One row of `kget queue list`, aligned with the header.
@@ -1199,6 +1220,32 @@ pub fn daemon_running() -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// The row of a running torrent that gets nothing is followed by the
+    /// reason that the daemon already sends.
+    #[test]
+    fn the_list_says_why_a_torrent_waits() {
+        let job = |state: &str, torrent: Value| serde_json::json!({ "id": 3, "state": state, "progress": { "torrent": torrent } });
+        let stalled = serde_json::json!({ "stall": "no_peers", "stalled_secs": 130 });
+        let line = super::waiting_line(&job("running", stalled.clone())).unwrap();
+        assert_eq!(line, "       No peers found yet (2 min)");
+        let soon = serde_json::json!({ "stall": "waiting", "stalled_secs": 20 });
+        let line = super::waiting_line(&job("running", soon)).unwrap();
+        assert!(
+            line.ends_with("waiting for a peer to send data (20 s)"),
+            "{line}"
+        );
+        // Not after it stopped, nor while data comes, nor for another download.
+        assert_eq!(super::waiting_line(&job("paused", stalled)), None);
+        assert_eq!(
+            super::waiting_line(&job("running", serde_json::json!({ "peers": 4 }))),
+            None
+        );
+        assert_eq!(
+            super::waiting_line(&serde_json::json!({ "id": 1, "state": "running" })),
+            None
+        );
+    }
+
     use super::*;
 
     /// Part of the `--jsonl` contract (`tests/contract/jsonl-v1.json`).
