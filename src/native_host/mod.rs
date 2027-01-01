@@ -519,10 +519,10 @@ fn launch_file_manager(path: &Path, select: bool) -> bool {
 const OPEN_PREFIX: &str = "native-host-";
 const OPEN_SUFFIX: &str = ".lock";
 
-/// Says that this process is a native host, for the update on Windows: a file
-/// with the process id in its name, locked while the process runs. Of one
-/// that was killed, the file stays without the lock, so its id is not taken
-/// for that of a later process.
+/// Says that this process is a native host, for the update on Windows and for
+/// `kget daemon stop`: a file with the process id in its name, locked while
+/// the process runs. Of one that was killed, the file stays without the lock,
+/// so its id is not taken for that of a later process.
 struct Open {
     path: PathBuf,
     _locked: std::fs::File,
@@ -531,7 +531,7 @@ struct Open {
 impl Open {
     fn announce(dir: &Path) -> std::io::Result<Self> {
         use fs2::FileExt;
-        std::fs::create_dir_all(dir)?;
+        crate::daemon::create_private_dir(dir)?;
         for (_, path) in open_files(dir).into_iter().filter(|(_, p)| !is_locked(p)) {
             let _ = std::fs::remove_file(path);
         }
@@ -590,15 +590,11 @@ pub fn run(caller_args: &[String]) -> Result<i32, BoxError> {
         eprintln!("kget native-host: {msg}");
         return Ok(2);
     }
-    // Only Windows has to close it to update. Without the file, the update
-    // asks to close it.
-    let _open = if cfg!(windows) {
-        crate::daemon::DaemonPaths::resolve()
-            .and_then(|paths| Open::announce(&paths.runtime_dir))
-            .ok()
-    } else {
-        None
-    };
+    // Without the file, the update on Windows asks to close it, and `kget
+    // daemon stop` cannot say who started the daemon again.
+    let _open = crate::daemon::DaemonPaths::resolve()
+        .and_then(|paths| Open::announce(&paths.runtime_dir))
+        .ok();
     let connect: Connector =
         Box::new(|| DaemonClient::ensure_running().map(|c| Arc::new(c) as Arc<dyn Backend>));
     let host = NativeHost::new(connect, Box::new(std::io::stdout()));
