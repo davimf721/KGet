@@ -1343,6 +1343,15 @@ struct Download: Identifiable {
         return engineURL ?? LinkSecrets.shown(url)
     }
 
+    /// What is saved of a link with a secret (`?token=...`); nil without one.
+    /// Only the engine knows the names: until it gave its form, any query counts.
+    var withoutLinkSecret: String? {
+        guard LinkSecrets.areHidden else { return nil }
+        if let engineURL { return engineURL.contains("***") ? engineURL : nil }
+        let shown = LinkSecrets.shown(url)
+        return shown == UrlPattern.shown(url) ? nil : shown
+    }
+
     var copiesWithoutSecret: Bool { wholeURL == nil && queueJobId != nil && url.contains("***") }
 
     init(id: UUID, url: String, outputPath: String, fullFilePath: String, status: DownloadStatus,

@@ -303,7 +303,7 @@ extension DownloadManager {
     }
 
     func hasAccessData(_ download: Download) -> Bool {
-        SavedDownload.withoutAccessData(download.url) != download.url
+        download.withoutLinkSecret != nil || SavedDownload.withoutAccessData(download.url) != download.url
     }
 
     /// Downloads the restart interrupts; the daemon's are not among them.
@@ -316,38 +316,32 @@ extension DownloadManager {
     }
 
     /// With `goOnLater` false they come back paused.
-    func stopOwn(goOnLater: Bool, keepsSecrets: Bool = true, defaults: UserDefaults = .standard, done: @escaping () -> Void) {
+    func stopOwn(goOnLater: Bool, defaults: UserDefaults = .standard, done: @escaping () -> Void) {
         // From here on all are paused, also those that go on by themselves.
         keepsPausedIn = nil
-        let saved = ownUnfinished.map {
-            Self.saved($0, wasRunning: goOnLater && $0.status != .paused, keepsSecrets: keepsSecrets)
-        }
+        let saved = ownUnfinished.map { Self.saved($0, wasRunning: goOnLater && $0.status != .paused) }
         if let data = try? JSONEncoder().encode(saved), !saved.isEmpty {
             defaults.set(data, forKey: Self.savedKey)
         }
         interruptAll(done: done)
     }
 
-    private static func saved(_ row: Download, wasRunning: Bool, keepsSecrets: Bool) -> SavedDownload {
+    private static func saved(_ row: Download, wasRunning: Bool) -> SavedDownload {
         var download = row
         var recording: SavedDownload.Recording?
         if row.status == .paused, row.isRecording {
             recording = .init(path: row.fullFilePath, bytes: (row.savedFile?["bytes"] as? NSNumber)?.int64Value ?? 0)
         }
         download.forgetSavedFile() // when it goes on, it records another
-        var url = SavedDownload.withoutAccessData(download.url)
-        // Before the engine gave its form, any query may have a secret.
-        let shown = row.engineURL ?? LinkSecrets.shown(row.url)
-        let losesSecret = !keepsSecrets && LinkSecrets.areHidden
-            && (shown.contains("***") || (row.engineURL == nil && shown != UrlPattern.shown(row.url)))
-        if losesSecret { url = shown }
+        let secretless = row.withoutLinkSecret
+        let url = secretless ?? SavedDownload.withoutAccessData(download.url)
         return SavedDownload(
             id: download.id, url: url, hadAccessData: url != download.url,
             outputPath: download.outputPath, fullFilePath: download.fullFilePath,
             progress: download.progress, isISO: download.isISO, isTorrent: download.isTorrent,
             verifyIntegrity: download.verifyIntegrity, isAdvanced: download.isAdvanced,
             expectedSHA256: download.expectedSHA256, wasRunning: wasRunning, recording: recording,
-            engineURL: row.engineURL, secretRemoved: losesSecret)
+            engineURL: row.engineURL, secretRemoved: secretless != nil)
     }
 
     /// Saves the paused downloads when they change, in case the app ends
@@ -357,7 +351,7 @@ extension DownloadManager {
         guard let defaults = keepsPausedIn else { return }
         let paused = rows.filter {
             $0.status == .paused && $0.queueJobId == nil && unconfirmed[$0.id] == nil && !hasProcess($0.id)
-        }.map { Self.saved($0, wasRunning: false, keepsSecrets: false) }
+        }.map { Self.saved($0, wasRunning: false) }
         guard paused != keptPaused else { return }
         keptPaused = paused
         if paused.isEmpty {
@@ -392,7 +386,7 @@ extension DownloadManager {
             if item.hadAccessData {
                 download.status = .failed
                 download.error = download.linkSecretRemoved
-                    ? "KGet does not keep the secret of this link. Add the link again."
+                    ? "For your safety, this link was saved without the part that may hold a secret. Add the link again."
                     : "KGet does not keep sign-in details. Add the link again."
             } else if let recording = item.recording {
                 download.showRecording(path: recording.path, bytes: recording.bytes)
@@ -496,7 +490,8 @@ struct UpdateActions: View {
                 Button("Pause and Restart") { updates.restart(downloadManager) }
                 Button("Cancel", role: .cancel) {}
             } message: {
-                Text("Active downloads pause and continue after KGet restarts.")
+                Text("Active downloads pause and continue after KGet restarts."
+                    + QuitAlerts.notKept(downloadManager.ownUnfinished.filter(downloadManager.hasAccessData).count))
             }
             later
         case .restarting:

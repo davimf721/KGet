@@ -718,8 +718,8 @@ final class DownloadLifecycleTests: KGetTestCase {
         XCTAssertEqual(manager.downloads.map(\.status), [.paused], "goes on only when asked")
     }
 
-    /// What the app writes by itself has no password and no secret of a link.
-    func testNoSecretIsSavedForACrashOrALogout() throws {
+    /// However the app ends, its list has no password and no secret of a link.
+    func testNoSecretOfALinkIsSaved() throws {
         let name = dir.path + "/prefs", defaults = try XCTUnwrap(UserDefaults(suiteName: name))
         defer { defaults.removePersistentDomain(forName: name) }
         let key = "downloadsToResumeAfterUpdate"
@@ -737,22 +737,25 @@ final class DownloadLifecycleTests: KGetTestCase {
             row.engineURL = engine
             return row
         }
-        for logout in [false, true] {
+        for end in ["crash", "logout", "quit", "update"] {
             manager.downloads = []
             manager.resumeAfterUpdate(defaults: defaults)
             manager.downloads = rows
-            if logout {
-                defaults.removeObject(forKey: key)
-                XCTAssertEqual(manager.queueAtQuit(stopsOwn: true, defaults: defaults) {}, .terminateLater)
+            if end != "crash" { defaults.removeObject(forKey: key) }
+            switch end {
+            case "logout": XCTAssertEqual(manager.queueAtQuit(stopsOwn: true, defaults: defaults) {}, .terminateLater)
+            case "quit": manager.stopOwn(goOnLater: false, defaults: defaults) {}
+            case "update": manager.stopForUpdate(defaults: defaults) {}
+            default: break
             }
             let data = try XCTUnwrap(defaults.data(forKey: key))
-            XCTAssertFalse(String(decoding: data, as: UTF8.self).contains("s3cret"), "logout: \(logout)")
+            XCTAssertFalse(String(decoding: data, as: UTF8.self).contains("s3cret"), end)
 
             let next = DownloadManager()
             next.showNotifications = false
             next.kgetBinaryPath = { nil }
             next.resumeAfterUpdate(defaults: defaults)
-            XCTAssertEqual(next.downloads.map(\.status), [.failed, .failed, .failed, .failed, .paused], "logout: \(logout)")
+            XCTAssertEqual(next.downloads.map(\.status), [.failed, .failed, .failed, .failed, .paused], end)
             XCTAssertEqual(next.downloads.map(\.linkSecretRemoved), [true, true, false, true, false])
             XCTAssertEqual(next.downloads.last?.url, links.last?.0)
             next.retryDownload(next.downloads[0])
@@ -761,6 +764,69 @@ final class DownloadLifecycleTests: KGetTestCase {
             let again = try XCTUnwrap(defaults.data(forKey: key))
             XCTAssertEqual(try JSONDecoder().decode([SavedDownload].self, from: again).map(\.url), [links[4].0])
         }
+
+        // Turned off in Settings, Privacy: the secret stays, a password does not.
+        LinkSecrets.areHidden = false
+        defer { LinkSecrets.areHidden = true }
+        manager.downloads = []
+        manager.resumeAfterUpdate(defaults: defaults)
+        manager.downloads = [rows[0], rows[2]]
+        let kept = try JSONDecoder().decode([SavedDownload].self, from: XCTUnwrap(defaults.data(forKey: key)))
+        XCTAssertEqual(kept.map(\.url), [links[0].0, "https://example.com/c.bin"])
+    }
+
+    /// Version 1.11.0 kept the whole link: it goes off the disk when this one opens.
+    func testASecretInAnOlderListIsRemoved() throws {
+        let name = dir.path + "/prefs", defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let key = "downloadsToResumeAfterUpdate"
+        defaults.set(Data("""
+        [{"id":"\(UUID().uuidString)","url":"https://example.com/a.bin?token=s3cret","hadAccessData":false,
+        "outputPath":"/x","fullFilePath":"/x/a.bin","progress":5,"isISO":false,"isTorrent":false,
+        "verifyIntegrity":false,"isAdvanced":false,"wasRunning":false}]
+        """.utf8), forKey: key)
+        manager.resumeAfterUpdate(defaults: defaults)
+        XCTAssertEqual(manager.downloads.map(\.url), ["https://example.com/a.bin?token=s3cret"], "goes on this once")
+        let text = String(decoding: try XCTUnwrap(defaults.data(forKey: key)), as: UTF8.self)
+        XCTAssertTrue(text.contains("a.bin"))
+        XCTAssertFalse(text.contains("s3cret"))
+    }
+
+    /// Until the engine gave its form of a link, any query may hold a secret.
+    func testALinkTheEngineDidNotSeeYetIsAskedForAgain() throws {
+        let name = dir.path + "/prefs", defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let key = "downloadsToResumeAfterUpdate", link = "https://www.youtube.com/watch?v=abc"
+        func reopened() -> DownloadManager {
+            let next = DownloadManager()
+            next.showNotifications = false
+            next.kgetBinaryPath = { nil }
+            next.resumeAfterUpdate(defaults: defaults)
+            return next
+        }
+        func assertAsks(_ app: DownloadManager, line: UInt = #line) {
+            XCTAssertEqual(app.downloads.map(\.status), [.failed], line: line)
+            XCTAssertEqual(app.downloads.first?.shownURL, "https://www.youtube.com/watch?…", line: line)
+            XCTAssertEqual(app.downloads.first?.error?.contains("Add the link again"), true, line: line)
+            app.downloads.first.map(app.retryDownload)
+            XCTAssertNotNil(app.needsLinkFor, line: line)
+        }
+        // Paused before its `started`.
+        manager.resumeAfterUpdate(defaults: defaults)
+        manager.downloads = [Download(id: UUID(), url: link, outputPath: dir.path, fullFilePath: dir.path + "/watch",
+                                      status: .paused, progress: 0, speed: "", eta: "")]
+        assertAsks(reopened())
+
+        // In a list of 1.11.0: whole the first time, and asked for the next
+        // one if it did not go on meanwhile.
+        defaults.set(Data("""
+        [{"id":"\(UUID().uuidString)","url":"\(link)","hadAccessData":false,"outputPath":"/x","fullFilePath":"/x/watch",
+        "progress":5,"isISO":false,"isTorrent":false,"verifyIntegrity":false,"isAdvanced":false,"wasRunning":false}]
+        """.utf8), forKey: key)
+        let first = reopened()
+        XCTAssertEqual(first.downloads.map(\.url), [link])
+        XCTAssertEqual(first.downloads.map(\.canResume), [true])
+        assertAsks(reopened())
     }
 
     private func text(_ file: URL) -> String { (try? String(contentsOf: file, encoding: .utf8)) ?? "" }

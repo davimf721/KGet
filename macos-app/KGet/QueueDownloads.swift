@@ -43,7 +43,7 @@ extension DownloadManager {
         var left = stopsOwn ? 2 : 1
         let done = { left -= 1; if left == 0 { reply() } }
         // First: it saves the list at once, and the system may not wait long.
-        if stopsOwn { stopOwn(goOnLater: false, keepsSecrets: false, defaults: defaults, done: done) }
+        if stopsOwn { stopOwn(goOnLater: false, defaults: defaults, done: done) }
         waitForQueue(limit: limit, then: done)
         return .terminateLater
     }
