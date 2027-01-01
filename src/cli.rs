@@ -652,7 +652,7 @@ pub fn self_update_with(config: &Config, jsonl: bool, check_only: bool, yes: boo
             return error("cancelled", "Nothing was changed.".into(), false);
         }
     }
-    match su::execute(&steps, &release, &config.proxy, jsonl, &say) {
+    match su::execute_steps(&steps, &release, &config.proxy, jsonl, &say) {
         Ok(Outcome::Updated) => {
             say(format!("KGet updated to {}.", release.info.latest));
             if jsonl {
@@ -684,7 +684,8 @@ pub fn self_update_with(config: &Config, jsonl: bool, check_only: bool, yes: boo
             0
         }
         Ok(Outcome::Manual(m)) => error("update_manual", m, false),
-        Err(e) => error("update_failed", e.to_string(), false),
+        Err(su::NotUpdated::InUse(message)) => error(su::IN_USE, message, true),
+        Err(su::NotUpdated::Failed(e)) => error("update_failed", e.to_string(), false),
     }
 }
 

@@ -6,12 +6,15 @@
 
 mod common;
 
+use kget::native_host::framing;
+use kget::native_host::install::DEFAULT_FIREFOX_EXTENSION_ID;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use wiremock::matchers::{method, path};
@@ -19,8 +22,24 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const VERSION: &str = "99.0.0";
 
+/// Starts one program at a time. macOS cannot create a pipe that is closed in
+/// other programs from the start: Rust marks it right after. A program that
+/// another test starts in between keeps the stdin of an update open, and the
+/// update does not see that it was cancelled.
+fn spawn(command: &mut Command) -> Child {
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    command.spawn().unwrap()
+}
+
 fn run(program: &str, args: &[&str]) {
-    let out = Command::new(program).args(args).output().unwrap();
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let out = spawn(&mut command).wait_with_output().unwrap();
     assert!(
         out.status.success(),
         "{program} {args:?}: {}",
@@ -59,11 +78,12 @@ impl Fixture {
     /// Version 1.0.0 installed and [`VERSION`] released; `sums` changes the
     /// published SHA-256.
     async fn new(sums: impl Fn(String) -> String) -> Self {
-        Self::slow(sums, Duration::ZERO).await
+        Self::slow(sums, Duration::ZERO, Duration::ZERO).await
     }
 
-    /// The question for the newest release is answered after `delay`.
-    async fn slow(sums: impl Fn(String) -> String, delay: Duration) -> Self {
+    /// The question for the newest release is answered after `delay`, and
+    /// the one for its SHA256SUMS after `sums_delay`.
+    async fn slow(sums: impl Fn(String) -> String, delay: Duration, sums_delay: Duration) -> Self {
         // Short: the daemon's socket path has at most 103 bytes.
         let root = tempfile::Builder::new().prefix("ku").tempdir().unwrap();
         let dir = |name: &str| {
@@ -115,9 +135,18 @@ impl Fixture {
             .mount(&server)
             .await;
         for (name, body) in files {
+            let wait = if name.starts_with("SHA256SUMS") {
+                sums_delay
+            } else {
+                Duration::ZERO
+            };
             Mock::given(method("GET"))
                 .and(path(format!("/{name}")))
-                .respond_with(ResponseTemplate::new(200).set_body_bytes(body))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_bytes(body)
+                        .set_delay(wait),
+                )
                 .mount(&server)
                 .await;
         }
@@ -145,7 +174,7 @@ impl Fixture {
 
     fn open_the_app(&self) -> Killed {
         let app = self.app.join("Contents/MacOS/KGet");
-        Killed(Command::new(app).spawn().unwrap())
+        Killed(spawn(&mut Command::new(app)))
     }
 
     fn update(&self, app_pid: u32) -> Killed {
@@ -154,7 +183,7 @@ impl Fixture {
             .arg(app_pid.to_string())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped());
-        Killed(c.spawn().unwrap())
+        Killed(spawn(&mut c))
     }
 
     fn installed_version(&self) -> String {
@@ -212,13 +241,11 @@ fn names(events: &[Value]) -> Vec<&str> {
 async fn the_open_app_is_replaced_once_it_quits_and_opened_again() {
     let f = Fixture::new(|h| h).await;
     let mut app = f.open_the_app();
-    let mut daemon = Killed(
+    let mut daemon = Killed(spawn(
         f.command(&f.app.join("Contents/MacOS/kget-bin"))
             .args(["daemon", "--foreground"])
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
+            .stderr(Stdio::null()),
+    ));
     let socket = f.root.path().join("config/daemon.sock");
     let deadline = Instant::now() + Duration::from_secs(40);
     while !socket.exists() {
@@ -261,6 +288,46 @@ async fn the_open_app_is_replaced_once_it_quits_and_opened_again() {
     let opened = f.opened().expect("the app was not opened again");
     assert!(opened.starts_with("open\t") && opened.trim_end().ends_with("/KGet.app"));
     assert!(!log().unwrap().contains("not stopped"), "{:?}", log());
+}
+
+/// A daemon that the kget of the browser extension started is its child, and
+/// that kget stays open during the update.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_daemon_that_the_browser_extension_started_is_stopped_too() {
+    let f = Fixture::new(|h| h).await;
+    let mut app = f.open_the_app();
+    let mut host = Killed(spawn(
+        f.command(&f.app.join("Contents/MacOS/kget-bin"))
+            .args(["native-host", "/x/com.kget.native_host.json"])
+            .arg(DEFAULT_FIREFOX_EXTENSION_ID)
+            .env("KGET_NATIVE_HOST_DIR", f.root.path().join("nm"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null()),
+    ));
+    // It starts the daemon to answer, and does not follow it.
+    framing::write_message(
+        host.0.stdin.as_mut().unwrap(),
+        &json!({"id": 1, "type": "version"}),
+    )
+    .unwrap();
+    let reply = framing::read_message(host.0.stdout.as_mut().unwrap(), framing::MAX_OUTGOING);
+    let reply = reply.unwrap().unwrap();
+    assert!(reply["result"]["daemon"]["pid"].is_u64(), "{reply}");
+
+    let mut update = f.update(app.0.id());
+    let events = update.events("update_ready");
+    assert_eq!(events.last().unwrap()["event"], "update_ready");
+    let mut stdin = update.0.stdin.take().unwrap();
+    stdin.write_all(b"install\n").unwrap();
+    app.0.kill().unwrap();
+    app.0.wait().unwrap();
+    let start = Instant::now();
+    assert!(update.0.wait().unwrap().success());
+    let took = start.elapsed();
+    let log = std::fs::read_to_string(f.root.path().join("config/update.log")).unwrap();
+    assert_eq!(f.installed_version(), VERSION);
+    assert!(!log.contains("not stopped"), "after {took:?}: {log}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -307,7 +374,7 @@ async fn says_when_the_app_cannot_be_replaced_where_it_is() {
         .args(["update", "--jsonl", "--wait-pid", "1"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped());
-    let events = Killed(c.spawn().unwrap()).events("");
+    let events = Killed(spawn(&mut c)).events("");
     assert_eq!(events[0]["code"], "update_not_app", "{events:?}");
 }
 
@@ -315,7 +382,7 @@ async fn says_when_the_app_cannot_be_replaced_where_it_is() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancelling_before_the_answer_downloads_nothing() {
     for delay in [2, 60] {
-        let f = Fixture::slow(|h| h, Duration::from_secs(delay)).await;
+        let f = Fixture::slow(|h| h, Duration::from_secs(delay), Duration::ZERO).await;
         let app = f.open_the_app();
         let mut update = f.update(app.0.id());
         while f.server.received_requests().await.unwrap().is_empty() {
@@ -330,4 +397,25 @@ async fn cancelling_before_the_answer_downloads_nothing() {
         assert_eq!(asked.len(), 1, "{delay}: {asked:?}");
         assert_eq!(f.apps(), ["KGet.app"]);
     }
+}
+
+/// Cancelled while the SHA256SUMS is on its way: the app is not requested.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelling_before_the_hashes_does_not_ask_for_the_app() {
+    let f = Fixture::slow(|h| h, Duration::ZERO, Duration::from_secs(2)).await;
+    let app = f.open_the_app();
+    let mut update = f.update(app.0.id());
+    while f.server.received_requests().await.unwrap().len() < 2 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    drop(update.0.stdin.take());
+    let events = update.events("");
+    assert_eq!(names(&events), ["update"], "{events:?}");
+    assert!(update.0.wait().unwrap().success());
+    let asked = f.server.received_requests().await.unwrap();
+    let asked: Vec<_> = asked.iter().map(|r| r.url.path()).collect();
+    let sums = format!("/SHA256SUMS-{VERSION}.txt");
+    assert_eq!(asked, ["/latest", sums.as_str()]);
+    assert_eq!(f.installed_version(), "1.0.0");
+    assert_eq!(f.apps(), ["KGet.app"]);
 }

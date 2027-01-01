@@ -47,9 +47,11 @@ extension DownloadManager {
         return daemon.version.compare(appVersion, options: .numeric) == .orderedAscending
     }
 
-    /// What the notice says. An error goes first: the others last until a
-    /// restart, and would hide that it failed.
+    /// What the notice says. First why a file stayed: nothing else says it,
+    /// and it is true with or without the queue. Then an error: the others
+    /// last until a restart, and would hide that it failed.
     var queueProblem: QueueProblem? {
+        if let fileNotice { return .error(fileNotice) }
         if case .unavailable(let message) = queueState { return .unavailable(message) }
         if let queueError { return .error(queueError) }
         if queueIsOld, !restartingQueue { return .old(version: queueDaemon?.version ?? "") }

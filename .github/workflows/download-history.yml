@@ -1,0 +1,51 @@
+name: Download history
+
+# Updates the picture and the figures of "Download history" in the READMEs
+# (docs/downloads/) once a week, in a commit straight to main.
+
+on:
+  schedule:
+    - cron: "17 9 * * 1" # Mondays, 09:17 UTC (06:17 in Brasilia)
+  workflow_dispatch:
+
+permissions:
+  contents: write # the commit
+  actions: write # to start the CI on it
+
+concurrency: download-history
+
+jobs:
+  update:
+    name: Update docs/downloads
+    if: github.repository == 'davimf721/KGet' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Count the downloads
+        run: python3 -B scripts/download-history.py
+      - name: Commit to main
+        run: |
+          git add docs/downloads
+          if git diff --cached --quiet; then
+            echo "Nothing changed"
+            exit 0
+          fi
+          git config user.name "Davimf7221"
+          git config user.email "64716204+davimf721@users.noreply.github.com"
+          git commit -m "docs: update the download history"
+          # Again if something was merged in the meantime.
+          for attempt in 1 2 3; do
+            git pull --rebase origin main
+            if git push origin HEAD:main; then
+              # A push with the workflow's own token starts no CI, and release.sh
+              # needs a green one on the last commit of main.
+              gh workflow run ci.yml --ref main
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "::error::Could not push to main"
+          exit 1

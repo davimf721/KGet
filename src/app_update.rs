@@ -108,9 +108,9 @@ pub struct LastUpdate {
     /// or nothing. When not: `update_cancelled` (the password or permission
     /// window was closed), `update_no_permission`, `update_app_open` (the
     /// app did not quit; it was not opened again), `update_scoop_behind` (Scoop
-    /// does not have that version yet), `update_in_use` (Scoop does not
-    /// update while a kget runs), `update_bad_checksum` or
-    /// `update_failed`
+    /// does not have that version yet), `update_in_use` (Scoop and the
+    /// `.msi` do not update while another kget runs), `update_bad_checksum`
+    /// or `update_failed`
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code: Option<String>,
     pub message: String,
@@ -209,6 +209,7 @@ pub fn run(config: &Config, app_pid: u32, relaunch: bool) -> i32 {
 /// `update_no_permission` (its folder cannot be written),
 /// `update_no_pkexec` (nothing to ask for the password with),
 /// `update_manual` (see [`support`]), `update_check_failed`,
+/// `update_in_use` (the `.msi`: another kget of the installation is open),
 /// `update_bad_checksum` and `update_failed`.
 pub fn run_engine(config: &Config, args: &EngineArgs) -> i32 {
     remove_old_copies();
@@ -507,6 +508,10 @@ impl Change {
                 return Ok(Done::Updated);
             }
             Change::Msi(package) => {
+                // Again: one may have been opened after the download.
+                if let Some(message) = su::others_open(&app.exe, true, &[])? {
+                    return Err(Failed::new(su::IN_USE, message));
+                }
                 package.check()?;
                 let mut msiexec = Command::new(find("msiexec")?);
                 msiexec.arg("/i").arg(&package.path);
@@ -868,6 +873,13 @@ fn prepare(config: &Config, args: &EngineArgs, orders: &Orders) -> Result<Option
     if !release.info.newer {
         return Ok(None);
     }
+    if matches!(install, Install::Msi) {
+        // The app quits before the installer runs.
+        let app_pid = [args.app_pid];
+        if let Some(message) = su::others_open(&app.exe, true, &app_pid).map_err(failed)? {
+            return Err((su::IN_USE, message, true));
+        }
+    }
     let version = release.info.latest.clone();
     if let Some(folder) = folder {
         return Ok(Some(Ready {
@@ -1004,6 +1016,7 @@ fn fetch(
         &config.proxy,
         asset,
         work.path(),
+        &|| !orders.cancelled(),
         &mut |bytes, total| {
             meter.report(bytes, total);
             !orders.cancelled()
@@ -1265,7 +1278,7 @@ fn no_window(command: &mut Command) {
 }
 
 #[cfg(unix)]
-fn is_running(pid: u32) -> bool {
+pub(crate) fn is_running(pid: u32) -> bool {
     let Some(pid) = i32::try_from(pid).ok().filter(|p| *p > 0) else {
         return false;
     };
@@ -1275,7 +1288,7 @@ fn is_running(pid: u32) -> bool {
 
 /// A process this user cannot look at counts as running.
 #[cfg(windows)]
-fn is_running(pid: u32) -> bool {
+pub(crate) fn is_running(pid: u32) -> bool {
     use windows_sys::Win32::Foundation::{
         CloseHandle, ERROR_INVALID_PARAMETER, GetLastError, WAIT_OBJECT_0,
     };
@@ -1314,7 +1327,13 @@ fn stop_daemon_of(owned: &[PathBuf]) -> Result<bool, String> {
         return Ok(false);
     };
     let ours = |exe: PathBuf| owned.iter().any(|o| is_inside(&exe, o));
-    if !executable_of(pid).is_some_and(ours) {
+    let exe = executable_of(pid);
+    #[cfg(target_os = "linux")]
+    let exe = exe.map(|exe| {
+        let environment = std::fs::read(format!("/proc/{pid}/environ")).unwrap_or_default();
+        image_of(&exe, &environment).unwrap_or(exe)
+    });
+    if !exe.is_some_and(ours) {
         return Ok(false);
     }
     let client = DaemonClient::connect(&paths).map_err(|e| e.message)?;
@@ -1331,10 +1350,8 @@ fn is_inside(exe: &Path, folder: &Path) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn executable_of(pid: u32) -> Option<PathBuf> {
-    let exe = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
-    let environment = std::fs::read(format!("/proc/{pid}/environ")).unwrap_or_default();
-    Some(image_of(&exe, &environment).unwrap_or(exe))
+pub(crate) fn executable_of(pid: u32) -> Option<PathBuf> {
+    std::fs::read_link(format!("/proc/{pid}/exe")).ok()
 }
 
 /// The AppImage that `exe` runs from, by the variables its runtime set in
@@ -1355,7 +1372,7 @@ fn image_of(exe: &Path, environment: &[u8]) -> Option<PathBuf> {
 }
 
 #[cfg(all(unix, not(target_os = "linux")))]
-fn executable_of(pid: u32) -> Option<PathBuf> {
+pub(crate) fn executable_of(pid: u32) -> Option<PathBuf> {
     let out = Command::new("ps")
         .args(["-p", &pid.to_string(), "-o", "comm="])
         .stdin(Stdio::null())
@@ -1367,7 +1384,7 @@ fn executable_of(pid: u32) -> Option<PathBuf> {
 }
 
 #[cfg(windows)]
-fn executable_of(pid: u32) -> Option<PathBuf> {
+pub(crate) fn executable_of(pid: u32) -> Option<PathBuf> {
     use std::os::windows::ffi::OsStringExt;
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{

@@ -81,6 +81,8 @@ When a newer KGet is out, the status bar also shows a notice, "KGet 1.10.0 is av
   for permission or your password. Downloads that run in the app stop, and **Resume** continues them; a daemon is
   started again with its queue. If the update fails, the old version opens and says why. When something else has to
   update KGet, such as the AUR or `cargo install`, the button is **How to Update** and shows the command.
+  Installed with the Windows `.msi` or winget, KGet does not update while another `kget` of the same installation is
+  open, and the window lists what to close. The browser extension does not get in the way.
 - **×** hides the notice until the next start.
 
 The text of the notice is a link to the release page, with what is new. Nothing is downloaded before you click

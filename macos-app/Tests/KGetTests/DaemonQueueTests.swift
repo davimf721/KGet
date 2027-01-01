@@ -392,6 +392,30 @@ final class DaemonQueueTests: KGetTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
     }
 
+    /// Paused or cancelled, a video has a file only if it is a live stream.
+    func testAStoppedRecordingOfTheQueueStaysAndTheAppSaysWhy() throws {
+        let file = dir.appendingPathComponent("live 1.mp4")
+        try Data("live".utf8).write(to: file)
+        func delete(_ state: String, _ kind: String = "video", _ path: Any? = nil, kept: Any? = nil) -> String? {
+            var snapshot: [String: Any] = ["state": state, "protocol": kind, "path": path ?? file.path]
+            snapshot["kept_existing"] = kept
+            return DownloadManager.deleteSavedFile(of: snapshot)
+        }
+        let told = "“live 1.mp4” was not deleted, because it is the recording of a live stream that was stopped. "
+            + "You can delete it in Finder."
+        for state in ["paused", "cancelled"] {
+            for kept in [nil, NSNull(), false] as [Any?] { XCTAssertEqual(delete(state, kept: kept), told) }
+            // As before: nothing to say.
+            XCTAssertNil(delete(state, kept: true))
+            XCTAssertNil(delete(state, "http"))
+            XCTAssertNil(delete(state, "video", NSNull()))
+            XCTAssertNil(delete(state, "video", dir.path), "a folder")
+            XCTAssertNil(delete(state, "video", dir.path + "/gone.mp4"))
+        }
+        XCTAssertNil(delete("failed"))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: file.path))
+    }
+
     func testDeletingAJobKeepsAFileThatWasThereBeforeIt() throws {
         try useRealDaemon()
         connect()
@@ -400,7 +424,7 @@ final class DaemonQueueTests: KGetTestCase {
         try kget("queue", "add", "--no-clobber", "http://127.0.0.1:\(port)/fast.bin")
         XCTAssertTrue(waitUntil { self.row("fast.bin")?.status == .completed })
         manager.deleteDownload(row("fast.bin")!, deleteFile: true)
-        XCTAssertTrue(waitUntil { self.row("fast.bin") == nil && self.manager.queueError != nil })
+        XCTAssertTrue(waitUntil { self.row("fast.bin") == nil && self.manager.fileNotice != nil })
         XCTAssertEqual(try String(contentsOf: saved, encoding: .utf8), "mine")
     }
 
@@ -1385,6 +1409,8 @@ final class DaemonQueueTests: KGetTestCase {
         manager.queueError = "x"
         manager.queueState = .unavailable("Stopped.")
         XCTAssertEqual(manager.queueProblem, .unavailable("Stopped."))
+        manager.fileNotice = "It stayed."
+        XCTAssertEqual(manager.queueProblem, .error("It stayed."))
     }
 
     /// A daemon the app started died before it answered; another program's,

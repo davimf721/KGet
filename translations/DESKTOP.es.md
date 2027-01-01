@@ -83,6 +83,8 @@ Cuando sale un KGet más nuevo, la barra de estado también muestra un aviso, "K
   pedir permiso o tu contraseña. Las descargas que se ejecutan en la app se detienen, y **Resume** las continúa; un
   daemon se inicia de nuevo con su cola. Si la actualización falla, se abre la versión antigua y dice el motivo. Cuando
   la actualización viene de otro lugar, como el AUR o `cargo install`, el botón es **How to Update** y muestra el comando.
+  Instalado con el `.msi` de Windows o winget, KGet no se actualiza mientras otro `kget` de la misma instalación esté
+  abierto, y la ventana muestra qué cerrar. La extensión del navegador no estorba.
 - **×** oculta el aviso hasta el próximo inicio.
 
 El texto del aviso es un enlace a la página de la versión, con las novedades. No se descarga nada antes de que hagas

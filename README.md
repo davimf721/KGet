@@ -1,6 +1,6 @@
 <img width="1000" height="500" alt="KGet Banner" src="https://github.com/user-attachments/assets/d0888e3f-90a2-42d6-a9aa-b216dc36f1f4" />
 
-# KGet v1.10.0
+# KGet v1.11.0
 
 **A fast, modern download manager written in Rust.**  
 HTTP/HTTPS · FTP/SFTP · WebDAV · BitTorrent · Metalink · yt-dlp · Hugging Face · Ollama · CLI · TUI · GUI · MCP · Library
@@ -11,9 +11,10 @@ HTTP/HTTPS · FTP/SFTP · WebDAV · BitTorrent · Metalink · yt-dlp · Hugging 
 [![crates.io](https://img.shields.io/crates/v/Kget.svg)](https://crates.io/crates/Kget)
 [![docs.rs](https://docs.rs/Kget/badge.svg)](https://docs.rs/Kget)
 
-> **1.10** lets the desktop apps for macOS, Windows and Linux update themselves from their own window. The macOS app puts
-> its downloads in the daemon's queue, so they go on with the window closed. Links with a pattern (`f[01-10].zip`) and
-> the files inside a ZIP are shown before the download, and a torrent that stands still says why.
+> **1.11** makes resuming safer: a resumed download no longer ends as complete with part of the file missing, and each
+> recording of a live stream keeps a file of its own. A torrent that gets no data ends with an error instead of waiting
+> forever, and `kget --remux` copies a media file into another container without re-encoding.
+> **Windows, installed with the `.msi`:** close every KGet before you update from 1.10.0.
 > **Updating from 1.9:** secrets such as `?token=...` are removed from the links already in the history, and this cannot
 > be undone. To keep them, [turn this off before updating](#secrets-in-links). See the [CHANGELOG](CHANGELOG.md).
 
@@ -45,6 +46,35 @@ Most download tools are either too simple (single-connection wget-clones) or too
 - **Full protocol coverage** — HTTP/HTTPS (HTTP/2), FTP/SFTP, WebDAV, magnet links, yt-dlp, and AI models from Hugging Face and Ollama in one binary
 - **Many frontends, one engine** — native macOS SwiftUI app, cross-platform egui GUI, terminal UI, a polished CLI, a browser extension and an MCP server for AI agents, all sharing one job queue (optionally a background daemon)
 - **A reusable Rust library** — embed the download engine in your own app with a fluent builder API, typed errors, and event channels
+
+---
+
+## Download history
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/downloads/history-dark.svg">
+  <img src="docs/downloads/history-light.svg" width="100%" alt="Downloads of KGet since March 2025: running total on crates.io for KGet and for KelpsGet, its former name, and downloads of each GitHub release">
+</picture>
+
+Now on crates.io: [![KGet downloads on crates.io](https://img.shields.io/crates/d/Kget?label=KGet&color=257de0)](https://crates.io/crates/Kget)
+[![KelpsGet downloads on crates.io](https://img.shields.io/crates/d/kelpsget?label=KelpsGet&color=f47230)](https://crates.io/crates/kelpsget)
+
+<details>
+<summary>What is counted</summary>
+
+- **Downloads, not people:** one person can download many times, and mirrors and bots count too.
+- **crates.io:** KGet was called KelpsGet until May 2025, and each name has its own count there.
+  [Month by month](docs/downloads/crates-io.csv).
+- **GitHub:** programs downloaded from the [releases](https://github.com/davimf721/KGet/releases). GitHub keeps only a
+  total for each file, so there is no history by date. Checksums and package manifests are left out, and so are, from
+  1.9.1 on, the files that this project's own tests download (most of the Windows and Linux programs): GitHub counts
+  the tests and the people together. [Each release, with GitHub's full count](docs/downloads/github-releases.csv).
+- **Not included:** Homebrew builds KGet from the source code, which GitHub does not count. Scoop downloads the
+  Windows programs above.
+
+The picture is updated every week.
+
+</details>
 
 ---
 
@@ -157,14 +187,14 @@ brew trust davimf721/kget
 ### Pre-built binaries
 
 Download the latest release from [Releases](https://github.com/davimf721/KGet/releases):
-- **macOS app** — `KGet-1.10.0-macOS-Native.dmg` (native SwiftUI app for Apple Silicon, no Rust needed)
-- **Windows installer** — `KGet-1.10.0-windows-x64.msi` (desktop app, Start menu shortcut, optional `kget` in PATH)
-- **Linux packages** — `KGet-1.10.0-x86_64.AppImage` (any distro) and `kget_1.10.0_amd64.deb` (Debian, Ubuntu); both need glibc 2.35 or newer
-- **Desktop app without installing** — `kget-1.10.0-linux-x64-gui` / `.tar.gz` (Linux x86_64), `kget-1.10.0-windows-x64-gui.exe` / `.zip` (Windows x64)
-- **macOS CLI** — `kget-1.10.0-macos-arm64` (Apple Silicon) / `kget-1.10.0-macos-x64` (Intel)
-- **Linux CLI** — `kget-1.10.0-linux-x64`, `kget-1.10.0-linux-x64-static` (musl), `kget-1.10.0-linux-arm64`
-- **Windows CLI** — `kget-1.10.0-windows-x64.exe` / `.zip`
-- Verify with `SHA256SUMS-1.10.0.txt`
+- **macOS app** — `KGet-1.11.0-macOS-Native.dmg` (native SwiftUI app for Apple Silicon, no Rust needed)
+- **Windows installer** — `KGet-1.11.0-windows-x64.msi` (desktop app, Start menu shortcut, optional `kget` in PATH)
+- **Linux packages** — `KGet-1.11.0-x86_64.AppImage` (any distro) and `kget_1.11.0_amd64.deb` (Debian, Ubuntu); both need glibc 2.35 or newer
+- **Desktop app without installing** — `kget-1.11.0-linux-x64-gui` / `.tar.gz` (Linux x86_64), `kget-1.11.0-windows-x64-gui.exe` / `.zip` (Windows x64)
+- **macOS CLI** — `kget-1.11.0-macos-arm64` (Apple Silicon) / `kget-1.11.0-macos-x64` (Intel)
+- **Linux CLI** — `kget-1.11.0-linux-x64`, `kget-1.11.0-linux-x64-static` (musl), `kget-1.11.0-linux-arm64`
+- **Windows CLI** — `kget-1.11.0-windows-x64.exe` / `.zip`
+- Verify with `SHA256SUMS-1.11.0.txt`
 
 ### From crates.io
 
@@ -238,6 +268,13 @@ instead. On Windows, the installer or package manager opens in its own window an
 General turns that off) or with KGet > Check for Updates..., and downloads it only after you click Update. The
 [desktop app for Windows and Linux](docs/DESKTOP.md#the-main-window) does the same from its status bar.
 `cargo install` keeps the features KGet was installed with.
+
+**Windows, installed with the `.msi` or winget:** KGet does not update while another `kget` or the app of the same
+installation is open, because the Windows installer would close it without asking and interrupt the other programs of
+its terminal. It lists what to close, with the process IDs, and ends with an error (`update_in_use` with `--jsonl`).
+Stop the daemon with `kget daemon stop` (close the browser first if its extension is downloading); the app stops and
+starts its daemon by itself. `winget upgrade` and a `.msi` that you open yourself do not go through KGet, so they still
+close whatever is open: close KGet first.
 
 ### Protocols
 
@@ -456,7 +493,7 @@ has not finished, or a job the daemon still has in memory, keeps the whole link 
 queue (`jobs.db`) and the desktop app's list of unfinished downloads (`gui-downloads.json`) hold it on disk until the
 download completes; only your user can read these files.
 
-**Updating from KGet 1.9 or older cleans the links that are already saved.** The first time KGet 1.10 opens the
+**Updating from KGet 1.9 or older cleans the links that are already saved.** The first time KGet 1.10 or newer opens the
 history, it removes the secrets from the old links in `history.db`, in what is left of `history.json`
 (`history.json.bak`, `history.json.corrupt`), in the daemon's completed downloads and its log, and in the commands
 typed in the interactive mode (`repl_history.txt`). **Downloads that failed or were cancelled are cleaned too**, if
@@ -484,7 +521,7 @@ To keep whole links, turn this off **before updating**. KGet 1.9 has no command 
 3. Update right away, before using KGet 1.9 again: it does not know this setting, and `--save-config` or `config set` in
    its interactive mode write the file without it.
 
-With KGet 1.10 installed:
+With KGet 1.10 or newer installed:
 
 ```bash
 kget config set privacy.hide_link_secrets false   # keep whole links from now on
@@ -748,10 +785,12 @@ Run `kget --help` for the full list.
 | `--hf-cache` | `hf://`: write into the Hugging Face hub cache |
 | `-t, --torrent` | Force torrent |
 | `--list-files` | Torrent: print the numbered file list and exit (`torrent-native`) |
+| `--remux <format>` | Copy a local media file into another container with ffmpeg, without re-encoding, keeping every video, audio and subtitle track; data tracks, such as a camera's timecode, are left out (`-O` sets the output and must end in the same format; `--no-clobber` keeps an existing one). A track the new container cannot hold makes ffmpeg fail: an MKV with SRT subtitles does not become an MP4, and the error suggests `mkv` |
 | `--expand-url` | Print the URLs a `--glob` pattern stands for, without downloading (with `--jsonl`, one `url_list` event that also has the path of each file). A user name and password in the URL are shown: do not log the output |
 | `--preview-zip` | List the files of a remote or local ZIP without downloading it (needs HTTP `Range` for files over 8 MiB; honours `-H`, proxy and `--timeout`; with `--jsonl`, one `zip_preview` event) |
 | `--select <list>`, `--select-glob <pattern>` | Torrent: download only some files (repeatable) |
 | `--seed-ratio <r>`, `--seed-time <d>` | Torrent: keep seeding until a ratio / for a duration (`30m`, `2h`) |
+| `--torrent-stall-timeout <d>` | Torrent: give up (error `torrent_stalled`, what was downloaded is kept) after this long without any data (`30m`, `2h`; `0` waits forever). Default: 10 minutes with nothing downloaded, 60 with some data. `kget queue add` and `--via-daemon` take it too, for that job. `KGET_TORRENT_STALL_TIMEOUT=<duration>` sets it for every download, also in the daemon and the apps; in both, a number without a unit is minutes. `"stall_timeout_secs"` (seconds) in the `torrent` section of `config.json` does the same and is saved with the settings. The option comes first, then the variable, then the configuration |
 | `--max-peers`, `--max-seeds`, `--torrent-port`, `--no-dht` | Torrent client settings; `--max-peers` is per torrent (default 128). `--save-config` saves it as `peer_limit`, which wins over a `max_peers` edited by hand |
 | `--organize`, `--no-organize` | Apply (or skip) the smart rules for this download |
 | `--rules <action> …` | `list`, `test <url>`, `add key=value…`, `remove <name>`, `enable\|disable [name\|builtins]`, `suggest` (`--ai`, `--apply`) |
@@ -790,13 +829,13 @@ KGet is also a reusable Rust library. Add it to your project:
 
 ```toml
 [dependencies]
-Kget = "1.10.0"
+Kget = "1.11.0"
 
 # Optional: torrent client
-Kget = { version = "1.10.0", features = ["torrent-native"] }
+Kget = { version = "1.11.0", features = ["torrent-native"] }
 
 # Optional: async API
-Kget = { version = "1.10.0", features = ["async"] }
+Kget = { version = "1.11.0", features = ["async"] }
 ```
 
 ### Builder API (recommended)
@@ -945,6 +984,7 @@ Tests use a temporary `KGET_CONFIG_DIR`, so they never change your real configur
 - [crates.io](https://crates.io/crates/Kget)
 - [Contributing](CONTRIBUTING.md)
 - [Security](SECURITY.md)
+- [Privacy policy](PRIVACY.md)
 
 ## Contributors
 
