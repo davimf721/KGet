@@ -602,6 +602,9 @@ fn fail<T>(message: impl Into<String>) -> Result<T, UpdateFailed> {
 pub(crate) const IN_USE: &str = "update_in_use";
 /// A program that is ending may take this long to be gone.
 const ENDING: Duration = Duration::from_secs(2);
+/// A daemon may take this long to write its process id: one that has just
+/// been started first waits for the one that is stopping.
+const STARTING: Duration = crate::daemon::client::START_TIMEOUT;
 
 /// Why [`execute_steps`] did not update.
 #[derive(Debug)]
@@ -624,6 +627,8 @@ struct Running {
     name: String,
     /// `None` when Windows does not tell, for example for another user's
     exe: Option<PathBuf>,
+    /// Since it was started; `None` when Windows does not tell
+    age: Option<Duration>,
 }
 
 /// The other programs open from the installation of `exe`, as a message that
@@ -640,18 +645,30 @@ pub(crate) fn others_open(
     app: bool,
     skip: &[u32],
 ) -> Result<Option<String>, UpdateFailed> {
-    let exe = std::fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf());
     let paths = crate::daemon::DaemonPaths::resolve().ok();
-    let deadline = std::time::Instant::now() + ENDING;
+    others_among(running_kgets, exe, app, skip, paths.as_ref())
+}
+
+/// [`others_open`] among the programs that `list` finds.
+fn others_among(
+    mut list: impl FnMut() -> std::io::Result<Vec<Running>>,
+    exe: &Path,
+    app: bool,
+    skip: &[u32],
+    paths: Option<&crate::daemon::DaemonPaths>,
+) -> Result<Option<String>, UpdateFailed> {
+    let exe = std::fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf());
+    let start = std::time::Instant::now();
     loop {
-        let running = running_kgets().map_err(|e| {
+        // Before the process ids are read: one in this list may have written
+        // its own by then.
+        let running = list().map_err(|e| {
             UpdateFailed(format!(
                 "cannot see whether another KGet is open: {e}; nothing was changed"
             ))
         })?;
-        let daemon = paths.as_ref().and_then(|p| p.read_pid());
+        let daemon = paths.and_then(|p| p.read_pid());
         let hosts = paths
-            .as_ref()
             .map(|p| crate::native_host::open_hosts(&p.runtime_dir))
             .unwrap_or_default();
         let mut skip = [skip, &hosts].concat();
@@ -662,7 +679,14 @@ pub(crate) fn others_open(
         if others.is_empty() {
             return Ok(None);
         }
-        if std::time::Instant::now() >= deadline {
+        // One that has just been started may be the daemon, or the kget of the
+        // extension, and not have said so yet. With a limit for all of them: new
+        // ones may go on being opened.
+        let starting = start.elapsed() < STARTING
+            && others
+                .iter()
+                .any(|r| Some(r.pid) != daemon && r.age.is_some_and(|age| age < STARTING));
+        if !starting && start.elapsed() >= ENDING {
             return Ok(Some(close_them(&others, daemon, !hosts.is_empty())));
         }
         std::thread::sleep(Duration::from_millis(200));
@@ -764,8 +788,42 @@ fn running_kgets() -> std::io::Result<Vec<Running>> {
             name,
             exe: crate::app_update::executable_of(pid)
                 .map(|exe| std::fs::canonicalize(&exe).unwrap_or(exe)),
+            age: age_of(pid),
         })
         .collect())
+}
+
+/// How long ago the process was started.
+#[cfg(windows)]
+fn age_of(pid: u32) -> Option<Duration> {
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
+    use windows_sys::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
+    use windows_sys::Win32::System::Threading::{
+        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    let zero = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let (mut started, mut ended, mut kernel, mut user, mut now) = (zero, zero, zero, zero, zero);
+    // SAFETY: the handle is checked, used and closed here; every pointer is
+    // to a FILETIME of this function.
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process.is_null() {
+            return None;
+        }
+        let found = GetProcessTimes(process, &mut started, &mut ended, &mut kernel, &mut user);
+        CloseHandle(process);
+        if found == 0 {
+            return None;
+        }
+        GetSystemTimeAsFileTime(&mut now);
+    }
+    // Both in units of 100 ns. After the clock was set back there is no age.
+    let units = |t: FILETIME| u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime);
+    let age = units(now).checked_sub(units(started))?;
+    Some(Duration::from_micros(age / 10))
 }
 
 /// Elsewhere a running program does not get in the way of the update.
@@ -1719,7 +1777,69 @@ mod tests {
             pid,
             name: name.into(),
             exe: exe.map(PathBuf::from),
+            age: None,
         }
+    }
+
+    /// What [`others_among`] says of one kget that is `age` old at first and
+    /// writes its id as the daemon's after `writes`, and how long it took.
+    fn one_open(app: bool, age: Duration, writes: Option<Duration>) -> (Option<String>, Duration) {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = crate::daemon::DaemonPaths::in_dirs(dir.path(), dir.path());
+        let start = std::time::Instant::now();
+        let list = || {
+            if writes.is_some_and(|after| start.elapsed() >= after) {
+                std::fs::write(paths.pid(), "12").unwrap();
+            }
+            let mut other = running(12, "kget.exe", Some("/kget/kget.exe"));
+            other.age = Some(age + start.elapsed());
+            Ok(vec![other])
+        };
+        let found = others_among(list, Path::new("/kget/kget.exe"), app, &[], Some(&paths));
+        (found.unwrap(), start.elapsed())
+    }
+
+    /// The browser extension starts the daemon again while KGet updates.
+    #[test]
+    fn waits_for_a_daemon_that_has_just_been_started() {
+        let late = ENDING + Duration::from_millis(500);
+        let (message, _) = one_open(true, Duration::ZERO, Some(late));
+        assert_eq!(message, None);
+        // `kget update` does not stop it, so it says how to.
+        let (message, _) = one_open(false, Duration::ZERO, Some(late));
+        let message = message.expect("the daemon counts");
+        assert!(message.contains("PID 12 is the daemon"), "{message}");
+    }
+
+    #[test]
+    fn does_not_wait_longer_for_a_kget_that_has_been_open() {
+        let (message, took) = one_open(true, STARTING, None);
+        assert!(message.is_some_and(|m| m.contains("kget.exe (PID 12)")));
+        assert!(took < STARTING / 2, "{took:?}");
+        // One that never says what it is stops counting as new.
+        let almost = STARTING - ENDING - Duration::from_millis(500);
+        let (message, took) = one_open(true, almost, None);
+        assert!(message.is_some_and(|m| m.contains("kget.exe (PID 12)")));
+        assert!(took >= ENDING && took < STARTING, "{took:?}");
+    }
+
+    /// A script that runs `kget` again and again does not hold the update.
+    #[test]
+    fn does_not_wait_forever_for_new_ones() {
+        let start = std::time::Instant::now();
+        let list = || {
+            assert!(start.elapsed() < STARTING * 2, "it still waits");
+            let mut other = running(
+                100 + start.elapsed().as_secs() as u32,
+                "kget.exe",
+                Some("/kget/kget.exe"),
+            );
+            other.age = Some(Duration::ZERO);
+            Ok(vec![other])
+        };
+        let found = others_among(list, Path::new("/kget/kget.exe"), true, &[], None);
+        assert!(found.unwrap().is_some());
+        assert!(start.elapsed() >= STARTING);
     }
 
     #[test]
@@ -1822,6 +1942,7 @@ mod tests {
             .spawn()
             .unwrap();
         let pid = other.id();
+        let age = running_kgets().unwrap().into_iter().find(|r| r.pid == pid);
         let found = others_open(&exe, false, &[]);
         let skipped = others_open(&exe, false, &[pid]);
         let elsewhere = others_open(&dir.path().join("other").join("kget.exe"), false, &[]);
@@ -1829,6 +1950,8 @@ mod tests {
         other.wait().unwrap();
         // `other` still holds its handle here: it ended, so it does not count.
         let ended = others_open(&exe, false, &[]);
+        let age = age.expect("not in the list").age.expect("no age");
+        assert!(age < STARTING, "{age:?}");
         let message = found.unwrap().expect("not found");
         assert!(
             message.contains(&format!("kget.exe (PID {pid})")),

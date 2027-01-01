@@ -839,20 +839,42 @@ class Msi(Round):
         try:
             check(extension.answers(), "kget native-host answers")
             check(extension.ask("subscribe") is not None, "it follows the daemon")
+            # With the extension there, this ends with an error: the daemon is back.
+            run(self.kget, "daemon", "stop", ok=False, env=self.env)
+            starts = wait_until(lambda: self.daemon_starts()[1:], 20)
+            check(starts == [self.old], f"the daemon stopped and the extension started it again: {starts}")
+            check(self.daemon_of(extension) == self.old, f"it follows a daemon {self.old}")
             pid = self.open_app()
             if self.click_update(pid):
                 self.check_updated(*self.result(300))
                 check(extension.ended.wait(20), "the browser sees that its kget ended")
+                # Again during the update? It depends on which is faster, the
+                # extension or the installer that closes its kget.
+                again = self.daemon_starts().count(self.old) > 2
+                print(f"    the extension started the daemon again during the update: {again}", flush=True)
                 self.reopened(self.new)
             extension.close()
             extension = Extension([launcher], self.env)
             version = (extension.ask("ping") or {}).get("kget")
             check(version == self.new, f"the next one answers, and is {version} (expected {self.new})")
+            check(extension.ask("subscribe") is not None, "it follows the daemon")
+            version = self.daemon_of(extension)
+            check(version == self.new, f"the daemon is {version} (expected {self.new})")
             self.is_at(self.new)
         finally:
             extension.close()
             self.close_all()
             run(self.kget, "daemon", "stop", ok=False, env=self.env)
+
+    @staticmethod
+    def daemon_of(extension):
+        """The version of the daemon that answers the extension."""
+        return ((extension.ask("version") or {}).get("daemon") or {}).get("kget")
+
+    def daemon_starts(self):
+        """The version of each daemon that started, in order."""
+        log = (self.config / "daemon.log").read_text(encoding="utf-8", errors="replace")
+        return re.findall(r"KGet (\S+) daemon started \(", log)
 
     def remove(self):
         powershell(

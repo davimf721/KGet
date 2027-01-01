@@ -25,7 +25,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
 /// How long [`DaemonClient::ensure_running`] waits for a new daemon.
-const START_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const START_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Default time a request may wait for the daemon's answer.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
