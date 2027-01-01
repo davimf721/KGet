@@ -245,6 +245,10 @@ pub fn call(ctx: &ToolContext, name: &str, args: &Value) -> Result<Value, RpcErr
     if !args.is_object() {
         return Err(RpcError::invalid_params("arguments must be an object"));
     }
+    let args = &match checked(name, args) {
+        Ok(args) => args,
+        Err(e) => return Ok(ToolResult::error(&e.message).into_value()),
+    };
     let outcome = match name {
         "download" => download(ctx, args),
         "download_status" => job_id(args).and_then(|id| {
@@ -269,6 +273,68 @@ pub fn call(ctx: &ToolContext, name: &str, args: &Value) -> Result<Value, RpcErr
         Ok(r) => r.into_value(),
         Err(e) => ToolResult::error(&e.message).into_value(),
     })
+}
+
+/// The arguments of tool `name` as its functions read them: each one that
+/// the tool's schema names has the type the schema gives it, and one that is
+/// `null` is left out, as if not given. A value of another type is an error
+/// with the name of the argument. Each function reads an argument with "a
+/// text, else not given": read so, a checksum sent as a number would
+/// download without any check, and a `start_at` as a number at once.
+///
+/// An argument that the schema does not name is passed on as it is, and so
+/// is every argument of a tool that is not known.
+fn checked(name: &str, args: &Value) -> Result<Value, RpcError> {
+    let definitions = definitions();
+    let properties = definitions
+        .iter()
+        .find(|d| d["name"] == name)
+        .and_then(|d| d["inputSchema"]["properties"].as_object());
+    let mut out = serde_json::Map::new();
+    for (key, value) in args.as_object().into_iter().flatten() {
+        if value.is_null() {
+            continue;
+        }
+        let mut value = value.clone();
+        let kind = properties
+            .and_then(|p| p.get(key))
+            .and_then(|p| p["type"].as_str());
+        if let Some(kind) = kind {
+            // `5.0` is an integer too, and is read as one.
+            let whole = value
+                .as_f64()
+                .filter(|f| value.is_f64() && f.fract() == 0.0 && f.abs() < 9.0e15);
+            if let (Some(whole), "integer") = (whole, kind) {
+                value = json!(whole as i64);
+            }
+            let (fits, what) = match kind {
+                "string" => (value.is_string(), "text"),
+                "integer" => (value.is_i64() || value.is_u64(), "a whole number"),
+                "number" => (value.is_number(), "a number"),
+                "boolean" => (value.is_boolean(), "true or false"),
+                "array" => (value.is_array(), "a list"),
+                "object" => (value.is_object(), "an object"),
+                _ => (true, ""),
+            };
+            if !fits {
+                let mut got = value.to_string();
+                if got.len() > 60 {
+                    got = format!("{}...", got.chars().take(60).collect::<String>());
+                }
+                // `download_status` shows the time of a schedule as a number.
+                let hint = if key == "start_at" {
+                    " ('HH:MM', 'YYYY-MM-DD HH:MM' or an RFC 3339 timestamp; not the Unix seconds of scheduled_at)"
+                } else {
+                    ""
+                };
+                return Err(RpcError::invalid_params(format!(
+                    "'{key}' must be {what}{hint}, not {got}"
+                )));
+            }
+        }
+        out.insert(key.clone(), value);
+    }
+    Ok(Value::Object(out))
 }
 
 /// A tool result: a short text for the model plus the structured data.
@@ -851,6 +917,110 @@ mod tests {
             assert_eq!(e.code, crate::daemon::protocol::codes::INVALID_PARAMS);
             assert!(e.message.contains("'a'"), "{}", e.message);
         }
+    }
+
+    /// What every tool accepts is still accepted, with one argument of each
+    /// type that its schema names.
+    #[test]
+    fn a_valid_call_of_each_tool_passes_the_check() {
+        let valid = [
+            (
+                "download",
+                json!({
+                    "url": "https://example.com/a.iso", "filename": "a.iso", "dir": "x",
+                    "checksum": "sha256:00", "checksum_url": "https://example.com/SHA256SUMS",
+                    "headers": {"Referer": "https://example.com/"}, "auto_referer": true,
+                    "turbo": false, "extract": false, "overwrite": "skip", "wait": false,
+                    "timeout_secs": 30, "tags": ["a"], "organize": true, "include": ["*.bin"],
+                    "exclude": ["*.txt"], "revision": "main", "select": "1,3-5",
+                    "select_glob": ["*.mkv"], "seed_ratio": 2, "seed_time_secs": 0,
+                    "torrent_stall_timeout_secs": 7200, "start_at": "23:30",
+                }),
+            ),
+            ("download_status", json!({"id": 1})),
+            ("list_downloads", json!({"state": "queued", "limit": 5})),
+            ("cancel_download", json!({"id": 1})),
+            ("pause_download", json!({"id": 1})),
+            ("resume_download", json!({"id": 1})),
+            (
+                "search_history",
+                json!({
+                    "query": "iso", "status": "completed", "domain": "example.com",
+                    "file_type": "disk", "since": "7d", "until": "2030-01-01",
+                    "sort": "newest", "limit": 10,
+                }),
+            ),
+            (
+                "verify_checksum",
+                json!({"path": "a.iso", "expected": "00", "algorithm": "sha256"}),
+            ),
+            (
+                "preview_zip",
+                json!({"url": "https://example.com/a.zip", "headers": {}, "auto_referer": false, "limit": 3}),
+            ),
+            ("get_config", json!({})),
+        ];
+        let names: Vec<Value> = definitions().iter().map(|d| d["name"].clone()).collect();
+        assert_eq!(names.len(), valid.len(), "a tool has no valid call here");
+        for (tool, args) in valid {
+            assert!(names.contains(&json!(tool)), "{tool}");
+            assert_eq!(checked(tool, &args).unwrap(), args, "{tool}");
+        }
+    }
+
+    #[test]
+    fn an_argument_of_another_type_is_refused_by_name() {
+        for (tool, key, wrong, expected) in [
+            ("download", "checksum", json!(123), "text"),
+            ("download", "select", json!(3), "text"),
+            ("download", "start_at", json!(1_900_000_000), "RFC 3339"),
+            ("download", "url", json!(["a"]), "text"),
+            ("download", "turbo", json!("true"), "true or false"),
+            ("download", "tags", json!("a"), "a list"),
+            ("download", "headers", json!("Referer: x"), "an object"),
+            ("download", "seed_ratio", json!("2"), "a number"),
+            ("download", "seed_time_secs", json!("60"), "a whole number"),
+            ("download", "timeout_secs", json!(1.5), "a whole number"),
+            ("download_status", "id", json!("1"), "a whole number"),
+            ("list_downloads", "limit", json!("5"), "a whole number"),
+            ("search_history", "query", json!(5), "text"),
+            ("verify_checksum", "path", json!(5), "text"),
+            ("preview_zip", "limit", json!(true), "a whole number"),
+        ] {
+            let e = checked(tool, &json!({ key: wrong })).unwrap_err();
+            assert_eq!(e.code, crate::daemon::protocol::codes::INVALID_PARAMS);
+            assert!(
+                e.message.starts_with(&format!("'{key}' must be")),
+                "{}",
+                e.message
+            );
+            assert!(e.message.contains(expected), "{}", e.message);
+        }
+    }
+
+    /// `null` is "not given", `5.0` is the integer 5, and what the schema
+    /// does not name, or a tool that is not known, is not judged here.
+    #[test]
+    fn the_check_refuses_nothing_that_was_accepted() {
+        assert_eq!(
+            checked("download", &json!({"url": "u", "checksum": null})).unwrap(),
+            json!({"url": "u"})
+        );
+        assert_eq!(
+            checked("list_downloads", &json!({"limit": 5.0})).unwrap(),
+            json!({"limit": 5})
+        );
+        // Each of these has its own rule further on.
+        for args in [
+            json!({"limit": -3}),
+            json!({"limit": 0}),
+            json!({"limit": 9999}),
+        ] {
+            assert_eq!(checked("list_downloads", &args).unwrap(), args);
+        }
+        let unknown = json!({"url": "u", "colour": 7});
+        assert_eq!(checked("download", &unknown).unwrap(), unknown);
+        assert_eq!(checked("no_such_tool", &unknown).unwrap(), unknown);
     }
 
     /// The archive chooses the names: they must not fill the agent's context.
