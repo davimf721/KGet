@@ -309,7 +309,7 @@ final class DownloadLifecycleTests: KGetTestCase {
         XCTAssertTrue(waitUntil { self.manager.downloads.isEmpty })
         XCTAssertTrue(waitUntil { self.has("rec2.mp4") }, "the recording was not stopped")
         XCTAssertTrue(has("rec1.mp4"), "the first recording was deleted")
-        XCTAssertNil(manager.queueError)
+        XCTAssertNil(manager.fileNotice)
     }
 
     /// The engine closes the recording after the row left the list.
@@ -322,20 +322,20 @@ final class DownloadLifecycleTests: KGetTestCase {
         manager.resumeDownload(download(id))
         XCTAssertTrue(waitUntil { self.has("rec2.part") && self.status(id) == .downloading })
         manager.deleteDownload(download(id), deleteFile: true)
-        XCTAssertTrue(waitUntil { self.manager.downloads.isEmpty && self.manager.queueError != nil })
-        XCTAssertEqual(manager.queueError, told("rec2.mp4"))
+        XCTAssertTrue(waitUntil { self.manager.downloads.isEmpty && self.manager.fileNotice != nil })
+        XCTAssertEqual(manager.fileNotice, told("rec2.mp4"))
 
         // Paused, and removed before the file was closed; then only "Remove".
         for deletes in [true, false] {
-            manager.queueError = nil
+            manager.fileNotice = nil
             let n = deletes ? 3 : 4
             XCTAssertTrue(manager.startDownload(url: "https://www.youtube.com/watch?v=live", outputPath: dir.path, advanced: false))
             XCTAssertTrue(waitUntil { self.has("rec\(n).part") && self.manager.downloads.first?.engineURL != nil })
             manager.pauseDownload(manager.downloads[0])
             manager.deleteDownload(manager.downloads[0], deleteFile: deletes)
             XCTAssertTrue(waitUntil { self.manager.downloads.isEmpty && self.has("rec\(n).mp4") })
-            waitUntil(deletes ? 6 : 0.5) { self.manager.queueError != nil }
-            XCTAssertEqual(manager.queueError, deletes ? told("rec3.mp4") : nil)
+            waitUntil(deletes ? 6 : 0.5) { self.manager.fileNotice != nil }
+            XCTAssertEqual(manager.fileNotice, deletes ? told("rec3.mp4") : nil)
         }
         XCTAssertTrue(has("rec1.mp4") && has("rec2.mp4") && has("rec3.mp4"))
     }
@@ -441,9 +441,9 @@ final class DownloadLifecycleTests: KGetTestCase {
             manager.deleteDownload(download(id), deleteFile: true)
             XCTAssertTrue(waitUntil { self.manager.downloads.isEmpty })
             XCTAssertTrue(has("rec1.mp4"))
-            XCTAssertEqual(manager.queueError, "“rec1.mp4” was not deleted, because it is the recording of a live stream "
+            XCTAssertEqual(manager.fileNotice, "“rec1.mp4” was not deleted, because it is the recording of a live stream "
                 + "that was stopped. You can delete it in Finder.")
-            manager.queueError = nil
+            manager.fileNotice = nil
             try FileManager.default.removeItem(at: dir.appendingPathComponent("rec1.mp4"))
         }
     }
@@ -466,9 +466,9 @@ final class DownloadLifecycleTests: KGetTestCase {
             manager.downloads = [row]
             manager.deleteDownload(row, deleteFile: true)
             XCTAssertTrue(waitUntil { self.manager.downloads.isEmpty })
-            XCTAssertEqual(manager.queueError, old, "\(end)")
+            XCTAssertEqual(manager.fileNotice, old, "\(end)")
             XCTAssertTrue(has("a.mp4"), "\(end)")
-            manager.queueError = nil
+            manager.fileNotice = nil
         }
     }
 

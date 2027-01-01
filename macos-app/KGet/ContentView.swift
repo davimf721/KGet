@@ -703,7 +703,10 @@ struct QueueNotice: View {
             }
         case .error(let error):
             notice(error) {
-                Button("Dismiss") { downloadManager.queueError = nil }
+                Button("Dismiss") {
+                    // One at a time: the other was not read yet.
+                    if downloadManager.fileNotice != nil { downloadManager.fileNotice = nil } else { downloadManager.queueError = nil }
+                }
             }
         case .old(let version):
             notice("The download queue still runs KGet \(version). "

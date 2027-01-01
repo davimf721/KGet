@@ -267,6 +267,7 @@ class DownloadManager: ObservableObject {
     @Published var queueState = DaemonQueue.State.off
     /// Why the last action on a queue job failed.
     @Published var queueError: String?
+    @Published var fileNotice: String?   // why the file of a removed download stayed
     let queue = DaemonQueue()
     /// Jobs to remove once they stop, and whether to delete their file too.
     var queueRemovals: [UInt64: Bool] = [:]
@@ -471,7 +472,7 @@ class DownloadManager: ObservableObject {
             unconfirmed[download.id]?.deletesFile = deleteFile
         } else if deleteFile, var saved = download.savedFile {
             saved["state"] = "completed"
-            queueError = Self.deleteSavedFile(
+            fileNotice = Self.deleteSavedFile(
                 of: saved, stoppedVideo: download.isVideo && [.paused, .cancelled].contains(download.status))
         } else if deleteFile, download.isVideo, processes[download.id] != nil {
             removedRecordings.insert(download.id)
@@ -1049,7 +1050,7 @@ class DownloadManager: ObservableObject {
             var stopped = ev.raw
             stopped["state"] = "cancelled"
             stopped["protocol"] = "video"
-            queueError = Self.deleteSavedFile(of: stopped)
+            fileNotice = Self.deleteSavedFile(of: stopped)
         }
         guard let index = downloads.firstIndex(where: { $0.id == downloadId }) else { return }
         Self.apply(ev, to: &downloads[index])
