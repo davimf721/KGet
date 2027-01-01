@@ -309,6 +309,17 @@ pub(crate) fn download_to_path_with(
     // Set when a server caps its answers below the overlap, which would never
     // get past the bytes already on disk.
     let mut skip_overlap = false;
+    // Set for one request, after an answer of this run that was appended
+    // whole: the next one continues it, and what it follows was just written.
+    let mut continuing = false;
+    // Starting over from byte 0 is free once; see `start_over`.
+    let mut restarted = false;
+    // The size of the file when this run wrote all of it from an answer
+    // that started at byte 0 and named no size.
+    let mut first_piece_len = None;
+    // The next request asks for what follows bytes of a file whose size no
+    // answer named: its answer is what says whether the file goes on.
+    let mut awaiting_end = false;
 
     loop {
         if cancelled() {
@@ -317,12 +328,17 @@ pub(crate) fn download_to_path_with(
         // When resuming, ask again for the last bytes already on disk and
         // compare them, so two versions of a file are never spliced.
         let current_part = part_path_for(final_path.as_deref().unwrap_or(&pre_path));
-        let overlap =
-            if downloaded >= 512 && options.resume && !skip_overlap && current_part.exists() {
-                downloaded.min(RESUME_OVERLAP_BYTES as u64) as usize
-            } else {
-                0
-            };
+        let overlap = if downloaded >= 512
+            && options.resume
+            && !skip_overlap
+            && !continuing
+            && current_part.exists()
+        {
+            downloaded.min(RESUME_OVERLAP_BYTES as u64) as usize
+        } else {
+            0
+        };
+        continuing = false;
         let req_start = downloaded - overlap as u64;
 
         let mut req = http::apply_headers(client.get(target), &headers);
@@ -377,6 +393,7 @@ pub(crate) fn download_to_path_with(
                 "The remote file changed since the partial download; restarting",
                 quiet_mode,
             );
+            start_over(&mut restarted, &mut attempt, max_attempts)?;
             downloaded = 0;
             session_start_bytes = 0;
             validators = None;
@@ -387,21 +404,56 @@ pub(crate) fn download_to_path_with(
             .get(reqwest::header::CONTENT_RANGE)
             .and_then(|v| v.to_str().ok())
             .and_then(parse_content_range);
-        // Size of the whole file as told by an accepted 206.
+        // Size of the whole file: the one an accepted 206 names, else the one
+        // of the state file. The end of a range is not the end of the file,
+        // since a server may send less than what was asked for.
         let mut range_total = None;
+        let saved_total = validators.as_ref().and_then(|v| v.total_size);
+        let named_total = response
+            .headers()
+            .get(reqwest::header::CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(parse_content_range_total);
+        // A 206 to a request for the whole file that starts at byte 0 and
+        // names no size: the first piece of the file, not all of it.
+        let mut first_piece = false;
         let append = match status.as_u16() {
             206 if downloaded > 0 => match content_range {
-                Some((start, end, total))
-                    // Without a total, a range that ends inside the `.part`
-                    // cannot tell whether the file is complete.
-                    if start == req_start && total.unwrap_or(end + 1) >= downloaded =>
+                Some((start, _, total))
+                    if start == req_start && total.is_none_or(|t| t >= downloaded) =>
                 {
-                    range_total = Some(total.unwrap_or(end + 1));
+                    range_total = total.or(saved_total.filter(|t| *t >= downloaded));
                     true
                 }
+                // No size is known, and the server has no byte after the
+                // ones on disk, which were not asked for again: the end.
+                None if overlap == 0
+                    && saved_total.is_none()
+                    && response.content_length() == Some(0)
+                    // `bytes */N` is not a range, but it names a size.
+                    && named_total.is_none_or(|t| t == downloaded) =>
+                {
+                    if final_path.is_none() {
+                        final_path = Some(pre_path.clone());
+                    }
+                    break;
+                }
+                // Asked for what follows the file it sent, the server sends
+                // the same range from byte 0 again: it ignores `Range`, and
+                // that body is all it has to give. Nothing shows that the
+                // file is whole; a 200 from such a server would show no more.
+                Some((0, end, None))
+                    if overlap == 0
+                        && first_piece_len == Some(downloaded)
+                        && end + 1 == downloaded =>
+                {
+                    break;
+                }
                 _ => {
-                    // Appending would duplicate or skip bytes. The next
-                    // request carries no Range, so this cannot loop.
+                    // Appending would duplicate or skip bytes. The request
+                    // that follows carries no Range, and its answer may be
+                    // a first piece that leads here again: see `start_over`.
+                    start_over(&mut restarted, &mut attempt, max_attempts)?;
                     print(
                         "Server sent an unusable Content-Range; restarting from the beginning",
                         quiet_mode,
@@ -412,12 +464,31 @@ pub(crate) fn download_to_path_with(
                     continue;
                 }
             },
-            206 if !has_range_header(&options.extra_headers)
-                && !matches!(content_range, Some((0, end, Some(total))) if total == end + 1) =>
-            {
-                return Err(
-                    "Server answered 206 Partial Content to a request for the whole file".into(),
-                );
+            206 if !has_range_header(&options.extra_headers) => {
+                let named = response
+                    .headers()
+                    .contains_key(reqwest::header::CONTENT_RANGE);
+                match content_range {
+                    // The whole file, as a 200 would send it.
+                    Some((0, end, Some(total))) if total == end + 1 => {}
+                    // From byte 0 and no size: what follows is asked for,
+                    // as after any answer that names none.
+                    Some((0, _, None)) => first_piece = true,
+                    // No `Content-Range`: nothing says that a part is
+                    // missing, and nothing could show it. Taken for the
+                    // whole file, as a 200 is.
+                    None if !named => {}
+                    // It says itself that it is not the whole file.
+                    _ => {
+                        return Err(
+                            "Server answered 206 Partial Content to a request for the whole file"
+                                .into(),
+                        );
+                    }
+                }
+                downloaded = 0;
+                session_start_bytes = 0;
+                false
             }
             416 if downloaded > 0 => {
                 // The .part file already holds the whole resource.
@@ -439,6 +510,7 @@ pub(crate) fn download_to_path_with(
                     break;
                 }
                 // Stale .part larger than the remote file: start over.
+                start_over(&mut restarted, &mut attempt, max_attempts)?;
                 downloaded = 0;
                 session_start_bytes = 0;
                 continue;
@@ -461,6 +533,17 @@ pub(crate) fn download_to_path_with(
                 continue;
             }
             _ if !status.is_success() => {
+                if awaiting_end {
+                    // An error is not taken for the end: it would give a
+                    // file as complete on the word of a failure.
+                    print(
+                        &format!(
+                            "The server did not confirm the end of the file after {downloaded} bytes \
+                             ({status}); the partial download is kept, run again with -c to resume"
+                        ),
+                        quiet_mode,
+                    );
+                }
                 return Err(Box::new(KgetError::from_status(status.as_u16(), target)));
             }
             _ => {
@@ -506,14 +589,18 @@ pub(crate) fn download_to_path_with(
                     .write(true)
                     .truncate(true)
                     .open(&current_part)?;
+                start_over(&mut restarted, &mut attempt, max_attempts)?;
                 downloaded = 0;
                 session_start_bytes = 0;
                 validators = None;
                 continue;
             }
-            if end < downloaded && range_total.is_some_and(|t| t > downloaded) {
-                // The bytes match, but this answer holds nothing new.
+            if end < downloaded && range_total != Some(downloaded) {
+                // The bytes match, but this answer holds nothing new, and
+                // nothing says that the file ends here: ask for what comes
+                // after the `.part`, which a 416 answers at the end.
                 skip_overlap = true;
+                awaiting_end = range_total.is_none();
                 continue;
             }
         }
@@ -533,7 +620,9 @@ pub(crate) fn download_to_path_with(
                     .get(CONTENT_DISPOSITION)
                     .and_then(|v| v.to_str().ok())
                     .and_then(parse_content_disposition_filename);
-                match range_total.or_else(|| response.content_length()) {
+                // Of a 206 that names no size, the length is the answer's.
+                let whole = !append && !first_piece;
+                match range_total.or_else(|| response.content_length().filter(|_| whole)) {
                     Some(len) if !append => print(
                         &format!("Length: {} ({})", len, format_size(len, DECIMAL)),
                         quiet_mode,
@@ -605,6 +694,8 @@ pub(crate) fn download_to_path_with(
         // `Content-Length` of a 206 includes the overlap: use the range.
         let expected_total = if append {
             range_total
+        } else if first_piece {
+            None
         } else {
             response.content_length()
         };
@@ -632,6 +723,7 @@ pub(crate) fn download_to_path_with(
         bar.set_position(downloaded);
 
         let mut source = response;
+        let before = downloaded;
 
         let file = std::fs::OpenOptions::new()
             .create(true)
@@ -695,6 +787,16 @@ pub(crate) fn download_to_path_with(
                 if let Some(total) = expected_total
                     && downloaded < total
                 {
+                    if append
+                        && downloaded > before
+                        && content_range.is_some_and(|(_, end, _)| downloaded == end + 1)
+                    {
+                        // The server sent all of the range it named, which
+                        // is less than what was asked for: a piece of the
+                        // file, not a failed attempt. Ask for the next one.
+                        continuing = true;
+                        continue;
+                    }
                     attempt += 1;
                     if attempt >= max_attempts {
                         return Err(format!(
@@ -710,6 +812,36 @@ pub(crate) fn download_to_path_with(
                     );
                     std::thread::sleep(http::backoff_delay(attempt));
                     continue;
+                }
+                if (append || first_piece) && expected_total.is_none() {
+                    if downloaded > before {
+                        // No size is known, so this answer may be one piece
+                        // of the file: ask for what follows it. An answer
+                        // that brings nothing, or a 416, is the end; the
+                        // loop goes on only while the file grows.
+                        first_piece_len = first_piece.then_some(downloaded);
+                        awaiting_end = true;
+                        continuing = true;
+                        continue;
+                    }
+                    if content_range.is_some_and(|(_, end, _)| end + 1 > downloaded) {
+                        // The server named bytes and sent none of them:
+                        // that is a failed attempt, not the end.
+                        attempt += 1;
+                        if attempt >= max_attempts {
+                            return Err(format!(
+                                "Incomplete download: the server sent none of the bytes it named \
+                                 after {downloaded}; run again with -c to resume"
+                            )
+                            .into());
+                        }
+                        print(
+                            &format!("Connection closed early at {downloaded} bytes, resuming..."),
+                            quiet_mode,
+                        );
+                        std::thread::sleep(http::backoff_delay(attempt));
+                        continue;
+                    }
                 }
                 break;
             }
@@ -845,10 +977,15 @@ impl SingleStreamState {
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_string)
         };
+        // The length of a 206 is the length of that answer: a server may send
+        // less than what was asked for, so only `Content-Range` names a size.
         let total_size = header(reqwest::header::CONTENT_RANGE)
             .as_deref()
             .and_then(parse_content_range_total)
-            .or_else(|| resp.content_length().map(|l| l + offset));
+            .or_else(|| {
+                let whole = resp.status() != reqwest::StatusCode::PARTIAL_CONTENT;
+                resp.content_length().filter(|_| whole).map(|l| l + offset)
+            });
         let (url, url_mark) = saved_link(url);
         Self {
             url,
@@ -983,6 +1120,30 @@ fn ensure_parent_dir(path: &Path, quiet_mode: bool) -> Result<(), Box<dyn Error 
             &format!("Created directory: {}", parent_dir.display()),
             quiet_mode,
         );
+    }
+    Ok(())
+}
+
+/// Starting over from byte 0 because of what the server answered (another
+/// version of the file, a range that cannot be appended, a size smaller than
+/// the `.part`). It is free once per download: the request that follows has
+/// no `Range`, and a server answers that one with the whole file. A server
+/// that leads back here is counted as any other failed attempt, so that the
+/// download ends.
+fn start_over(
+    restarted: &mut bool,
+    attempt: &mut u32,
+    max_attempts: u32,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    if std::mem::replace(restarted, true) {
+        *attempt += 1;
+        if *attempt >= max_attempts {
+            return Err(format!(
+                "The server keeps answering in a way that makes the download start over; \
+                 gave up after {max_attempts} attempts"
+            )
+            .into());
+        }
     }
     Ok(())
 }
