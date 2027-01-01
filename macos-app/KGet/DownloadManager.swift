@@ -316,6 +316,8 @@ class DownloadManager: ObservableObject {
     /// Main queue only. Removed with "Delete File" before the engine said
     /// what it saved; until their process ends.
     private var removedRecordings: Set<UUID> = []
+    /// What the run before this one recorded, until the next process starts.
+    private var earlierRecordings: [UUID: [String: Any]] = [:]
     /// Where the kget binary is found; tests point it at a fake binary.
     var kgetBinaryPath: () -> String? = BinaryLocator.findKgetBinary
     
@@ -443,7 +445,10 @@ class DownloadManager: ObservableObject {
     /// termination handler calls this again.
     private func relaunch(_ id: UUID) {
         // Before the new run says it started: "Delete File" works until then.
-        if let index = downloads.firstIndex(where: { $0.id == id }) { downloads[index].forgetSavedFile() }
+        if let index = downloads.firstIndex(where: { $0.id == id }) {
+            if downloads[index].isRecording { earlierRecordings[id] = downloads[index].savedFile }
+            downloads[index].forgetSavedFile()
+        }
         if let process = processes[id], process.isRunning {
             pendingRelaunch.insert(id)
             return
@@ -470,18 +475,34 @@ class DownloadManager: ObservableObject {
             return removeJob(job, status: download.status, deleteFile: deleteFile)
         }
         cancelDownload(download)
+        let earlier = earlierRecordings.removeValue(forKey: download.id)
         if unconfirmed[download.id] != nil {
             unconfirmed[download.id]?.deletesFile = deleteFile
         } else if deleteFile, var saved = download.savedFile {
             saved["state"] = "completed"
-            fileNotice = Self.deleteSavedFile(
-                of: saved, stoppedVideo: download.isVideo && [.paused, .cancelled].contains(download.status))
+            tellFileStayed(Self.deleteSavedFile(
+                of: saved, stoppedVideo: download.isVideo && [.paused, .cancelled].contains(download.status)))
+        } else if deleteFile, let earlier {
+            tellRecordingStayed(earlier)
         } else if deleteFile, download.isVideo, processes[download.id] != nil {
             removedRecordings.insert(download.id)
         }
         DispatchQueue.main.async { self.downloads.removeAll { $0.id == download.id } }
     }
     
+    /// Nil, when nothing stayed, does not take away a notice not read yet.
+    func tellFileStayed(_ notice: String?) {
+        if let notice { fileNotice = notice }
+    }
+
+    /// Of a live stream that stopped; `saved` is its event. Deletes nothing.
+    private func tellRecordingStayed(_ saved: [String: Any]) {
+        var stopped = saved
+        stopped["state"] = "cancelled"
+        stopped["protocol"] = "video"
+        tellFileStayed(Self.deleteSavedFile(of: stopped))
+    }
+
     func clearCompleted() {
         let finished = downloads.filter { [.completed, .cancelled, .failed].contains($0.status) }
         downloads.removeAll { $0.queueJobId == nil && [.completed, .cancelled, .failed].contains($0.status) }
@@ -1019,8 +1040,7 @@ class DownloadManager: ObservableObject {
 
     /// Main queue only.
     private func consume(_ chunk: Data, downloadId: UUID, from process: Process, isStderr: Bool) {
-        // Output of a process that is being replaced belongs to no one.
-        guard processes[downloadId] === process, !pendingRelaunch.contains(downloadId) else { return }
+        guard processes[downloadId] === process else { return }
         var buffer = (isStderr ? stderrBuffers[downloadId] : stdoutBuffers[downloadId]) ?? Data()
         buffer.append(chunk)
         while let newline = buffer.firstIndex(of: 0x0A) {
@@ -1047,14 +1067,17 @@ class DownloadManager: ObservableObject {
     /// Main queue only.
     private func handleLine(_ line: String, downloadId: UUID) {
         guard let ev = KEvent(line: line) else { return }
-        if ev.event == "saved", removedRecordings.remove(downloadId) != nil, !(ev.raw["kept_existing"] is Bool) {
-            // Says that it stayed; deletes nothing.
-            var stopped = ev.raw
-            stopped["state"] = "cancelled"
-            stopped["protocol"] = "video"
-            fileNotice = Self.deleteSavedFile(of: stopped)
+        let isReplaced = pendingRelaunch.contains(downloadId)
+        if ev.event == "saved", !(ev.raw["kept_existing"] is Bool) {
+            if removedRecordings.remove(downloadId) != nil {
+                tellRecordingStayed(ev.raw)
+            } else if isReplaced, downloads.first(where: { $0.id == downloadId })?.isVideo == true {
+                earlierRecordings[downloadId] = ev.raw
+            }
         }
-        guard let index = downloads.firstIndex(where: { $0.id == downloadId }) else { return }
+        // The rest of what a process that is being replaced says is not of
+        // the new run.
+        guard !isReplaced, let index = downloads.firstIndex(where: { $0.id == downloadId }) else { return }
         Self.apply(ev, to: &downloads[index])
     }
 
@@ -1217,6 +1240,8 @@ class DownloadManager: ObservableObject {
         let stderrError = lastStderrError.removeValue(forKey: downloadId)
         guard let index = downloads.firstIndex(where: { $0.id == downloadId }) else { return }
         let status = downloads[index].status
+        // The engine reports the stop itself as an error.
+        if status == .paused, exitCode == 130 { downloads[index].error = nil }
         if status == .cancelled || status == .paused { return }
 
         if exitCode == 0 {
@@ -1258,6 +1283,7 @@ class DownloadManager: ObservableObject {
             do {
                 try process.run()
                 self.processes[download.id] = process
+                self.earlierRecordings.removeValue(forKey: download.id)
                 if let index = self.downloads.firstIndex(where: { $0.id == download.id }) {
                     self.downloads[index].status = .downloading
                 }
