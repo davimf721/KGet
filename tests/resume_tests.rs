@@ -1473,9 +1473,9 @@ fn a_server_that_ignores_range_and_names_no_size_ends_in_two_requests() {
 }
 
 /// The same server when its second answer is not the first one again (it
-/// starts at byte 0 and has another length): nothing can be appended, and
-/// starting over leads to the same place. The first time is free; from the
-/// second on each one is a failed attempt, and the download ends.
+/// starts at byte 0 and is shorter): nothing can be appended, and starting
+/// over would write the shorter piece over what was downloaded. The download
+/// ends there, with what it has.
 #[test]
 fn a_first_piece_that_cannot_be_continued_ends_in_an_error() {
     let body = pattern(30_000);
@@ -1486,9 +1486,11 @@ fn a_first_piece_that_cannot_be_continued_ends_in_an_error() {
     });
     let (result, ranges, dir) = fresh(&srv);
     let err = result.unwrap_err();
-    assert!(err.contains("start over"), "{err}");
-    assert_eq!(ranges.len(), 8, "{ranges:?}");
+    assert!(err.contains("ignored the range request"), "{err}");
+    assert_eq!(ranges, ["", "bytes=30000-"]);
     assert!(!dir.path().join("f.bin").exists());
+    let part = std::fs::read(dir.path().join("f.bin.part")).unwrap();
+    assert_same(&part, &body);
 }
 
 /// A server whose ETag is another one in every answer: each piece looks
@@ -1604,4 +1606,76 @@ fn an_error_to_the_request_after_the_end_keeps_the_part() {
     assert!(!dir.path().join("f.bin").exists());
     let part = std::fs::read(dir.path().join("f.bin.part")).unwrap();
     assert_same(&part, &body);
+}
+
+/// That error has a code of its own and says all of it in its message: the
+/// line that explained it was printed apart, and `--jsonl` and the quiet
+/// mode showed only the status, as for any refused download.
+#[test]
+fn the_end_that_was_not_confirmed_has_its_own_error_code() {
+    let body = pattern(50_000);
+    let srv = capped_server_with(body.clone(), 4096, false, |_| {
+        let mut r = Reply::ok(b"");
+        r.status = "403 Forbidden";
+        r
+    });
+    let dir = TempDir::new().unwrap();
+    let out = dir.path().join("f.bin");
+    std::fs::write(dir.path().join("f.bin.part"), &body).unwrap();
+    let options = DownloadOptions {
+        resume: true,
+        retries: 3,
+        quiet_mode: true,
+        output_path: Some(out.to_string_lossy().into_owned()),
+        ..Default::default()
+    };
+    let url = format!("{}/f.bin", srv.base);
+    let e = kget::download_to_path(
+        &url,
+        ProxyConfig::default(),
+        Optimizer::new(),
+        options,
+        None,
+    )
+    .unwrap_err();
+    assert_eq!(
+        kget::runner::error_code(e.as_ref(), false),
+        ("end_not_confirmed".to_string(), false)
+    );
+    let text = e.to_string();
+    assert!(text.contains("did not confirm the end"), "{text}");
+    assert!(text.contains("50000 bytes"), "{text}");
+    assert!(text.contains("403"), "{text}");
+    // A link that works once: the `.part` may be whole, and nothing here
+    // says that it is.
+    assert!(text.contains("size or checksum"), "{text}");
+    assert!(!text.contains("is complete"), "{text}");
+
+    // A refusal of the download itself keeps the code of its status.
+    let srv = scripted(|_, _| {
+        let mut r = Reply::ok(b"");
+        r.status = "403 Forbidden";
+        r
+    });
+    let (result, _, _dir) = fresh(&srv);
+    assert!(!result.unwrap_err().contains("confirm"));
+}
+
+/// A server that ignores `Range` and sends the first 5000 bytes of the file
+/// as `bytes 0-4999/*`, whatever is asked. With a larger `.part` the download
+/// started over, wrote that piece over the `.part`, got the same piece to the
+/// next request and saved 5000 bytes as the whole file. It now fails, and the
+/// `.part` is as it was.
+#[test]
+fn a_smaller_piece_from_byte_zero_never_replaces_a_larger_part() {
+    let body = pattern(100_000);
+    let file = body.clone();
+    let srv = stubborn(10, move |_, _| capped(&file, 0, 5000, "*"));
+    let (result, ranges, dir) = resume(&srv, &body[..50_000]);
+    let err = result.unwrap_err();
+    assert!(err.contains("ignored the range request"), "{err}");
+    assert_eq!(ranges, ["bytes=45904-"]);
+    assert!(!dir.path().join("f.bin").exists());
+    let part = std::fs::read(dir.path().join("f.bin.part")).unwrap();
+    assert_same(&part, &body[..50_000]);
 }
