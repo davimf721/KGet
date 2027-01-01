@@ -1346,8 +1346,9 @@ impl DownloadItem {
         if let Some(total) = p.total {
             item.total_size = format_bytes(total);
         }
+        // The link alone may not say it: `--ytdlp` takes any site.
+        item.is_video = info.protocol == kget::Protocol::Video;
         if let Some(path) = &info.path {
-            item.is_video = info.protocol == kget::Protocol::Video;
             let recording = item.is_video && info.kept_existing.is_none();
             item.run_saved = Some((path.clone(), p.total.unwrap_or(p.bytes), recording));
             item.show_saved();
@@ -6241,6 +6242,35 @@ mod tests {
             info.state = serde_json::from_value(state.into()).unwrap();
             screen.gui.downloads = vec![DownloadItem::attached(1, &info)];
             assert_eq!(opens(&mut screen), buttons, "{protocol} {kept_existing:?}");
+        }
+    }
+
+    /// `kget queue add --ytdlp`: the link does not look like one of a video,
+    /// and the card comes before there is a file.
+    #[test]
+    fn a_recording_of_any_site_from_the_daemon_can_be_opened() {
+        let config = TestConfig::new();
+        let mut screen = AppScreen::new(&config, [1280.0, 800.0], 1.0);
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("live.mp4");
+        std::fs::write(&file, "live").unwrap();
+        let mut info = scheduled_info(unix_now() + 3600);
+        info.job.url = "https://tv.example.com/channel".into();
+        info.state = kget::jobs::DownloadState::Running;
+        for (protocol, buttons) in [(kget::Protocol::Video, true), (kget::Protocol::Http, false)] {
+            info.protocol = protocol;
+            screen.gui.downloads = vec![DownloadItem::attached(1, &info)];
+            assert!(!opens(&mut screen));
+            let saved = WorkerToGuiMessage::Saved {
+                id: 1,
+                path: file.to_string_lossy().into(),
+                bytes: 4,
+                kept_existing: None,
+            };
+            screen._to_app.send(saved).unwrap();
+            let stop = WorkerToGuiMessage::Paused { id: 1 };
+            screen._to_app.send(stop).unwrap();
+            assert_eq!(opens(&mut screen), buttons, "{protocol}");
         }
     }
 
