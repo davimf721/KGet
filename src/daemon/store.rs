@@ -53,7 +53,7 @@ const MIGRATIONS: &[&str] = &[
         key    TEXT PRIMARY KEY,
         value  TEXT NOT NULL
     );",
-    // v4: the mark of a job's partial data (KGet 1.10.1), as JSON with the
+    // v4: the mark of a job's partial data (KGet 1.11.0), as JSON with the
     // row's `updated_at`: `[time, mark]`. NULL, or another time (an older
     // KGet wrote the row since, and it leaves this column alone): not known.
     "ALTER TABLE jobs ADD COLUMN partial TEXT;",

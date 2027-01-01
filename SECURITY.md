@@ -5,10 +5,10 @@
 Only the latest minor version receives security fixes; to get them, update to
 its newest release.
 
-| Version         | Supported |
-| --------------- | --------- |
-| 1.10.x          | Yes       |
-| 1.9.x and older | No        |
+| Version          | Supported |
+| ---------------- | --------- |
+| 1.11.x           | Yes       |
+| 1.10.x and older | No        |
 
 ## Secrets in links
 
@@ -23,7 +23,7 @@ has not finished, or a job the daemon still has in memory, keeps the whole link 
 queue (`jobs.db`) and the desktop app's list of unfinished downloads (`gui-downloads.json`) hold it on disk until the
 download completes; only your user can read these files.
 
-**Updating from KGet 1.9 or older cleans the links that are already saved.** The first time KGet 1.10 opens the
+**Updating from KGet 1.9 or older cleans the links that are already saved.** The first time KGet 1.10 or newer opens the
 history, it removes the secrets from the old links in `history.db`, in what is left of `history.json`
 (`history.json.bak`, `history.json.corrupt`), in the daemon's completed downloads and its log, and in the commands
 typed in the interactive mode (`repl_history.txt`). **Downloads that failed or were cancelled are cleaned too**, if
@@ -51,7 +51,7 @@ To keep whole links, turn this off **before updating**. KGet 1.9 has no command 
 3. Update right away, before using KGet 1.9 again: it does not know this setting, and `--save-config` or `config set` in
    its interactive mode write the file without it.
 
-With KGet 1.10 installed:
+With KGet 1.10 or newer installed:
 
 ```bash
 kget config set privacy.hide_link_secrets false   # keep whole links from now on
