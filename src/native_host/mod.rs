@@ -621,7 +621,7 @@ mod tests {
     fn only_hosts_that_are_running_count_as_open() {
         let dir = tempfile::tempdir().unwrap();
         let dir = dir.path().join("made by the host");
-        assert_eq!(open_hosts(&dir), []);
+        assert!(open_hosts(&dir).is_empty());
         let open = Open::announce(&dir).unwrap();
         // One that was killed: its file stays, without the lock.
         let killed = dir.join("native-host-7.lock");
@@ -631,7 +631,7 @@ mod tests {
         }
         assert_eq!(open_hosts(&dir), [std::process::id()]);
         drop(open);
-        assert_eq!(open_hosts(&dir), []);
+        assert!(open_hosts(&dir).is_empty());
         assert!(killed.exists());
         let _open = Open::announce(&dir).unwrap();
         assert!(!killed.exists() && dir.join("daemon.lock").exists());
