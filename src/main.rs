@@ -265,6 +265,14 @@ struct Args {
     #[arg(long = "extract")]
     extract: bool,
 
+    /// Remux a local media file to another container (e.g. mp4, mkv) with ffmpeg, without re-encoding
+    #[arg(
+        long = "remux",
+        value_name = "FORMAT",
+        conflicts_with_all = ["batch", "via_daemon", "preview_zip", "expand_url"]
+    )]
+    remux: Option<String>,
+
     /// List the files inside a remote or local ZIP archive without downloading it
     #[arg(long = "preview-zip", conflicts_with_all = ["batch", "via_daemon"])]
     preview_zip: bool,
@@ -1118,6 +1126,55 @@ fn main() {
     std::process::exit(code);
 }
 
+/// `kget --remux <FORMAT> <file>`
+fn remux(args: &Args, format: &str) -> Result<i32, BoxError> {
+    use kget::remuxer::{RemuxOptions, RemuxOutcome, remux_lossless};
+
+    if args.url.is_empty() {
+        return Err("--remux requires an input file path".into());
+    }
+    if format.is_empty() || !format.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return Err(format!(
+            "Invalid --remux format '{format}': use a file extension like mp4 or mkv"
+        )
+        .into());
+    }
+    let input = std::path::Path::new(&args.url);
+    let output = match &args.output {
+        Some(out) => PathBuf::from(utils::expand_tilde(out)),
+        None => input.with_extension(format),
+    };
+    // ffmpeg chooses the container from the name of the output: a different
+    // extension there would win over the format, without a word.
+    if let Some(named) = output.extension().map(|e| e.to_string_lossy())
+        && !named.eq_ignore_ascii_case(format)
+    {
+        return Err(format!(
+            "--remux {format} and -O '{}' name different formats; use --remux {named} or an output that ends in .{format}",
+            output.display()
+        )
+        .into());
+    }
+    let options = RemuxOptions {
+        target_format: format.to_string(),
+        faststart: true,
+        overwrite: !args.no_clobber,
+    };
+    if !args.quiet {
+        println!("Remuxing {} -> {}...", input.display(), output.display());
+    }
+    let outcome = remux_lossless(&[input], &output, &options)?;
+    if !args.quiet {
+        match outcome {
+            RemuxOutcome::Written => println!("Remux completed: {}", output.display()),
+            RemuxOutcome::Kept => {
+                println!("File already exists, skipping: {}", output.display());
+            }
+        }
+    }
+    Ok(0)
+}
+
 /// `kget --preview-zip`; returns the exit code.
 fn preview_zip(args: &Args, config: &Config) -> i32 {
     let options = kget::ZipPreviewOptions {
@@ -1345,6 +1402,10 @@ fn real_main() -> Result<i32, BoxError> {
         let opts = args.torrent_options()?;
         cli::print_torrent_files(&args.url, &config, &opts.select, args.jsonl)?;
         return Ok(0);
+    }
+
+    if let Some(ref format) = args.remux {
+        return remux(&args, format.trim_start_matches('.'));
     }
 
     if args.preview_zip {
