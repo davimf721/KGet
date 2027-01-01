@@ -4,8 +4,9 @@
     python3 scripts/test-app-update.py --old-version 1.9.1 --files <folder> <round>...
 
 Rounds: standalone, app-alone, and appimage, deb (Linux) or msi, scoop
-(Windows), and on Windows the same with "-browser": the extension is on, so
-the browser keeps a `kget native-host` of the installation running. <folder>
+(Windows), and the same with "-browser" on Windows (on Linux, only
+standalone): the extension is on, so the browser keeps a `kget native-host` of
+the installation running. <folder>
 has this checkout built as --old-version: kget and kget-gui (.exe), and the
 .AppImage, .deb or .msi with them. The update goes to the latest GitHub
 release.
@@ -634,10 +635,12 @@ class Round:
         print("-- the update, with the browser extension on", flush=True)
         extension = Extension([self.kget, "native-host"], self.env)
         try:
-            check(extension.answers(), "kget native-host answers")
+            check(extension.ask("version") is not None, "kget native-host answers, and started the daemon")
             pid = self.open_app()
             if self.click_update(pid):
                 updated, code = self.result(300)
+                log = (self.config / "update.log").read_text(encoding="utf-8")
+                check("the daemon was not stopped" not in log, "the daemon of the extension was stopped")
                 check(extension.answers(), "kget native-host still answers")
                 if self.browser_refused:
                     good = updated is False and code == self.browser_refused
@@ -651,6 +654,7 @@ class Round:
                 self.is_at(version)
         finally:
             extension.close()
+            run(self.kget, "daemon", "stop", ok=False, env=self.env)
         self.close_all()
 
     def play(self):
@@ -950,12 +954,11 @@ def with_extension(base, refused=None):
     return type(f"{base.__name__}Browser", (base,), {"title": title, "browser": True, "browser_refused": refused})
 
 
-ROUNDS = {"standalone": Standalone, "app-alone": AppAlone}
+ROUNDS = {"standalone": Standalone, "app-alone": AppAlone, "standalone-browser": with_extension(Standalone)}
 if WINDOWS:
     ROUNDS |= {
         "msi": Msi,
         "scoop": Scoop,
-        "standalone-browser": with_extension(Standalone),
         "msi-browser": with_extension(Msi),
         # Scoop updates no program that is running.
         "scoop-browser": with_extension(Scoop, "update_in_use"),

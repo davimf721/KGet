@@ -6,6 +6,8 @@
 
 mod common;
 
+use kget::native_host::framing;
+use kget::native_host::install::DEFAULT_FIREFOX_EXTENSION_ID;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::io::{BufRead, BufReader, Write};
@@ -286,6 +288,46 @@ async fn the_open_app_is_replaced_once_it_quits_and_opened_again() {
     let opened = f.opened().expect("the app was not opened again");
     assert!(opened.starts_with("open\t") && opened.trim_end().ends_with("/KGet.app"));
     assert!(!log().unwrap().contains("not stopped"), "{:?}", log());
+}
+
+/// A daemon that the kget of the browser extension started is its child, and
+/// that kget stays open during the update.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_daemon_that_the_browser_extension_started_is_stopped_too() {
+    let f = Fixture::new(|h| h).await;
+    let mut app = f.open_the_app();
+    let mut host = Killed(spawn(
+        f.command(&f.app.join("Contents/MacOS/kget-bin"))
+            .args(["native-host", "/x/com.kget.native_host.json"])
+            .arg(DEFAULT_FIREFOX_EXTENSION_ID)
+            .env("KGET_NATIVE_HOST_DIR", f.root.path().join("nm"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null()),
+    ));
+    // It starts the daemon to answer, and does not follow it.
+    framing::write_message(
+        host.0.stdin.as_mut().unwrap(),
+        &json!({"id": 1, "type": "version"}),
+    )
+    .unwrap();
+    let reply = framing::read_message(host.0.stdout.as_mut().unwrap(), framing::MAX_OUTGOING);
+    let reply = reply.unwrap().unwrap();
+    assert!(reply["result"]["daemon"]["pid"].is_u64(), "{reply}");
+
+    let mut update = f.update(app.0.id());
+    let events = update.events("update_ready");
+    assert_eq!(events.last().unwrap()["event"], "update_ready");
+    let mut stdin = update.0.stdin.take().unwrap();
+    stdin.write_all(b"install\n").unwrap();
+    app.0.kill().unwrap();
+    app.0.wait().unwrap();
+    let start = Instant::now();
+    assert!(update.0.wait().unwrap().success());
+    let took = start.elapsed();
+    let log = std::fs::read_to_string(f.root.path().join("config/update.log")).unwrap();
+    assert_eq!(f.installed_version(), VERSION);
+    assert!(!log.contains("not stopped"), "after {took:?}: {log}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
