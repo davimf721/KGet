@@ -130,7 +130,14 @@ pub enum WorkerToGuiMessage {
     /// [`Cancelled`](Self::Cancelled) when what was recorded of a live
     /// stream until then is a finished file. The next run saves another:
     /// forget this one at [`Started`](Self::Started).
-    Saved { id: JobId, path: String, bytes: u64 },
+    Saved {
+        id: JobId,
+        path: String,
+        bytes: u64,
+        /// As in [`JsonEvent::Saved`]: `None` for the recording that a
+        /// stopped live stream closed.
+        kept_existing: Option<bool>,
+    },
     /// The job finished; `path` is where the data was saved.
     Completed { id: JobId, path: String },
     /// The job failed.
@@ -1003,9 +1010,18 @@ fn translate(
                 JsonEvent::Status { message } => {
                     Some(WorkerToGuiMessage::StatusUpdate { id, text: message })
                 }
-                JsonEvent::Saved { path, bytes, .. } => {
+                JsonEvent::Saved {
+                    path,
+                    bytes,
+                    kept_existing,
+                } => {
                     tracked.saved = Some(path.clone());
-                    Some(WorkerToGuiMessage::Saved { id, path, bytes })
+                    Some(WorkerToGuiMessage::Saved {
+                        id,
+                        path,
+                        bytes,
+                        kept_existing,
+                    })
                 }
                 JsonEvent::TorrentStats(stats) => {
                     Some(WorkerToGuiMessage::TorrentStats { id, stats: *stats })
@@ -1284,7 +1300,14 @@ mod tests {
         let Some(m) = m else { panic!("no message") };
         assert_eq!(m.job_id(), Some(7));
         assert_eq!(m.to_string(), "[7] Saved: /dl/live 1.mp4");
-        assert!(matches!(m, WorkerToGuiMessage::Saved { bytes: 2048, .. }));
+        assert!(matches!(
+            m,
+            WorkerToGuiMessage::Saved {
+                bytes: 2048,
+                kept_existing: Some(false),
+                ..
+            }
+        ));
 
         translate(|_| None, &mut job, state(DownloadState::Paused));
         translate(|_| None, &mut job, state(DownloadState::Running));

@@ -424,7 +424,7 @@ final class DaemonQueueTests: KGetTestCase {
         try kget("queue", "add", "--no-clobber", "http://127.0.0.1:\(port)/fast.bin")
         XCTAssertTrue(waitUntil { self.row("fast.bin")?.status == .completed })
         manager.deleteDownload(row("fast.bin")!, deleteFile: true)
-        XCTAssertTrue(waitUntil { self.row("fast.bin") == nil && self.manager.queueError != nil })
+        XCTAssertTrue(waitUntil { self.row("fast.bin") == nil && self.manager.fileNotice != nil })
         XCTAssertEqual(try String(contentsOf: saved, encoding: .utf8), "mine")
     }
 
@@ -1409,6 +1409,8 @@ final class DaemonQueueTests: KGetTestCase {
         manager.queueError = "x"
         manager.queueState = .unavailable("Stopped.")
         XCTAssertEqual(manager.queueProblem, .unavailable("Stopped."))
+        manager.fileNotice = "It stayed."
+        XCTAssertEqual(manager.queueProblem, .error("It stayed."))
     }
 
     /// A daemon the app started died before it answered; another program's,

@@ -495,7 +495,7 @@ extension DownloadManager {
     /// Sends `method` for a job. The row changes with the daemon's events, not
     /// with the answer, which may be older than an event that came before it.
     func queueAction(_ method: String, _ job: UInt64, done: (([String: Any]) -> Void)? = nil) {
-        queueError = nil
+        dismissErrors()
         queue.call(method, ["id": job]) { [weak self] result in
             guard let self else { return }
             switch result {
@@ -551,7 +551,7 @@ extension DownloadManager {
         guard let job = download.queueJobId, canRepeat(download) else { return }
         guard !download.linkSecretRemoved else { return needsLinkFor = download.filename }
         repeatingJobs.insert(job)
-        queueError = nil
+        dismissErrors()
         queue.call("repeat", ["id": job, "replace": Self.repeatReplacesFile]) { [weak self] result in
             guard let self else { return }
             self.repeatingJobs.remove(job)
@@ -588,7 +588,7 @@ extension DownloadManager {
         queueRemovals.removeValue(forKey: job)
         queueAction("remove", job) { [weak self] snapshot in
             self?.dropJob(job)
-            if deleteFile { self?.queueError = Self.deleteSavedFile(of: snapshot) }
+            if deleteFile { self?.fileNotice = Self.deleteSavedFile(of: snapshot) }
         }
     }
 
@@ -701,6 +701,7 @@ extension DownloadManager {
         if let saved {
             row.fullFilePath = saved
             row.showsSavedFile = true
+            row.showsRecording(kept: snapshot["kept_existing"])
         } else if row.isSingleFile, !output.isEmpty {
             row.fullFilePath = output // may be "file (1).zip"
         }
