@@ -1410,7 +1410,11 @@ final class DaemonQueueTests: KGetTestCase {
         manager.queueState = .unavailable("Stopped.")
         XCTAssertEqual(manager.queueProblem, .unavailable("Stopped."))
         manager.fileNotice = "It stayed."
+        XCTAssertEqual(manager.queueProblem, .error("x"))
+        manager.dismissNotice()
         XCTAssertEqual(manager.queueProblem, .error("It stayed."))
+        manager.dismissNotice()
+        XCTAssertEqual(manager.queueProblem, .unavailable("Stopped."))
     }
 
     /// A daemon the app started died before it answered; another program's,

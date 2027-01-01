@@ -301,9 +301,6 @@ class DownloadManager: ObservableObject {
 
     // Main queue only.
     private var processes: [UUID: Process] = [:]
-    private let outputLock = NSLock() // see `readOutput`
-    private var stdoutBuffers: [UUID: Data] = [:]
-    private var stderrBuffers: [UUID: Data] = [:]
     private var lastStderrError: [UUID: String] = [:]
     private var cancellables = Set<AnyCancellable>()
     /// Tests use one of their own.
@@ -457,10 +454,8 @@ class DownloadManager: ObservableObject {
         // The old process may have exited without its termination handler having
         // run yet. It is not the current one from here on: that handler would
         // take its exit code for the end of the new run, which starts later. It
-        // leaves these alone then, so clear them or they leak into the new run.
+        // leaves this alone then, so clear it or it leaks into the new run.
         processes.removeValue(forKey: id)
-        stdoutBuffers.removeValue(forKey: id)
-        stderrBuffers.removeValue(forKey: id)
         lastStderrError.removeValue(forKey: id)
         guard let current = downloads.first(where: { $0.id == id }) else { return }
         executeDownload(current, advanced: current.isAdvanced, extraArgs: ["-c"])
@@ -903,8 +898,8 @@ class DownloadManager: ObservableObject {
         process.executableURL = URL(fileURLWithPath: binaryPath)
         process.arguments = buildArguments(for: download, advanced: advanced, extraArgs: extraArgs)
         process.environment = buildEnvironment()
-        setupOutputHandlers(for: process, downloadId: download.id)
-        setupTerminationHandler(for: process, downloadId: download.id)
+        let readers = setupOutputHandlers(for: process, downloadId: download.id)
+        setupTerminationHandler(for: process, readers: readers, downloadId: download.id)
         runProcess(process, for: download)
     }
 
@@ -987,86 +982,49 @@ class DownloadManager: ObservableObject {
         return env
     }
 
-    private func setupOutputHandlers(for process: Process, downloadId: UUID) {
+    private func setupOutputHandlers(for process: Process, downloadId: UUID) -> [OutputReader] {
         let stdoutPipe = Pipe()
         let stderrPipe = Pipe()
         process.standardOutput = stdoutPipe
         process.standardError = stderrPipe
 
-        for (pipe, isStderr) in [(stdoutPipe, false), (stderrPipe, true)] {
-            // The last read must not wait for a program that kget left running.
-            let fd = pipe.fileHandleForReading.fileDescriptor
-            _ = fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK)
-            pipe.fileHandleForReading.readabilityHandler = { [weak self, weak process] handle in
-                guard let process else { return }
-                self?.readOutput(handle, of: process, downloadId: downloadId, isStderr: isStderr)
-            }
+        let readers = [OutputReader(stdoutPipe, isStderr: false), OutputReader(stderrPipe, isStderr: true)]
+        readers.forEach { listen(to: $0, of: process, downloadId: downloadId) }
+        return readers
+    }
+
+    /// Until something comes for the main queue. That waits until the main
+    /// queue is done with it: a program that writes faster than the app shows
+    /// it waits too, with its pipe full, instead of holding the window.
+    private func listen(to reader: OutputReader, of process: Process, downloadId: UUID) {
+        reader.handle.readabilityHandler = { [weak self, weak process, weak reader] _ in
+            guard let self, let process, let reader else { return }
+            self.readOutput(reader, of: process, downloadId: downloadId)
         }
     }
 
-    /// Never on the main queue. Sends to it what is in the pipe now, in order:
-    /// the lock covers both the read and the send. No more than that, because
-    /// a program that kget left running may write without an end.
-    private func readOutput(_ handle: FileHandle, of process: Process, downloadId: UUID, isStderr: Bool) {
-        outputLock.lock()
-        defer { outputLock.unlock() }
-        let fd = handle.fileDescriptor // open for as long as `handle` lives
-        defer { withExtendedLifetime(handle) {} }
-        var waiting: Int32 = 0
-        _ = ioctl(fd, 0x4004_667F, &waiting) // FIONREAD, a macro Swift does not import
-        var data = Data(), bytes = [UInt8](repeating: 0, count: max(Int(waiting), 1))
-        while data.count < bytes.count {
-            let count = read(fd, &bytes, bytes.count - data.count)
-            if count > 0 { data.append(contentsOf: bytes[..<count]); continue }
-            if count < 0 && errno == EINTR { continue }
+    /// Never on the main queue.
+    private func readOutput(_ reader: OutputReader, of process: Process, downloadId: UUID, isLast: Bool = false) {
+        reader.read(isLast: isLast) { output, isClosed in
             // Closed: the handler would be called again and again.
-            if count == 0 { handle.readabilityHandler = nil }
-            break
-        }
-        guard !data.isEmpty else { return }
-        DispatchQueue.main.async {
-            self.consume(data, downloadId: downloadId, from: process, isStderr: isStderr)
-        }
-    }
-
-    /// What an ended process wrote last may still be in its pipes: a `saved`
-    /// or `error` event comes right before the exit.
-    private func drainOutput(of process: Process, downloadId: UUID) {
-        for (pipe, isStderr) in [(process.standardOutput, false), (process.standardError, true)] {
-            guard let handle = (pipe as? Pipe)?.fileHandleForReading else { continue }
-            readOutput(handle, of: process, downloadId: downloadId, isStderr: isStderr)
-        }
-    }
-
-    /// Main queue only.
-    private func consume(_ chunk: Data, downloadId: UUID, from process: Process, isStderr: Bool) {
-        guard processes[downloadId] === process else { return }
-        var buffer = (isStderr ? stderrBuffers[downloadId] : stdoutBuffers[downloadId]) ?? Data()
-        buffer.append(chunk)
-        while let newline = buffer.firstIndex(of: 0x0A) {
-            let lineData = buffer[buffer.startIndex..<newline]
-            buffer.removeSubrange(buffer.startIndex...newline)
-            guard let line = String(data: lineData, encoding: .utf8) else { continue }
-            if isStderr {
-                handleStderrLine(line, downloadId: downloadId)
-            } else {
-                handleLine(line, downloadId: downloadId)
+            if isClosed || !output.isEmpty { reader.handle.readabilityHandler = nil }
+            guard !output.isEmpty else { return }
+            DispatchQueue.main.async {
+                guard self.processes[downloadId] === process else { return }
+                self.show(output, downloadId: downloadId)
+                if !isClosed, !isLast { self.listen(to: reader, of: process, downloadId: downloadId) }
             }
         }
-        if isStderr { stderrBuffers[downloadId] = buffer } else { stdoutBuffers[downloadId] = buffer }
-    }
-
-    /// Fallback error text: the last `Error:` line printed by kget.
-    private func handleStderrLine(_ line: String, downloadId: UUID) {
-        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.hasPrefix("Error:") {
-            lastStderrError[downloadId] = String(trimmed.dropFirst("Error:".count)).trimmingCharacters(in: .whitespaces)
-        }
     }
 
     /// Main queue only.
-    private func handleLine(_ line: String, downloadId: UUID) {
-        guard let ev = KEvent(line: line) else { return }
+    private func show(_ output: OutputReader.Output, downloadId: UUID) {
+        if let error = output.error { lastStderrError[downloadId] = error }
+        output.events.forEach { handle($0, downloadId: downloadId) }
+    }
+
+    /// Main queue only.
+    private func handle(_ ev: KEvent, downloadId: UUID) {
         let isReplaced = pendingRelaunch.contains(downloadId)
         if ev.event == "saved", !(ev.raw["kept_existing"] is Bool) {
             if removedRecordings.remove(downloadId) != nil {
@@ -1187,11 +1145,13 @@ class DownloadManager: ObservableObject {
         }
     }
 
-    private func setupTerminationHandler(for process: Process, downloadId: UUID) {
+    private func setupTerminationHandler(for process: Process, readers: [OutputReader], downloadId: UUID) {
         // terminationHandler runs on a background thread: hop to the main queue.
         process.terminationHandler = { [weak self] proc in
             let status = proc.terminationStatus
-            self?.drainOutput(of: proc, downloadId: downloadId)
+            // What it wrote last may still be in its pipes: a `saved` or `error`
+            // event comes right before the exit.
+            readers.forEach { self?.readOutput($0, of: proc, downloadId: downloadId, isLast: true) }
             DispatchQueue.main.async {
                 guard let self else { return }
                 // Only the current process decides the download's state.
@@ -1221,18 +1181,10 @@ class DownloadManager: ObservableObject {
     /// Main queue only. `process` must be the download's current process.
     private func cleanupProcess(downloadId: UUID, process: Process) {
         Self.detachPipes(of: process)
-        // Flush a last line without a trailing newline.
-        if !pendingRelaunch.contains(downloadId),
-           let rest = stdoutBuffers[downloadId], !rest.isEmpty,
-           let line = String(data: rest, encoding: .utf8) {
-            handleLine(line, downloadId: downloadId)
-        }
         if processes[downloadId] === process {
             processes.removeValue(forKey: downloadId)
         }
         removedRecordings.remove(downloadId)
-        stdoutBuffers.removeValue(forKey: downloadId)
-        stderrBuffers.removeValue(forKey: downloadId)
     }
 
     /// Main queue only. Success or failure is decided by the exit code.
