@@ -35,6 +35,13 @@ pub enum SavedState {
     Cancelled,
 }
 
+/// The recording a paused live stream left.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SavedRecording {
+    pub path: String,
+    pub bytes: u64,
+}
+
 /// One unfinished download.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SavedDownload {
@@ -61,6 +68,9 @@ pub struct SavedDownload {
     /// Whole percent done when last written
     #[serde(default)]
     pub percent: u8,
+    /// Shown again while paused; `output_path` is where Resume records
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recording: Option<SavedRecording>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -169,7 +179,27 @@ mod tests {
             error: None,
             total: Some(1000),
             percent: 40,
+            recording: None,
         }
+    }
+
+    #[test]
+    fn a_list_from_before_recordings_were_kept_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE_NAME);
+        let old = r#"{"version":1,"downloads":[{"url":"https://example.com/a.iso",
+            "output_path":"/downloads/a.iso","filename":"a.iso","is_advanced":true,
+            "verify_integrity":false,"tags":["linux"],"state":"interrupted",
+            "total":1000,"percent":40}]}"#;
+        std::fs::write(&path, old).unwrap();
+        assert_eq!(
+            load(&path).unwrap(),
+            vec![item("https://example.com/a.iso")]
+        );
+        // Without a recording, the file is as an older version writes it.
+        save(&path, &[item("https://example.com/a.iso")]).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("recording"), "{text}");
     }
 
     #[test]

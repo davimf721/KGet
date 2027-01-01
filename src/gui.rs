@@ -1255,6 +1255,11 @@ impl DownloadItem {
         if !self.local {
             return None;
         }
+        let shows_recording = self.status == DownloadStatus::Paused && self.recording.is_some();
+        let recording = shows_recording.then(|| saved::SavedRecording {
+            path: self.output_path.clone(),
+            bytes: self.total_bytes.unwrap_or(0),
+        });
         // Resume starts another recording: not in the file of the last one.
         let (output_path, filename) = (self.before_saved.clone())
             .unwrap_or_else(|| (self.output_path.clone(), self.filename.clone()));
@@ -1272,6 +1277,7 @@ impl DownloadItem {
             error: self.error.clone(),
             total: self.total_bytes,
             percent: (self.progress.clamp(0.0, 1.0) * 100.0).floor() as u8,
+            recording,
         })
     }
 
@@ -1304,6 +1310,10 @@ impl DownloadItem {
         }
         item.progress = f32::from(kept.percent.min(100)) / 100.0;
         item.local = true;
+        if let Some(r) = kept.recording {
+            item.run_saved = Some((r.path, r.bytes, true));
+            item.show_saved();
+        }
         item
     }
 
@@ -6248,6 +6258,63 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
+    fn a_paused_recording_can_be_opened_after_the_app_opens_again() {
+        let config = TestConfig::new();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("live.mp4");
+        let link = "https://www.youtube.com/watch?v=live";
+        let stopped = |stop| {
+            std::fs::write(&file, "live").unwrap();
+            let mut screen = AppScreen::new(&config, [1280.0, 800.0], 1.0);
+            let mut row = DownloadItem::new(1, link.into(), "/dl/watch".into(), false, false, None);
+            row.status = DownloadStatus::Downloading;
+            row.local = true;
+            screen.gui.downloads = vec![row];
+            let saved = WorkerToGuiMessage::Saved {
+                id: 1,
+                path: file.to_string_lossy().into(),
+                bytes: 115_725,
+                kept_existing: None,
+            };
+            screen._to_app.send(saved).unwrap();
+            screen._to_app.send(stop).unwrap();
+            screen.settled();
+            let list = dir.path().join(saved::FILE_NAME);
+            saved::save(&list, &[screen.gui.downloads[0].saved().unwrap()]).unwrap();
+            saved::load(&list).unwrap().remove(0)
+        };
+        let mut screen = AppScreen::new(&config, [1280.0, 800.0], 1.0);
+
+        let kept = stopped(WorkerToGuiMessage::Paused { id: 1 });
+        screen.gui.downloads = vec![DownloadItem::restored(1, kept.clone())];
+        assert!(opens(&mut screen));
+        let out = screen.settled();
+        assert!(shows(&out, "live.mp4") && shows(&out, &format_bytes(115_725)));
+        let card = &screen.gui.downloads[0];
+        assert_eq!(card.output_path, file.to_string_lossy());
+        // Closed and opened once more, it is the same.
+        assert_eq!(card.saved().unwrap(), kept);
+
+        // Gone while the app was closed: nothing to open, and it resumes.
+        std::fs::remove_file(&file).unwrap();
+        screen.gui.downloads = vec![DownloadItem::restored(1, kept)];
+        assert!(!opens(&mut screen));
+        screen.gui.resume_download(1);
+        let card = &screen.gui.downloads[0];
+        assert_eq!(
+            (card.output_path.as_str(), card.filename.as_str()),
+            ("/dl/watch", "watch")
+        );
+        assert_eq!(card.saved().unwrap().recording, None);
+
+        // A cancelled one comes back as before, without it.
+        let kept = stopped(WorkerToGuiMessage::Cancelled { id: 1 });
+        assert_eq!(kept.recording, None);
+        screen.gui.downloads = vec![DownloadItem::restored(1, kept)];
+        assert!(!opens(&mut screen));
     }
 
     /// Cancelled while the command of a rule ran, a download has said what
