@@ -279,8 +279,8 @@ final class DownloadLifecycleTests: KGetTestCase {
 
     /// A kget that records a live stream until SIGINT, as the real one does:
     /// `rec1.mp4` in the first run, `rec2.mp4` in the next. `kept` is the
-    /// end of its `saved` event.
-    private func useLiveStream(kept: String) throws {
+    /// end of its `saved` event; `exit` is how it ends after that.
+    private func useLiveStream(kept: String, exit: String = "exit 130") throws {
         let fake = dir.appendingPathComponent("fake-live")
         try """
         #!/bin/sh
@@ -288,7 +288,8 @@ final class DownloadLifecycleTests: KGetTestCase {
         n=1; while [ -e rec$n.part ] || [ -e rec$n.mp4 ]; do n=$((n+1)); done
         trap 'mv rec$n.part rec$n.mp4
         echo "{\\"v\\":1,\\"event\\":\\"saved\\",\\"path\\":\\"$PWD/rec$n.mp4\\",\\"bytes\\":2048\(kept.replacingOccurrences(of: "\"", with: "\\\""))}"
-        exit 130' INT
+        echo "{\\"v\\":1,\\"event\\":\\"error\\",\\"message\\":\\"Download cancelled\\"}"
+        \(exit)' INT
         echo video > rec$n.part
         echo '{"v":1,"event":"started","url":"https://www.youtube.com/watch?v=live","protocol":"video"}'
         while kill -0 $PPID 2>/dev/null; do sleep 0.05; done
@@ -325,6 +326,98 @@ final class DownloadLifecycleTests: KGetTestCase {
         XCTAssertTrue(waitUntil { self.has("rec2.mp4") }, "the recording was not stopped")
         XCTAssertTrue(has("rec1.mp4"), "the first recording was deleted")
         XCTAssertNil(manager.fileNotice)
+    }
+
+    /// The engine reports the stop itself as an error; a failure is another thing.
+    func testAPauseIsNotAnError() throws {
+        for (exit, error) in [("exit 130", nil), ("exit 1", "Download cancelled")] as [(String, String?)] {
+            let n = error == nil ? 1 : 2
+            try useLiveStream(kept: "", exit: exit)
+            XCTAssertTrue(manager.startDownload(url: "https://www.youtube.com/watch?v=live", outputPath: dir.path, advanced: false))
+            XCTAssertTrue(waitUntil { self.has("rec\(n).part") && self.manager.downloads.first?.engineURL != nil })
+            let id = manager.downloads[0].id
+            manager.pauseDownload(download(id))
+            XCTAssertTrue(waitUntil { self.download(id).canOpenFile })
+            spin(0.5) // it exits
+            XCTAssertEqual(status(id), .paused)
+            XCTAssertEqual(download(id).error, error, exit)
+            manager.downloads = [] // the same link again
+        }
+    }
+
+    /// Resumed while the paused process still exits, and then removed.
+    func testRemovingRightAfterAResumeSaysThatTheRecordingStayed() throws {
+        try useLiveStream(kept: "", exit: "sleep 1; exit 130")
+        let cases: [(name: String, savedBefore: Bool, savedAfter: Bool, deletes: Bool)] = [
+            ("saved before the resume", true, false, true), ("saved after the resume", false, true, true),
+            ("saved after the removal", false, false, true), ("only removed", true, false, false),
+        ]
+        for (index, test) in cases.enumerated() {
+            let n = index + 1
+            manager.fileNotice = nil
+            XCTAssertTrue(manager.startDownload(url: "https://www.youtube.com/watch?v=live", outputPath: dir.path, advanced: false))
+            XCTAssertTrue(waitUntil { self.has("rec\(n).part") && self.manager.downloads.first?.engineURL != nil })
+            let id = manager.downloads[0].id
+            manager.pauseDownload(download(id))
+            XCTAssertTrue(waitUntil { self.status(id) == .paused && (!test.savedBefore || self.download(id).canOpenFile) })
+            manager.resumeDownload(download(id))
+            XCTAssertTrue(waitUntil { self.status(id) == .pending })
+            if test.savedAfter {
+                XCTAssertTrue(waitUntil { self.has("rec\(n).mp4") })
+                spin(0.3)
+            }
+            XCTAssertEqual(status(id), .pending, "the next run started too soon to test this")
+            manager.deleteDownload(download(id), deleteFile: test.deletes)
+            waitUntil(test.deletes ? 6 : 1.5) { self.manager.fileNotice != nil }
+            XCTAssertEqual(manager.fileNotice, test.deletes ? "“rec\(n).mp4” was not deleted, because it is the recording "
+                + "of a live stream that was stopped. You can delete it in Finder." : nil, test.name)
+            XCTAssertTrue(waitUntil { self.manager.downloads.isEmpty && self.has("rec\(n).mp4") })
+            spin(1.2) // the paused run ends
+            XCTAssertFalse(has("rec\(n + 1).part"), "recorded again")
+        }
+    }
+
+    /// A torrent or a file, not a recording: nothing to say about it.
+    func testRemovingAnotherDownloadRightAfterAResumeSaysNothing() throws {
+        let fake = dir.appendingPathComponent("fake-other"), file = dir.appendingPathComponent("a.bin")
+        try """
+        #!/bin/sh
+        trap 'echo data > "\(file.path)"
+        echo "{\\"v\\":1,\\"event\\":\\"saved\\",\\"path\\":\\"\(file.path)\\",\\"bytes\\":5}"
+        sleep 1; exit 130' INT
+        echo '{"v":1,"event":"started","url":"https://example.com/a.bin","protocol":"http"}'
+        while kill -0 $PPID 2>/dev/null; do sleep 0.05; done
+        """.write(to: fake, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fake.path)
+        manager.kgetBinaryPath = { fake.path }
+        XCTAssertTrue(manager.startDownload(url: "https://example.com/a.bin", outputPath: dir.path, advanced: false))
+        XCTAssertTrue(waitUntil { self.manager.downloads.first?.engineURL != nil })
+        let id = manager.downloads[0].id
+        manager.pauseDownload(download(id))
+        manager.resumeDownload(download(id))
+        XCTAssertTrue(waitUntil { self.has("a.bin") })
+        spin(0.3)
+        XCTAssertEqual(status(id), .pending, "the next run started too soon to test this")
+        manager.deleteDownload(download(id), deleteFile: true)
+        XCTAssertTrue(waitUntil { self.manager.downloads.isEmpty })
+        spin(1.2)
+        XCTAssertNil(manager.fileNotice)
+        XCTAssertTrue(has("a.bin"))
+    }
+
+    /// Only Dismiss takes it away, or the next one.
+    func testOtherActionsKeepTheNoticeOfAFileThatStayed() throws {
+        manager.fileNotice = "It stayed."
+        manager.queueError = "An older error."
+        manager.queueAction("pause", 1)
+        XCTAssertNotEqual(manager.queueError, "An older error.")
+        XCTAssertEqual(manager.fileNotice, "It stayed.")
+
+        let id = try pausedRecording()
+        manager.deleteDownload(download(id), deleteFile: true)
+        XCTAssertTrue(waitUntil { self.manager.downloads.isEmpty })
+        XCTAssertFalse(has("rec1.mp4"))
+        XCTAssertEqual(manager.fileNotice, "It stayed.")
     }
 
     /// The engine closes the recording after the row left the list.

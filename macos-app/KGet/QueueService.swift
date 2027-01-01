@@ -58,11 +58,6 @@ extension DownloadManager {
         return queueLacksTorrent ? .noTorrent : nil
     }
 
-    func dismissErrors() {
-        fileNotice = nil
-        queueError = nil
-    }
-
     var queueStatus: String {
         if restartingQueue { return "Restarting…" }
         switch queueState {
