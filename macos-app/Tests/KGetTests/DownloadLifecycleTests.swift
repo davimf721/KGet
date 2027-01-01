@@ -459,7 +459,6 @@ final class DownloadLifecycleTests: KGetTestCase {
         XCTAssertTrue(has("a.bin"))
     }
 
-    /// Only Dismiss takes it away, or the next one.
     func testTheNoticeOfAFileDoesNotHideAnError() throws {
         manager.fileNotice = "It stayed."
         manager.queueAction("pause", 1)
@@ -472,6 +471,7 @@ final class DownloadLifecycleTests: KGetTestCase {
         XCTAssertNil(manager.fileNotice)
     }
 
+    /// Only Dismiss takes it away, or the next one.
     func testOtherActionsKeepTheNoticeOfAFileThatStayed() throws {
         manager.fileNotice = "It stayed."
         manager.queueError = "An older error."
