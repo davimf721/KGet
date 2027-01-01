@@ -1,0 +1,28 @@
+# Temporary: runs the install step of ci.yml with a slow first mirror.
+name: Proof of the ffmpeg install
+on:
+  push:
+    branches: [ci-ffmpeg-install]
+permissions:
+  contents: read
+jobs:
+  slow:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - name: Slow first mirror, full speed on the others
+        run: |
+          cat /etc/apt/apt-mirrors.txt
+          printf 'Acquire::http::Dl-Limit "100";\nAcquire::https::Dl-Limit "0";\n' | sudo tee /etc/apt/apt.conf.d/zzz-slow
+          python3 - <<'P'
+          import yaml, os
+          steps = yaml.safe_load(open(".github/workflows/ci.yml"))["jobs"]
+          run = [s["run"] for j in steps.values() for s in j["steps"] if s.get("name") == "Install ffmpeg and yt-dlp"]
+          assert len(run) == 1
+          open(os.environ["RUNNER_TEMP"] + "/step.sh", "w").write(run[0])
+          P
+      - name: The step of ci.yml
+        run: |
+          time bash -e "$RUNNER_TEMP/step.sh"
+          cat /etc/apt/apt-mirrors.txt
