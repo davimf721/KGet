@@ -1424,6 +1424,16 @@ struct Download: Identifiable {
         checkRecording()
     }
 
+    /// As the `saved` event of the recording did, before the app closed.
+    mutating func showRecording(path: String, bytes: Int64) {
+        isVideo = true
+        savedFile = ["path": path, "bytes": bytes]
+        showsSavedFile = true
+        fullFilePath = path
+        showsRecording(kept: nil)
+        if bytes > 0 { downloadedSize = Formatters.formatBytes(bytes) }
+    }
+
     /// Not each time the row is drawn: the disk may be a slow one.
     mutating func checkRecording() { recordingExists = isRecording && fileExists }
 
