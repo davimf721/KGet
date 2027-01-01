@@ -98,24 +98,55 @@ jobs:
         run: cargo check --features gui
       # The fake programs of video_cancel_tests show that the processes end;
       # what is left in the folder, and what Resume does, comes from the real
-      # yt-dlp and ffmpeg. The last step of Linux, so that a failure of the
+      # yt-dlp and ffmpeg. The last two steps of Linux, so that a failure of the
       # network (apt, PyPI) stops no other check, and yt-dlp only on the PATH
-      # of this step, so that no other test finds it. The test was built by
-      # "Tests". yt-dlp is pinned by version and by the hash of its wheel on
-      # PyPI (it has no dependency without extras): change both together.
+      # of the second, so that no other test finds it. yt-dlp is pinned by
+      # version and by the hash of its wheel on PyPI (it has no dependency
+      # without extras): change both together.
+      #
+      # apt only leaves a mirror that fails, not one that is slow, so each try
+      # has a time limit and the next one skips the first mirror of the runner's
+      # list. What was downloaded is kept. Only the download is ever cut short:
+      # the installation uses what is on the disk. No cache: on a good day all
+      # of this takes some 10 seconds, and ffmpeg is always Ubuntu's current one.
+      - name: Install ffmpeg and yt-dlp
+        if: runner.os == 'Linux'
+        timeout-minutes: 15
+        run: |
+          fetch_ffmpeg() {
+            sudo timeout -k 10 180 apt-get update &&
+              sudo timeout -k 10 180 apt-get install -y --no-install-recommends --download-only ffmpeg
+          }
+          fetch_yt_dlp() {
+            timeout -k 10 60 "$RUNNER_TEMP/yt-dlp/bin/pip" install --quiet --only-binary :all: \
+              --require-hashes -r "$RUNNER_TEMP/yt-dlp.txt"
+          }
+          three_times() {
+            for try in 1 2 3; do
+              if "$@"; then return 0; fi
+              echo "::warning::$1: try $try of 3 failed or took too long"
+              if [ "$1" = fetch_ffmpeg ] && [ -f /etc/apt/apt-mirrors.txt ]; then
+                sudo sed -i '/priority:1$/d' /etc/apt/apt-mirrors.txt
+              fi
+              sleep 5
+            done
+            return 1
+          }
+          three_times fetch_ffmpeg
+          sudo apt-get install -y --no-install-recommends --no-download ffmpeg
+          python3 -m venv "$RUNNER_TEMP/yt-dlp"
+          echo "yt-dlp==2026.12.12 --hash=sha256:76b13e5485f34841bf10807be1103bb9d8e0551c0aef9aedbfd0e8eb69d9d974" > "$RUNNER_TEMP/yt-dlp.txt"
+          three_times fetch_yt_dlp
+          ffmpeg -version | head -n 1
+          "$RUNNER_TEMP/yt-dlp/bin/yt-dlp" --version
+      # The test was built by "Tests", so this limit is for the test alone.
       - name: Live stream with the real yt-dlp and ffmpeg
         if: runner.os == 'Linux'
         timeout-minutes: 10
         env:
           KGET_LIVE_TEST_REQUIRED: "1"
         run: |
-          sudo apt-get -o Acquire::Retries=3 update
-          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends ffmpeg
-          python3 -m venv "$RUNNER_TEMP/yt-dlp"
-          echo "yt-dlp==2026.12.12 --hash=sha256:76b13e5485f34841bf10807be1103bb9d8e0551c0aef9aedbfd0e8eb69d9d974" > "$RUNNER_TEMP/yt-dlp.txt"
-          "$RUNNER_TEMP/yt-dlp/bin/pip" install --quiet --only-binary :all: --require-hashes -r "$RUNNER_TEMP/yt-dlp.txt"
           export PATH="$RUNNER_TEMP/yt-dlp/bin:$PATH"
-          yt-dlp --version
           cargo test --test live_stream_cancel_tests -- --nocapture
       # Linux and Windows releases ship the desktop app as `kget-gui`; build it
       # here too so a break shows up before release day. Linux is covered by
