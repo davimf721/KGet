@@ -839,10 +839,15 @@ class Msi(Round):
         try:
             check(extension.answers(), "kget native-host answers")
             check(extension.ask("subscribe") is not None, "it follows the daemon")
+            check(self.daemon_starts() == [self.old], f"the daemon is {self.old}")
             pid = self.open_app()
             if self.click_update(pid):
                 self.check_updated(*self.result(300))
                 check(extension.ended.wait(20), "the browser sees that its kget ended")
+                # Only the extension starts the old version again: the app
+                # does it after the update, with the new one.
+                starts = self.daemon_starts()
+                check(starts.count(self.old) > 1, f"the extension started the daemon again: {', '.join(starts)}")
                 self.reopened(self.new)
             extension.close()
             extension = Extension([launcher], self.env)
@@ -853,6 +858,11 @@ class Msi(Round):
             extension.close()
             self.close_all()
             run(self.kget, "daemon", "stop", ok=False, env=self.env)
+
+    def daemon_starts(self):
+        """The version of each daemon that started, in order."""
+        log = (self.config / "daemon.log").read_text(encoding="utf-8", errors="replace")
+        return re.findall(r"KGet (\S+) daemon started \(", log)
 
     def remove(self):
         powershell(
