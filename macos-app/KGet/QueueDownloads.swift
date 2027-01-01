@@ -36,9 +36,15 @@ extension DownloadManager {
     /// logout: the daemon goes on with the queue. Downloads it did
     /// not take yet, because it is starting or they are many, get as long as
     /// it needs, unless it takes none for `limit` seconds. `reply` runs if the answer is `.terminateLater`.
-    func queueAtQuit(limit: TimeInterval = 10, reply: @escaping () -> Void) -> NSApplication.TerminateReply {
-        guard !unconfirmed.isEmpty else { return .terminateNow }
-        waitForQueue(limit: limit, then: reply)
+    /// `stopsOwn`: also stops the app's own downloads, which come back paused.
+    func queueAtQuit(limit: TimeInterval = 10, stopsOwn: Bool = false, defaults: UserDefaults = .standard,
+                     reply: @escaping () -> Void) -> NSApplication.TerminateReply {
+        guard !unconfirmed.isEmpty || (stopsOwn && !ownUnfinished.isEmpty) else { return .terminateNow }
+        var left = stopsOwn ? 2 : 1
+        let done = { left -= 1; if left == 0 { reply() } }
+        // First: it saves the list at once, and the system may not wait long.
+        if stopsOwn { stopOwn(goOnLater: false, keepsSecrets: false, defaults: defaults, done: done) }
+        waitForQueue(limit: limit, then: done)
         return .terminateLater
     }
 

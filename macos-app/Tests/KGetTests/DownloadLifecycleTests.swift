@@ -648,6 +648,123 @@ final class DownloadLifecycleTests: KGetTestCase {
             + "that was stopped. You can delete it in Finder.")
     }
 
+    /// The app ended without quitting: nothing ran but what runs all the time.
+    func testPausedDownloadsComeBackAfterACrash() throws {
+        let name = dir.path + "/prefs", defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let key = "downloadsToResumeAfterUpdate"
+        func afterACrash() -> [Download] {
+            let next = DownloadManager()
+            next.showNotifications = false
+            next.kgetBinaryPath = { nil }
+            let copy = "\(name)-copy", kept = UserDefaults(suiteName: copy)!
+            defer { kept.removePersistentDomain(forName: copy) }
+            kept.set(defaults.data(forKey: key), forKey: key)
+            next.resumeAfterUpdate(defaults: kept)
+            return next.downloads
+        }
+        manager.resumeAfterUpdate(defaults: defaults)
+        try useLiveStream(kept: "")
+        XCTAssertTrue(manager.startDownload(url: "https://www.youtube.com/watch?v=live", outputPath: dir.path, advanced: false))
+        XCTAssertTrue(waitUntil { self.has("rec1.part") && self.manager.downloads.first?.engineURL != nil })
+        let id = manager.downloads[0].id
+        XCTAssertTrue(afterACrash().isEmpty, "its kget still runs")
+
+        manager.pauseDownload(download(id))
+        XCTAssertNil(defaults.data(forKey: key), "its kget did not end yet")
+        XCTAssertTrue(waitUntil { defaults.data(forKey: key) != nil })
+        let back = afterACrash()
+        XCTAssertEqual(back.map(\.filename), ["rec1.mp4"])
+        XCTAssertEqual(back.map(\.status), [.paused])
+        XCTAssertEqual(back.map(\.canOpenFile), [true])
+
+        // Written only when something about a paused one changes.
+        defaults.removeObject(forKey: key)
+        manager.downloads.append(Download(id: UUID(), url: "https://me:s3cret@example.com/a.bin", outputPath: dir.path,
+                                          fullFilePath: dir.path + "/a.bin", status: .downloading, progress: 1, speed: "", eta: ""))
+        for progress in 2...5 { manager.downloads[1].progress = Double(progress) }
+        XCTAssertNil(defaults.data(forKey: key))
+        manager.downloads[1].status = .paused
+        let data = try XCTUnwrap(defaults.data(forKey: key))
+        XCTAssertFalse(String(decoding: data, as: UTF8.self).contains("s3cret"))
+        XCTAssertEqual(afterACrash().map(\.status), [.paused, .failed])
+
+        // Goes on: its kget runs again, so it does not come back.
+        manager.downloads.remove(at: 1)
+        manager.resumeDownload(download(id))
+        XCTAssertTrue(waitUntil { self.has("rec2.part") && self.status(id) == .downloading })
+        XCTAssertNil(defaults.data(forKey: key))
+    }
+
+    func testALogoutStopsTheAppsOwnDownloadsAndKeepsThemPaused() throws {
+        let name = dir.path + "/prefs", defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        manager.resumeAfterUpdate(defaults: defaults)
+        XCTAssertEqual(manager.queueAtQuit(stopsOwn: true, defaults: defaults) {}, .terminateNow)
+        XCTAssertTrue(manager.startDownload(url: "https://example.com/a.bin", outputPath: dir.path, advanced: false))
+        XCTAssertTrue(waitUntil { self.manager.downloads.first.map { self.manager.hasProcess($0.id) } == true })
+        XCTAssertTrue(waitUntil { self.text(self.log).contains("start ") })
+        var quit = false
+        XCTAssertEqual(manager.queueAtQuit(stopsOwn: true, defaults: defaults) { quit = true }, .terminateLater)
+        XCTAssertNotNil(defaults.data(forKey: "downloadsToResumeAfterUpdate"), "saved before the wait")
+        XCTAssertFalse(quit)
+        XCTAssertTrue(waitUntil { quit })
+        XCTAssertTrue(text(log).contains("exit "), "quit before its kget ended")
+
+        manager.downloads = []
+        manager.resumeAfterUpdate(defaults: defaults)
+        XCTAssertEqual(manager.downloads.map(\.filename), ["a.bin"])
+        spin(0.3)
+        XCTAssertEqual(manager.downloads.map(\.status), [.paused], "goes on only when asked")
+    }
+
+    /// What the app writes by itself has no password and no secret of a link.
+    func testNoSecretIsSavedForACrashOrALogout() throws {
+        let name = dir.path + "/prefs", defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let key = "downloadsToResumeAfterUpdate"
+        // The link, and the engine's form of it, once it said that it started.
+        let links: [(String, String?)] = [
+            ("https://example.com/a.bin?token=s3cret&v=1", "https://example.com/a.bin?token=***&v=1"),
+            ("https://example.com/b.bin?token=s3cret", nil),
+            ("https://me:s3cret@example.com/c.bin", "https://example.com/c.bin"),
+            ("https://me:s3cret@example.com/d.bin?token=s3cret", "https://example.com/d.bin?token=***"),
+            ("https://www.youtube.com/watch?v=live", "https://www.youtube.com/watch?v=live"),
+        ]
+        let rows = links.map { link, engine in
+            var row = Download(id: UUID(), url: link, outputPath: dir.path, fullFilePath: dir.path + "/a.bin",
+                               status: .paused, progress: 1, speed: "", eta: "")
+            row.engineURL = engine
+            return row
+        }
+        for logout in [false, true] {
+            manager.downloads = []
+            manager.resumeAfterUpdate(defaults: defaults)
+            manager.downloads = rows
+            if logout {
+                defaults.removeObject(forKey: key)
+                XCTAssertEqual(manager.queueAtQuit(stopsOwn: true, defaults: defaults) {}, .terminateLater)
+            }
+            let data = try XCTUnwrap(defaults.data(forKey: key))
+            XCTAssertFalse(String(decoding: data, as: UTF8.self).contains("s3cret"), "logout: \(logout)")
+
+            let next = DownloadManager()
+            next.showNotifications = false
+            next.kgetBinaryPath = { nil }
+            next.resumeAfterUpdate(defaults: defaults)
+            XCTAssertEqual(next.downloads.map(\.status), [.failed, .failed, .failed, .failed, .paused], "logout: \(logout)")
+            XCTAssertEqual(next.downloads.map(\.linkSecretRemoved), [true, true, false, true, false])
+            XCTAssertEqual(next.downloads.last?.url, links.last?.0)
+            next.retryDownload(next.downloads[0])
+            XCTAssertEqual(next.needsLinkFor, "a.bin", "asks for the link")
+            // The app ends again: the one that can go on is still there.
+            let again = try XCTUnwrap(defaults.data(forKey: key))
+            XCTAssertEqual(try JSONDecoder().decode([SavedDownload].self, from: again).map(\.url), [links[4].0])
+        }
+    }
+
+    private func text(_ file: URL) -> String { (try? String(contentsOf: file, encoding: .utf8)) ?? "" }
+
     func testDownloadsSavedByAnOlderVersionComeBack() throws {
         let name = dir.appendingPathComponent("preferences").path, defaults = try XCTUnwrap(UserDefaults(suiteName: name))
         defer { defaults.removePersistentDomain(forName: name) }

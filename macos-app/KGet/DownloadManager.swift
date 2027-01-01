@@ -303,6 +303,9 @@ class DownloadManager: ObservableObject {
     private var processes: [UUID: Process] = [:]
     private var lastStderrError: [UUID: String] = [:]
     private var cancellables = Set<AnyCancellable>()
+    /// See `keepPaused`: nil until the saved downloads were read.
+    var keepsPausedIn: UserDefaults?
+    var keptPaused: [SavedDownload] = []
     /// Tests use one of their own.
     var pasteboard = NSPasteboard.general
     private var clipboardChangeCount = NSPasteboard.general.changeCount
@@ -323,6 +326,7 @@ class DownloadManager: ObservableObject {
         loadSettings()
         startClipboardMonitoring()
         connectQueueCallbacks()
+        $downloads.sink { [weak self] in self?.keepPaused($0) }.store(in: &cancellables)
     }
     
     // MARK: - Public API
@@ -1178,6 +1182,9 @@ class DownloadManager: ObservableObject {
         (process.standardError as? Pipe)?.fileHandleForReading.readabilityHandler = nil
     }
 
+    /// Until it ended: a paused one still writes for a moment.
+    func hasProcess(_ id: UUID) -> Bool { processes[id] != nil }
+
     /// Main queue only. `process` must be the download's current process.
     private func cleanupProcess(downloadId: UUID, process: Process) {
         Self.detachPipes(of: process)
@@ -1189,6 +1196,7 @@ class DownloadManager: ObservableObject {
 
     /// Main queue only. Success or failure is decided by the exit code.
     private func finalizeDownload(downloadId: UUID, exitCode: Int32) {
+        defer { keepPaused(downloads) }
         let stderrError = lastStderrError.removeValue(forKey: downloadId)
         guard let index = downloads.firstIndex(where: { $0.id == downloadId }) else { return }
         let status = downloads[index].status

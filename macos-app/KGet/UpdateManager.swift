@@ -262,7 +262,7 @@ final class UpdateManager: ObservableObject {
 // MARK: - Downloads across the restart
 
 /// What is needed to go on with a download of the app itself after the update.
-private struct SavedDownload: Codable {
+struct SavedDownload: Codable, Equatable {
     let id: UUID
     /// Without access data: this is written to the app's preferences.
     let url: String
@@ -275,8 +275,12 @@ private struct SavedDownload: Codable {
     let wasRunning: Bool
     /// What a paused live stream recorded. Older versions did not save it.
     let recording: Recording?
+    /// The engine's form of the link, without secrets.
+    let engineURL: String?
+    /// `url` lost its secret (`?token=...`), so it does not download.
+    let secretRemoved: Bool?
 
-    struct Recording: Codable {
+    struct Recording: Codable, Equatable {
         let path: String
         let bytes: Int64
     }
@@ -312,22 +316,11 @@ extension DownloadManager {
     }
 
     /// With `goOnLater` false they come back paused.
-    func stopOwn(goOnLater: Bool, defaults: UserDefaults = .standard, done: @escaping () -> Void) {
-        let saved = ownUnfinished.map { row in
-            var download = row
-            var recording: SavedDownload.Recording?
-            if row.status == .paused, row.isRecording {
-                recording = .init(path: row.fullFilePath, bytes: (row.savedFile?["bytes"] as? NSNumber)?.int64Value ?? 0)
-            }
-            download.forgetSavedFile() // when it goes on, it records another
-            let url = SavedDownload.withoutAccessData(download.url)
-            return SavedDownload(
-                id: download.id, url: url, hadAccessData: url != download.url,
-                outputPath: download.outputPath, fullFilePath: download.fullFilePath,
-                progress: download.progress, isISO: download.isISO, isTorrent: download.isTorrent,
-                verifyIntegrity: download.verifyIntegrity, isAdvanced: download.isAdvanced,
-                expectedSHA256: download.expectedSHA256, wasRunning: goOnLater && download.status != .paused,
-                recording: recording)
+    func stopOwn(goOnLater: Bool, keepsSecrets: Bool = true, defaults: UserDefaults = .standard, done: @escaping () -> Void) {
+        // From here on all are paused, also those that go on by themselves.
+        keepsPausedIn = nil
+        let saved = ownUnfinished.map {
+            Self.saved($0, wasRunning: goOnLater && $0.status != .paused, keepsSecrets: keepsSecrets)
         }
         if let data = try? JSONEncoder().encode(saved), !saved.isEmpty {
             defaults.set(data, forKey: Self.savedKey)
@@ -335,8 +328,51 @@ extension DownloadManager {
         interruptAll(done: done)
     }
 
-    /// Brings back what `stopForUpdate` saved, once.
+    private static func saved(_ row: Download, wasRunning: Bool, keepsSecrets: Bool) -> SavedDownload {
+        var download = row
+        var recording: SavedDownload.Recording?
+        if row.status == .paused, row.isRecording {
+            recording = .init(path: row.fullFilePath, bytes: (row.savedFile?["bytes"] as? NSNumber)?.int64Value ?? 0)
+        }
+        download.forgetSavedFile() // when it goes on, it records another
+        var url = SavedDownload.withoutAccessData(download.url)
+        // Before the engine gave its form, any query may have a secret.
+        let shown = row.engineURL ?? LinkSecrets.shown(row.url)
+        let losesSecret = !keepsSecrets && LinkSecrets.areHidden
+            && (shown.contains("***") || (row.engineURL == nil && shown != UrlPattern.shown(row.url)))
+        if losesSecret { url = shown }
+        return SavedDownload(
+            id: download.id, url: url, hadAccessData: url != download.url,
+            outputPath: download.outputPath, fullFilePath: download.fullFilePath,
+            progress: download.progress, isISO: download.isISO, isTorrent: download.isTorrent,
+            verifyIntegrity: download.verifyIntegrity, isAdvanced: download.isAdvanced,
+            expectedSHA256: download.expectedSHA256, wasRunning: wasRunning, recording: recording,
+            engineURL: row.engineURL, secretRemoved: losesSecret)
+    }
+
+    /// Saves the paused downloads when they change, in case the app ends
+    /// without quitting. Not the running ones: after a crash their kget goes
+    /// on, and a second one would write to the same file.
+    func keepPaused(_ rows: [Download]) {
+        guard let defaults = keepsPausedIn else { return }
+        let paused = rows.filter {
+            $0.status == .paused && $0.queueJobId == nil && unconfirmed[$0.id] == nil && !hasProcess($0.id)
+        }.map { Self.saved($0, wasRunning: false, keepsSecrets: false) }
+        guard paused != keptPaused else { return }
+        keptPaused = paused
+        if paused.isEmpty {
+            defaults.removeObject(forKey: Self.savedKey)
+        } else if let data = try? JSONEncoder().encode(paused) {
+            defaults.set(data, forKey: Self.savedKey)
+        }
+    }
+
+    /// Brings back what `stopOwn` or `keepPaused` saved, once.
     func resumeAfterUpdate(defaults: UserDefaults = .standard) {
+        defer {
+            (keepsPausedIn, keptPaused) = (defaults, [])
+            keepPaused(downloads)
+        }
         guard let data = defaults.data(forKey: Self.savedKey) else { return }
         defaults.removeObject(forKey: Self.savedKey)
         guard let saved = try? JSONDecoder().decode([SavedDownload].self, from: data) else { return }
@@ -351,9 +387,13 @@ extension DownloadManager {
                 status: .paused, progress: item.progress, speed: "", eta: "", isISO: item.isISO,
                 isTorrent: item.isTorrent, verifyIntegrity: item.verifyIntegrity,
                 expectedSHA256: item.expectedSHA256, isAdvanced: item.isAdvanced)
+            download.engineURL = item.engineURL
+            download.linkSecretRemoved = item.secretRemoved == true // Retry asks for the link
             if item.hadAccessData {
                 download.status = .failed
-                download.error = "KGet does not keep sign-in details. Add the link again."
+                download.error = download.linkSecretRemoved
+                    ? "KGet does not keep the secret of this link. Add the link again."
+                    : "KGet does not keep sign-in details. Add the link again."
             } else if let recording = item.recording {
                 download.showRecording(path: recording.path, bytes: recording.bytes)
             }

@@ -96,8 +96,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
         // The restart for an update was already confirmed, and a question
         // would hold back a logout or shutdown, which have a reason here.
         let reason = NSAppleEventManager.shared().currentAppleEvent?.attributeDescriptor(forKeyword: kAEQuitReason)
-        if UpdateManager.shared.state == .restarting || reason != nil {
-            return DownloadManager.shared.queueAtQuit { sender.reply(toApplicationShouldTerminate: true) }
+        let isUpdate = UpdateManager.shared.state == .restarting // it stopped them already
+        if isUpdate || reason != nil {
+            return DownloadManager.shared.queueAtQuit(stopsOwn: !isUpdate) { sender.reply(toApplicationShouldTerminate: true) }
         }
         // Quit chosen again, in the Dock, with the question open.
         if isQuitting { return .terminateCancel }
