@@ -190,9 +190,13 @@ fn files(dir: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
         .collect()
 }
 
-/// How many files of `dir` have something in them.
+/// How many files of `dir` have something in them. For while the programs
+/// run: a file that is renamed or removed meanwhile does not count.
 fn written(dir: &Path) -> usize {
-    files(dir).values().filter(|c| !c.is_empty()).count()
+    let found = std::fs::read_dir(dir).into_iter().flatten().flatten();
+    found
+        .filter(|f| std::fs::metadata(f.path()).is_ok_and(|m| m.len() > 0))
+        .count()
 }
 
 /// Pause, resume in the same minute, pause again: the stream is recorded
