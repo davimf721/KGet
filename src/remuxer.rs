@@ -8,11 +8,14 @@
 //! ffmpeg is found as for yt-dlp ([`crate::ytdlp::locate_ffmpeg`]). Only local
 //! files are accepted. ffmpeg writes to a temporary directory next to the
 //! destination, which is renamed into place once it succeeded, so a failure
-//! never damages an existing file.
+//! never damages an existing file. A cancelled run ([`remux_lossless_until`])
+//! ends ffmpeg, removes that directory and publishes nothing.
 
 use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 type BoxError = Box<dyn Error + Send + Sync>;
 
@@ -170,6 +173,18 @@ pub fn remux_lossless(
     output: &Path,
     options: &RemuxOptions,
 ) -> Result<RemuxOutcome, BoxError> {
+    remux_lossless_until(inputs, output, options, &AtomicBool::new(false))
+}
+
+/// [`remux_lossless`] that stops when `cancel` is set: ffmpeg is ended, its
+/// partial output is removed, the destination is left as it was and the
+/// error is [`crate::KgetError::Cancelled`].
+pub fn remux_lossless_until(
+    inputs: &[&Path],
+    output: &Path,
+    options: &RemuxOptions,
+    cancel: &AtomicBool,
+) -> Result<RemuxOutcome, BoxError> {
     let inputs = check_paths(inputs, output)?;
     if !options.overwrite && output.exists() {
         return Ok(RemuxOutcome::Kept);
@@ -192,27 +207,77 @@ pub fn remux_lossless(
     let partial = temp.path().join(format!("output.{extension}"));
 
     let inputs: Vec<&Path> = inputs.iter().map(PathBuf::as_path).collect();
-    let result = Command::new(binary)
+    let mut child = Command::new(binary)
         .args(build_remux_args(&inputs, &partial, options))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
-        .output()?;
+        .spawn()?;
+    // Read while it runs: ffmpeg stops once the pipe is full.
+    let mut pipe = child.stderr.take();
+    let reader = std::thread::spawn(move || {
+        let mut text = Vec::new();
+        if let Some(pipe) = pipe.as_mut() {
+            let _ = std::io::Read::read_to_end(pipe, &mut text);
+        }
+        text
+    });
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if cancel.load(Ordering::SeqCst) {
+            let _ = child.kill();
+            break child.wait()?;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let stderr = reader.join().unwrap_or_default();
 
-    if !result.status.success() {
-        return Err(format!(
-            "ffmpeg remux failed with {} (if the container cannot hold one of the tracks, try mkv):\n{}",
-            result.status,
-            stderr_tail(&result.stderr)
+    match after_ffmpeg(cancel.load(Ordering::SeqCst), status.success()) {
+        // `temp` and the partial output in it are removed on the way out.
+        Step::Cancelled => Err(Box::new(crate::KgetError::Cancelled)),
+        Step::Failed => Err(format!(
+            "ffmpeg remux failed with {status} (if the container cannot hold one of the tracks, try mkv):\n{}",
+            stderr_tail(&stderr)
         )
-        .into());
+        .into()),
+        Step::Publish => Ok(publish(&partial, &output, options.overwrite)?),
     }
-    Ok(publish(&partial, &output, options.overwrite)?)
+}
+
+/// What follows the end of ffmpeg.
+#[derive(Debug, PartialEq, Eq)]
+enum Step {
+    Publish,
+    Failed,
+    Cancelled,
+}
+
+/// A cancelled run publishes nothing, whatever ffmpeg's exit code: ffmpeg
+/// gets the Ctrl+C of the terminal too, closes the file it was writing and
+/// may well end with success, and that file is not the whole media.
+fn after_ffmpeg(cancelled: bool, success: bool) -> Step {
+    match (cancelled, success) {
+        (true, _) => Step::Cancelled,
+        (false, true) => Step::Publish,
+        (false, false) => Step::Failed,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Nothing is published after a cancellation, also when ffmpeg ended
+    /// with success.
+    #[test]
+    fn a_cancelled_run_publishes_nothing_whatever_ffmpeg_says() {
+        assert_eq!(after_ffmpeg(true, true), Step::Cancelled);
+        assert_eq!(after_ffmpeg(true, false), Step::Cancelled);
+        assert_eq!(after_ffmpeg(false, true), Step::Publish);
+        assert_eq!(after_ffmpeg(false, false), Step::Failed);
+    }
 
     #[test]
     fn single_input_remux_args() {
