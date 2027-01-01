@@ -131,8 +131,10 @@ pub struct DownloadJob {
     pub torrent: TorrentJobOptions,
     /// Torrent: seconds without a byte after which the download gives up
     /// with the error `torrent_stalled` (`--torrent-stall-timeout`). `None`:
-    /// 10 minutes for a torrent that has nothing and 60 for one that has
-    /// some data. 0: it waits forever.
+    /// the time of `KGET_TORRENT_STALL_TIMEOUT`, else the one of
+    /// `torrent.stall_timeout_secs` in the configuration, else 10 minutes
+    /// for a torrent that has nothing and 60 for one that has some data.
+    /// 0: it waits forever.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub torrent_stall_timeout_secs: Option<u64>,
     /// HTTP version of a turbo download (`--http-version`); `None` = the

@@ -274,16 +274,33 @@ impl From<super::PathError> for RpcError {
 
 /// A daemon older than this client rejects a `submit` field it does not know
 /// (`deny_unknown_fields`), e.g. `scheduled_at` sent to a KGet 1.8 daemon
-/// still running after an upgrade. Turn that into advice; other errors pass
-/// through unchanged.
+/// still running after an upgrade. Turn that into advice, for any field;
+/// other errors pass through unchanged.
 pub fn explain_old_daemon(e: RpcError) -> RpcError {
-    if e.code == codes::INVALID_PARAMS && e.message.contains("unknown field `scheduled_at`") {
-        return RpcError::new(
-            codes::INVALID_PARAMS,
-            "The running KGet daemon is older than this kget and cannot schedule downloads. Restart it (`kget daemon stop`, then `kget daemon`) and try again.",
-        );
+    const RESTART: &str = "Restart it (`kget daemon stop`, then `kget daemon`) and try again.";
+    if e.code != codes::INVALID_PARAMS {
+        return e;
     }
-    e
+    let field = e
+        .message
+        .split_once("unknown field `")
+        .and_then(|(_, rest)| rest.split_once('`'))
+        .map(|(field, _)| field.to_string());
+    match field.as_deref() {
+        Some("scheduled_at") => RpcError::new(
+            codes::INVALID_PARAMS,
+            format!(
+                "The running KGet daemon is older than this kget and cannot schedule downloads. {RESTART}"
+            ),
+        ),
+        Some(field) => RpcError::new(
+            codes::INVALID_PARAMS,
+            format!(
+                "The running KGet daemon is older than this kget and does not know `{field}`. {RESTART}"
+            ),
+        ),
+        None => e,
+    }
 }
 
 /// Successful response.
@@ -745,6 +762,26 @@ mod tests {
         assert_eq!(e.code, codes::INVALID_PARAMS);
         assert!(e.message.contains("kget daemon stop"), "{}", e.message);
         let other = RpcError::invalid_params("url is required");
+        assert_eq!(explain_old_daemon(other.clone()), other);
+    }
+
+    /// The same advice for any field a newer kget sends: the raw
+    /// "unknown field" of serde says nothing about what to do.
+    #[test]
+    fn old_daemons_rejecting_any_new_field_get_advice() {
+        let old = RpcError::invalid_params(
+            "unknown field `torrent_stall_timeout_secs`, expected one of `url`, `dir`",
+        );
+        let e = explain_old_daemon(old);
+        assert_eq!(e.code, codes::INVALID_PARAMS);
+        assert!(e.message.contains("kget daemon stop"), "{}", e.message);
+        assert!(
+            e.message.contains("`torrent_stall_timeout_secs`"),
+            "{}",
+            e.message
+        );
+        // Not an error about parameters: left as it is.
+        let other = RpcError::new(codes::INTERNAL_ERROR, "unknown field `x`");
         assert_eq!(explain_old_daemon(other.clone()), other);
     }
 
