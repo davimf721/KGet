@@ -401,6 +401,21 @@ fn an_argument_of_the_wrong_type_is_an_error() {
     // A whole number written as 5.0 is one, and `null` is "not given".
     let r = s.tool(60, "list_downloads", json!({"limit": 5.0, "state": null}));
     assert_eq!(r["result"]["isError"], false, "{r}");
+
+    // A list given as a single text is a list of one, as it always was:
+    // whatever the download then does, it is not refused for its type.
+    let lists = ["tags", "include", "exclude", "select_glob"];
+    for (id, key) in (70..).step_by(2).zip(lists) {
+        for (id, value) in [(id, json!("a")), (id + 1, json!(["a", "b"]))] {
+            let r = s.tool(
+                id,
+                "download",
+                json!({"url": url, "wait": false, key: value}),
+            );
+            let text = r["result"]["content"][0]["text"].as_str().unwrap();
+            assert!(!text.contains(&format!("'{key}' must be")), "{text}");
+        }
+    }
 }
 
 #[test]

@@ -117,13 +117,13 @@ pub fn definitions() -> Vec<Value> {
                     "overwrite": { "type": "string", "enum": ["rename", "overwrite", "skip"], "description": "If the file already exists: 'rename' (default, save as 'name (1).ext'), 'overwrite', or 'skip' (keep the existing file)." },
                     "wait": { "type": "boolean", "description": "Wait for the download to finish (default true). Use false for large files." },
                     "timeout_secs": { "type": "integer", "minimum": 1, "maximum": MAX_WAIT_SECS, "description": "With wait=true, stop waiting after this many seconds (default 600); the download keeps running." },
-                    "tags": { "type": "array", "items": { "type": "string" }, "description": "Tags recorded in the download history (letters, digits, '-', '_'), e.g. [\"dataset\", \"q3\"]." },
+                    "tags": { "type": "array", "items": { "type": "string" }, "description": "Tags recorded in the download history (letters, digits, '-', '_'), e.g. [\"dataset\", \"q3\"]. A single text is accepted too." },
                     "organize": { "type": "boolean", "description": "Apply the user's smart rules: the matching rule picks a sub-folder of `dir` (or of the download directory) and may add tags. Default: the user's setting." },
-                    "include": { "type": "array", "items": { "type": "string" }, "description": "hf:// only: download just the files matching one of these globs, e.g. [\"*.safetensors\", \"config.json\"]." },
-                    "exclude": { "type": "array", "items": { "type": "string" }, "description": "hf:// only: skip files matching any of these globs, e.g. [\"*.bin\"]." },
+                    "include": { "type": "array", "items": { "type": "string" }, "description": "hf:// only: download just the files matching one of these globs, e.g. [\"*.safetensors\", \"config.json\"]. A single text is accepted too." },
+                    "exclude": { "type": "array", "items": { "type": "string" }, "description": "hf:// only: skip files matching any of these globs, e.g. [\"*.bin\"]. A single text is accepted too." },
                     "revision": { "type": "string", "description": "hf:// only: branch, tag or commit to download (default 'main')." },
                     "select": { "type": "string", "description": "Torrents only: file numbers to download, 1-based as listed in the torrent, e.g. '1,3-5'." },
-                    "select_glob": { "type": "array", "items": { "type": "string" }, "description": "Torrents only: download just the files whose path matches one of these patterns, e.g. [\"*.mkv\"]." },
+                    "select_glob": { "type": "array", "items": { "type": "string" }, "description": "Torrents only: download just the files whose path matches one of these patterns, e.g. [\"*.mkv\"]. A single text is accepted too." },
                     "seed_ratio": { "type": "number", "exclusiveMinimum": 0, "description": "Torrents only: keep seeding after the download until this upload/size ratio." },
                     "seed_time_secs": { "type": "integer", "minimum": 0, "description": "Torrents only: keep seeding after the download for this many seconds." },
                     "torrent_stall_timeout_secs": { "type": "integer", "minimum": 0, "description": "Torrents only: give up (error 'torrent_stalled', what was downloaded is kept) after this many seconds without any data; 0 waits forever. Default: the user's setting, else 10 minutes for a torrent that has nothing and 60 for one that has some data." },
@@ -282,6 +282,9 @@ pub fn call(ctx: &ToolContext, name: &str, args: &Value) -> Result<Value, RpcErr
 /// text, else not given": read so, a checksum sent as a number would
 /// download without any check, and a `start_at` as a number at once.
 ///
+/// Nothing that a function accepts is refused here: a list may also be a
+/// single text, and a whole number may be written as `5.0`.
+///
 /// An argument that the schema does not name is passed on as it is, and so
 /// is every argument of a tool that is not known.
 fn checked(name: &str, args: &Value) -> Result<Value, RpcError> {
@@ -312,7 +315,12 @@ fn checked(name: &str, args: &Value) -> Result<Value, RpcError> {
                 "integer" => (value.is_i64() || value.is_u64(), "a whole number"),
                 "number" => (value.is_number(), "a number"),
                 "boolean" => (value.is_boolean(), "true or false"),
-                "array" => (value.is_array(), "a list"),
+                // Every list here is one of texts, and a single text has
+                // always been read as a list of one (`str_list_arg`).
+                "array" => (
+                    value.is_array() || value.is_string(),
+                    "a list of texts (or a single text)",
+                ),
                 "object" => (value.is_object(), "an object"),
                 _ => (true, ""),
             };
@@ -968,6 +976,33 @@ mod tests {
         }
     }
 
+    /// A list given as a single text was always a list of one: the check
+    /// lets it through as it is, and the function reads it as before.
+    #[test]
+    fn a_list_may_be_a_single_text() {
+        for key in ["tags", "include", "exclude", "select_glob"] {
+            for (given, read) in [
+                (json!("*.mkv"), vec!["*.mkv".to_string()]),
+                (json!(["a", "b"]), vec!["a".to_string(), "b".to_string()]),
+                (json!([]), Vec::new()),
+            ] {
+                let args = json!({ "url": "https://example.com/a", key: given });
+                let passed = checked("download", &args).unwrap();
+                assert_eq!(passed, args, "{key}");
+                assert_eq!(str_list_arg(&passed, key).unwrap(), read, "{key}");
+            }
+        }
+        // Every list that a schema declares is one of texts, so the rule
+        // above holds for all of them.
+        for d in definitions() {
+            for (key, p) in d["inputSchema"]["properties"].as_object().unwrap() {
+                if p["type"] == "array" {
+                    assert_eq!(p["items"]["type"], "string", "{key}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn an_argument_of_another_type_is_refused_by_name() {
         for (tool, key, wrong, expected) in [
@@ -976,7 +1011,10 @@ mod tests {
             ("download", "start_at", json!(1_900_000_000), "RFC 3339"),
             ("download", "url", json!(["a"]), "text"),
             ("download", "turbo", json!("true"), "true or false"),
-            ("download", "tags", json!("a"), "a list"),
+            ("download", "tags", json!(5), "a list"),
+            ("download", "include", json!(true), "a list"),
+            ("download", "exclude", json!({"a": 1}), "a list"),
+            ("download", "select_glob", json!(1.5), "a list"),
             ("download", "headers", json!("Referer: x"), "an object"),
             ("download", "seed_ratio", json!("2"), "a number"),
             ("download", "seed_time_secs", json!("60"), "a whole number"),
