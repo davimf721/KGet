@@ -650,7 +650,7 @@ Ejecuta `kget --help` para la lista completa.
 | `--hf-cache` | `hf://`: escribe en la caché del hub de Hugging Face |
 | `-t, --torrent` | Fuerza torrent |
 | `--list-files` | Torrent: lista numerada de archivos y sale (`torrent-native`) |
-| `--remux <formato>` | Copia un archivo multimedia local a otro contenedor con ffmpeg, sin recodificar y conservando todas las pistas de vídeo, audio y subtítulos; las pistas de datos, como el timecode de las cámaras, quedan fuera (`-O` indica la salida y debe terminar en el mismo formato; `--no-clobber` conserva una existente) |
+| `--remux <formato>` | Copia un archivo multimedia local a otro contenedor con ffmpeg, sin recodificar y conservando todas las pistas de vídeo, audio y subtítulos; las pistas de datos, como el timecode de las cámaras, quedan fuera (`-O` indica la salida y debe terminar en el mismo formato; `--no-clobber` conserva una existente). Una pista que el nuevo contenedor no admite hace fallar a ffmpeg: un MKV con subtítulos SRT no se convierte en MP4, y el error sugiere `mkv` |
 | `--expand-url` | Muestra las URLs que representa un patrón de `--glob`, sin descargar (con `--jsonl`, un evento `url_list` que también trae la ruta de cada archivo). El usuario y la contraseña de la URL se muestran: no guarde la salida en registros |
 | `--preview-zip` | Lista los archivos de un ZIP remoto o local sin descargarlo (requiere `Range` HTTP para archivos de más de 8 MiB; respeta `-H`, proxy y `--timeout`; con `--jsonl`, un evento `zip_preview`) |
 | `--select <lista>`, `--select-glob <patrón>` | Torrent: descarga solo algunos archivos (repetible) |

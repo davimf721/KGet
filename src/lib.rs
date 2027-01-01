@@ -165,7 +165,9 @@ pub use utils::{
 pub use zip_preview::{ZipEntryInfo, ZipPreviewOptions, inspect_zip_target, preview_zip};
 
 // Re-exports: Protocol helpers
-pub use remuxer::{RemuxOptions, RemuxOutcome, is_ffmpeg_available, remux_lossless};
+pub use remuxer::{
+    RemuxOptions, RemuxOutcome, is_ffmpeg_available, remux_lossless, remux_lossless_until,
+};
 pub use webdav::is_webdav_url;
 pub use ytdlp::{is_video_url, ytdlp_available, ytdlp_binary};
 

@@ -15,7 +15,8 @@ use tempfile::TempDir;
 
 /// Writes `remuxed` to its last argument. `FAKE_MODE`: `fail` writes more
 /// error output than a pipe holds, then exits 1 after a partial file;
-/// `race` creates `FAKE_CREATE` while "running".
+/// `race` creates `FAKE_CREATE` while "running"; `slow` writes a partial
+/// file, creates `FAKE_STARTED` and then takes a minute.
 const FAKE: &str = r#"
 use std::io::Write;
 fn main() {
@@ -34,6 +35,11 @@ fn main() {
             std::process::exit(1);
         }
         Ok("race") => std::fs::write(std::env::var("FAKE_CREATE").unwrap(), "theirs").unwrap(),
+        Ok("slow") => {
+            std::fs::write(output, "partial").unwrap();
+            std::fs::write(std::env::var("FAKE_STARTED").unwrap(), "").unwrap();
+            std::thread::sleep(std::time::Duration::from_secs(60));
+        }
         _ => {}
     }
     std::fs::write(output, "remuxed").unwrap();
@@ -306,4 +312,69 @@ fn a_file_with_a_data_track_is_remuxed_without_it() {
         assert_eq!((video, audio), (1, 1), "{format}");
     }
     assert_eq!(files(&dir), ["in.mkv", "in.mov", "in.mp4"]);
+}
+
+/// `--jsonl` promises events and `--remux` has none: the two together are
+/// refused, and nothing is written.
+#[test]
+fn remux_with_jsonl_is_refused() {
+    let dir = with_input("v.ts");
+    remux(&dir)
+        .args(["--jsonl", "v.ts"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("--jsonl"));
+    assert_eq!(files(&dir), ["v.ts"]);
+}
+
+/// Ctrl+C in the middle: ffmpeg is ended, the hidden folder with its partial
+/// output is removed, the file that was there stays as it was and the exit
+/// code is 130. The signal used to end kget first, and the folder stayed.
+#[cfg(unix)]
+#[test]
+fn ctrl_c_leaves_no_partial_output_behind() {
+    let dir = with_input("v.ts");
+    std::fs::write(dir.path().join("v.mp4"), "old").unwrap();
+    // Outside `dir`, which is listed at the end.
+    let marks = TempDir::new().unwrap();
+    let started = marks.path().join("started");
+    let mut kget = common::command();
+    kget.env("KGET_CONFIG_DIR", dir.path().join("config"))
+        .env("KGET_FFMPEG_PATH", fake_ffmpeg())
+        .env("FAKE_MODE", "slow")
+        .env("FAKE_STARTED", &started)
+        .current_dir(dir.path())
+        .args(["--remux", "mp4", "v.ts"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let mut kget = kget.spawn().unwrap();
+    let begun = std::time::Instant::now();
+    while !started.exists() {
+        assert!(
+            begun.elapsed() < std::time::Duration::from_secs(60),
+            "the fake ffmpeg never started"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(
+        files(&dir).iter().any(|n| n.starts_with(".kget-remux-")),
+        "ffmpeg writes in a hidden folder: {:?}",
+        files(&dir)
+    );
+
+    let sent = std::time::Instant::now();
+    let ok = Std::new("kill")
+        .args(["-INT", &kget.id().to_string()])
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok, "kill -INT failed");
+    let status = kget.wait().unwrap();
+    assert!(
+        sent.elapsed() < std::time::Duration::from_secs(30),
+        "kget waited for ffmpeg instead of ending it"
+    );
+    assert_eq!(status.code(), Some(130));
+    assert_eq!(files(&dir), ["v.mp4", "v.ts"]);
+    assert_eq!(read(&dir, "v.mp4"), "old");
 }

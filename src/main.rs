@@ -269,7 +269,7 @@ struct Args {
     #[arg(
         long = "remux",
         value_name = "FORMAT",
-        conflicts_with_all = ["batch", "via_daemon", "preview_zip", "expand_url"]
+        conflicts_with_all = ["batch", "via_daemon", "preview_zip", "expand_url", "jsonl"]
     )]
     remux: Option<String>,
 
@@ -1128,7 +1128,7 @@ fn main() {
 
 /// `kget --remux <FORMAT> <file>`
 fn remux(args: &Args, format: &str) -> Result<i32, BoxError> {
-    use kget::remuxer::{RemuxOptions, RemuxOutcome, remux_lossless};
+    use kget::remuxer::{RemuxOptions, RemuxOutcome, remux_lossless_until};
 
     if args.url.is_empty() {
         return Err("--remux requires an input file path".into());
@@ -1163,7 +1163,23 @@ fn remux(args: &Args, format: &str) -> Result<i32, BoxError> {
     if !args.quiet {
         println!("Remuxing {} -> {}...", input.display(), output.display());
     }
-    let outcome = remux_lossless(&[input], &output, &options)?;
+    // Ctrl+C ends ffmpeg and removes what it wrote; without this the signal
+    // would end kget first and leave the partial output in a hidden folder.
+    let cancel = Arc::new(AtomicBool::new(false));
+    {
+        let cancel = cancel.clone();
+        let _ = ctrlc::set_handler(move || cancel.store(true, Ordering::SeqCst));
+    }
+    let outcome = match remux_lossless_until(&[input], &output, &options, &cancel) {
+        Ok(outcome) => outcome,
+        Err(_) if cancel.load(Ordering::SeqCst) => {
+            if !args.quiet {
+                eprintln!("\nRemux cancelled; nothing was written.");
+            }
+            return Ok(130);
+        }
+        Err(e) => return Err(e),
+    };
     if !args.quiet {
         match outcome {
             RemuxOutcome::Written => println!("Remux completed: {}", output.display()),
