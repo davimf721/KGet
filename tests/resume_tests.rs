@@ -429,6 +429,9 @@ struct Reply {
     send: usize,
     /// Send the body in pieces of this size with a pause between them
     slow: Option<usize>,
+    etag: Option<String>,
+    /// Send no `Content-Length`: the body ends where the connection does
+    no_length: bool,
 }
 
 impl Reply {
@@ -439,6 +442,8 @@ impl Reply {
             body: body.to_vec(),
             send: body.len(),
             slow: None,
+            etag: None,
+            no_length: false,
         }
     }
 
@@ -472,15 +477,20 @@ fn scripted(reply: impl Fn(usize, &str) -> Reply + Send + 'static) -> Server {
             }
             seen.lock().unwrap().push(range.clone());
             let r = reply(n, &range);
-            let extra = r
+            let mut extra = r
                 .content_range
                 .map(|v| format!("Content-Range: {v}\r\n"))
                 .unwrap_or_default();
+            if let Some(etag) = r.etag {
+                extra += &format!("ETag: \"{etag}\"\r\n");
+            }
+            if !r.no_length {
+                extra += &format!("Content-Length: {}\r\n", r.body.len());
+            }
             let _ = write!(
                 stream,
-                "HTTP/1.1 {}\r\nContent-Length: {}\r\n{extra}Connection: close\r\n\r\n",
-                r.status,
-                r.body.len()
+                "HTTP/1.1 {}\r\n{extra}Connection: close\r\n\r\n",
+                r.status
             );
             let body = &r.body[..r.send];
             match r.slow {
@@ -1434,4 +1444,164 @@ fn a_206_that_names_itself_a_part_of_the_file_is_refused() {
         assert_eq!(ranges, [""], "{content_range}");
         assert!(!dir.path().join("f.bin").exists());
     }
+}
+
+// ── Servers that do not let the download end ────────────────────────────────
+
+/// [`scripted`] that stops answering after `limit` requests, so that a
+/// download that would go on for ever fails its test instead of hanging it.
+fn stubborn(limit: usize, reply: impl Fn(usize, &str) -> Reply + Send + 'static) -> Server {
+    scripted(move |n, range| {
+        assert!(n < limit, "more than {limit} requests");
+        reply(n, range)
+    })
+}
+
+/// A server that ignores `Range` and always answers with the whole file as
+/// `bytes 0-N/*`. Asked for what follows the file, it sends the same range
+/// again: that body is all it has, and the file is saved after two requests.
+/// Nothing shows that the file is whole; it was saved before the overlap
+/// verification, and each answer started the download over after it.
+#[test]
+fn a_server_that_ignores_range_and_names_no_size_ends_in_two_requests() {
+    let body = pattern(30_000);
+    let file = body.clone();
+    let srv = stubborn(10, move |_, _| capped(&file, 0, 1_000_000, "*"));
+    let (result, ranges, _dir) = fresh(&srv);
+    assert_same(&result.unwrap(), &body);
+    assert_eq!(ranges, ["", "bytes=30000-"]);
+}
+
+/// The same server when its second answer is not the first one again (it
+/// starts at byte 0 and has another length): nothing can be appended, and
+/// starting over leads to the same place. The first time is free; from the
+/// second on each one is a failed attempt, and the download ends.
+#[test]
+fn a_first_piece_that_cannot_be_continued_ends_in_an_error() {
+    let body = pattern(30_000);
+    let file = body.clone();
+    let srv = stubborn(20, move |_, range| match start_of(range) {
+        Some(_) => capped(&file, 0, 10_000, "*"),
+        None => capped(&file, 0, 1_000_000, "*"),
+    });
+    let (result, ranges, dir) = fresh(&srv);
+    let err = result.unwrap_err();
+    assert!(err.contains("start over"), "{err}");
+    assert_eq!(ranges.len(), 8, "{ranges:?}");
+    assert!(!dir.path().join("f.bin").exists());
+}
+
+/// A server whose ETag is another one in every answer: each piece looks
+/// like another version of the file, and the download starts over. It ends
+/// in an error after the attempts, not in a loop.
+#[test]
+fn an_etag_that_changes_in_every_answer_ends_in_an_error() {
+    let body = pattern(30_000);
+    let file = body.clone();
+    let srv = stubborn(20, move |n, range| {
+        let mut r = capped(&file, start_of(range).unwrap_or(0), 5000, "*");
+        r.etag = Some(format!("v{n}"));
+        r
+    });
+    let (result, ranges, dir) = fresh(&srv);
+    let err = result.unwrap_err();
+    assert!(err.contains("start over"), "{err}");
+    assert_eq!(ranges.len(), 8, "{ranges:?}");
+    assert!(!dir.path().join("f.bin").exists());
+}
+
+/// A 416 that names a size other than what was downloaded, after every
+/// first piece: the same.
+#[test]
+fn a_416_of_another_size_after_every_first_piece_ends_in_an_error() {
+    let body = pattern(30_000);
+    let file = body.clone();
+    let srv = stubborn(20, move |_, range| match start_of(range) {
+        Some(_) => {
+            let mut r = Reply::ok(b"");
+            r.status = "416 Range Not Satisfiable";
+            r.content_range = Some("bytes */7".into());
+            r
+        }
+        None => capped(&file, 0, 5000, "*"),
+    });
+    let (result, ranges, dir) = fresh(&srv);
+    let err = result.unwrap_err();
+    assert!(err.contains("start over"), "{err}");
+    assert_eq!(ranges.len(), 8, "{ranges:?}");
+    assert!(!dir.path().join("f.bin").exists());
+}
+
+/// An answer that names bytes after the `.part` (`bytes 50000-54999/*`) and
+/// sends none of them before the connection closes is a failed attempt. It
+/// was taken for the end, and the `.part` was given as the complete file.
+#[test]
+fn an_answer_that_names_bytes_and_sends_none_is_not_the_end() {
+    let body = pattern(100_000);
+    let file = body.clone();
+    let srv = stubborn(10, move |_, range| {
+        let start = start_of(range).unwrap();
+        let mut r = capped(&file, start, 4096, "*");
+        if start >= 50_000 {
+            r.no_length = true;
+            r.send = 0;
+        }
+        r
+    });
+    let (result, ranges, dir) = resume(&srv, &body[..50_000]);
+    let err = result.unwrap_err();
+    assert!(err.contains("Incomplete download"), "{err}");
+    assert_eq!(
+        ranges,
+        [
+            "bytes=45904-",
+            "bytes=50000-",
+            "bytes=50000-",
+            "bytes=50000-"
+        ]
+    );
+    assert!(!dir.path().join("f.bin").exists());
+    let part = std::fs::read(dir.path().join("f.bin.part")).unwrap();
+    assert_same(&part, &body[..50_000]);
+}
+
+/// An empty 206 whose `Content-Range` is not a range but names a size
+/// (`bytes */100000`) is not the end of a `.part` of 50000 bytes.
+#[test]
+fn an_empty_206_that_names_another_size_is_not_the_end() {
+    let body = pattern(100_000);
+    let file = body.clone();
+    let srv = stubborn(10, move |_, range| match start_of(range) {
+        Some(s) if s < 50_000 => capped(&file[..50_000], s, 4096, "*"),
+        Some(_) => {
+            let mut r = Reply::ok(b"");
+            r.status = "206 Partial Content";
+            r.content_range = Some("bytes */100000".into());
+            r
+        }
+        None => Reply::ok(&file),
+    });
+    let (result, ranges, _dir) = resume(&srv, &body[..50_000]);
+    assert_same(&result.unwrap(), &body);
+    assert_eq!(ranges, ["bytes=45904-", "bytes=50000-", ""]);
+}
+
+/// The request for what follows a complete `.part` is refused (a link that
+/// works once, say): the error is not taken for the end. The download fails
+/// with the status, and the `.part`, which has the whole file, is kept.
+#[test]
+fn an_error_to_the_request_after_the_end_keeps_the_part() {
+    let body = pattern(50_000);
+    let srv = capped_server_with(body.clone(), 4096, false, |_| {
+        let mut r = Reply::ok(b"");
+        r.status = "403 Forbidden";
+        r
+    });
+    let (result, ranges, dir) = resume(&srv, &body);
+    let err = result.unwrap_err();
+    assert!(err.contains("403"), "{err}");
+    assert_eq!(ranges, ["bytes=45904-", "bytes=50000-"]);
+    assert!(!dir.path().join("f.bin").exists());
+    let part = std::fs::read(dir.path().join("f.bin.part")).unwrap();
+    assert_same(&part, &body);
 }
