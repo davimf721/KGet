@@ -69,7 +69,7 @@ jobs:
       tag: ${{ steps.v.outputs.tag }}
       version: ${{ steps.v.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - id: v
         shell: bash
         env:
@@ -211,7 +211,7 @@ jobs:
           if [ "$(id -u)" != 0 ]; then SUDO=sudo; fi
           $SUDO apt-get update
           $SUDO apt-get install -y --no-install-recommends ${{ matrix.apt }}
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -281,7 +281,7 @@ jobs:
             echo "Newest glibc symbol needed:"
             objdump -T "$BIN" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1
           fi
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: dist-${{ matrix.name }}
           path: dist/*
@@ -307,12 +307,12 @@ jobs:
         run: |
           apt-get update
           apt-get install -y --no-install-recommends dpkg-dev curl ca-certificates git file desktop-file-utils
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
           name: dist-linux-x64
           path: bins
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: dist-linux-x64-gui
           path: bins
@@ -320,7 +320,7 @@ jobs:
         run: |
           bash scripts/build-linux-packages.sh "$VERSION" "bins/kget-$VERSION-linux-x64" \
             "bins/kget-$VERSION-linux-x64-gui" dist
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: dist-linux-packages
           path: dist/*
@@ -335,8 +335,8 @@ jobs:
     timeout-minutes: 45
     container: mirror.gcr.io/library/ubuntu:22.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
           name: dist-linux-packages
           path: packages
@@ -353,8 +353,8 @@ jobs:
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
           pattern: dist-windows-x64*
           path: bins
@@ -374,13 +374,13 @@ jobs:
       # Not named dist-*, so it is not a release file.
       - name: Keep the msiexec logs
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: msiexec-logs-${{ github.run_attempt }}
           path: ${{ runner.temp }}/msiexec-logs
           if-no-files-found: ignore
           retention-days: 7
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: dist-windows-installer
           path: dist/*.msi
@@ -393,7 +393,7 @@ jobs:
           New-Item -ItemType Directory -Force msi-info | Out-Null
           ./scripts/msi-product-code.ps1 -Msi "dist/KGet-$env:VERSION-windows-x64.msi" | Set-Content -NoNewline msi-info/product-code.txt
           Get-Content msi-info/product-code.txt
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: msi-product-code
           path: msi-info/product-code.txt
@@ -407,7 +407,7 @@ jobs:
     # an hour for the app and another for the DMG (scripts/notarize.sh).
     timeout-minutes: 180
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # Same steps as the test DMG of pull requests (ci.yml). With the APPLE_*
       # secrets the app is signed with Developer ID, and the app and the DMG notarized;
       # without them (the case today) both stay as before, without an error.
@@ -434,10 +434,10 @@ jobs:
       # No GITHUB_TOKEN left in .git/config: this job has contents: write and
       # runs the branch's scripts, so nothing here may push or tag with git.
       # Only the guarded "Create release" step writes, with its own token.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: dist-*
           path: dist
@@ -515,7 +515,7 @@ jobs:
             echo '- Windows installer: `KGet-'"${VERSION}"'-windows-x64.msi` (desktop app, Start menu shortcut, optional `kget` in PATH, `kget://` links; unsigned, so SmartScreen may ask for confirmation)'
             echo '- Windows desktop app: `kget-'"${VERSION}"'-windows-x64-gui.exe` / `.zip`'
           } >> notes.md
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: msi-product-code
           path: msi-info
@@ -533,7 +533,7 @@ jobs:
           tar -C manifests -czf "dist/${ARCHIVE}" .
           (cd dist && sha256sum "$ARCHIVE" >> "SHA256SUMS-${VERSION}.txt")
       - name: Scoop manifest for the scoop job
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: scoop-manifest
           path: manifests/scoop/kget.json
@@ -542,7 +542,7 @@ jobs:
       # Rehearsal: the files and notes stay in the run, for rehearsal-check.
       - name: Keep the release files (rehearsal)
         if: ${{ inputs.dry_run }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-rehearsal
           path: |
@@ -553,7 +553,7 @@ jobs:
       # PUBLISHES: creates the tag and the GitHub release.
       - name: Create release
         if: ${{ !inputs.dry_run }}
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ env.TAG }}
           target_commitish: ${{ github.sha }}
@@ -570,8 +570,8 @@ jobs:
     needs: [prepare, github-release]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
           name: release-rehearsal
           path: rehearsal
@@ -588,7 +588,7 @@ jobs:
     env:
       CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - name: Publish
         shell: bash
@@ -614,11 +614,11 @@ jobs:
     env:
       TAG: ${{ needs.prepare.outputs.tag }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # The tap is the only home of the formula. Without the secret it is still
       # checked out (it is public) so the updated formula ends up in the artifact.
       - name: Check out davimf721/homebrew-kget
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: davimf721/homebrew-kget
           token: ${{ secrets.HOMEBREW_TAP_TOKEN || github.token }}
@@ -636,7 +636,7 @@ jobs:
           git -C tap diff
           echo "path=$FORMULA" >> "$GITHUB_OUTPUT"
       - name: Formula with checksum
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: homebrew-formula
           path: ${{ steps.formula.outputs.path }}
@@ -669,16 +669,16 @@ jobs:
     env:
       TAG: ${{ needs.prepare.outputs.tag }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # Without the secret the bucket is still checked out (it is public), so
       # the run shows the change that is missing.
       - name: Check out davimf721/scoop-kget
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: davimf721/scoop-kget
           token: ${{ !inputs.dry_run && secrets.SCOOP_BUCKET_TOKEN || github.token }}
           path: bucket
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: scoop-manifest
           path: new

@@ -37,7 +37,7 @@ jobs:
     # KGET_CONFIG_DIR is not set here on purpose: with KGET_TEST, a test that
     # would open the real configuration of a developer stops and fails.
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
@@ -171,7 +171,7 @@ jobs:
       # Also when the job reaches its limit, which counts as cancelled.
       - name: Keep the msiexec logs
         if: (failure() || cancelled()) && runner.os == 'Windows'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: msiexec-logs-${{ github.run_attempt }}
           path: ${{ runner.temp }}/msiexec-logs
@@ -207,7 +207,7 @@ jobs:
     outputs:
       changed: ${{ steps.diff.outputs.changed }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - id: diff
@@ -238,7 +238,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       # Not in bash: its Git perl cannot configure OpenSSL.
@@ -276,7 +276,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       # Not in bash: its Git perl cannot configure OpenSSL.
@@ -333,7 +333,7 @@ jobs:
           apt-get update
           apt-get install -y --no-install-recommends build-essential pkg-config perl curl git \
             ca-certificates libxkbcommon-dev libwayland-dev libx11-dev dpkg-dev file desktop-file-utils
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -403,7 +403,7 @@ jobs:
           cargo build --locked --bin kget
           VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           bash scripts/build-linux-packages.sh "$VERSION" target/debug/kget target/debug/kget-gui packages
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: linux-packages-ci
           path: packages/*
@@ -420,7 +420,7 @@ jobs:
           bash scripts/build-linux-packages.sh "$OLD_VERSION" target/debug/kget target/debug/kget-gui old
           cp target/debug/kget target/debug/kget-gui old/
           strip --strip-unneeded old/kget old/kget-gui
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: needs.windows-update-changes.outputs.changed == 'true'
         with:
           name: linux-old-ci
@@ -441,8 +441,8 @@ jobs:
       # To mount the AppImage (FUSE), as on a desktop.
       options: --privileged
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
           name: linux-old-ci
           path: old
@@ -476,8 +476,8 @@ jobs:
     timeout-minutes: 20
     container: mirror.gcr.io/library/ubuntu:22.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
           name: linux-packages-ci
           path: packages
@@ -490,7 +490,7 @@ jobs:
     name: Changelog fragments
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Test the tool and check changelog.d/
         run: |
           python3 -B scripts/changelog_test.py
@@ -512,7 +512,7 @@ jobs:
     outputs:
       changed: ${{ steps.diff.outputs.changed }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - id: diff
@@ -537,7 +537,7 @@ jobs:
     name: Package manifests (winget and Scoop schemas)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Test the Scoop bucket update
         run: python3 -B scripts/scoop_bucket_test.py
       - name: Fill the manifests from fake release files
@@ -551,7 +551,7 @@ jobs:
           python3 -m venv venv
           venv/bin/pip install --quiet jsonschema==4.26.0 pyyaml==6.0.5
           venv/bin/python -B scripts/check-package-manifests.py --out out
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: package-manifests-ci
           path: out
@@ -568,7 +568,7 @@ jobs:
     if: needs.packaging-changes.outputs.changed == 'true'
     runs-on: windows-latest
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: package-manifests-ci
           path: out
@@ -628,8 +628,8 @@ jobs:
     steps:
       - name: Install base-devel and namcap
         run: pacman -Syu --noconfirm --needed base-devel namcap python git
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
           name: linux-packages-ci
           path: packages
@@ -662,7 +662,7 @@ jobs:
     name: Fuzz (smoke)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@nightly
       - uses: Swatinem/rust-cache@v2
         with:
@@ -679,7 +679,7 @@ jobs:
           done
       - name: Upload crash artifacts
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: fuzz-artifacts
           path: fuzz/artifacts
@@ -688,7 +688,7 @@ jobs:
     name: Security audit
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: taiki-e/install-action@v2
         with:
@@ -701,7 +701,7 @@ jobs:
     runs-on: macos-latest
     # No KGET_CONFIG_DIR here either: see the rust job.
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -722,7 +722,7 @@ jobs:
     name: macOS app (SwiftPM)
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Build SwiftUI app
         run: cd macos-app && swift build -c release
       # The app's queue is tested against a real daemon. Running it once first
@@ -749,7 +749,7 @@ jobs:
     outputs:
       changed: ${{ steps.diff.outputs.changed }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - id: diff
@@ -778,7 +778,7 @@ jobs:
     runs-on: macos-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: ./.github/actions/macos-dmg
         with:
           artifact-name: macos-dmg-test
