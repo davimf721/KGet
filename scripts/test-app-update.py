@@ -6,10 +6,9 @@
 Rounds: standalone, app-alone, and appimage, deb (Linux) or msi, scoop
 (Windows), and the same with "-browser" on Windows (on Linux, only
 standalone): the extension is on, so the browser keeps a `kget native-host` of
-the installation running. <folder>
-has this checkout built as --old-version: kget and kget-gui (.exe), and the
-.AppImage, .deb or .msi with them. The update goes to the latest GitHub
-release.
+the installation running. <folder> has this checkout built as --old-version:
+kget and kget-gui (.exe), and the .AppImage, .deb or .msi with them. The update
+goes to the latest GitHub release.
 
 Each round installs the old version, opens the app and clicks Update and then
 "Restart to Update", through the accessibility tree that screen readers use.

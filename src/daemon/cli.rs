@@ -152,7 +152,7 @@ pub fn stop() -> Result<i32, BoxError> {
     // Wait for this one to go away (jobs are paused and saved first). Another
     // may start right after it, so what counts is whose process id is in the
     // file. Whether the process still exists does not: on Unix one that ended
-    // stays until its parent collects it, and the extension's kget never does.
+    // stays until its parent collects it, which an older kget does not do.
     for _ in 0..100 {
         let now = paths.read_pid();
         if now.is_some() && now != stopping {

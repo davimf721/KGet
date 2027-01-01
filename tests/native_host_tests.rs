@@ -353,6 +353,37 @@ fn host_starts_the_daemon() {
     c.shutdown().unwrap();
 }
 
+/// The update of KGet waits for the process of the daemon to be gone, while
+/// the kget that started it stays open.
+#[cfg(unix)]
+#[test]
+fn a_daemon_that_ended_leaves_no_process_behind() {
+    let dirs = Dirs::new();
+    dirs.write_config();
+    let mut host = Host::start(
+        &dirs,
+        &["/x/com.kget.native_host.json", DEFAULT_FIREFOX_EXTENSION_ID],
+    );
+    let r = host.request(json!({"type": "version"}));
+    let pid = r["result"]["daemon"]["pid"].as_i64().unwrap() as i32;
+    // SAFETY: signal 0 sends nothing; it only checks that the process exists.
+    let exists = || unsafe { libc::kill(pid, 0) == 0 };
+    assert!(exists());
+    DaemonClient::connect(&dirs.paths())
+        .unwrap()
+        .shutdown()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while exists() {
+        assert!(
+            Instant::now() < deadline,
+            "the process {pid} is still there"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(host.child.try_wait().unwrap().is_none(), "the host ended");
+}
+
 /// The extension follows the daemon and starts it again when it ends, as
 /// background.js does. `kget daemon stop` stopped the one it was asked to.
 #[test]
