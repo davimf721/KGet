@@ -15,7 +15,7 @@ final class UpdateManagerTests: KGetTestCase {
         dir = FileManager.default.temporaryDirectory.appendingPathComponent("kget-update-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         setenv("KGET_CONFIG_DIR", dir.appendingPathComponent("config").path, 1)
-        suite = "kget-update-\(UUID().uuidString)"
+        suite = dir.appendingPathComponent("preferences").path
         defaults = UserDefaults(suiteName: suite)
         quits = 0
         updates = makeManager()
@@ -373,7 +373,7 @@ final class UpdateManagerTests: KGetTestCase {
     }
 
     func testNoPasswordIsWrittenWithTheDownloadsToResume() throws {
-        let name = "kget-test-\(UUID().uuidString)"
+        let name = dir.appendingPathComponent("other-preferences").path
         let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
         defer { defaults.removePersistentDomain(forName: name) }
         let manager = DownloadManager()
