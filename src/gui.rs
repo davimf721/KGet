@@ -1401,6 +1401,9 @@ struct SavedList {
     written_at: Option<Instant>,
     /// How long that took
     took: Duration,
+    /// A recording stopped: written without the wait of a slow list, or a
+    /// crash before it would lose where the file is
+    urgent: bool,
     /// A list slow to write, being written on its own thread
     writing: Option<std::thread::JoinHandle<(std::io::Result<()>, Duration)>>,
 }
@@ -1434,6 +1437,7 @@ impl SavedList {
             written: None,
             written_at: None,
             took: Duration::ZERO,
+            urgent: false,
             writing: None,
         }
     }
@@ -1442,9 +1446,10 @@ impl SavedList {
     fn waits(&self) -> bool {
         self.took > SAVED_SLOW
             && (self.writing.as_ref().is_some_and(|w| !w.is_finished())
-                || self
-                    .written_at
-                    .is_some_and(|at| at.elapsed() < SAVED_PROGRESS_EVERY))
+                || !self.urgent
+                    && self
+                        .written_at
+                        .is_some_and(|at| at.elapsed() < SAVED_PROGRESS_EVERY))
     }
 
     /// The end of a write on another thread, waiting for it if needed;
@@ -1490,6 +1495,7 @@ impl SavedList {
             return None;
         }
         let failed = self.finish_writing();
+        let urgent = std::mem::take(&mut self.urgent);
         let path = self.path.as_ref()?;
         if !self.loaded || self.broken || self.written.as_ref() == Some(&now) {
             return failed;
@@ -1498,6 +1504,7 @@ impl SavedList {
             .written_at
             .is_some_and(|at| at.elapsed() < SAVED_PROGRESS_EVERY);
         if !always
+            && !urgent
             && recent
             && (self.took > SAVED_SLOW
                 || self
@@ -1968,6 +1975,7 @@ impl KGetGui {
                 WorkerToGuiMessage::Paused { .. } => {
                     download.status = DownloadStatus::Paused;
                     download.show_saved();
+                    self.saved.urgent |= download.recording.is_some();
                     download.forget_stall();
                     download.speed.clear();
                     download.eta.clear();
@@ -6315,6 +6323,48 @@ mod tests {
         assert_eq!(kept.recording, None);
         screen.gui.downloads = vec![DownloadItem::restored(1, kept)];
         assert!(!opens(&mut screen));
+    }
+
+    /// A crash right after it must not lose where the recording is.
+    #[test]
+    fn a_stopped_recording_is_kept_at_once_on_a_slow_disk() {
+        let config = TestConfig::new();
+        let dir = tempfile::tempdir().unwrap();
+        let list = dir.path().join(saved::FILE_NAME);
+        let mut screen = AppScreen::new(&config, [1280.0, 800.0], 1.0);
+        let link = "https://www.youtube.com/watch?v=live";
+        let mut row = DownloadItem::new(1, link.into(), "/dl/watch".into(), false, false, None);
+        row.status = DownloadStatus::Downloading;
+        row.local = true;
+        screen.gui.downloads = vec![row];
+        screen.gui.saved = SavedList::new(Some(list.clone()));
+        screen.gui.saved.take_kept().unwrap();
+        screen.settled();
+        assert_eq!(saved::load(&list).unwrap()[0].recording, None);
+
+        let pause = |screen: &mut AppScreen| {
+            // Just written, and slowly: other changes wait.
+            screen.gui.saved.took = SAVED_SLOW * 2;
+            screen.gui.saved.written_at = Some(Instant::now());
+            let paused = WorkerToGuiMessage::Paused { id: 1 };
+            screen._to_app.send(paused).unwrap();
+            screen.frame();
+            screen.gui.saved.finish_writing();
+            saved::load(&list).unwrap().remove(0).recording
+        };
+        // Without a recording it waits.
+        assert_eq!(pause(&mut screen), None);
+        assert!(!screen.gui.saved.urgent);
+        let saved = WorkerToGuiMessage::Saved {
+            id: 1,
+            path: "/dl/live.mp4".into(),
+            bytes: 4,
+            kept_existing: None,
+        };
+        screen._to_app.send(saved).unwrap();
+        let kept = pause(&mut screen).expect("kept at once");
+        assert_eq!((kept.path.as_str(), kept.bytes), ("/dl/live.mp4", 4));
+        assert!(!screen.gui.saved.urgent);
     }
 
     /// Cancelled while the command of a rule ran, a download has said what
