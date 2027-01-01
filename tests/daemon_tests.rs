@@ -934,6 +934,45 @@ fn via_daemon_at_hands_the_schedule_to_the_daemon() {
     daemon.shutdown(&dirs);
 }
 
+/// The time of a job is in the queue file, not only in the memory of the
+/// daemon that took the job: after a restart each job has the one it was
+/// given, 0 (wait forever) is still 0 and not "none", and a job that named
+/// no time still has none.
+#[cfg(unix)]
+#[test]
+fn the_stall_timeout_of_a_job_survives_a_restart() {
+    let dirs = Dirs::new();
+    let daemon = Daemon::start(&dirs, &[], &[]);
+    // Scheduled for tomorrow: the torrents never start.
+    let spec = time_spec_tomorrow();
+    let magnet = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567";
+    for time in [Some("2h"), Some("0"), None] {
+        let mut args = vec!["add", "--at", &spec, magnet];
+        if let Some(time) = time {
+            args.extend(["--torrent-stall-timeout", time]);
+        }
+        let (ok, out, err) = queue_cli(&dirs, &args);
+        assert!(ok, "{out}{err}");
+    }
+    let timeouts = |dirs: &Dirs| -> Vec<Value> {
+        let c = client(dirs);
+        (1..=3)
+            .map(|id| {
+                let job = c.get(id).unwrap();
+                assert_eq!(job["state"], "queued", "{job}");
+                job["job"]["torrent_stall_timeout_secs"].clone()
+            })
+            .collect()
+    };
+    let before = timeouts(&dirs);
+    assert_eq!(before, [json!(7200), json!(0), Value::Null]);
+
+    daemon.shutdown(&dirs);
+    let daemon = Daemon::start(&dirs, &[], &[]);
+    assert_eq!(timeouts(&dirs), before);
+    daemon.shutdown(&dirs);
+}
+
 /// The time after which a torrent without data gives up reaches the daemon
 /// as the job's own, from `kget queue add` and from `kget --via-daemon`
 /// (which refused the option before the daemon had the parameter). 0, which

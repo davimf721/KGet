@@ -378,3 +378,72 @@ fn ctrl_c_leaves_no_partial_output_behind() {
     assert_eq!(files(&dir), ["v.mp4", "v.ts"]);
     assert_eq!(read(&dir, "v.mp4"), "old");
 }
+
+/// The same on Windows, where the console sends the signal. A process in a
+/// group of its own does not get Ctrl+C, so this sends Ctrl+Break, which
+/// `kget` handles in the same way and which the fake ffmpeg gets too, as a
+/// program started from a terminal does.
+#[cfg(windows)]
+#[test]
+fn ctrl_break_leaves_no_partial_output_behind() {
+    use std::os::windows::process::CommandExt;
+    use windows_sys::Win32::System::Console::{
+        AllocConsole, CTRL_BREAK_EVENT, GenerateConsoleCtrlEvent,
+    };
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+
+    // The event goes to the processes of this console: have one, also where
+    // the tests run without a terminal. It fails when there is one already.
+    unsafe { AllocConsole() };
+
+    let dir = with_input("v.ts");
+    std::fs::write(dir.path().join("v.mp4"), "old").unwrap();
+    // Outside `dir`, which is listed at the end.
+    let marks = TempDir::new().unwrap();
+    let started = marks.path().join("started");
+    let mut kget = common::command();
+    kget.env("KGET_CONFIG_DIR", dir.path().join("config"))
+        .env("KGET_FFMPEG_PATH", fake_ffmpeg())
+        .env("FAKE_MODE", "slow")
+        .env("FAKE_STARTED", &started)
+        .current_dir(dir.path())
+        .args(["--remux", "mp4", "v.ts"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .creation_flags(CREATE_NEW_PROCESS_GROUP);
+    let mut kget = kget.spawn().unwrap();
+    let begun = std::time::Instant::now();
+    while !started.exists() {
+        if begun.elapsed() > std::time::Duration::from_secs(60) {
+            let _ = kget.kill();
+            panic!("the fake ffmpeg never started");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(
+        files(&dir).iter().any(|n| n.starts_with(".kget-remux-")),
+        "ffmpeg writes in a hidden folder: {:?}",
+        files(&dir)
+    );
+
+    let sent = std::time::Instant::now();
+    // To the group that `kget` leads: its id is the process id.
+    if unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, kget.id()) } == 0 {
+        let e = std::io::Error::last_os_error();
+        let _ = kget.kill();
+        panic!("Ctrl+Break could not be sent: {e}");
+    }
+    let status = loop {
+        if let Some(status) = kget.try_wait().unwrap() {
+            break status;
+        }
+        if sent.elapsed() > std::time::Duration::from_secs(30) {
+            let _ = kget.kill();
+            panic!("kget did not end after Ctrl+Break");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    assert_eq!(status.code(), Some(130));
+    assert_eq!(files(&dir), ["v.mp4", "v.ts"]);
+    assert_eq!(read(&dir, "v.mp4"), "old");
+}
