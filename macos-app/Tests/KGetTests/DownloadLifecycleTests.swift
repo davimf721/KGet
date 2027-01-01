@@ -460,6 +460,18 @@ final class DownloadLifecycleTests: KGetTestCase {
     }
 
     /// Only Dismiss takes it away, or the next one.
+    func testTheNoticeOfAFileDoesNotHideAnError() throws {
+        manager.fileNotice = "It stayed."
+        manager.queueAction("pause", 1)
+        XCTAssertTrue(waitUntil { self.manager.queueError != nil })
+        let error = try XCTUnwrap(manager.queueError)
+        XCTAssertEqual(manager.queueProblem, .error(error))
+        manager.dismissNotice()
+        XCTAssertEqual(manager.queueProblem, .error("It stayed."))
+        manager.dismissNotice()
+        XCTAssertNil(manager.fileNotice)
+    }
+
     func testOtherActionsKeepTheNoticeOfAFileThatStayed() throws {
         manager.fileNotice = "It stayed."
         manager.queueError = "An older error."
