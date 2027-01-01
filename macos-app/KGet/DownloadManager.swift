@@ -450,8 +450,10 @@ class DownloadManager: ObservableObject {
         }
         pendingRelaunch.remove(id)
         // The old process may have exited without its termination handler having
-        // run yet; that handler then sees a non-current process and leaves these
-        // alone, so clear them here or they leak into the new run.
+        // run yet. It is not the current one from here on: that handler would
+        // take its exit code for the end of the new run, which starts later. It
+        // leaves these alone then, so clear them or they leak into the new run.
+        processes.removeValue(forKey: id)
         stdoutBuffers.removeValue(forKey: id)
         stderrBuffers.removeValue(forKey: id)
         lastStderrError.removeValue(forKey: id)

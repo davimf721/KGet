@@ -119,6 +119,21 @@ final class DownloadLifecycleTests: KGetTestCase {
         XCTAssertEqual(resumedStarts(), 1)
     }
 
+    /// The old process ended, and the app did not hear of it yet: its exit code
+    /// (130) is not the end of the new run.
+    func testResumeBetweenTheExitAndItsHandlerGoesOn() {
+        let a = start("a")
+        manager.pauseDownload(download(a))
+        XCTAssertTrue(waitUntil { self.status(a) == .paused })
+        manager.resumeDownload(download(a))
+        // The main queue is held until the old process is gone (0.8 s).
+        let end = Date().addingTimeInterval(6)
+        while Date() < end, !logLines().contains(where: { $0.hasPrefix("exit") }) { usleep(20_000) }
+        usleep(400_000)
+        XCTAssertTrue(waitUntil { self.status(a) == .completed }, "\(String(describing: status(a)))")
+        XCTAssertEqual(resumedStarts(), 1)
+    }
+
     func testPauseAllThenResumeAllCompletesEveryDownload() {
         let a = start("a"), b = start("b")
         manager.pauseAll()
