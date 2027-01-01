@@ -1283,3 +1283,51 @@ fn a_server_that_repeats_one_piece_fails_instead_of_looping() {
     assert_eq!(ranges, ["bytes=45904-", "bytes=50000-", ""]);
     assert!(!dir.path().join("f.bin").exists());
 }
+
+// ── A server that sends the file in pieces and names its size ───────────────
+
+/// An answer that is all of the range the server named is a piece of the
+/// file, not a failed attempt: with a size known, eleven pieces used to be
+/// eleven failures, and the download gave up at the third.
+#[test]
+fn pieces_of_a_file_of_known_size_are_not_failed_attempts() {
+    let body = pattern(100_000);
+    let srv = capped_server(body.clone(), 5000, true);
+    let (result, ranges, _dir) = resume(&srv, &body[..50_000]);
+    assert_same(&result.expect("three attempts are enough"), &body);
+    assert_eq!(
+        ranges[..3],
+        ["bytes=45904-", "bytes=50904-", "bytes=55904-"]
+    );
+    assert_eq!(ranges.len(), 11, "{ranges:?}");
+}
+
+/// The same for a download that never had a `.part`: the first answer names
+/// the size and is cut, and the server sends the rest in pieces that name
+/// none. The size of the first answer is the one that ends the download.
+#[test]
+fn a_cut_download_goes_on_in_pieces_to_the_size_first_named() {
+    let body = pattern(100_000);
+    let file = body.clone();
+    let srv = scripted(move |n, range| match start_of(range) {
+        Some(s) => capped(&file, s, 5000, "*"),
+        None => {
+            let mut r = Reply::ok(&file);
+            if n == 0 {
+                r.send = 50_000;
+            }
+            r
+        }
+    });
+    let dir = TempDir::new().unwrap();
+    let out = dir.path().join("f.bin");
+    let opts = DownloadOptions {
+        retries: 3,
+        ..Default::default()
+    };
+    simple(&format!("{}/f.bin", srv.base), &out, opts).unwrap();
+    assert_same(&std::fs::read(&out).unwrap(), &body);
+    let ranges = srv.ranges.lock().unwrap().clone();
+    assert_eq!(ranges[..3], ["", "bytes=50000-", "bytes=55000-"]);
+    assert_eq!(ranges.len(), 11, "{ranges:?}");
+}

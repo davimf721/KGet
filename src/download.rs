@@ -719,6 +719,16 @@ pub(crate) fn download_to_path_with(
                 if let Some(total) = expected_total
                     && downloaded < total
                 {
+                    if append
+                        && downloaded > before
+                        && content_range.is_some_and(|(_, end, _)| downloaded == end + 1)
+                    {
+                        // The server sent all of the range it named, which
+                        // is less than what was asked for: a piece of the
+                        // file, not a failed attempt. Ask for the next one.
+                        continuing = true;
+                        continue;
+                    }
                     attempt += 1;
                     if attempt >= max_attempts {
                         return Err(format!(
