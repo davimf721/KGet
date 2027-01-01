@@ -196,4 +196,226 @@ final class DownloadLifecycleTests: KGetTestCase {
         spin(0.1)
         XCTAssertEqual(status(a), .paused)
     }
+
+    /// The last event comes right before the exit: many short runs at once.
+    func testEveryLineOfAProcessArrivesOnceAndInOrder() throws {
+        let fake = dir.appendingPathComponent("fake-short")
+        try """
+        #!/bin/sh
+        echo '{"v":1,"event":"started","url":"x","protocol":"http"}'
+        n=1; while [ $n -le 25 ]; do echo '{"v":1,"event":"progress","bytes":1,"speed_bps":'$n'}'; n=$((n+1)); done
+        echo 'Error: the last of stderr' >&2
+        echo '{"v":1,"event":"saved","path":"/x/saved.bin","bytes":2048,"kept_existing":false}'
+        """.write(to: fake, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fake.path)
+        manager.kgetBinaryPath = { fake.path }
+        let rounds = 8, each = 25
+        for round in 0..<rounds {
+            for n in 0..<each {
+                XCTAssertTrue(manager.startDownload(url: "https://example.com/\(round)-\(n).bin", outputPath: dir.path, advanced: false))
+            }
+            XCTAssertTrue(waitUntil(20) {
+                self.manager.downloads.count == (round + 1) * each
+                    && self.manager.downloads.allSatisfy { $0.status == .completed }
+            })
+        }
+        let lost = manager.downloads.filter { $0.savedFile == nil }.count
+        XCTAssertEqual(lost, 0, "`saved` lost, of \(rounds * each)")
+        let numbers = (1...25).map(Double.init)
+        XCTAssertEqual(manager.downloads.map(\.speedHistory).filter { $0 != numbers }, [])
+    }
+
+    /// The error a failed run prints last.
+    func testTheLastErrorLineIsNotLost() throws {
+        let fake = dir.appendingPathComponent("fake-error")
+        try "#!/bin/sh\necho 'Error: disk is full' >&2\nexit 1\n".write(to: fake, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fake.path)
+        manager.kgetBinaryPath = { fake.path }
+        for n in 0..<50 {
+            XCTAssertTrue(manager.startDownload(url: "https://example.com/\(n).bin", outputPath: dir.path, advanced: false))
+        }
+        XCTAssertTrue(waitUntil(20) {
+            self.manager.downloads.count == 50 && self.manager.downloads.allSatisfy { $0.status == .failed }
+        })
+        XCTAssertEqual(manager.downloads.filter { $0.error != "disk is full" }.count, 0, "of 50")
+    }
+
+    /// As yt-dlp or ffmpeg could: a program kget started keeps the pipes open.
+    func testAProgramLeftRunningDoesNotHoldTheApp() throws {
+        // One only holds them, the other writes until its alarm.
+        for (n, child) in ["sleep 5", "/usr/bin/perl -e 'alarm 5; print \"x\" x 4000, \"\\n\" while 1'"].enumerated() {
+            let fake = dir.appendingPathComponent("fake-child\(n)")
+            try """
+            #!/bin/sh
+            echo '{"v":1,"event":"saved","path":"/x/saved.bin","bytes":2048,"kept_existing":false}'
+            \(child) &
+            sleep 0.05
+            """.write(to: fake, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fake.path)
+            manager.kgetBinaryPath = { fake.path }
+            XCTAssertTrue(manager.startDownload(url: "https://example.com/\(n).bin", outputPath: dir.path, advanced: false))
+            XCTAssertTrue(waitUntil(3) { self.manager.downloads.first?.url.hasSuffix("\(n).bin") == true
+                && self.manager.downloads[0].status == .completed }, child)
+            XCTAssertNotNil(manager.downloads[0].savedFile, child)
+        }
+    }
+
+    // MARK: - Live streams: each run records a file of its own
+
+    /// A kget that records a live stream until SIGINT, as the real one does:
+    /// `rec1.mp4` in the first run, `rec2.mp4` in the next. `kept` is the
+    /// end of its `saved` event.
+    private func useLiveStream(kept: String) throws {
+        let fake = dir.appendingPathComponent("fake-live")
+        try """
+        #!/bin/sh
+        cd '\(dir.path)' || exit 1
+        n=1; while [ -e rec$n.part ] || [ -e rec$n.mp4 ]; do n=$((n+1)); done
+        trap 'mv rec$n.part rec$n.mp4
+        echo "{\\"v\\":1,\\"event\\":\\"saved\\",\\"path\\":\\"$PWD/rec$n.mp4\\",\\"bytes\\":2048\(kept.replacingOccurrences(of: "\"", with: "\\\""))}"
+        exit 130' INT
+        echo video > rec$n.part
+        echo '{"v":1,"event":"started","url":"https://www.youtube.com/watch?v=live","protocol":"video"}'
+        while kill -0 $PPID 2>/dev/null; do sleep 0.05; done
+        """.write(to: fake, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fake.path)
+        manager.kgetBinaryPath = { fake.path }
+    }
+
+    private func has(_ name: String) -> Bool {
+        FileManager.default.fileExists(atPath: dir.appendingPathComponent(name).path)
+    }
+
+    /// Records, pauses, and waits for the row to show the recording.
+    private func pausedRecording(kept: String = #","kept_existing":false"#) throws -> UUID {
+        try useLiveStream(kept: kept)
+        XCTAssertTrue(manager.startDownload(url: "https://www.youtube.com/watch?v=live", outputPath: dir.path, advanced: false))
+        XCTAssertTrue(waitUntil { self.has("rec1.part") && self.manager.downloads.first?.engineURL != nil })
+        let id = manager.downloads[0].id
+        manager.pauseDownload(download(id))
+        XCTAssertTrue(waitUntil { self.download(id).filename == "rec1.mp4" }, download(id).filename)
+        XCTAssertEqual(status(id), .paused)
+        XCTAssertEqual(download(id).downloadedSize, Formatters.formatBytes(2048))
+        return id
+    }
+
+    /// The row records another file by then: the first one is not its own.
+    func testDeletingWhileALiveStreamRecordsAgainKeepsTheFirstRecording() throws {
+        let id = try pausedRecording()
+        manager.resumeDownload(download(id))
+        XCTAssertTrue(waitUntil { self.has("rec2.part") && self.status(id) == .downloading })
+
+        manager.deleteDownload(download(id), deleteFile: true)
+        XCTAssertTrue(waitUntil { self.manager.downloads.isEmpty })
+        XCTAssertTrue(waitUntil { self.has("rec2.mp4") }, "the recording was not stopped")
+        XCTAssertTrue(has("rec1.mp4"), "the first recording was deleted")
+        XCTAssertNil(manager.queueError)
+    }
+
+    func testAResumedLiveStreamNoLongerShowsTheEarlierRecording() throws {
+        let id = try pausedRecording()
+        manager.resumeDownload(download(id))
+        XCTAssertTrue(waitUntil { self.has("rec2.part") && self.status(id) == .downloading })
+        XCTAssertEqual(download(id).filename, "watch")
+        XCTAssertEqual(download(id).downloadedSize, "")
+        XCTAssertEqual(download(id).progress, 0)
+        XCTAssertNil(download(id).savedFile)
+
+        manager.pauseDownload(download(id))
+        XCTAssertTrue(waitUntil { self.download(id).filename == "rec2.mp4" }, download(id).filename)
+        // What the row shows is what this deletes.
+        manager.deleteDownload(download(id), deleteFile: true)
+        XCTAssertTrue(waitUntil { !self.has("rec2.mp4") })
+        XCTAssertTrue(has("rec1.mp4"))
+    }
+
+    func testAPausedLiveStreamComesBackWithoutTheEarlierRecording() throws {
+        _ = try pausedRecording()
+        let name = "kget-\(UUID().uuidString)", defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        var stopped = false
+        manager.stopOwn(goOnLater: false, defaults: defaults) { stopped = true }
+        XCTAssertTrue(waitUntil { stopped })
+        XCTAssertEqual(manager.downloads[0].filename, "rec1.mp4", "still on the screen")
+
+        manager.downloads = []
+        manager.resumeAfterUpdate(defaults: defaults)
+        XCTAssertEqual(manager.downloads.map(\.filename), ["watch"])
+        XCTAssertEqual(manager.downloads.map(\.status), [.paused])
+        XCTAssertEqual(manager.downloads[0].progress, 0)
+        XCTAssertTrue(has("rec1.mp4"))
+    }
+
+    /// The engine does not say the file is only of this download.
+    func testDeletingAStoppedRecordingTheEngineDoesNotVouchForKeepsItAndSaysWhy() throws {
+        for (kept, cancels) in [("", false), (#","kept_existing":null"#, true)] {
+            let id = try pausedRecording(kept: kept)
+            if cancels {
+                manager.cancelDownload(download(id))
+                XCTAssertTrue(waitUntil { self.status(id) == .cancelled })
+            }
+            manager.deleteDownload(download(id), deleteFile: true)
+            XCTAssertTrue(waitUntil { self.manager.downloads.isEmpty })
+            XCTAssertTrue(has("rec1.mp4"))
+            XCTAssertEqual(manager.queueError, "“rec1.mp4” was not deleted, because it is the recording of a live stream "
+                + "that was stopped. You can delete it in Finder.")
+            manager.queueError = nil
+            try FileManager.default.removeItem(at: dir.appendingPathComponent("rec1.mp4"))
+        }
+    }
+
+    func testOtherFilesLeftInPlaceKeepTheirMessage() throws {
+        let file = dir.appendingPathComponent("a.mp4")
+        try Data("mine".utf8).write(to: file)
+        let old = "“a.mp4” was not deleted, because it may not come only from this download. You can delete it in Finder."
+        let ended: [(protocol: String, status: DownloadStatus, kept: String)] = [
+            ("video", .completed, ""), ("http", .paused, ""), ("http", .cancelled, ""),
+            ("video", .paused, #","kept_existing":true"#), ("video", .cancelled, #","kept_existing":true"#),
+        ]
+        for end in ended {
+            var row = manager.createDownload(url: "https://example.com/a.mp4", outputPath: dir.path, advanced: false)
+            for line in [#"{"v":1,"event":"started","url":"x","protocol":"\#(end.protocol)"}"#,
+                         #"{"v":1,"event":"saved","path":"\#(file.path)","bytes":4\#(end.kept)}"#] {
+                DownloadManager.apply(try XCTUnwrap(KEvent(line: line)), to: &row)
+            }
+            row.status = end.status
+            manager.downloads = [row]
+            manager.deleteDownload(row, deleteFile: true)
+            XCTAssertTrue(waitUntil { self.manager.downloads.isEmpty })
+            XCTAssertEqual(manager.queueError, old, "\(end)")
+            XCTAssertTrue(has("a.mp4"), "\(end)")
+            manager.queueError = nil
+        }
+    }
+
+    /// The same events from the daemon, and its snapshot after a resume.
+    func testAJobOfTheQueueForgetsTheEarlierRecordingToo() throws {
+        let link = "https://www.youtube.com/watch?v=live"
+        func snapshot(_ state: String, _ path: String?) -> [String: Any] {
+            ["id": 7, "state": state, "protocol": "video", "path": path as Any? ?? NSNull(),
+             "job": ["url": link, "output": dir.path + "/"]]
+        }
+        let recording = dir.appendingPathComponent("rec1.mp4").path
+        manager.showJob(snapshot("paused", recording))
+        XCTAssertEqual(manager.downloads[0].filename, "rec1.mp4")
+        manager.showJob(snapshot("running", nil))
+        XCTAssertEqual(manager.downloads[0].filename, "watch")
+
+        manager.showJob(snapshot("paused", recording))
+        var row = manager.downloads[0]
+        DownloadManager.apply(try XCTUnwrap(KEvent(line: #"{"v":1,"event":"started","url":"x","protocol":"video"}"#)), to: &row)
+        XCTAssertEqual(row.filename, "watch")
+        XCTAssertEqual(row.downloadedSize, "")
+    }
+
+    /// The path of the row is where a download that is not a video continues.
+    func testANewStartOfAnotherDownloadKeepsItsFile() {
+        var row = manager.createDownload(url: "https://example.com/a.zip", outputPath: dir.path, advanced: false)
+        for line in [#"{"v":1,"event":"saved","path":"/x/a (1).zip","bytes":2048,"kept_existing":false}"#,
+                     #"{"v":1,"event":"started","url":"x","protocol":"http"}"#] {
+            DownloadManager.apply(KEvent(line: line)!, to: &row)
+        }
+        XCTAssertEqual(row.fullFilePath, "/x/a (1).zip")
+        XCTAssertNil(row.savedFile)
+    }
 }

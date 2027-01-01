@@ -306,7 +306,9 @@ extension DownloadManager {
 
     /// With `goOnLater` false they come back paused.
     func stopOwn(goOnLater: Bool, defaults: UserDefaults = .standard, done: @escaping () -> Void) {
-        let saved = ownUnfinished.map { download in
+        let saved = ownUnfinished.map { row in
+            var download = row
+            download.forgetSavedFile() // when it goes on, it records another
             let url = SavedDownload.withoutAccessData(download.url)
             return SavedDownload(
                 id: download.id, url: url, hadAccessData: url != download.url,

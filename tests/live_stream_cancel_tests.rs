@@ -12,13 +12,14 @@ mod common;
 
 use kget::jobs::{DownloadState, JobManager};
 use kget::protocol::Protocol;
+use kget::queue::{DownloadHistory, EntryStatus, HistoryQuery};
 use kget::runner::DownloadJob;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tempfile::TempDir;
 
 /// Seconds of each piece of the stream.
@@ -162,11 +163,120 @@ fn stopped(
     state
 }
 
+/// The files of `dir` with their content, by name.
+fn files(dir: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .map(|f| f.unwrap().path())
+        .map(|p| {
+            let name = p.file_name().unwrap().to_string_lossy().into_owned();
+            (name, std::fs::read(&p).unwrap())
+        })
+        .collect()
+}
+
+/// Pause, resume in the same minute, pause again: the stream is recorded
+/// again, in another file, and the first recording is as it was left. yt-dlp
+/// names a live stream by the minute, and took the first file for the whole
+/// video: the resumed job ended as completed.
+fn paused_and_resumed(url: &str, asked: &AtomicUsize) {
+    // Both recordings start in one minute: not near its end.
+    let second = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        % 60;
+    if second > 20 {
+        std::thread::sleep(Duration::from_secs(61 - second));
+    }
+    let dir = TempDir::new().unwrap();
+    let m = JobManager::with_concurrency(kget::Config::default(), 1);
+    let mut job = DownloadJob::new(url);
+    job.protocol = Some(Protocol::Video);
+    job.output = Some(dir.path().to_string_lossy().into_owned());
+    let id = m.submit(job);
+
+    let followed = |case: &str| {
+        let before = asked.load(Ordering::Relaxed);
+        let followed = wait_for(Duration::from_secs(30), || {
+            (asked.load(Ordering::Relaxed) >= before + 6).then_some(())
+        });
+        let info = m.get(id).unwrap();
+        assert!(
+            followed.is_some() && info.state == DownloadState::Running,
+            "{case}: the stream is not being recorded: {:?} {:?}",
+            info.state,
+            info.error
+        );
+    };
+    let pause = |case: &str| {
+        m.pause(id).unwrap();
+        let state = wait_for(Duration::from_secs(15), || {
+            let state = m.get(id)?.state;
+            (state != DownloadState::Running).then_some(state)
+        });
+        assert_eq!(state, Some(DownloadState::Paused), "{case}");
+    };
+
+    followed("first");
+    pause("first");
+    let first = files(dir.path());
+    assert_eq!(first.len(), 1, "{:?}", first.keys());
+    // The paused job has its recording, with the size.
+    let info = m.get(id).unwrap();
+    let (name, content) = first.iter().next().unwrap();
+    if name.ends_with(".mp4") {
+        let path = info.path.clone().unwrap_or_default();
+        assert!(path.ends_with(name.as_str()), "{path} is not {name}");
+        assert_eq!(info.progress.bytes, content.len() as u64);
+    }
+
+    m.resume(id).unwrap();
+    followed("resumed");
+    pause("resumed");
+    let both = files(dir.path());
+    assert_eq!(both.len(), 2, "{:?}", both.keys());
+    for (name, content) in &first {
+        assert_eq!(both.get(name), Some(content), "{name} was changed");
+    }
+
+    // The history has the two runs, each with the file it left, when the
+    // programs closed it in time (a `.part` is not a file to open).
+    let runs = DownloadHistory::query(&HistoryQuery::new().status(EntryStatus::Cancelled)).unwrap();
+    let mut named: Vec<_> = runs.iter().map(|e| e.filename.clone()).collect();
+    named.sort();
+    let closed: Vec<_> = both
+        .keys()
+        .filter(|n| n.ends_with(".mp4"))
+        .cloned()
+        .collect();
+    assert_eq!(runs.len(), 2, "{named:?}");
+    // Where the test may not be skipped (CI), it may not check nothing
+    // either: with every recording left as a `.part`, the loop is empty.
+    assert!(
+        !closed.is_empty() || std::env::var_os("KGET_LIVE_TEST_REQUIRED").is_none(),
+        "no recording was closed: {:?}",
+        both.keys()
+    );
+    for name in &closed {
+        assert!(
+            named.contains(name),
+            "{name} is not in the history: {named:?}"
+        );
+    }
+    eprintln!("recordings: {:?}; history: {named:?}", both.keys());
+}
+
 /// One test, one case after the other: `kill_running` stops every program
 /// that KGet started.
 #[test]
 fn stopping_a_live_stream_stops_its_download() {
     let (Some(ytdlp), Some(ffmpeg)) = (installed("yt-dlp"), installed("ffmpeg")) else {
+        // Where the two are installed on purpose (CI), a skip is a failure.
+        assert!(
+            std::env::var_os("KGET_LIVE_TEST_REQUIRED").is_none(),
+            "yt-dlp and ffmpeg are not both installed"
+        );
         eprintln!("skipped: yt-dlp and ffmpeg are not both installed");
         return;
     };
@@ -179,6 +289,8 @@ fn stopping_a_live_stream_stops_its_download() {
     }
     let scratch = TempDir::new().unwrap();
     let (url, asked) = serve(piece_of_video(&ffmpeg, scratch.path()));
+
+    paused_and_resumed(&url, &asked);
 
     let paused = stopped("pause", &url, &asked, |m, id| m.pause(id).unwrap());
     assert_eq!(paused, DownloadState::Paused);
