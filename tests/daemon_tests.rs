@@ -934,6 +934,62 @@ fn via_daemon_at_hands_the_schedule_to_the_daemon() {
     daemon.shutdown(&dirs);
 }
 
+/// The time after which a torrent without data gives up reaches the daemon
+/// as the job's own, from `kget queue add` and from `kget --via-daemon`
+/// (which refused the option before the daemon had the parameter). 0, which
+/// waits forever, is not lost on the way.
+#[cfg(unix)]
+#[test]
+fn the_stall_timeout_of_a_torrent_reaches_the_daemon() {
+    let dirs = Dirs::new();
+    let daemon = Daemon::start(&dirs, &[], &[]);
+    let c = client(&dirs);
+    // Scheduled for tomorrow: the torrents never start.
+    let spec = time_spec_tomorrow();
+    let magnet = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567";
+    let timeout = |id: u64| {
+        let job = c.get(id).unwrap();
+        assert_eq!(job["state"], "queued", "{job}");
+        job["job"]["torrent_stall_timeout_secs"].clone()
+    };
+
+    let add = |args: &[&str]| {
+        let out = dirs
+            .command()
+            .args(["queue", "add", "--at", &spec, magnet])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    add(&["--torrent-stall-timeout", "2h"]);
+    assert_eq!(timeout(1), json!(7200));
+    add(&["--torrent-stall-timeout", "0"]);
+    assert_eq!(timeout(2), json!(0));
+    add(&[]);
+    assert!(timeout(3).is_null(), "a job that names no time has none");
+
+    let args = [
+        "--via-daemon",
+        "--at",
+        &spec,
+        "--torrent-stall-timeout",
+        "0",
+        magnet,
+    ];
+    let mut run = ClientRun::spawn(&dirs, &args);
+    run.expect_line("Scheduled job 4 for");
+    assert_eq!(timeout(4), json!(0));
+    run.interrupt();
+    assert_eq!(run.exit_code(Duration::from_secs(5)), 130);
+
+    daemon.shutdown(&dirs);
+}
+
 /// Without --via-daemon, `kget --at` still waits in this terminal; with a
 /// daemon running it only prints a hint.
 #[test]

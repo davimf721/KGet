@@ -431,6 +431,13 @@ pub struct SubmitParams {
     /// Torrent: keep seeding for this many seconds
     #[serde(skip_serializing_if = "Option::is_none")]
     pub seed_time_secs: Option<u64>,
+    /// Torrent: seconds without a byte after which this job gives up with
+    /// the error `torrent_stalled` (0 = it waits forever). Absent: the
+    /// `KGET_TORRENT_STALL_TIMEOUT` of the daemon, else
+    /// `torrent.stall_timeout_secs` of its configuration, else 10 minutes
+    /// for a torrent that has nothing and 60 for one that has some data
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub torrent_stall_timeout_secs: Option<u64>,
     /// Do not start before this time (Unix seconds); see the
     /// [module documentation](self) for the limits
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -517,6 +524,7 @@ impl SubmitParams {
             select_glob: job.torrent.select.globs.clone(),
             seed_ratio: job.torrent.seed_ratio,
             seed_time_secs: job.torrent.seed_time_secs,
+            torrent_stall_timeout_secs: job.torrent_stall_timeout_secs,
             scheduled_at: None,
             auto_referer: job.auto_referer,
         }

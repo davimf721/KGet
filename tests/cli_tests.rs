@@ -1694,24 +1694,23 @@ fn an_unreadable_checksum_file_says_what_became_of_the_download() {
     }
 }
 
-/// `--torrent-stall-timeout` has no parameter in the daemon yet: with
-/// `--via-daemon` it is refused, not dropped, and a bad time is an error.
+/// A `--torrent-stall-timeout` that is not a time is an error before
+/// anything starts, with `--via-daemon` too (the daemon takes the option
+/// now: `the_stall_timeout_of_a_torrent_reaches_the_daemon`).
 #[test]
 fn the_torrent_stall_timeout_is_checked_before_anything_starts() {
     let dir = tempfile::TempDir::new().unwrap();
     let magnet = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567";
-    kget_in(dir.path())
-        .args(["--via-daemon", "--torrent-stall-timeout", "0", magnet])
-        .assert()
-        .failure()
-        .stderr(predicate::str::contains("KGET_TORRENT_STALL_TIMEOUT"));
-    assert!(
-        !dir.path().join("daemon.pid").exists(),
-        "no daemon was started"
-    );
-    kget_in(dir.path())
-        .args(["--torrent-stall-timeout", "soon", magnet])
-        .assert()
-        .failure()
-        .stderr(predicate::str::contains("--torrent-stall-timeout"));
+    for daemon in [&["--via-daemon"][..], &[]] {
+        kget_in(dir.path())
+            .args(daemon)
+            .args(["--torrent-stall-timeout", "soon", magnet])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("--torrent-stall-timeout"));
+        assert!(
+            !dir.path().join("daemon.pid").exists(),
+            "no daemon was started"
+        );
+    }
 }

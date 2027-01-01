@@ -174,7 +174,8 @@ impl std::error::Error for Stalled {}
 
 /// Environment variable with the time without a byte after which a torrent
 /// gives up, written as for `--torrent-stall-timeout` (`30m`, `2h`, `90s`; a
-/// bare number is minutes; 0 = it waits forever). The option wins.
+/// bare number is minutes; 0 = it waits forever). The option wins, and this
+/// wins over `torrent.stall_timeout_secs` of the configuration.
 pub const STALL_TIMEOUT_ENV: &str = "KGET_TORRENT_STALL_TIMEOUT";
 
 thread_local! {
@@ -192,13 +193,19 @@ pub(crate) fn with_stall_timeout<T>(secs: Option<u64>, download: impl FnOnce() -
     done
 }
 
-/// What [`with_stall_timeout`] set for this thread, else the environment's.
+/// What [`with_stall_timeout`] set for this thread, else the environment's,
+/// else the configuration's.
 #[cfg_attr(not(feature = "torrent-native"), allow(dead_code))]
-pub(crate) fn stall_timeout() -> Option<u64> {
-    STALL_TIMEOUT.get().or_else(|| {
-        let value = std::env::var(STALL_TIMEOUT_ENV).ok()?;
-        stall_timeout_of(&value)
-    })
+pub(crate) fn stall_timeout(config: &TorrentConfig) -> Option<u64> {
+    let env = std::env::var(STALL_TIMEOUT_ENV).ok();
+    stall_timeout_from(STALL_TIMEOUT.get(), env.as_deref(), config)
+}
+
+/// The time of the job, else the one of the environment, else the one of
+/// the configuration. A variable that cannot be read counts as not set.
+fn stall_timeout_from(job: Option<u64>, env: Option<&str>, config: &TorrentConfig) -> Option<u64> {
+    job.or_else(|| env.and_then(stall_timeout_of))
+        .or(config.stall_timeout_secs)
 }
 
 /// The seconds that `value` of [`STALL_TIMEOUT_ENV`] names. One that cannot
@@ -464,6 +471,24 @@ mod stall_timeout_tests {
         assert_eq!(of("0"), Some(0));
         assert_eq!(of("soon"), None);
         assert_eq!(of(""), None);
+    }
+
+    /// The job's own time, then the variable, then the configuration; 0
+    /// (wait forever) is a choice like any other, not "nothing chosen".
+    #[test]
+    fn the_job_comes_before_the_variable_and_the_variable_before_the_configuration() {
+        let from = super::stall_timeout_from;
+        let mut config = crate::config::TorrentConfig::default();
+        assert_eq!(from(None, None, &config), None);
+        config.stall_timeout_secs = Some(300);
+        assert_eq!(from(None, None, &config), Some(300));
+        assert_eq!(from(None, Some("2h"), &config), Some(7200));
+        assert_eq!(from(Some(0), Some("2h"), &config), Some(0));
+        assert_eq!(from(None, Some("0"), &config), Some(0));
+        // A variable that cannot be read is as one that is not set.
+        assert_eq!(from(None, Some("soon"), &config), Some(300));
+        config.stall_timeout_secs = Some(0);
+        assert_eq!(from(None, None, &config), Some(0));
     }
 
     #[test]

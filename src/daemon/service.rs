@@ -797,6 +797,7 @@ impl Service {
             job.torrent.seed_ratio = Some(r);
         }
         job.torrent.seed_time_secs = p.seed_time_secs;
+        job.torrent_stall_timeout_secs = p.torrent_stall_timeout_secs;
 
         let policy = &self.inner.policy;
         let proto = job.protocol();
@@ -3029,7 +3030,14 @@ mod tests {
         p.select_glob = vec!["*.mkv".into()];
         p.seed_ratio = Some(1.5);
         p.seed_time_secs = Some(60);
+        assert_eq!(
+            s.build_job(p.clone()).unwrap().torrent_stall_timeout_secs,
+            None,
+            "a job that names no time takes the one of the daemon"
+        );
+        p.torrent_stall_timeout_secs = Some(0);
         let job = s.build_job(p.clone()).unwrap();
+        assert_eq!(job.torrent_stall_timeout_secs, Some(0));
         assert_eq!(job.torrent.select.indices, vec![0, 2, 3]);
         assert_eq!(job.torrent.select.globs, vec!["*.mkv"]);
         assert_eq!(job.torrent.seed_ratio, Some(1.5));
@@ -3038,6 +3046,7 @@ mod tests {
         let back = SubmitParams::from_job(&job, &root);
         assert_eq!(back.select.as_deref(), Some("1,3,4"));
         assert_eq!(back.seed_ratio, Some(1.5));
+        assert_eq!(back.torrent_stall_timeout_secs, Some(0));
         p.seed_ratio = Some(0.0);
         assert_eq!(s.build_job(p).unwrap_err().code, codes::INVALID_PARAMS);
     }

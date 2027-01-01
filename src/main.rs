@@ -697,6 +697,9 @@ struct QueueAddArgs {
     /// Torrent: seed for this long (30m, 2h; bare number = minutes)
     #[arg(long = "seed-time", value_name = "DURATION")]
     seed_time: Option<String>,
+    /// Torrent: give up after this long without any data (30m, 2h; 0 waits forever)
+    #[arg(long = "torrent-stall-timeout", value_name = "DURATION")]
+    torrent_stall_timeout: Option<String>,
     /// Start at this local time: HH:MM (next occurrence) or "YYYY-MM-DD HH:MM";
     /// the daemon keeps the schedule even after the terminal is closed
     #[arg(long = "at", value_name = "TIME")]
@@ -761,6 +764,7 @@ impl QueueAddArgs {
             self.seed_ratio.as_deref(),
             self.seed_time.as_deref(),
         )?;
+        job.torrent_stall_timeout_secs = stall_timeout_arg(self.torrent_stall_timeout.as_deref())?;
         job.auto_referer = self.no_auto_referer.then_some(false);
         let urls = if self.glob {
             runner::expand_url_patterns(&job.url)?
@@ -1051,12 +1055,7 @@ impl Args {
         };
         job.dedupe = self.dedupe;
         job.torrent = self.torrent_options()?;
-        job.torrent_stall_timeout_secs = self
-            .torrent_stall_timeout
-            .as_deref()
-            .map(kget::torrent::selection::parse_duration_secs)
-            .transpose()
-            .map_err(|e| format!("--torrent-stall-timeout: {e}"))?;
+        job.torrent_stall_timeout_secs = stall_timeout_arg(self.torrent_stall_timeout.as_deref())?;
         job.http_version = self.http_version;
         job.auto_referer = self.no_auto_referer.then_some(false);
         Ok(job)
@@ -1088,6 +1087,15 @@ impl Args {
 // ============================================================================
 // Entry point
 // ============================================================================
+
+/// The seconds of `--torrent-stall-timeout`, of a download and of
+/// `kget queue add`.
+fn stall_timeout_arg(value: Option<&str>) -> Result<Option<u64>, BoxError> {
+    value
+        .map(kget::torrent::selection::parse_duration_secs)
+        .transpose()
+        .map_err(|e| format!("--torrent-stall-timeout: {e}").into())
+}
 
 /// What the terminal shows for an error: its line, and after it what only
 /// the command line can say (the message of a torrent that got no data
@@ -1437,16 +1445,6 @@ fn run_cli(args: &Args, config: Config) -> Result<i32, BoxError> {
     // Ask for missing passwords on the terminal (never in --jsonl mode).
     ctx.credential_prompts = true;
 
-    if args.via_daemon && args.torrent_stall_timeout.is_some() {
-        // The daemon has no such parameter yet: without this, the option
-        // would be dropped, and "0" would still give up after ten minutes.
-        return Err(format!(
-            "--torrent-stall-timeout does not reach the daemon with --via-daemon; \
-             set {} where the daemon starts instead",
-            kget::torrent::STALL_TIMEOUT_ENV
-        )
-        .into());
-    }
     if args.glob && args.via_daemon && args.batch.is_some() {
         return Err("--glob with --via-daemon takes one URL, not a --batch file".into());
     }
@@ -1653,6 +1651,28 @@ mod tests {
     fn parse(args: &[&str]) -> Args {
         Args::try_parse_from(std::iter::once("kget").chain(args.iter().copied()))
             .unwrap_or_else(|e| panic!("{args:?}: {e}"))
+    }
+
+    /// `kget queue add --torrent-stall-timeout` reaches the daemon as the
+    /// job's own time; without it the job names none.
+    #[test]
+    fn queue_add_sends_the_stall_timeout_of_the_job() {
+        let magnet = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567";
+        let params = |args: &[&str]| {
+            let all: Vec<&str> = ["queue", "add"].iter().chain(args).copied().collect();
+            match parse(&all).command {
+                Some(Command::Queue {
+                    action: QueueAction::Add(a),
+                }) => a.params(),
+                _ => panic!("{all:?}: not queue add"),
+            }
+        };
+        let of = |args: &[&str]| params(args).unwrap()[0].torrent_stall_timeout_secs;
+        assert_eq!(of(&[magnet]), None);
+        assert_eq!(of(&[magnet, "--torrent-stall-timeout", "2h"]), Some(7200));
+        assert_eq!(of(&[magnet, "--torrent-stall-timeout", "0"]), Some(0));
+        let bad = params(&[magnet, "--torrent-stall-timeout", "soon"]).unwrap_err();
+        assert!(bad.to_string().contains("--torrent-stall-timeout"), "{bad}");
     }
 
     #[test]
