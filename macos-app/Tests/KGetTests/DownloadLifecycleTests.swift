@@ -312,6 +312,90 @@ final class DownloadLifecycleTests: KGetTestCase {
         XCTAssertNil(manager.queueError)
     }
 
+    /// The engine closes the recording after the row left the list.
+    func testRemovingWhileItRecordsSaysThatTheRecordingStayed() throws {
+        func told(_ name: String) -> String {
+            "“\(name)” was not deleted, because it is the recording of a live stream that was stopped. "
+                + "You can delete it in Finder."
+        }
+        let id = try pausedRecording(kept: "")
+        manager.resumeDownload(download(id))
+        XCTAssertTrue(waitUntil { self.has("rec2.part") && self.status(id) == .downloading })
+        manager.deleteDownload(download(id), deleteFile: true)
+        XCTAssertTrue(waitUntil { self.manager.downloads.isEmpty && self.manager.queueError != nil })
+        XCTAssertEqual(manager.queueError, told("rec2.mp4"))
+
+        // Paused, and removed before the file was closed; then only "Remove".
+        for deletes in [true, false] {
+            manager.queueError = nil
+            let n = deletes ? 3 : 4
+            XCTAssertTrue(manager.startDownload(url: "https://www.youtube.com/watch?v=live", outputPath: dir.path, advanced: false))
+            XCTAssertTrue(waitUntil { self.has("rec\(n).part") && self.manager.downloads.first?.engineURL != nil })
+            manager.pauseDownload(manager.downloads[0])
+            manager.deleteDownload(manager.downloads[0], deleteFile: deletes)
+            XCTAssertTrue(waitUntil { self.manager.downloads.isEmpty && self.has("rec\(n).mp4") })
+            waitUntil(deletes ? 6 : 0.5) { self.manager.queueError != nil }
+            XCTAssertEqual(manager.queueError, deletes ? told("rec3.mp4") : nil)
+        }
+        XCTAssertTrue(has("rec1.mp4") && has("rec2.mp4") && has("rec3.mp4"))
+    }
+
+    func testAStoppedRecordingCanBeOpenedWhileItsFileIsThere() throws {
+        let id = try pausedRecording(kept: "")
+        XCTAssertTrue(download(id).canOpenFile)
+        let file = dir.appendingPathComponent("rec1.mp4"), away = dir.appendingPathComponent("away.mp4")
+        try FileManager.default.moveItem(at: file, to: away)
+        manager.checkRecordings()
+        XCTAssertFalse(download(id).canOpenFile)
+        try FileManager.default.moveItem(at: away, to: file)
+        manager.checkRecordings()
+        XCTAssertTrue(download(id).canOpenFile)
+
+        manager.resumeDownload(download(id))
+        XCTAssertTrue(waitUntil { self.has("rec2.part") && self.status(id) == .downloading })
+        // Stopped, and the second file not closed yet.
+        var stopped = download(id)
+        stopped.status = .cancelled
+        XCTAssertFalse(stopped.canOpenFile)
+        manager.cancelDownload(download(id))
+        XCTAssertTrue(waitUntil { self.status(id) == .cancelled && self.download(id).canOpenFile })
+        XCTAssertEqual(download(id).filename, "rec2.mp4")
+    }
+
+    /// Cancelled while the command of a rule ran, a download has said what it
+    /// saved, like a stopped recording.
+    func testOtherStoppedDownloadsCannotBeOpened() throws {
+        let file = dir.appendingPathComponent("a.mp4")
+        try Data("data".utf8).write(to: file)
+        let cases: [(kind: String, kept: Bool?, opens: Bool)] = [
+            ("http", false, false), ("http", nil, false), ("video", false, false), ("video", true, false), ("video", nil, true),
+        ]
+        for (kind, kept, opens) in cases {
+            var row = manager.createDownload(url: "https://example.com/a.mp4", outputPath: dir.path, advanced: false)
+            let end = kept.map { #","kept_existing":\#($0)"# } ?? ""
+            for line in [#"{"v":1,"event":"started","url":"x","protocol":"\#(kind)"}"#,
+                         #"{"v":1,"event":"saved","path":"\#(file.path)","bytes":4\#(end)}"#] {
+                DownloadManager.apply(try XCTUnwrap(KEvent(line: line)), to: &row)
+            }
+            XCTAssertFalse(row.canOpenFile, "still running")
+            manager.downloads = []
+            for status in [DownloadStatus.paused, .cancelled] {
+                row.status = status
+                XCTAssertEqual(row.canOpenFile, opens, "\(kind) \(String(describing: kept))")
+                // The same from the daemon.
+                manager.showJob(["id": 7, "state": "\(status)", "protocol": kind, "path": file.path,
+                                 "kept_existing": kept as Any? ?? NSNull(),
+                                 "job": ["url": "https://example.com/a.mp4", "output": dir.path + "/"]])
+                XCTAssertEqual(manager.downloads[0].status, status)
+                XCTAssertEqual(manager.downloads[0].canOpenFile, opens, "\(kind) \(String(describing: kept)) in the queue")
+            }
+            row.status = .failed
+            XCTAssertFalse(row.canOpenFile)
+            row.status = .completed
+            XCTAssertTrue(row.canOpenFile)
+        }
+    }
+
     func testAResumedLiveStreamNoLongerShowsTheEarlierRecording() throws {
         let id = try pausedRecording()
         manager.resumeDownload(download(id))

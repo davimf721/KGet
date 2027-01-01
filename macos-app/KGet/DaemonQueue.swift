@@ -701,6 +701,7 @@ extension DownloadManager {
         if let saved {
             row.fullFilePath = saved
             row.showsSavedFile = true
+            row.showsRecording(kept: snapshot["kept_existing"])
         } else if row.isSingleFile, !output.isEmpty {
             row.fullFilePath = output // may be "file (1).zip"
         }

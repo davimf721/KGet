@@ -1083,10 +1083,16 @@ pub struct DownloadItem {
     pub save_login: Option<login::PendingSave>,
     /// What the matching rule's `run` command did after the download
     pub rule_command: Option<RuleCommandResult>,
-    /// The file this run saved, and its size; shown if the job stops there
-    run_saved: Option<(String, u64)>,
+    /// The file this run saved, its size, and whether it is the recording of
+    /// a live stream that was stopped; shown if the job stops there
+    run_saved: Option<(String, u64, bool)>,
     /// Path and name from before the card showed what a stopped run saved
     before_saved: Option<(String, String)>,
+    /// The engine downloads it with yt-dlp
+    is_video: bool,
+    /// The card shows a closed recording: whether its file is there (see
+    /// [`Self::check_recording`])
+    recording: Option<bool>,
 }
 
 /// A rule's command after a download ([`WorkerToGuiMessage::RuleCommand`]).
@@ -1132,6 +1138,7 @@ impl DownloadItem {
                 .to_string()
         };
         let is_iso = url.to_lowercase().ends_with(".iso");
+        let is_video = kget::protocol::detect(&url) == kget::Protocol::Video;
         Self {
             id,
             url,
@@ -1165,13 +1172,15 @@ impl DownloadItem {
             rule_command: None,
             run_saved: None,
             before_saved: None,
+            is_video,
+            recording: None,
         }
     }
 
     /// Stopped with a finished file (a recording of a live stream): the card
     /// shows it.
     fn show_saved(&mut self) {
-        let Some((path, bytes)) = self.run_saved.take() else {
+        let Some((path, bytes, recording)) = self.run_saved.take() else {
             return;
         };
         let name = std::path::Path::new(&path)
@@ -1180,16 +1189,36 @@ impl DownloadItem {
         let output = std::mem::replace(&mut self.output_path, path);
         let name = std::mem::replace(&mut self.filename, name);
         self.before_saved.get_or_insert((output, name));
+        self.recording = recording.then_some(false);
+        self.check_recording();
         if bytes > 0 {
             self.total_size = format_bytes(bytes);
             self.total_bytes = Some(bytes);
         }
     }
 
+    /// Looks for the file of the recording. Not in every frame: the folder
+    /// may be on a slow network disk.
+    fn check_recording(&mut self) {
+        if let Some(there) = &mut self.recording {
+            *there = std::path::Path::new(&self.output_path).is_file();
+        }
+    }
+
+    /// Stopped, with a recording that can be opened. The file of any other
+    /// download that stopped is not complete.
+    fn opens_recording(&self) -> bool {
+        matches!(
+            self.status,
+            DownloadStatus::Paused | DownloadStatus::Cancelled
+        ) && self.recording == Some(true)
+    }
+
     /// Runs again: the next recording is another file, whose name is only
     /// known when it stops.
     fn forget_saved(&mut self) {
         self.run_saved = None;
+        self.recording = None;
         if let Some((output, name)) = self.before_saved.take() {
             (self.output_path, self.filename) = (output, name);
             self.total_size.clear();
@@ -1318,7 +1347,9 @@ impl DownloadItem {
             item.total_size = format_bytes(total);
         }
         if let Some(path) = &info.path {
-            item.run_saved = Some((path.clone(), p.total.unwrap_or(p.bytes)));
+            item.is_video = info.protocol == kget::Protocol::Video;
+            let recording = item.is_video && info.kept_existing.is_none();
+            item.run_saved = Some((path.clone(), p.total.unwrap_or(p.bytes), recording));
             item.show_saved();
         }
         item.error = info.error.clone();
@@ -1545,6 +1576,7 @@ pub struct KGetGui {
     clipboard_monitor: bool,
     last_clipboard_text: String,
     last_clipboard_check: Instant,
+    was_focused: bool,
     clipboard_banner: Option<String>,
 
     // Sidebar tabs
@@ -1649,6 +1681,7 @@ impl KGetGui {
             clipboard_monitor: false,
             last_clipboard_text: String::new(),
             last_clipboard_check: Instant::now(),
+            was_focused: false,
             clipboard_banner: None,
             sidebar_tab: SidebarTab::Downloads,
             history: history::HistoryView::new(),
@@ -1871,8 +1904,14 @@ impl KGetGui {
                     }
                     download.torrent_stats = Some(stats);
                 }
-                WorkerToGuiMessage::Saved { path, bytes, .. } => {
-                    download.run_saved = Some((path, bytes));
+                WorkerToGuiMessage::Saved {
+                    path,
+                    bytes,
+                    kept_existing,
+                    ..
+                } => {
+                    let recording = download.is_video && kept_existing.is_none();
+                    download.run_saved = Some((path, bytes, recording));
                 }
                 WorkerToGuiMessage::Completed { path, .. } => {
                     download.status = DownloadStatus::Completed;
@@ -3563,6 +3602,15 @@ impl KGetGui {
                             }
                         }
 
+                        if download.opens_recording() {
+                            if ui.small_button("Show in Folder").clicked() {
+                                action = Some((download.id, "open"));
+                            }
+                            if ui.small_button("Open").clicked() {
+                                action = Some((download.id, "open_file"));
+                            }
+                        }
+
                         if !narrow && copy_url_button(ui, &download.url) {
                             action = Some((download.id, "copy_url"));
                         }
@@ -4041,6 +4089,15 @@ impl eframe::App for KGetGui {
         // Clipboard monitor (rate-limited inside)
         self.check_clipboard();
 
+        // Back from the file manager, perhaps: a recording may be gone.
+        let focused = ctx.input(|i| i.focused);
+        if focused && !self.was_focused {
+            self.downloads
+                .iter_mut()
+                .for_each(DownloadItem::check_recording);
+        }
+        self.was_focused = focused;
+
         // Drag-and-drop: detect hover state
         let hovered = ctx.input(|i| !i.raw.hovered_files.is_empty());
         self.drag_over = hovered;
@@ -4242,6 +4299,10 @@ impl eframe::App for KGetGui {
                                 }
 
                                 for (id, action) in actions {
+                                    if let Some(d) = self.downloads.iter_mut().find(|d| d.id == id)
+                                    {
+                                        d.check_recording();
+                                    }
                                     match action {
                                         "cancel" => self.cancel_download(id),
                                         "swarm" => {
@@ -4262,6 +4323,7 @@ impl eframe::App for KGetGui {
                                         "open_file" => {
                                             if let Some(d) =
                                                 self.downloads.iter().find(|d| d.id == id)
+                                                && d.recording != Some(false)
                                             {
                                                 self.open_download_file(&d.output_path.clone());
                                             }
@@ -6030,6 +6092,7 @@ mod tests {
                 id: 1,
                 path: format!("/dl/{name}"),
                 bytes: 115_725,
+                kept_existing: None,
             };
             say(&screen, saved);
             say(&screen, stop);
@@ -6079,6 +6142,106 @@ mod tests {
             Some("/dl".as_ref())
         );
         assert_eq!(card.total_size, "");
+    }
+
+    /// The card has "Open" and "Show in Folder", both or none.
+    fn opens(screen: &mut AppScreen) -> bool {
+        let out = screen.settled();
+        let widgets = screen.widgets(&out);
+        let has = |label| widgets.iter().any(|(text, _)| text == label);
+        assert_eq!(has("Open"), has("Show in Folder"));
+        has("Open")
+    }
+
+    #[test]
+    fn a_stopped_recording_can_be_opened_while_its_file_is_there() {
+        let config = TestConfig::new();
+        let mut screen = AppScreen::new(&config, [1280.0, 800.0], 1.0);
+        let link = "https://www.youtube.com/watch?v=live";
+        let mut row = DownloadItem::new(1, link.into(), "/dl/watch".into(), false, false, None);
+        row.status = DownloadStatus::Downloading;
+        screen.gui.downloads = vec![row];
+        let dir = tempfile::tempdir().unwrap();
+        for stop in [
+            WorkerToGuiMessage::Paused { id: 1 },
+            WorkerToGuiMessage::Cancelled { id: 1 },
+        ] {
+            let file = dir.path().join("live.mp4");
+            std::fs::write(&file, "live").unwrap();
+            let saved = WorkerToGuiMessage::Saved {
+                id: 1,
+                path: file.to_string_lossy().into(),
+                bytes: 4,
+                kept_existing: None,
+            };
+            screen._to_app.send(saved).unwrap();
+            assert!(!opens(&mut screen), "still recording");
+            screen._to_app.send(stop.clone()).unwrap();
+            assert!(opens(&mut screen), "{stop}");
+
+            // Deleted in the file manager: the window comes back to the front.
+            std::fs::remove_file(&file).unwrap();
+            screen.gui.was_focused = false;
+            assert!(!opens(&mut screen), "{stop}: no file");
+            std::fs::write(&file, "live").unwrap();
+            screen.gui.was_focused = false;
+            assert!(opens(&mut screen), "{stop}: put back");
+
+            let again = WorkerToGuiMessage::Started { id: 1 };
+            screen._to_app.send(again).unwrap();
+            assert!(!opens(&mut screen), "records again");
+            // Stopped before it closed a file.
+            screen._to_app.send(stop).unwrap();
+            assert!(!opens(&mut screen));
+        }
+    }
+
+    /// Cancelled while the command of a rule ran, a download has said what
+    /// it saved, like a stopped recording.
+    #[test]
+    fn other_stopped_downloads_have_no_buttons_to_open_them() {
+        let config = TestConfig::new();
+        let mut screen = AppScreen::new(&config, [1280.0, 800.0], 1.0);
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.bin");
+        std::fs::write(&file, "data").unwrap();
+        let path: String = file.to_string_lossy().into();
+        let video = "https://www.youtube.com/watch?v=whole";
+        for (link, kept_existing) in [
+            ("https://e.com/a.bin", Some(false)),
+            ("https://e.com/a.bin", None),
+            (video, Some(false)),
+            (video, Some(true)),
+        ] {
+            let mut row = DownloadItem::new(1, link.into(), path.clone(), false, false, None);
+            row.status = DownloadStatus::Downloading;
+            screen.gui.downloads = vec![row];
+            let saved = WorkerToGuiMessage::Saved {
+                id: 1,
+                path: path.clone(),
+                bytes: 4,
+                kept_existing,
+            };
+            screen._to_app.send(saved).unwrap();
+            let stop = WorkerToGuiMessage::Cancelled { id: 1 };
+            screen._to_app.send(stop).unwrap();
+            assert!(!opens(&mut screen), "{link} {kept_existing:?}");
+        }
+
+        // The same from the list of the daemon.
+        let mut info = scheduled_info(unix_now() + 3600);
+        info.path = Some(path);
+        for (protocol, kept_existing, state, buttons) in [
+            (kget::Protocol::Video, None, "paused", true),
+            (kget::Protocol::Video, Some(false), "cancelled", false),
+            (kget::Protocol::Http, None, "cancelled", false),
+        ] {
+            info.protocol = protocol;
+            info.kept_existing = kept_existing;
+            info.state = serde_json::from_value(state.into()).unwrap();
+            screen.gui.downloads = vec![DownloadItem::attached(1, &info)];
+            assert_eq!(opens(&mut screen), buttons, "{protocol} {kept_existing:?}");
+        }
     }
 
     /// A torrent that goes on after a pause or a failure does not show why it
