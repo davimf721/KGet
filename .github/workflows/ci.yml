@@ -467,7 +467,7 @@ jobs:
           HOME: /home/ana
         run: |
           runuser -u ana -- dbus-run-session -- xvfb-run -a -s "-screen 0 1280x1024x24" \
-            python3 -B scripts/test-app-update.py --old-version "$OLD_VERSION" --files old standalone app-alone appimage deb
+            python3 -B scripts/test-app-update.py --old-version "$OLD_VERSION" --files old standalone app-alone appimage deb standalone-browser
 
   linux-packages-test:
     name: Linux packages (install test, clean Ubuntu 22.04)

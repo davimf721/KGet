@@ -147,16 +147,50 @@ pub fn stop() -> Result<i32, BoxError> {
         println!("The KGet daemon is not running.");
         return Ok(0);
     };
+    let stopping = paths.read_pid();
     c.shutdown()?;
-    // Wait for the socket to go away (jobs are paused and saved first).
+    // Wait for this one to go away (jobs are paused and saved first). Another
+    // may start right after it, so what counts is whose process id is in the
+    // file. Whether the process still exists does not: on Unix one that ended
+    // stays until its parent collects it, which an older kget does not do.
     for _ in 0..100 {
-        if DaemonClient::connect(&paths).is_err() && !paths.pid().exists() {
+        let now = paths.read_pid();
+        if now.is_some() && now != stopping {
+            println!("KGet daemon stopped.");
+            println!("{}", started_again(now, extension_is_open(&paths)));
+            return Ok(0);
+        }
+        if now.is_none() && DaemonClient::connect(&paths).is_err() {
             println!("KGet daemon stopped; unfinished jobs resume on the next start.");
+            if extension_is_open(&paths) {
+                println!("{}", started_again(None, true));
+            }
             return Ok(0);
         }
         std::thread::sleep(Duration::from_millis(100));
     }
     Err("The daemon did not stop within 10 seconds".into())
+}
+
+fn extension_is_open(paths: &DaemonPaths) -> bool {
+    !crate::native_host::open_hosts(&paths.runtime_dir).is_empty()
+}
+
+/// What [`stop`] says about the next daemon: `pid` when it already runs.
+/// `extension`: the browser extension is using KGet.
+fn started_again(pid: Option<u32>, extension: bool) -> String {
+    match (pid, extension) {
+        (Some(pid), true) => format!(
+            "Another one was started right after it (pid {pid}), probably by the browser \
+             extension. Close the browser before you stop it."
+        ),
+        (Some(pid), false) => format!(
+            "Another one was started right after it (pid {pid}) by another program that uses KGet."
+        ),
+        (None, _) => "The browser extension is using KGet and may start it again; close the \
+                      browser to keep it stopped."
+            .into(),
+    }
 }
 
 /// `kget queue add`.
