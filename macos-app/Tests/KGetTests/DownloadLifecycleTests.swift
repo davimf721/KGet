@@ -257,8 +257,8 @@ final class DownloadLifecycleTests: KGetTestCase {
 
     /// As yt-dlp or ffmpeg could: a program kget started keeps the pipes open.
     func testAProgramLeftRunningDoesNotHoldTheApp() throws {
-        // One only holds them, the other writes until its alarm.
-        for (n, child) in ["sleep 5", "/usr/bin/perl -e 'alarm 5; print \"x\" x 4000, \"\\n\" while 1'"].enumerated() {
+        // One only holds them, the other writes until nobody reads.
+        for (n, child) in ["sleep 5", "/usr/bin/perl -e 'alarm 5; 1 while print \"x\" x 4000, \"\\n\"'"].enumerated() {
             let fake = dir.appendingPathComponent("fake-child\(n)")
             try """
             #!/bin/sh
@@ -273,6 +273,60 @@ final class DownloadLifecycleTests: KGetTestCase {
                 && self.manager.downloads[0].status == .completed }, child)
             XCTAssertNotNil(manager.downloads[0].savedFile, child)
         }
+    }
+
+    /// A program that writes faster than the app shows waits for the app.
+    /// Counted in bytes, which do not depend on how fast the computer is.
+    func testAFloodOfEventsWaitsForTheMainQueue() throws {
+        let fake = dir.appendingPathComponent("fake-flood"), count = dir.appendingPathComponent("count")
+        // 20,000 events, 2 MB; `count` has how many bytes went into the pipe.
+        try """
+        #!/bin/sh
+        exec /usr/bin/perl -e '
+            open(C, ">", "\(count.path)"); $line = "{\\"v\\":1,\\"event\\":\\"progress\\",\\"bytes\\":1,\\"percent\\":";
+            for $n (1..20000) {
+                $_ = $line . $n / 200 . "}"; $_ .= " " x (99 - length) . "\\n";
+                syswrite(STDOUT, $_); $sent += length; sysseek(C, 0, 0); syswrite(C, $sent);
+            }
+            print "{\\"v\\":1,\\"event\\":\\"saved\\",\\"path\\":\\"/x/a.bin\\",\\"bytes\\":2,\\"kept_existing\\":false}"'
+        """.write(to: fake, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fake.path)
+        func sent() -> Int { (try? String(contentsOf: count, encoding: .utf8)).flatMap { Int($0) } ?? 0 }
+        manager.kgetBinaryPath = { fake.path }
+        XCTAssertTrue(manager.startDownload(url: "https://example.com/a.bin", outputPath: dir.path, advanced: false))
+        XCTAssertTrue(waitUntil { self.manager.downloads.first?.progress ?? 0 > 0 })
+
+        let before = sent()
+        usleep(1_000_000) // the main queue is busy
+        // At most a full pipe (64 KB), the batch on its way and the start of another.
+        XCTAssertLessThan(sent() - before, 4 * 65_536)
+
+        XCTAssertTrue(waitUntil(30) { self.manager.downloads[0].status == .completed })
+        XCTAssertEqual(sent(), 2_000_000)
+        XCTAssertEqual(manager.downloads[0].progress, 100)
+        XCTAssertNotNil(manager.downloads[0].savedFile, "the last line has no end")
+    }
+
+    /// A program kget left running may write for ever.
+    func testAReadTakesOnlyWhatIsInThePipe() throws {
+        let pipe = Pipe(), written = expectation(description: "written")
+        let fd = pipe.fileHandleForReading.fileDescriptor
+        _ = fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK)
+        DispatchQueue.global().async {
+            pipe.fileHandleForWriting.write(Data(repeating: 0x78, count: 4_000_000))
+            try? pipe.fileHandleForWriting.close()
+            written.fulfill()
+        }
+        var total = 0, most = 0, isClosed = false
+        while !isClosed {
+            let read = OutputReader.waiting(in: fd)
+            total += read.data.count
+            most = max(most, read.data.count)
+            isClosed = read.isClosed
+        }
+        wait(for: [written], timeout: 10)
+        XCTAssertEqual(total, 4_000_000)
+        XCTAssertLessThanOrEqual(most, 65_536)
     }
 
     // MARK: - Live streams: each run records a file of its own

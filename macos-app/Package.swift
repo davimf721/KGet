@@ -25,6 +25,7 @@ let package = Package(
                 "Quitting.swift",
                 "UrlPattern.swift",
                 "DownloadManager.swift",
+                "OutputReader.swift",
                 "DaemonQueue.swift",
                 "UpdateManager.swift",
                 "ContentView.swift",
