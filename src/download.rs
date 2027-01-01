@@ -455,14 +455,10 @@ pub(crate) fn download_to_path_with(
                 // request after it would get the same piece and end the
                 // download with it as the whole file.
                 Some((0, end, None)) if req_start > 0 && end + 1 < downloaded => {
-                    return Err(format!(
-                        "The server ignored the range request and sent only the first {} bytes \
-                         again, fewer than the {downloaded} already downloaded. The partial \
-                         download is kept; this server cannot continue it (run again without -c \
-                         to start over)",
-                        end + 1
-                    )
-                    .into());
+                    return Err(Box::new(RangeIgnored {
+                        sent: end + 1,
+                        have: downloaded,
+                    }));
                 }
                 _ => {
                     // Appending would duplicate or skip bytes. The request
@@ -947,6 +943,29 @@ impl std::fmt::Display for EndNotConfirmed {
 }
 
 impl Error for EndNotConfirmed {}
+
+/// Asked for the rest of a file, the server sent its first bytes again,
+/// fewer than the `.part` has, and named no size. The `.part` is kept; the
+/// same request gets the same answer, so trying again is of no use.
+#[derive(Debug)]
+pub(crate) struct RangeIgnored {
+    sent: u64,
+    have: u64,
+}
+
+impl std::fmt::Display for RangeIgnored {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "The server ignored the range request and sent only the first {} bytes again, \
+             fewer than the {} already downloaded. The partial download is kept; this server \
+             cannot continue it (run again without -c to start over)",
+            self.sent, self.have
+        )
+    }
+}
+
+impl Error for RangeIgnored {}
 
 /// `<file>.kget`, the resume state saved next to `<file>.part`.
 pub(crate) fn state_path_for(final_path: &Path) -> PathBuf {

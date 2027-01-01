@@ -178,6 +178,11 @@ impl From<Box<dyn std::error::Error + Send + Sync>> for KgetError {
             Ok(r) => return KgetError::from(*r),
             Err(e) => e,
         };
+        // What the server did will not change by asking again: neither is an
+        // error to retry, and whoever called gets the whole explanation.
+        if e.is::<crate::download::EndNotConfirmed>() || e.is::<crate::download::RangeIgnored>() {
+            return KgetError::Protocol(e.to_string());
+        }
         let msg = e.to_string();
         if msg == "Download cancelled" {
             KgetError::Cancelled
