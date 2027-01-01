@@ -41,7 +41,9 @@ use crate::sftp::SftpDownloader;
 use crate::torrent::{TorrentCallbacks, TorrentJobOptions, TorrentOptions, TorrentOutcome};
 use crate::utils;
 use crate::webdav::WebDavDownloader;
-use crate::ytdlp::{VideoEvent, VideoQuality, download_video_with_cancel, ytdlp_binary};
+use crate::ytdlp::{
+    VideoEvent, VideoOptions, VideoQuality, download_video_with_options, ytdlp_binary,
+};
 use crate::{ByteProgressCallback, DownloadOptions, KgetError, OverwritePolicy};
 use serde::{Deserialize, Serialize};
 use std::error::Error;
@@ -1185,12 +1187,15 @@ fn dispatch(
                 );
             }
             let meter = Mutex::new(SpeedMeter::new());
-            let cancel = Some(ctx.cancel.clone());
-            let saved = download_video_with_cancel(
+            let saved = download_video_with_options(
                 &job.url,
                 output_dir,
                 &job.quality,
-                cancel,
+                VideoOptions {
+                    cancel: Some(ctx.cancel.clone()),
+                    proxy: config.proxy.clone(),
+                    headers: job.headers.clone(),
+                },
                 |ev| match ev {
                     // Known also when the download is stopped: a live stream
                     // that is asked to stop closes its file with this name.

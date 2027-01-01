@@ -445,7 +445,8 @@ then `/opt/homebrew/bin`, `/usr/local/bin`, `/opt/local/bin`, `~/.local/bin`
 ffmpeg is found in `KGET_FFMPEG_PATH`, then next to that yt-dlp, then the same way
 (see `ytdlp::ffmpeg_binary`, cached per process) and passed with `--ffmpeg-location`;
 without it, a format that needs no merge is used.
-Use `download_video_with_cancel` to stop it with an `AtomicBool`.
+Use `download_video_with_cancel` to stop it with an `AtomicBool`, and
+`download_video_with_options` to also give it a proxy and HTTP headers (`VideoOptions`).
 
 ## Magnet Links
 

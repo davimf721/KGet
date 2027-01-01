@@ -346,7 +346,11 @@ struct Args {
     #[arg(long = "webdav")]
     webdav: bool,
 
-    /// Route URL through yt-dlp (auto-detected for known video platforms)
+    /// Download the link itself as a file over HTTP, without yt-dlp (e.g. an .m3u8 channel list)
+    #[arg(long = "http", conflicts_with = "ytdlp")]
+    http: bool,
+
+    /// Route URL through yt-dlp (auto-detected for known video platforms and .m3u8 links)
     #[arg(long = "ytdlp")]
     ytdlp: bool,
 
@@ -657,6 +661,9 @@ struct QueueAddArgs {
     /// Force WebDAV
     #[arg(long = "webdav")]
     webdav: bool,
+    /// Download the link itself as a file over HTTP, without yt-dlp (e.g. an .m3u8 channel list)
+    #[arg(long = "http", conflicts_with = "ytdlp")]
+    http: bool,
     /// Force yt-dlp
     #[arg(long = "ytdlp")]
     ytdlp: bool,
@@ -723,6 +730,8 @@ impl QueueAddArgs {
         job.output = self.output.clone();
         job.protocol = if self.ytdlp {
             Some(Protocol::Video)
+        } else if self.http {
+            Some(Protocol::Http)
         } else if self.webdav {
             Some(Protocol::WebDav)
         } else if self.metalink {
@@ -973,6 +982,8 @@ impl Args {
     fn forced_protocol(&self) -> Option<Protocol> {
         if self.ytdlp {
             Some(Protocol::Video)
+        } else if self.http {
+            Some(Protocol::Http)
         } else if self.webdav {
             Some(Protocol::WebDav)
         } else if self.metalink {
@@ -1473,6 +1484,7 @@ fn real_main() -> Result<i32, BoxError> {
         || args.torrent
         || args.metalink
         || args.webdav
+        || args.http
         || args.ytdlp;
     let should_start_gui = args.gui || (!wants_cli && !args.save_config);
 

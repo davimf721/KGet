@@ -139,15 +139,15 @@ jobs:
           three_times fetch_yt_dlp
           ffmpeg -version | head -n 1
           "$RUNNER_TEMP/yt-dlp/bin/yt-dlp" --version
-      # The test was built by "Tests", so this limit is for the test alone.
-      - name: Live stream with the real yt-dlp and ffmpeg
+      # The tests were built by "Tests", so this limit is for them alone.
+      - name: HLS streams with the real yt-dlp and ffmpeg
         if: runner.os == 'Linux'
         timeout-minutes: 10
         env:
           KGET_LIVE_TEST_REQUIRED: "1"
         run: |
           export PATH="$RUNNER_TEMP/yt-dlp/bin:$PATH"
-          cargo test --test live_stream_cancel_tests -- --nocapture
+          cargo test --test live_stream_cancel_tests --test hls_tests -- --nocapture
       # Linux and Windows releases ship the desktop app as `kget-gui`; build it
       # here too so a break shows up before release day. Linux is covered by
       # the gui-linux job, in the same container the release uses.

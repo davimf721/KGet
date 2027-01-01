@@ -90,7 +90,7 @@ The picture is updated every week.
 | Magnet / BitTorrent | *(auto-detected)* | Magnet links and `.torrent` files/URLs (`torrent-native` feature) |
 | Metalink `.meta4` / `.metalink` | *(auto)* or `--metalink` | v3 + v4 (RFC 5854), multi-mirror, SHA-256/512/MD5 verified |
 | Video sites | `--ytdlp` or *(auto-detected)* | YouTube, Vimeo, Twitch, TikTok, Instagram… via yt-dlp |
-| HLS streams | *(auto-detected)* | `.m3u8` playlists via yt-dlp |
+| HLS streams | *(auto-detected)* | `.m3u8` playlists via yt-dlp; `--http` saves the link itself |
 | Hugging Face | `hf://` or `huggingface.co/…` *(auto)* | Models, datasets, spaces; `--include`/`--exclude`, `--revision`, `--hf-cache`; LFS SHA-256 verified |
 | Ollama | `ollama://` *(auto)* | Pulls into the Ollama models directory (or plain files with `-O`); digests verified |
 
@@ -367,7 +367,20 @@ kget --ytdlp --quality 1080p https://vimeo.com/123456
 kget --ytdlp --quality audio https://www.youtube.com/watch?v=dQw4w9WgXcQ
 
 # Qualities: best, 1080p, 720p, 480p, 360p, audio
+
+# HLS stream (.m3u8); -O is a folder
+kget -H "Authorization: Bearer TOKEN" -O videos https://example.com/live/index.m3u8
+
+# Save the .m3u8 itself, such as a list of TV or radio channels
+kget --http -O channels.m3u8 https://example.com/channels.m3u8
 ```
+
+For videos, `-O` is always a folder: `-O video.mp4` creates a folder with that name. The name of an HLS stream ends with
+a short code made from its link, because many sites call every playlist `index.m3u8`.
+
+yt-dlp uses the proxy of KGet and the headers given with `-H`. It sends those headers to every host that the video uses,
+except `Cookie`. They are not in the command line of yt-dlp, but for a live stream yt-dlp puts them in the one of ffmpeg,
+which other programs of the computer can read. Live streams work only without a proxy or with an `http://` one.
 
 yt-dlp is looked up in `PATH`, then in `/opt/homebrew/bin`, `/usr/local/bin`,
 `/opt/local/bin` and `~/.local/bin` (so the macOS app finds Homebrew installs
@@ -800,7 +813,8 @@ Run `kget --help` for the full list.
 | `--check-update` | Say whether a newer KGet is available (asks GitHub, 3 s at most; with `--jsonl`, one `update` event) |
 | `update [--check] [--yes]` | Update KGet the way it was installed; `--check` only shows the steps (with `--jsonl`: `update`, `status`, `completed` or `error` events); `--yes` replaces a standalone binary without asking |
 | `--ftp`, `--sftp`, `--webdav` | Force FTP / SFTP / WebDAV |
-| `--ytdlp` | Route through yt-dlp (auto-detected for video sites) |
+| `--ytdlp` | Route through yt-dlp (auto-detected for video sites and `.m3u8` links) |
+| `--http` | Download the link itself as a file, without yt-dlp (an `.m3u8` channel list, for example) |
 | `--quality <q>` | yt-dlp quality: `best`, `1080p`, `720p`, `480p`, `360p`, `audio` |
 | `--metalink` | Download from a Metalink manifest |
 | `--history` | Show download history (filters: `--status`, `--domain`, `--type`, `--protocol`, `--since`, `--until`, `--search`, `--tag`, `--sort`, `--history-limit`, `--history-offset`, `--json`) |

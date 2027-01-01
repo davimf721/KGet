@@ -87,6 +87,7 @@ const DOWNLOAD_FLAGS: &[&str] = &[
     "--proxy",
     "--at",
     "--jobs",
+    "--http",
     "--ftp",
     "--sftp",
     "--webdav",
@@ -275,6 +276,7 @@ fn parse_download_args(parts: &[&str]) -> Result<DownloadArgs, String> {
             "--dedupe" => args.dedupe = true,
             "--tag" => args.tags.push(take_value(parts, &mut i, flag)?.into()),
             "--duplicates" => args.duplicates = Some(take_value(parts, &mut i, flag)?.parse()?),
+            "--http" => args.forced = Some(Protocol::Http),
             "--ftp" => args.forced = Some(Protocol::Ftp),
             "--sftp" => args.forced = Some(Protocol::Sftp),
             "--webdav" => args.forced = Some(Protocol::WebDav),
@@ -1180,7 +1182,8 @@ download [flags] <url> [url…]      (aliases: get, dl — or just paste a URL)
       --tag <t>             Tag recorded in the history (repeatable)
       --duplicates <p>      Already downloaded: skip, ask, download or link
       --dedupe              Hard-link identical content already in the history
-      --ftp --sftp --webdav --ytdlp --torrent --metalink   Force a protocol
+      --http --ftp --sftp --webdav --ytdlp --torrent --metalink   Force a protocol
+                            (--http saves an .m3u8 link itself, without yt-dlp)
 
   Ctrl+C stops the download and keeps partial data ('retry last' resumes).
 

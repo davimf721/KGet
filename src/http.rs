@@ -204,6 +204,26 @@ impl ClientOptions {
     }
 }
 
+/// The URL of the proxy with its user and password, for a program that KGet
+/// starts. `None` when no proxy is enabled; an invalid one is an error.
+pub(crate) fn proxy_url(proxy: &ProxyConfig) -> Result<Option<Url>, KgetError> {
+    // The same checks as for KGet's own requests.
+    if make_proxy(proxy)?.is_none() {
+        return Ok(None);
+    }
+    let raw = normalize_proxy_url(proxy.url.as_deref().unwrap_or(""), proxy.proxy_type);
+    let invalid = || KgetError::Protocol("Invalid proxy URL".into());
+    let mut url = Url::parse(&raw).map_err(|_| invalid())?;
+    if let (Some(u), Some(pw)) = (&proxy.username, &proxy.password) {
+        // Encoded here: `url` keeps a `%` as it is, and the reader decodes it.
+        url.set_username(&urlencoding::encode(u))
+            .map_err(|_| invalid())?;
+        url.set_password(Some(&urlencoding::encode(pw)))
+            .map_err(|_| invalid())?;
+    }
+    Ok(Some(url))
+}
+
 /// The configured proxy, or `None` for a direct connection.
 fn make_proxy(proxy: &ProxyConfig) -> Result<Option<reqwest::Proxy>, KgetError> {
     if !proxy.enabled {
@@ -610,6 +630,23 @@ mod tests {
             normalize_proxy_url("socks5://h:1", ProxyType::Http),
             "socks5://h:1"
         );
+    }
+
+    #[test]
+    fn proxy_url_has_the_user_and_password() {
+        let mut proxy = ProxyConfig {
+            url: Some("h:1080".into()),
+            username: Some("me@x".into()),
+            password: Some("a:b/c'd%41".into()),
+            proxy_type: ProxyType::Socks5,
+            ..ProxyConfig::default()
+        };
+        assert!(proxy_url(&proxy).unwrap().is_none(), "not enabled");
+        proxy.enabled = true;
+        let url = proxy_url(&proxy).unwrap().unwrap();
+        assert_eq!(url.as_str(), "socks5h://me%40x:a%3Ab%2Fc%27d%2541@h:1080");
+        proxy.url = None;
+        assert!(proxy_url(&proxy).is_err());
     }
 
     #[test]
