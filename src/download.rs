@@ -309,6 +309,9 @@ pub(crate) fn download_to_path_with(
     // Set when a server caps its answers below the overlap, which would never
     // get past the bytes already on disk.
     let mut skip_overlap = false;
+    // Set for one request, after an answer of this run that was appended
+    // whole: the next one continues it, and what it follows was just written.
+    let mut continuing = false;
 
     loop {
         if cancelled() {
@@ -317,12 +320,17 @@ pub(crate) fn download_to_path_with(
         // When resuming, ask again for the last bytes already on disk and
         // compare them, so two versions of a file are never spliced.
         let current_part = part_path_for(final_path.as_deref().unwrap_or(&pre_path));
-        let overlap =
-            if downloaded >= 512 && options.resume && !skip_overlap && current_part.exists() {
-                downloaded.min(RESUME_OVERLAP_BYTES as u64) as usize
-            } else {
-                0
-            };
+        let overlap = if downloaded >= 512
+            && options.resume
+            && !skip_overlap
+            && !continuing
+            && current_part.exists()
+        {
+            downloaded.min(RESUME_OVERLAP_BYTES as u64) as usize
+        } else {
+            0
+        };
+        continuing = false;
         let req_start = downloaded - overlap as u64;
 
         let mut req = http::apply_headers(client.get(target), &headers);
@@ -387,17 +395,29 @@ pub(crate) fn download_to_path_with(
             .get(reqwest::header::CONTENT_RANGE)
             .and_then(|v| v.to_str().ok())
             .and_then(parse_content_range);
-        // Size of the whole file as told by an accepted 206.
+        // Size of the whole file: the one an accepted 206 names, else the one
+        // of the state file. The end of a range is not the end of the file,
+        // since a server may send less than what was asked for.
         let mut range_total = None;
+        let saved_total = validators.as_ref().and_then(|v| v.total_size);
         let append = match status.as_u16() {
             206 if downloaded > 0 => match content_range {
-                Some((start, end, total))
-                    // Without a total, a range that ends inside the `.part`
-                    // cannot tell whether the file is complete.
-                    if start == req_start && total.unwrap_or(end + 1) >= downloaded =>
+                Some((start, _, total))
+                    if start == req_start && total.is_none_or(|t| t >= downloaded) =>
                 {
-                    range_total = Some(total.unwrap_or(end + 1));
+                    range_total = total.or(saved_total.filter(|t| *t >= downloaded));
                     true
+                }
+                // No size is known, and the server has no byte after the
+                // ones on disk, which were not asked for again: the end.
+                None if overlap == 0
+                    && saved_total.is_none()
+                    && response.content_length() == Some(0) =>
+                {
+                    if final_path.is_none() {
+                        final_path = Some(pre_path.clone());
+                    }
+                    break;
                 }
                 _ => {
                     // Appending would duplicate or skip bytes. The next
@@ -511,8 +531,10 @@ pub(crate) fn download_to_path_with(
                 validators = None;
                 continue;
             }
-            if end < downloaded && range_total.is_some_and(|t| t > downloaded) {
-                // The bytes match, but this answer holds nothing new.
+            if end < downloaded && range_total != Some(downloaded) {
+                // The bytes match, but this answer holds nothing new, and
+                // nothing says that the file ends here: ask for what comes
+                // after the `.part`, which a 416 answers at the end.
                 skip_overlap = true;
                 continue;
             }
@@ -533,7 +555,8 @@ pub(crate) fn download_to_path_with(
                     .get(CONTENT_DISPOSITION)
                     .and_then(|v| v.to_str().ok())
                     .and_then(parse_content_disposition_filename);
-                match range_total.or_else(|| response.content_length()) {
+                // Of a 206 that names no size, the length is the answer's.
+                match range_total.or_else(|| response.content_length().filter(|_| !append)) {
                     Some(len) if !append => print(
                         &format!("Length: {} ({})", len, format_size(len, DECIMAL)),
                         quiet_mode,
@@ -632,6 +655,7 @@ pub(crate) fn download_to_path_with(
         bar.set_position(downloaded);
 
         let mut source = response;
+        let before = downloaded;
 
         let file = std::fs::OpenOptions::new()
             .create(true)
@@ -709,6 +733,14 @@ pub(crate) fn download_to_path_with(
                         quiet_mode,
                     );
                     std::thread::sleep(http::backoff_delay(attempt));
+                    continue;
+                }
+                if append && expected_total.is_none() && downloaded > before {
+                    // No size is known, so this answer may be one piece of
+                    // the file: ask for what follows it. An answer that
+                    // brings nothing, or a 416, is the end; the loop goes
+                    // on only while the file grows.
+                    continuing = true;
                     continue;
                 }
                 break;
@@ -845,10 +877,15 @@ impl SingleStreamState {
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_string)
         };
+        // The length of a 206 is the length of that answer: a server may send
+        // less than what was asked for, so only `Content-Range` names a size.
         let total_size = header(reqwest::header::CONTENT_RANGE)
             .as_deref()
             .and_then(parse_content_range_total)
-            .or_else(|| resp.content_length().map(|l| l + offset));
+            .or_else(|| {
+                let whole = resp.status() != reqwest::StatusCode::PARTIAL_CONTENT;
+                resp.content_length().filter(|_| whole).map(|l| l + offset)
+            });
         let (url, url_mark) = saved_link(url);
         Self {
             url,
