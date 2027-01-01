@@ -183,7 +183,10 @@ The `code` of `error` comes from `KgetError::code`: `network`, `io`,
 `checksum_mismatch`, `protocol`, `cancelled`, `http_<status>` (`http_404`,
 `http_401`…), `sidecar`, `auth_failed` (the FTP or SFTP server refused the
 login; HTTP and WebDAV use `http_401`), `link_secret_removed` (the link was
-saved without its secret, `?token=***`; see below) or `error`. New codes may be added, so
+saved without its secret, `?token=***`; see below) or `error`. Two codes are not of a
+`KgetError`: `torrent_stalled` (no data from any peer for the time the torrent waits) and
+`end_not_confirmed` (a server that names no size answered the request after the last
+bytes with an error; the partial download is kept). New codes may be added, so
 treat an unknown one like `error`.
 
 `kget --via-daemon --jsonl` relays the daemon job's download events in the

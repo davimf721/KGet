@@ -729,6 +729,8 @@ pub fn error_code(e: &(dyn Error + Send + Sync + 'static), cancelled: bool) -> (
         None if cancelled => ("cancelled".into(), false),
         // Its peers may be back later.
         None if e.is::<crate::torrent::Stalled>() => ("torrent_stalled".into(), true),
+        // The server answered with an error that is not a passing one.
+        None if e.is::<crate::download::EndNotConfirmed>() => ("end_not_confirmed".into(), false),
         None => ("error".into(), true),
     }
 }

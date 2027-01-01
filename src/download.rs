@@ -449,6 +449,21 @@ pub(crate) fn download_to_path_with(
                 {
                     break;
                 }
+                // The server ignored `Range`: from byte 0, and naming no
+                // size, it sends fewer bytes than are on disk. To start over
+                // would write that smaller piece over the `.part`, and the
+                // request after it would get the same piece and end the
+                // download with it as the whole file.
+                Some((0, end, None)) if req_start > 0 && end + 1 < downloaded => {
+                    return Err(format!(
+                        "The server ignored the range request and sent only the first {} bytes \
+                         again, fewer than the {downloaded} already downloaded. The partial \
+                         download is kept; this server cannot continue it (run again without -c \
+                         to start over)",
+                        end + 1
+                    )
+                    .into());
+                }
                 _ => {
                     // Appending would duplicate or skip bytes. The request
                     // that follows carries no Range, and its answer may be
@@ -536,13 +551,10 @@ pub(crate) fn download_to_path_with(
                 if awaiting_end {
                     // An error is not taken for the end: it would give a
                     // file as complete on the word of a failure.
-                    print(
-                        &format!(
-                            "The server did not confirm the end of the file after {downloaded} bytes \
-                             ({status}); the partial download is kept, run again with -c to resume"
-                        ),
-                        quiet_mode,
-                    );
+                    return Err(Box::new(EndNotConfirmed {
+                        bytes: downloaded,
+                        status: status.to_string(),
+                    }));
                 }
                 return Err(Box::new(KgetError::from_status(status.as_u16(), target)));
             }
@@ -910,6 +922,31 @@ pub(crate) fn download_to_path_with(
     let _ = std::fs::remove_file(state_path);
     Ok(final_path)
 }
+
+/// The request for what follows the bytes of a file whose size no answer
+/// named was answered with an error: nothing says whether the file ends
+/// there (code `end_not_confirmed`). The `.part` is kept.
+#[derive(Debug)]
+pub(crate) struct EndNotConfirmed {
+    bytes: u64,
+    /// As the server gave it: `403 Forbidden`
+    status: String,
+}
+
+impl std::fmt::Display for EndNotConfirmed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "The server did not confirm the end of the file after {} bytes ({}); the partial \
+             download is kept, run again with -c to resume. If the link worked only once, the \
+             `.part` file may be the whole file: compare its size or checksum with the ones \
+             the source gives before renaming it",
+            self.bytes, self.status
+        )
+    }
+}
+
+impl Error for EndNotConfirmed {}
 
 /// `<file>.kget`, the resume state saved next to `<file>.part`.
 pub(crate) fn state_path_for(final_path: &Path) -> PathBuf {
