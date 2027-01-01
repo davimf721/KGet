@@ -62,6 +62,7 @@ fn main() {
     if let Some(result) = kget::native_host::run_from_app(&args) {
         // No dialog: nobody is looking at this process.
         std::process::exit(result.unwrap_or_else(|e| {
+            let e = kget::queue::redact_urls_in_text(&e.to_string());
             eprintln!("Error: {e}");
             1
         }));

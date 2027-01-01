@@ -43,7 +43,7 @@
   const MAX_MEDIA_URL = 8192;
 
   const INSTALL_HINT =
-    "KGet's native host is not installed. In the KGet app, open Settings and connect this browser under Browser extension, or run:\n  kget native-host install";
+    "KGet's native host is not installed. In the KGet app for Windows or Linux, open Settings and connect this browser under Browser extension. On macOS, or without the app, run:\n  kget native-host install";
 
   // URL schemes KGet accepts from the browser (the host checks them again).
   const ALLOWED_SCHEMES = ["http:", "https:", "ftp:", "ftps:", "magnet:"];

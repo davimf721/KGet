@@ -543,6 +543,11 @@ pub fn run(caller_args: &[String]) -> Result<i32, BoxError> {
     }
 }
 
+/// Adds `path` to an error, which does not say where it happened.
+fn at(path: &std::path::Path) -> impl FnOnce(std::io::Error) -> std::io::Error + '_ {
+    move |e| std::io::Error::new(e.kind(), format!("{}: {e}", path.display()))
+}
+
 /// Run `args` (without the program name) if they start the native host or the
 /// daemon it needs, as the browser and [`run`] do. The desktop app calls this
 /// first, so the extension works on a computer that only has `kget-gui`.

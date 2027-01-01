@@ -7,6 +7,7 @@ use kget::native_host::extension;
 use kget::native_host::install::{self, Browser, InstallOptions, Layout, Registration};
 use kget::system_open;
 use std::io;
+use std::path::Path;
 
 use super::{Colors, KGetGui};
 
@@ -28,40 +29,61 @@ enum Action {
 #[derive(Default)]
 pub struct BrowsersView {
     rows: Option<Vec<Row>>,
-    /// Outcome of the last action
-    message: Option<Result<String, String>>,
+    /// Order of the rows while Settings is open: connecting a browser can
+    /// make it count as installed, and a second click must not land on
+    /// another one.
+    order: Vec<Browser>,
+    /// Outcome of the last Connect or Disconnect
+    connected: Option<Result<String, String>>,
+    /// Outcome of the last button of step 2
+    copied: Option<Result<String, String>>,
+    /// Tallest the section was, kept so that the page never gets shorter and
+    /// scrolls the rows away from the pointer
+    height: f32,
 }
 
 impl BrowsersView {
     /// Read the browsers again the next time the section is shown.
     pub fn invalidate(&mut self) {
-        self.rows = None;
-        self.message = None;
+        *self = Self::default();
     }
 
-    /// Reads the state of every browser once: on Windows it runs `reg.exe`.
+    /// Reads the state of every browser once.
     fn load(&mut self) {
         if self.rows.is_some() {
             return;
         }
-        self.rows = Some(match rows() {
-            Ok(rows) => rows,
-            Err(e) => {
-                self.message = Some(Err(e.to_string()));
-                Vec::new()
-            }
-        });
+        let rows = Layout::resolve()
+            .and_then(|layout| Ok(rows(&layout, &install::stable_exe()?, &mut self.order)));
+        self.rows = Some(rows.unwrap_or_else(|e| {
+            self.connected = Some(Err(e.to_string()));
+            Vec::new()
+        }));
     }
 
     fn run(&mut self, action: &Action) {
         let result = Layout::resolve().and_then(|layout| perform(action, &layout));
-        self.message = Some(result.map_err(|e| e.to_string()));
+        let result = Some(result.map_err(|e| e.to_string()));
+        match action {
+            Action::Connect(_) | Action::Disconnect(_) => self.connected = result,
+            _ => self.copied = result,
+        }
         self.rows = None;
     }
 
     /// `daemon`: this window shows the queue of the daemon.
     pub fn show(&mut self, ui: &mut egui::Ui, c: &Colors, daemon: bool) {
         self.load();
+        let drawn = ui.scope(|ui| self.contents(ui, c, daemon));
+        let height = drawn.response.rect.height();
+        ui.add_space((self.height - height).max(0.0));
+        self.height = self.height.max(height);
+        if let Some(action) = drawn.inner {
+            self.run(&action);
+        }
+    }
+
+    fn contents(&self, ui: &mut egui::Ui, c: &Colors, daemon: bool) -> Option<Action> {
         let mut action = None;
         ui.add_space(14.0);
         ui.separator();
@@ -76,16 +98,16 @@ impl BrowsersView {
             c.text_muted,
             false,
         );
-        if let Some(message) = &self.message {
-            let (message, color) = match message {
-                Ok(m) => (m, c.success),
-                Err(e) => (e, c.error),
-            };
-            ui.add_space(4.0);
-            text(ui, message, 12.0, color, false);
-        }
         ui.add_space(8.0);
         text(ui, "1. Connect your browser", 12.0, c.text_primary, true);
+        text(
+            ui,
+            "All the browsers start the same KGet: connecting one to this KGet also moves the \
+             ones connected to another.",
+            11.0,
+            c.text_muted,
+            false,
+        );
         ui.scope(|ui| {
             // Buttons near their browser, and clear of the scroll bar.
             ui.set_max_width(520.0);
@@ -93,8 +115,11 @@ impl BrowsersView {
                 action = render_row(ui, c, row).or(action.take());
             }
         });
+        // Below the rows, which stay where they are.
+        outcome(ui, c, &self.connected);
         ui.add_space(8.0);
         action = self.render_load_steps(ui, c).or(action);
+        outcome(ui, c, &self.copied);
         ui.add_space(8.0);
         let note = if daemon {
             "Downloads sent from a browser run in KGet's background queue. They appear in the \
@@ -104,9 +129,7 @@ impl BrowsersView {
              extension's popup, and in this window the next time you open KGet."
         };
         text(ui, note, 11.0, c.text_muted, false);
-        if let Some(action) = action {
-            self.run(&action);
-        }
+        action
     }
 
     fn render_load_steps(&self, ui: &mut egui::Ui, c: &Colors) -> Option<Action> {
@@ -159,37 +182,50 @@ impl BrowsersView {
     }
 }
 
-/// Every browser, the installed ones first.
-fn rows() -> io::Result<Vec<Row>> {
-    let layout = Layout::resolve()?;
-    let exe = install::stable_exe()?;
-    let mut rows: Vec<Row> = Browser::ALL
-        .into_iter()
-        .map(|browser| Row {
+/// Every browser, in `order`; an empty one is filled, installed ones first.
+fn rows(layout: &Layout, exe: &Path, order: &mut Vec<Browser>) -> Vec<Row> {
+    if order.is_empty() {
+        order.extend(Browser::ALL);
+        order.sort_by_key(|b| !b.is_installed(layout));
+    }
+    order
+        .iter()
+        .map(|&browser| Row {
             browser,
-            installed: browser.is_installed(&layout),
-            registration: install::registration(browser, &layout, &exe),
+            installed: browser.is_installed(layout),
+            registration: install::registration(browser, layout, exe),
         })
-        .collect();
-    rows.sort_by_key(|r| !r.installed);
-    Ok(rows)
+        .collect()
 }
 
 /// Does `action`; returns what to tell the user.
 fn perform(action: &Action, layout: &Layout) -> io::Result<String> {
     match action {
         Action::Connect(browser) => {
+            let exe = install::stable_exe()?;
+            let state = |b: Browser| install::registration(b, layout, &exe);
+            let elsewhere: Vec<Browser> = Browser::ALL
+                .into_iter()
+                .filter(|b| b != browser)
+                .filter(|b| matches!(state(*b), Registration::Other(_) | Registration::Gone(_)))
+                .collect();
             let opts = InstallOptions {
                 browsers: vec![*browser],
                 extension_ids: Vec::new(),
-                exe: install::stable_exe()?,
+                exe: exe.clone(),
                 only_present: false,
             };
             install::install(&opts, layout)?;
-            Ok(format!(
-                "{} can now talk to KGet. If you have not added the extension yet, do step 2.",
-                browser.label()
-            ))
+            let moved: Vec<&str> = elsewhere
+                .into_iter()
+                .filter(|b| state(*b) == Registration::Current)
+                .map(Browser::label)
+                .collect();
+            let mut message = format!("{} can now talk to KGet.", browser.label());
+            if !moved.is_empty() {
+                message += &format!(" Also moved to this KGet: {}.", moved.join(", "));
+            }
+            Ok(message + " If you have not added the extension yet, do step 2.")
         }
         Action::Disconnect(browser) => {
             install::uninstall(&[*browser], layout)?;
@@ -223,6 +259,7 @@ fn render_row(ui: &mut egui::Ui, c: &Colors, row: &Row) -> Option<Action> {
     let (status, color) = match &row.registration {
         Registration::Current => ("Connected".to_string(), c.success),
         Registration::Other(exe) => (format!("Connected to {}", exe.display()), c.warning),
+        Registration::Gone(exe) => (format!("No longer there: {}", exe.display()), c.error),
         Registration::Missing if row.installed => ("Not connected".to_string(), c.text_muted),
         Registration::Missing => ("Not found on this computer".to_string(), c.text_muted),
     };
@@ -238,7 +275,7 @@ fn render_row(ui: &mut egui::Ui, c: &Colors, row: &Row) -> Option<Action> {
             }
             let connect = match &row.registration {
                 Registration::Missing => Some("Connect"),
-                Registration::Other(_) => Some("Use this KGet"),
+                Registration::Other(_) | Registration::Gone(_) => Some("Use this KGet"),
                 Registration::Current => None,
             };
             if let Some(label) = connect
@@ -254,6 +291,16 @@ fn render_row(ui: &mut egui::Ui, c: &Colors, row: &Row) -> Option<Action> {
         });
     });
     action
+}
+
+fn outcome(ui: &mut egui::Ui, c: &Colors, result: &Option<Result<String, String>>) {
+    let (message, color) = match result {
+        Some(Ok(m)) => (m, c.success),
+        Some(Err(e)) => (e, c.error),
+        None => return,
+    };
+    ui.add_space(4.0);
+    text(ui, message, 12.0, color, false);
 }
 
 fn text(ui: &mut egui::Ui, text: &str, size: f32, color: egui::Color32, strong: bool) {
@@ -288,5 +335,49 @@ mod tests {
 
         perform(&Action::Disconnect(Browser::Edge), &layout).unwrap();
         assert_eq!(state(Browser::Edge), Registration::Missing);
+
+        // Every browser shares the launcher, and the message says who moved.
+        let other = dir.path().join("other-kget");
+        std::fs::write(&other, "").unwrap();
+        let opts = InstallOptions {
+            browsers: vec![Browser::Chrome],
+            extension_ids: Vec::new(),
+            exe: other.clone(),
+            only_present: false,
+        };
+        install::install(&opts, &layout).unwrap();
+        assert_eq!(state(Browser::Chrome), Registration::Other(other));
+        let message = perform(&Action::Connect(Browser::Edge), &layout).unwrap();
+        assert_eq!(state(Browser::Chrome), Registration::Current);
+        assert!(message.contains("moved to this KGet: Chrome."), "{message}");
+        let message = perform(&Action::Connect(Browser::Edge), &layout).unwrap();
+        assert!(!message.contains("moved"), "{message}");
+    }
+
+    #[test]
+    fn the_browsers_keep_their_order_after_a_click() {
+        let _config = TestConfig::new();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        // On Linux a browser counts as installed once its folder is there.
+        let layout = Layout {
+            os: install::Os::Linux,
+            home: root.clone(),
+            config_home: root.clone(),
+            support_dir: root.join("support"),
+            override_dir: None,
+        };
+        let exe = install::stable_exe().unwrap();
+        std::fs::create_dir(root.join("microsoft-edge")).unwrap();
+        let mut order = Vec::new();
+        let mut names = || -> Vec<Browser> {
+            let rows = rows(&layout, &exe, &mut order);
+            rows.iter().map(|r| r.browser).collect()
+        };
+        let before = names();
+        assert_eq!(before[0], Browser::Edge, "installed ones first");
+        perform(&Action::Connect(Browser::Firefox), &layout).unwrap();
+        assert!(Browser::Firefox.is_installed(&layout));
+        assert_eq!(names(), before);
     }
 }

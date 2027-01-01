@@ -14,3 +14,14 @@
 - **Extensión del navegador desde la app de escritorio:** una nueva sección de Settings conecta o desconecta cada
   navegador, muestra qué KGet usa y ofrece la carpeta de la extensión para cargarla. La extensión ahora viene dentro
   de KGet, y `kget-gui` puede atenderla solo, sin el comando `kget`.
+
+## Fixed
+
+### en
+- **Custom extension IDs:** `kget native-host install` keeps the IDs that a browser already allows.
+
+### pt-BR
+- **IDs de extensão personalizados:** `kget native-host install` mantém os IDs que o navegador já permite.
+
+### es
+- **IDs de extensión personalizados:** `kget native-host install` conserva los ID que el navegador ya permite.

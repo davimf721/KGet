@@ -33,6 +33,16 @@ pub fn default_dir() -> io::Result<PathBuf> {
     Ok(crate::config::config_dir()?.join("browser-extension"))
 }
 
+/// Bring the folder of [`default_dir`] to this version of KGet, if the user
+/// has one: the browser goes on loading the extension from it.
+pub fn refresh() -> io::Result<()> {
+    refresh_dir(&default_dir()?)
+}
+
+fn refresh_dir(dir: &Path) -> io::Result<()> {
+    if dir.is_dir() { export(dir) } else { Ok(()) }
+}
+
 /// Write the extension to `dir`, updating only the files that differ.
 pub fn export(dir: &Path) -> io::Result<()> {
     for (name, contents) in FILES {
@@ -40,7 +50,7 @@ pub fn export(dir: &Path) -> io::Result<()> {
         if std::fs::read(&path).is_ok_and(|current| current == *contents) {
             continue;
         }
-        crate::config::write_atomic(&path, contents, false)?;
+        crate::config::write_atomic(&path, contents, false).map_err(super::at(&path))?;
     }
     Ok(())
 }
@@ -50,7 +60,7 @@ mod tests {
     use super::*;
 
     /// Files in `browser-extension/` that are not part of the extension.
-    const NOT_SHIPPED: &[&str] = &[".gitignore", "README.md", "package.sh"];
+    const NOT_SHIPPED: &[&str] = &["README.md", "package.sh"];
 
     #[test]
     fn every_extension_file_is_embedded() {
@@ -59,7 +69,9 @@ mod tests {
             for entry in std::fs::read_dir(src.join(sub)).unwrap() {
                 let entry = entry.unwrap();
                 let name = entry.file_name().into_string().unwrap();
-                if entry.path().is_dir() || NOT_SHIPPED.contains(&name.as_str()) {
+                // Hidden files, such as the `.DS_Store` of Finder, are not ours.
+                let hidden = name.starts_with('.');
+                if hidden || entry.path().is_dir() || NOT_SHIPPED.contains(&name.as_str()) {
                     continue;
                 }
                 let rel = if sub.is_empty() {
@@ -79,9 +91,11 @@ mod tests {
     fn export_writes_and_repairs_files() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join("ext");
+        refresh_dir(&dir).unwrap();
+        assert!(!dir.exists(), "only for who uses it");
         export(&dir).unwrap();
         std::fs::write(dir.join("popup.js"), "stale").unwrap();
-        export(&dir).unwrap();
+        refresh_dir(&dir).unwrap();
         for (name, contents) in FILES {
             assert_eq!(std::fs::read(dir.join(name)).unwrap(), *contents, "{name}");
         }

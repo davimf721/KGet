@@ -178,6 +178,11 @@ pub fn run(config: kget::config::Config, initial_url: Option<String>) -> Result<
         }
     };
 
+    // KGet may have been updated since the browser got the extension.
+    if let Err(e) = kget::native_host::extension::refresh() {
+        eprintln!("KGet: could not update the folder of the browser extension: {e}");
+    }
+
     let (download_tx, download_rx_worker) = mpsc::channel::<DownloadCommand>();
     let (status_tx_worker, status_rx_hub) = mpsc::channel::<WorkerToGuiMessage>();
     let (status_tx_gui, status_rx_gui) = mpsc::channel::<WorkerToGuiMessage>();

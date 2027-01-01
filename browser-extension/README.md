@@ -32,8 +32,8 @@ KGet's config, default `~/Downloads`). The extension can only suggest a file
 
 ## 1. Register the native host
 
-In the desktop app, open **Settings**, go to **Browser extension** and click
-**Connect** next to your browser. The same section gives you a copy of the extension folder for
+In the desktop app for Windows or Linux, open **Settings**, go to **Browser
+extension** and click **Connect** next to your browser. The same section gives you a copy of the extension folder for
 step 2.
 
 Or, from the command line with KGet 1.8 or later, run:
@@ -57,6 +57,9 @@ build, or an unpacked copy without the `key` field), allow that ID:
 ```bash
 kget native-host install --extension-id <id-from-chrome://extensions>
 ```
+
+Later installs keep the IDs a browser already allows. To drop one, uninstall
+that browser and install it again.
 
 ## 2. Load the extension
 

@@ -372,7 +372,8 @@ struct App {
     exe: PathBuf,
     /// `--gui` when it is `kget`
     args: Vec<&'static str>,
-    /// The `kget` that a stopped daemon is started with
+    /// What a stopped daemon is started with: the `kget`, or the app itself
+    /// when it comes alone. `None`: the macOS app starts it.
     kget: Option<PathBuf>,
 }
 
@@ -783,7 +784,7 @@ fn app_of(install: &Install, exe: &Path, is_app: bool) -> Option<(App, Option<Pa
         let app = App {
             exe: path.clone(),
             args: Vec::new(),
-            kget: None,
+            kget: Some(path.clone()),
         };
         return Some((app, None));
     }
@@ -796,9 +797,9 @@ fn app_of(install: &Install, exe: &Path, is_app: bool) -> Option<(App, Option<Pa
     };
     let app = if gui.is_file() {
         App {
+            kget: Some(if kget.is_file() { kget } else { gui.clone() }),
             exe: gui,
             args: Vec::new(),
-            kget: kget.is_file().then_some(kget),
         }
     } else if cfg!(feature = "gui") && !is_app {
         App {
@@ -1331,7 +1332,26 @@ fn is_inside(exe: &Path, folder: &Path) -> bool {
 
 #[cfg(target_os = "linux")]
 fn executable_of(pid: u32) -> Option<PathBuf> {
-    std::fs::read_link(format!("/proc/{pid}/exe")).ok()
+    let exe = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+    let environment = std::fs::read(format!("/proc/{pid}/environ")).unwrap_or_default();
+    Some(image_of(&exe, &environment).unwrap_or(exe))
+}
+
+/// The AppImage that `exe` runs from, by the variables its runtime set in
+/// `environment` (`NAME=value`, each ended by NUL). The executable itself is
+/// in a temporary mount. Another program started from an AppImage inherits
+/// the variables, but is not in that mount.
+#[cfg(any(target_os = "linux", test))]
+fn image_of(exe: &Path, environment: &[u8]) -> Option<PathBuf> {
+    let var = |name: &str| {
+        environment
+            .split(|b| *b == 0)
+            .filter_map(|v| std::str::from_utf8(v).ok()?.split_once('='))
+            .find(|(n, value)| *n == name && !value.is_empty())
+            .map(|(_, value)| PathBuf::from(value))
+    };
+    let (image, mount) = (var("APPIMAGE")?, var("APPDIR")?);
+    is_inside(exe, &mount).then_some(image)
 }
 
 #[cfg(all(unix, not(target_os = "linux")))]
@@ -1592,6 +1612,48 @@ mod tests {
             is_inside(&exe, &std::env::current_exe().unwrap()),
             "{exe:?}"
         );
+    }
+
+    #[test]
+    fn a_daemon_in_an_appimage_belongs_to_the_image() {
+        let environment =
+            b"HOME=/home/me\0APPIMAGE=/home/me/KGet.AppImage\0APPDIR=/tmp/.mount_KGet1\0";
+        let image = |exe: &str| image_of(Path::new(exe), environment);
+        assert_eq!(
+            image("/tmp/.mount_KGet1/usr/bin/kget-gui"),
+            Some("/home/me/KGet.AppImage".into())
+        );
+        // Started from the terminal of an editor shipped as an AppImage.
+        assert_eq!(image("/usr/bin/kget"), None);
+        assert_eq!(image_of(Path::new("/usr/bin/kget"), b""), None);
+    }
+
+    /// Without a `kget` beside it, the app is what starts the daemon again.
+    #[test]
+    fn an_app_alone_starts_the_daemon_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str| {
+            let path = dir
+                .path()
+                .join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+            std::fs::write(&path, "").unwrap();
+            path
+        };
+        let gui = file("kget-gui");
+        let install = su::detect(&probe(gui.to_str().unwrap(), std::env::consts::OS), |_| {
+            None
+        });
+        let starts = || app_of(&install, &gui, true).unwrap().0.kget;
+        assert_eq!(starts(), Some(gui.clone()));
+        let kget = file("kget");
+        assert_eq!(starts(), Some(kget));
+
+        let image = PathBuf::from("/home/me/KGet.AppImage");
+        let install = Install::AppImage {
+            path: image.clone(),
+        };
+        let app = app_of(&install, Path::new("/tmp/.mount_1/kget-gui"), true);
+        assert_eq!(app.unwrap().0.kget, Some(image));
     }
 
     #[test]

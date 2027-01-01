@@ -18,6 +18,7 @@ use the native app (`KGet-<version>-macOS-Native.dmg`) instead.
 - [Torrents](#torrents)
 - [Rules and tags](#rules-and-tags)
 - [Settings](#settings)
+- [Browser extension](#browser-extension)
 - [Logging in to FTP, SFTP, WebDAV and HTTP servers](#logging-in-to-ftp-sftp-webdav-and-http-servers)
 - [Unfinished downloads after a restart](#unfinished-downloads-after-a-restart)
 - [Using the app with the daemon](#using-the-app-with-the-daemon)
@@ -298,6 +299,25 @@ command.
 app since the tab read it, the save is refused and the tab reloads. Downloads started after a save use the new
 settings; with the daemon, see [Using the app with the daemon](#using-the-app-with-the-daemon).
 
+## Browser extension
+
+At the end of **Settings**, **Browser extension** connects KGet to Chrome, Chromium, Edge, Brave and Firefox. The
+extension adds "Download with KGet" to the browser's right-click menu, and can take over its downloads (see its
+[README](../browser-extension/README.md)). The buttons act at once, without **Save**.
+
+1. **Connect** registers KGet with the browser, like `kget native-host install`; **Disconnect** undoes it. All the
+   browsers start the same KGet, so connecting one also moves the ones connected to another copy. **Use this KGet**
+   shows when a browser starts another copy, or one that is no longer there: a new AppImage with the version in its
+   name needs it.
+2. **Copy folder path** or **Open folder** writes the extension to `browser-extension`, beside `config.json`. Load
+   that folder in the browser with the steps shown for each one. Keep it there: the browser reads it at every start.
+
+The app brings that folder up to date when it opens after an update. The browser uses the new files after it
+restarts, or after you reload the extension in its extensions page.
+
+Downloads sent from a browser run in the daemon, which the extension starts if needed. They show in the extension's
+popup, and in the app if the daemon was running when the app opened.
+
 ## Logging in to FTP, SFTP, WebDAV and HTTP servers
 
 When a server refuses the login (or asks for one), the download fails and a **Log In** window opens: type the user
@@ -337,8 +357,8 @@ If `kget daemon` is running when the app opens, downloads go to the daemon's que
 in the daemon", and downloads continue when the window and the app are closed. The daemon's queued, running
 and finished jobs show up as cards, including the ones added by other clients, such as `kget queue add`.
 
-- The app never starts the daemon. Start it with `kget daemon` before opening the app (see the
-  [README](../README.md#daemon-and-queue)).
+- The app does not start the daemon for its own downloads. Start it with `kget daemon` before opening the app (see the
+  [README](../README.md#daemon-and-queue)). The [browser extension](#browser-extension) starts it when it needs it.
 - The daemon saves only inside its folder (`daemon.download_dir`, the system Downloads folder by default), and the
   app warns when **Save to** is outside it. A daemon started with `--allow-outside-download-dir` saves anywhere.
 - Saving in Settings or Rules & Tags makes the daemon reread `config.json` (like `kget daemon reload`): the
