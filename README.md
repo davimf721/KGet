@@ -48,6 +48,35 @@ Most download tools are either too simple (single-connection wget-clones) or too
 
 ---
 
+## Download history
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/downloads/history-dark.svg">
+  <img src="docs/downloads/history-light.svg" width="100%" alt="Downloads of KGet since March 2025: running total on crates.io for KGet and for KelpsGet, its former name, and downloads of each GitHub release">
+</picture>
+
+Now on crates.io: [![KGet downloads on crates.io](https://img.shields.io/crates/d/Kget?label=KGet&color=257de0)](https://crates.io/crates/Kget)
+[![KelpsGet downloads on crates.io](https://img.shields.io/crates/d/kelpsget?label=KelpsGet&color=f47230)](https://crates.io/crates/kelpsget)
+
+<details>
+<summary>What is counted</summary>
+
+- **Downloads, not people:** one person can download many times, and mirrors and bots count too.
+- **crates.io:** KGet was called KelpsGet until May 2025, and each name has its own count there.
+  [Month by month](docs/downloads/crates-io.csv).
+- **GitHub:** programs downloaded from the [releases](https://github.com/davimf721/KGet/releases). GitHub keeps only a
+  total for each file, so there is no history by date. Checksums and package manifests are left out, and so are, from
+  1.9.1 on, the files that this project's own tests download (most of the Windows and Linux programs): GitHub counts
+  the tests and the people together. [Each release, with GitHub's full count](docs/downloads/github-releases.csv).
+- **Not included:** Homebrew builds KGet from the source code, which GitHub does not count. Scoop downloads the
+  Windows programs above.
+
+The picture is updated every week.
+
+</details>
+
+---
+
 ## Features
 
 ### Download Protocols
