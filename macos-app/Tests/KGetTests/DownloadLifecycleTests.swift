@@ -197,6 +197,69 @@ final class DownloadLifecycleTests: KGetTestCase {
         XCTAssertEqual(status(a), .paused)
     }
 
+    /// The last event comes right before the exit: many short runs at once.
+    func testEveryLineOfAProcessArrivesOnceAndInOrder() throws {
+        let fake = dir.appendingPathComponent("fake-short")
+        try """
+        #!/bin/sh
+        echo '{"v":1,"event":"started","url":"x","protocol":"http"}'
+        n=1; while [ $n -le 25 ]; do echo '{"v":1,"event":"progress","bytes":1,"speed_bps":'$n'}'; n=$((n+1)); done
+        echo 'Error: the last of stderr' >&2
+        echo '{"v":1,"event":"saved","path":"/x/saved.bin","bytes":2048,"kept_existing":false}'
+        """.write(to: fake, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fake.path)
+        manager.kgetBinaryPath = { fake.path }
+        let rounds = 8, each = 25
+        for round in 0..<rounds {
+            for n in 0..<each {
+                XCTAssertTrue(manager.startDownload(url: "https://example.com/\(round)-\(n).bin", outputPath: dir.path, advanced: false))
+            }
+            XCTAssertTrue(waitUntil(20) {
+                self.manager.downloads.count == (round + 1) * each
+                    && self.manager.downloads.allSatisfy { $0.status == .completed }
+            })
+        }
+        let lost = manager.downloads.filter { $0.savedFile == nil }.count
+        XCTAssertEqual(lost, 0, "`saved` lost, of \(rounds * each)")
+        let numbers = (1...25).map(Double.init)
+        XCTAssertEqual(manager.downloads.map(\.speedHistory).filter { $0 != numbers }, [])
+    }
+
+    /// The error a failed run prints last.
+    func testTheLastErrorLineIsNotLost() throws {
+        let fake = dir.appendingPathComponent("fake-error")
+        try "#!/bin/sh\necho 'Error: disk is full' >&2\nexit 1\n".write(to: fake, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fake.path)
+        manager.kgetBinaryPath = { fake.path }
+        for n in 0..<50 {
+            XCTAssertTrue(manager.startDownload(url: "https://example.com/\(n).bin", outputPath: dir.path, advanced: false))
+        }
+        XCTAssertTrue(waitUntil(20) {
+            self.manager.downloads.count == 50 && self.manager.downloads.allSatisfy { $0.status == .failed }
+        })
+        XCTAssertEqual(manager.downloads.filter { $0.error != "disk is full" }.count, 0, "of 50")
+    }
+
+    /// As yt-dlp or ffmpeg could: a program kget started keeps the pipes open.
+    func testAProgramLeftRunningDoesNotHoldTheApp() throws {
+        // One only holds them, the other writes until its alarm.
+        for (n, child) in ["sleep 5", "/usr/bin/perl -e 'alarm 5; print \"x\" x 4000, \"\\n\" while 1'"].enumerated() {
+            let fake = dir.appendingPathComponent("fake-child\(n)")
+            try """
+            #!/bin/sh
+            echo '{"v":1,"event":"saved","path":"/x/saved.bin","bytes":2048,"kept_existing":false}'
+            \(child) &
+            sleep 0.05
+            """.write(to: fake, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fake.path)
+            manager.kgetBinaryPath = { fake.path }
+            XCTAssertTrue(manager.startDownload(url: "https://example.com/\(n).bin", outputPath: dir.path, advanced: false))
+            XCTAssertTrue(waitUntil(3) { self.manager.downloads.first?.url.hasSuffix("\(n).bin") == true
+                && self.manager.downloads[0].status == .completed }, child)
+            XCTAssertNotNil(manager.downloads[0].savedFile, child)
+        }
+    }
+
     // MARK: - Live streams: each run records a file of its own
 
     /// A kget that records a live stream until SIGINT, as the real one does:

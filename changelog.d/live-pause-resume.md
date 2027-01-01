@@ -13,6 +13,8 @@
   "Remove and Delete File" while it records again deletes no file: the earlier recordings and the one in progress stay
   in the folder. It does not delete a stopped recording either, and says so. For library users of `kget::app`: the new
   `WorkerToGuiMessage::Saved` carries the path and size.
+- **The end of a download in the macOS app, without the queue:** the last line from the engine could be lost when it
+  ended, so the row missed the name of the saved file or the error message.
 
 ### pt-BR
 - **Pausar e Retomar uma transmissão ao vivo (yt-dlp):** cada gravação de uma transmissão ao vivo agora tem um
@@ -27,6 +29,8 @@
   macOS, "Remove and Delete File" enquanto grava de novo não apaga nenhum arquivo: as gravações anteriores e a que
   está em curso ficam na pasta. Uma gravação parada também não é apagada, e o app avisa. Para quem usa a biblioteca
   (`kget::app`): a nova mensagem `WorkerToGuiMessage::Saved` leva o caminho e o tamanho.
+- **O fim de um download no app do macOS, sem a fila:** a última linha do motor podia se perder quando ele terminava,
+  e a linha do download ficava sem o nome do arquivo salvo ou sem a mensagem de erro.
 
 ### es
 - **Pausar y Reanudar una transmisión en vivo (yt-dlp):** cada grabación de una transmisión en vivo ahora tiene un
@@ -42,3 +46,5 @@
   grabaciones anteriores y la que está en curso quedan en la carpeta. Una grabación detenida tampoco se elimina, y la
   app lo avisa. Para quien usa la biblioteca (`kget::app`): el nuevo mensaje `WorkerToGuiMessage::Saved` lleva la ruta
   y el tamaño.
+- **El final de una descarga en la app de macOS, sin la cola:** la última línea del motor podía perderse cuando este
+  terminaba, y la fila quedaba sin el nombre del archivo guardado o sin el mensaje de error.

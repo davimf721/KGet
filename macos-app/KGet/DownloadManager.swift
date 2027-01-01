@@ -300,6 +300,7 @@ class DownloadManager: ObservableObject {
 
     // Main queue only.
     private var processes: [UUID: Process] = [:]
+    private let outputLock = NSLock() // see `readOutput`
     private var stdoutBuffers: [UUID: Data] = [:]
     private var stderrBuffers: [UUID: Data] = [:]
     private var lastStderrError: [UUID: String] = [:]
@@ -952,20 +953,48 @@ class DownloadManager: ObservableObject {
         process.standardOutput = stdoutPipe
         process.standardError = stderrPipe
 
-        // availableData returns arbitrary chunks: buffer and split on newlines.
-        stdoutPipe.fileHandleForReading.readabilityHandler = { [weak self, weak process] handle in
-            let chunk = handle.availableData
-            guard !chunk.isEmpty, let process else { return }
-            DispatchQueue.main.async {
-                self?.consume(chunk, downloadId: downloadId, from: process, isStderr: false)
+        for (pipe, isStderr) in [(stdoutPipe, false), (stderrPipe, true)] {
+            // The last read must not wait for a program that kget left running.
+            let fd = pipe.fileHandleForReading.fileDescriptor
+            _ = fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK)
+            pipe.fileHandleForReading.readabilityHandler = { [weak self, weak process] handle in
+                guard let process else { return }
+                self?.readOutput(handle, of: process, downloadId: downloadId, isStderr: isStderr)
             }
         }
-        stderrPipe.fileHandleForReading.readabilityHandler = { [weak self, weak process] handle in
-            let chunk = handle.availableData
-            guard !chunk.isEmpty, let process else { return }
-            DispatchQueue.main.async {
-                self?.consume(chunk, downloadId: downloadId, from: process, isStderr: true)
-            }
+    }
+
+    /// Never on the main queue. Sends to it what is in the pipe now, in order:
+    /// the lock covers both the read and the send. No more than that, because
+    /// a program that kget left running may write without an end.
+    private func readOutput(_ handle: FileHandle, of process: Process, downloadId: UUID, isStderr: Bool) {
+        outputLock.lock()
+        defer { outputLock.unlock() }
+        let fd = handle.fileDescriptor // open for as long as `handle` lives
+        defer { withExtendedLifetime(handle) {} }
+        var waiting: Int32 = 0
+        _ = ioctl(fd, 0x4004_667F, &waiting) // FIONREAD, a macro Swift does not import
+        var data = Data(), bytes = [UInt8](repeating: 0, count: max(Int(waiting), 1))
+        while data.count < bytes.count {
+            let count = read(fd, &bytes, bytes.count - data.count)
+            if count > 0 { data.append(contentsOf: bytes[..<count]); continue }
+            if count < 0 && errno == EINTR { continue }
+            // Closed: the handler would be called again and again.
+            if count == 0 { handle.readabilityHandler = nil }
+            break
+        }
+        guard !data.isEmpty else { return }
+        DispatchQueue.main.async {
+            self.consume(data, downloadId: downloadId, from: process, isStderr: isStderr)
+        }
+    }
+
+    /// What an ended process wrote last may still be in its pipes: a `saved`
+    /// or `error` event comes right before the exit.
+    private func drainOutput(of process: Process, downloadId: UUID) {
+        for (pipe, isStderr) in [(process.standardOutput, false), (process.standardError, true)] {
+            guard let handle = (pipe as? Pipe)?.fileHandleForReading else { continue }
+            readOutput(handle, of: process, downloadId: downloadId, isStderr: isStderr)
         }
     }
 
@@ -1112,6 +1141,7 @@ class DownloadManager: ObservableObject {
         // terminationHandler runs on a background thread: hop to the main queue.
         process.terminationHandler = { [weak self] proc in
             let status = proc.terminationStatus
+            self?.drainOutput(of: proc, downloadId: downloadId)
             DispatchQueue.main.async {
                 guard let self else { return }
                 // Only the current process decides the download's state.
