@@ -43,6 +43,7 @@ dependencies = [
  "rusqlite",
  "rustls",
  "rustyline",
+ "same-file",
  "serde",
  "serde_json",
  "sha1",
