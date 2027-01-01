@@ -347,6 +347,12 @@ pub enum JsonEvent {
     /// The file is at its final location. `kept_existing` is true when it
     /// was there before the job, which downloaded nothing (KGet 1.10; absent
     /// from older versions, where it is not known).
+    ///
+    /// Usually followed by `completed`. A live stream that is paused or
+    /// cancelled closes its recording and sends this event too, in a run
+    /// that then ends as cancelled, and on purpose without `kept_existing`:
+    /// the job records into another file when it is resumed, so the file of
+    /// this event is not one that a client may delete for the job.
     Saved {
         path: String,
         bytes: u64,

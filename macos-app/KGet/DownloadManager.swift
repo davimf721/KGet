@@ -300,6 +300,7 @@ class DownloadManager: ObservableObject {
 
     // Main queue only.
     private var processes: [UUID: Process] = [:]
+    private let outputLock = NSLock() // see `readOutput`
     private var stdoutBuffers: [UUID: Data] = [:]
     private var stderrBuffers: [UUID: Data] = [:]
     private var lastStderrError: [UUID: String] = [:]
@@ -437,6 +438,8 @@ class DownloadManager: ObservableObject {
     /// previous process is still exiting after SIGINT, waits for it: its
     /// termination handler calls this again.
     private func relaunch(_ id: UUID) {
+        // Before the new run says it started: "Delete File" works until then.
+        if let index = downloads.firstIndex(where: { $0.id == id }) { downloads[index].forgetSavedFile() }
         if let process = processes[id], process.isRunning {
             pendingRelaunch.insert(id)
             return
@@ -465,7 +468,8 @@ class DownloadManager: ObservableObject {
             unconfirmed[download.id]?.deletesFile = deleteFile
         } else if deleteFile, var saved = download.savedFile {
             saved["state"] = "completed"
-            queueError = Self.deleteSavedFile(of: saved)
+            queueError = Self.deleteSavedFile(
+                of: saved, stoppedVideo: download.isVideo && [.paused, .cancelled].contains(download.status))
         }
         DispatchQueue.main.async { self.downloads.removeAll { $0.id == download.id } }
     }
@@ -949,20 +953,48 @@ class DownloadManager: ObservableObject {
         process.standardOutput = stdoutPipe
         process.standardError = stderrPipe
 
-        // availableData returns arbitrary chunks: buffer and split on newlines.
-        stdoutPipe.fileHandleForReading.readabilityHandler = { [weak self, weak process] handle in
-            let chunk = handle.availableData
-            guard !chunk.isEmpty, let process else { return }
-            DispatchQueue.main.async {
-                self?.consume(chunk, downloadId: downloadId, from: process, isStderr: false)
+        for (pipe, isStderr) in [(stdoutPipe, false), (stderrPipe, true)] {
+            // The last read must not wait for a program that kget left running.
+            let fd = pipe.fileHandleForReading.fileDescriptor
+            _ = fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK)
+            pipe.fileHandleForReading.readabilityHandler = { [weak self, weak process] handle in
+                guard let process else { return }
+                self?.readOutput(handle, of: process, downloadId: downloadId, isStderr: isStderr)
             }
         }
-        stderrPipe.fileHandleForReading.readabilityHandler = { [weak self, weak process] handle in
-            let chunk = handle.availableData
-            guard !chunk.isEmpty, let process else { return }
-            DispatchQueue.main.async {
-                self?.consume(chunk, downloadId: downloadId, from: process, isStderr: true)
-            }
+    }
+
+    /// Never on the main queue. Sends to it what is in the pipe now, in order:
+    /// the lock covers both the read and the send. No more than that, because
+    /// a program that kget left running may write without an end.
+    private func readOutput(_ handle: FileHandle, of process: Process, downloadId: UUID, isStderr: Bool) {
+        outputLock.lock()
+        defer { outputLock.unlock() }
+        let fd = handle.fileDescriptor // open for as long as `handle` lives
+        defer { withExtendedLifetime(handle) {} }
+        var waiting: Int32 = 0
+        _ = ioctl(fd, 0x4004_667F, &waiting) // FIONREAD, a macro Swift does not import
+        var data = Data(), bytes = [UInt8](repeating: 0, count: max(Int(waiting), 1))
+        while data.count < bytes.count {
+            let count = read(fd, &bytes, bytes.count - data.count)
+            if count > 0 { data.append(contentsOf: bytes[..<count]); continue }
+            if count < 0 && errno == EINTR { continue }
+            // Closed: the handler would be called again and again.
+            if count == 0 { handle.readabilityHandler = nil }
+            break
+        }
+        guard !data.isEmpty else { return }
+        DispatchQueue.main.async {
+            self.consume(data, downloadId: downloadId, from: process, isStderr: isStderr)
+        }
+    }
+
+    /// What an ended process wrote last may still be in its pipes: a `saved`
+    /// or `error` event comes right before the exit.
+    private func drainOutput(of process: Process, downloadId: UUID) {
+        for (pipe, isStderr) in [(process.standardOutput, false), (process.standardError, true)] {
+            guard let handle = (pipe as? Pipe)?.fileHandleForReading else { continue }
+            readOutput(handle, of: process, downloadId: downloadId, isStderr: isStderr)
         }
     }
 
@@ -1005,6 +1037,8 @@ class DownloadManager: ObservableObject {
     static func apply(_ ev: KEvent, to dl: inout Download) {
         switch ev.event {
         case "started":
+            dl.forgetSavedFile()
+            dl.isVideo = ev.string("protocol") == "video"
             dl.engineURL = ev.string("url")
             if dl.status == .pending { dl.status = .downloading }
         case "meta":
@@ -1091,6 +1125,7 @@ class DownloadManager: ObservableObject {
             }
         case "saved":
             dl.savedFile = ev.raw
+            dl.showsSavedFile = true
             if let path = ev.string("path") { dl.fullFilePath = path }
             if let bytes = ev.int64("bytes") { dl.downloadedSize = Formatters.formatBytes(bytes) }
         case "completed":
@@ -1106,6 +1141,7 @@ class DownloadManager: ObservableObject {
         // terminationHandler runs on a background thread: hop to the main queue.
         process.terminationHandler = { [weak self] proc in
             let status = proc.terminationStatus
+            self?.drainOutput(of: proc, downloadId: downloadId)
             DispatchQueue.main.async {
                 guard let self else { return }
                 // Only the current process decides the download's state.
@@ -1275,6 +1311,8 @@ struct Download: Identifiable {
     var isSingleFile = false         // in the queue: not a torrent, video, model or Metalink
     var handedOff = false            // the daemon gave it to the system's torrent app
     var savedFile: [String: Any]?    // the app's own `saved` event: `path`, `kept_existing`
+    var showsSavedFile = false       // name, size and path are of the file the last run saved
+    var isVideo = false              // the engine downloads it with yt-dlp
     var scheduledAt: Date?           // the daemon starts it no earlier than this
 
     /// The link as sent to the queue, whose `url` has *** in place of the
@@ -1351,6 +1389,24 @@ struct Download: Identifiable {
         let name = (fullFilePath as NSString).lastPathComponent
         return name.isEmpty ? (URL(string: url)?.lastPathComponent ?? "download") : name
     }
+
+    /// A new run of this download: the file the last one saved is not its
+    /// file any more. Each recording of a live stream has a name of its own,
+    /// known only when it stops. Other downloads keep the path: it is where
+    /// they continue.
+    mutating func forgetSavedFile() {
+        guard showsSavedFile else { return }
+        showsSavedFile = false
+        savedFile = nil
+        guard isVideo else { return }
+        fullFilePath = ((fullFilePath as NSString).deletingLastPathComponent as NSString)
+            .appendingPathComponent(FilenameExtractor.extract(from: url))
+        downloadedSize = ""
+        totalSize = ""
+        expectedBytes = 0
+        progress = 0
+    }
+
     var fileExists: Bool { FileManager.default.fileExists(atPath: fullFilePath) }
 
     // Which controls apply, shared by the main window and the menu bar panel.

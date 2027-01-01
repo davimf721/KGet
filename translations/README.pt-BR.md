@@ -46,6 +46,35 @@ A maioria das ferramentas de download é simples demais (clones de wget com cone
 
 ---
 
+## Histórico de downloads
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../docs/downloads/history-dark.svg">
+  <img src="../docs/downloads/history-light.svg" width="100%" alt="Downloads do KGet desde março de 2025: total acumulado no crates.io do KGet e do KelpsGet, o nome antigo, e downloads de cada release no GitHub">
+</picture>
+
+Agora no crates.io: [![Downloads do KGet no crates.io](https://img.shields.io/crates/d/Kget?label=KGet&color=257de0)](https://crates.io/crates/Kget)
+[![Downloads do KelpsGet no crates.io](https://img.shields.io/crates/d/kelpsget?label=KelpsGet&color=f47230)](https://crates.io/crates/kelpsget)
+
+<details>
+<summary>O que é contado</summary>
+
+- **Downloads, não pessoas:** uma pessoa pode baixar várias vezes, e espelhos e robôs também contam.
+- **crates.io:** o KGet se chamava KelpsGet até maio de 2025, e cada nome tem a sua contagem lá.
+  [Mês a mês](../docs/downloads/crates-io.csv).
+- **GitHub:** programas baixados das [releases](https://github.com/davimf721/KGet/releases). O GitHub guarda só o total de
+  cada arquivo, então não há histórico por data. Ficam de fora os checksums, os manifestos de pacotes e, a partir da
+  1.9.1, os arquivos que os testes do próprio projeto baixam (a maior parte dos programas de Windows e Linux): o GitHub
+  conta os testes e as pessoas juntos. [Cada release, com a contagem completa do GitHub](../docs/downloads/github-releases.csv).
+- **Fora da conta:** o Homebrew compila o KGet a partir do código-fonte, que o GitHub não conta. O Scoop baixa os
+  programas de Windows acima.
+
+A imagem é atualizada toda semana.
+
+</details>
+
+---
+
 ## Recursos
 
 ### Protocolos de Download
@@ -773,6 +802,7 @@ cargo fuzz run url                  # fuzzing (cargo-fuzz, nightly; veja fuzz/)
 - [Arquitetura](../docs/ARCHITECTURE.md)
 - [crates.io](https://crates.io/crates/Kget)
 - [Contribuindo](../CONTRIBUTING.md)
+- [Política de privacidade (em inglês)](../PRIVACY.md)
 
 ## Comunidade
 

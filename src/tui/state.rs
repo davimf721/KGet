@@ -309,7 +309,12 @@ impl App {
             if let Some(old) = self.jobs.iter().find(|j| j.id == row.id) {
                 row.status = old.status.clone();
                 row.files = old.files.clone();
-                row.path = row.path.clone().or_else(|| old.path.clone());
+                // Not of an earlier run: a job that runs again has no file
+                // yet (a live stream that was paused and resumed).
+                let again = matches!(row.state, DownloadState::Queued | DownloadState::Running);
+                if !again {
+                    row.path = row.path.clone().or_else(|| old.path.clone());
+                }
                 row.torrent = row.torrent.clone().or_else(|| old.torrent.clone());
             }
         }
@@ -336,6 +341,11 @@ impl App {
                 if state == DownloadState::Running {
                     row.error = None;
                     row.speed_bps = 0;
+                    // Of an earlier run, if the job was resumed: the file,
+                    // and its name, which the row had taken.
+                    if row.path.take().is_some() {
+                        row.name = display_name(&row.url);
+                    }
                 }
                 if state.is_finished() {
                     row.speed_bps = 0;
@@ -1079,6 +1089,63 @@ pub(crate) mod tests {
 
         app.apply(JobEvent::Removed { id: 1 });
         assert!(app.jobs.is_empty());
+    }
+
+    /// A live stream that is paused closes its recording, and the row shows
+    /// it. Resumed, the job records into another file: the row forgets the
+    /// earlier one, from the event and from a snapshot alike.
+    #[test]
+    fn a_resumed_job_forgets_the_file_of_its_earlier_run() {
+        let state = |state| JobEvent::State {
+            id: 1,
+            state,
+            error: None,
+        };
+        let recorded = |path: &str| {
+            dl(
+                1,
+                JsonEvent::Saved {
+                    path: path.into(),
+                    bytes: 7,
+                    kept_existing: None,
+                },
+            )
+        };
+        let mut app = App::new("test");
+        let mut info = info(1, "https://example.com/live", DownloadState::Running);
+        app.sync(std::slice::from_ref(&info));
+        app.apply(recorded("/tmp/dl/live 17_21_05.mp4"));
+        app.apply(state(DownloadState::Paused));
+        assert_eq!(
+            app.jobs[0].path.as_deref(),
+            Some("/tmp/dl/live 17_21_05.mp4")
+        );
+        // A snapshot of the paused job that has no path keeps what is known.
+        info.state = DownloadState::Paused;
+        app.sync(std::slice::from_ref(&info));
+        assert_eq!(
+            app.jobs[0].path.as_deref(),
+            Some("/tmp/dl/live 17_21_05.mp4")
+        );
+
+        // The row has the name of the file from the event, not from snapshots.
+        app.apply(recorded("/tmp/dl/live 17_21_05.mp4"));
+        assert_eq!(app.jobs[0].name, "live 17_21_05.mp4");
+        app.apply(state(DownloadState::Running));
+        assert_eq!(app.jobs[0].path, None);
+        // The name is the one of the job again, not of the first recording.
+        assert_eq!(app.jobs[0].name, display_name("https://example.com/live"));
+
+        // The same when the row only learns of the new run from a snapshot.
+        app.apply(recorded("/tmp/dl/live 17_21_05.mp4"));
+        info.state = DownloadState::Running;
+        app.sync(std::slice::from_ref(&info));
+        assert_eq!(app.jobs[0].path, None);
+        app.apply(recorded("/tmp/dl/live 17_22_40.mp4"));
+        assert_eq!(
+            app.jobs[0].path.as_deref(),
+            Some("/tmp/dl/live 17_22_40.mp4")
+        );
     }
 
     #[test]

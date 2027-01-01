@@ -1,0 +1,120 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 640" width="900" height="640" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif">
+<text x="20.0" y="48.0" font-size="42" fill="#efefef" text-anchor="start" font-weight="600">5,645</text>
+<text x="20.0" y="74.0" font-size="16" fill="#9198a1" text-anchor="start">downloads by 2026-12-31</text>
+<text x="300.0" y="48.0" font-size="32" fill="#efefef" text-anchor="start" font-weight="600">1,045</text>
+<rect x="300" y="62" width="13" height="13" rx="3" fill="#338ced"/>
+<text x="320.0" y="74.0" font-size="16" fill="#9198a1" text-anchor="start">KGet, crates.io</text>
+<text x="490.0" y="48.0" font-size="32" fill="#efefef" text-anchor="start" font-weight="600">3,063</text>
+<rect x="490" y="62" width="13" height="13" rx="3" fill="#e76624"/>
+<text x="510.0" y="74.0" font-size="16" fill="#9198a1" text-anchor="start">KelpsGet, crates.io</text>
+<text x="710.0" y="48.0" font-size="32" fill="#efefef" text-anchor="start" font-weight="600">1,537</text>
+<rect x="710" y="62" width="13" height="13" rx="3" fill="#00a888"/>
+<text x="730.0" y="74.0" font-size="16" fill="#9198a1" text-anchor="start">GitHub releases</text>
+<text x="20.0" y="128.0" font-size="18" fill="#efefef" text-anchor="start" font-weight="600">KGet on crates.io, running total</text>
+<path d="M64 330.0h370" stroke="#30363d"/>
+<text x="56.0" y="335.0" font-size="14" fill="#9198a1" text-anchor="end">0</text>
+<path d="M64 287.5h370" stroke="#30363d"/>
+<text x="56.0" y="292.5" font-size="14" fill="#9198a1" text-anchor="end">1,000</text>
+<path d="M64 245.0h370" stroke="#30363d"/>
+<text x="56.0" y="250.0" font-size="14" fill="#9198a1" text-anchor="end">2,000</text>
+<path d="M64 202.5h370" stroke="#30363d"/>
+<text x="56.0" y="207.5" font-size="14" fill="#9198a1" text-anchor="end">3,000</text>
+<path d="M64 160.0h370" stroke="#30363d"/>
+<text x="56.0" y="165.0" font-size="14" fill="#9198a1" text-anchor="end">4,000</text>
+<path d="M64 330L80.8 330.0L97.6 330.0L114.5 323.9L131.3 318.9L148.1 314.9L164.9 310.9L181.7 307.2L198.5 303.4L215.4 303.3L232.2 301.2L249.0 300.5L265.8 299.8L282.6 298.5L299.5 297.7L316.3 294.8L333.1 293.8L349.9 292.2L366.7 291.2L383.5 290.2L400.4 288.6L417.2 287.5L434.0 285.3V330Z" fill="#338ced" fill-opacity=".2"/>
+<path d="M64 330L80.8 330.0L97.6 330.0L114.5 323.9L131.3 318.9L148.1 314.9L164.9 310.9L181.7 307.2L198.5 303.4L215.4 303.3L232.2 301.2L249.0 300.5L265.8 299.8L282.6 298.5L299.5 297.7L316.3 294.8L333.1 293.8L349.9 292.2L366.7 291.2L383.5 290.2L400.4 288.6L417.2 287.5L434.0 285.3" fill="none" stroke="#338ced" stroke-width="2.5" stroke-linejoin="round"/>
+<text x="64.0" y="352.0" font-size="14" fill="#9198a1" text-anchor="middle">Mar 2025</text>
+<text x="148.1" y="352.0" font-size="14" fill="#9198a1" text-anchor="middle">Aug 2025</text>
+<text x="232.2" y="352.0" font-size="14" fill="#9198a1" text-anchor="middle">Jan 2026</text>
+<text x="316.3" y="352.0" font-size="14" fill="#9198a1" text-anchor="middle">Jun 2026</text>
+<text x="400.4" y="352.0" font-size="14" fill="#9198a1" text-anchor="middle">Nov 2026</text>
+<text x="466.0" y="128.0" font-size="18" fill="#efefef" text-anchor="start" font-weight="600">KelpsGet (old name), running total</text>
+<path d="M510 330.0h370" stroke="#30363d"/>
+<text x="502.0" y="335.0" font-size="14" fill="#9198a1" text-anchor="end">0</text>
+<path d="M510 287.5h370" stroke="#30363d"/>
+<text x="502.0" y="292.5" font-size="14" fill="#9198a1" text-anchor="end">1,000</text>
+<path d="M510 245.0h370" stroke="#30363d"/>
+<text x="502.0" y="250.0" font-size="14" fill="#9198a1" text-anchor="end">2,000</text>
+<path d="M510 202.5h370" stroke="#30363d"/>
+<text x="502.0" y="207.5" font-size="14" fill="#9198a1" text-anchor="end">3,000</text>
+<path d="M510 160.0h370" stroke="#30363d"/>
+<text x="502.0" y="165.0" font-size="14" fill="#9198a1" text-anchor="end">4,000</text>
+<path d="M510 330L526.8 295.0L543.6 280.8L560.5 256.1L577.3 244.1L594.1 230.7L610.9 219.5L627.7 210.5L644.5 202.1L661.4 202.1L678.2 201.6L695.0 200.7L711.8 200.6L728.6 200.3L745.5 200.2L762.3 200.2L779.1 199.9L795.9 199.4L812.7 199.1L829.5 198.9L846.4 198.9L863.2 198.7L880.0 198.7V330Z" fill="#e76624" fill-opacity=".2"/>
+<path d="M510 330L526.8 295.0L543.6 280.8L560.5 256.1L577.3 244.1L594.1 230.7L610.9 219.5L627.7 210.5L644.5 202.1L661.4 202.1L678.2 201.6L695.0 200.7L711.8 200.6L728.6 200.3L745.5 200.2L762.3 200.2L779.1 199.9L795.9 199.4L812.7 199.1L829.5 198.9L846.4 198.9L863.2 198.7L880.0 198.7" fill="none" stroke="#e76624" stroke-width="2.5" stroke-linejoin="round"/>
+<text x="510.0" y="352.0" font-size="14" fill="#9198a1" text-anchor="middle">Mar 2025</text>
+<text x="594.1" y="352.0" font-size="14" fill="#9198a1" text-anchor="middle">Aug 2025</text>
+<text x="678.2" y="352.0" font-size="14" fill="#9198a1" text-anchor="middle">Jan 2026</text>
+<text x="762.3" y="352.0" font-size="14" fill="#9198a1" text-anchor="middle">Jun 2026</text>
+<text x="846.4" y="352.0" font-size="14" fill="#9198a1" text-anchor="middle">Nov 2026</text>
+<text x="20.0" y="396.0" font-size="18" fill="#efefef" text-anchor="start" font-weight="600">GitHub, downloads of each release</text>
+<path d="M20.0 580v-5.0q0 -4.0 4.0 -4.0h23.4q4.0 0 4.0 4.0v5.0z" fill="#00a888"/>
+<text x="35.7" y="564.0" font-size="14" fill="#efefef" text-anchor="middle">25</text>
+<text x="40.7" y="598.0" font-size="14" fill="#9198a1" text-anchor="end" transform="rotate(-45 40.7 598)">beta</text>
+<path d="M57.4 580v-5.4q0 -4.0 4.0 -4.0h23.4q4.0 0 4.0 4.0v5.4z" fill="#00a888"/>
+<text x="73.1" y="563.6" font-size="14" fill="#efefef" text-anchor="middle">26</text>
+<text x="78.1" y="598.0" font-size="14" fill="#9198a1" text-anchor="end" transform="rotate(-45 78.1 598)">0.1.2</text>
+<path d="M94.8 580v-6.8q0 -4.0 4.0 -4.0h23.4q4.0 0 4.0 4.0v6.8z" fill="#00a888"/>
+<text x="110.5" y="562.2" font-size="14" fill="#efefef" text-anchor="middle">30</text>
+<text x="115.5" y="598.0" font-size="14" fill="#9198a1" text-anchor="end" transform="rotate(-45 115.5 598)">0.1.3</text>
+<path d="M132.2 580v-3.2q0 -4.0 4.0 -4.0h23.4q4.0 0 4.0 4.0v3.2z" fill="#00a888"/>
+<text x="147.9" y="565.8" font-size="14" fill="#efefef" text-anchor="middle">20</text>
+<text x="152.9" y="598.0" font-size="14" fill="#9198a1" text-anchor="end" transform="rotate(-45 152.9 598)">0.1.4</text>
+<path d="M169.6 580v-7.5q0 -4.0 4.0 -4.0h23.4q4.0 0 4.0 4.0v7.5z" fill="#00a888"/>
+<text x="185.3" y="561.5" font-size="14" fill="#efefef" text-anchor="middle">32</text>
+<text x="190.3" y="598.0" font-size="14" fill="#9198a1" text-anchor="end" transform="rotate(-45 190.3 598)">1.5.0</text>
+<path d="M207.0 580v0.0q0 -3.2 3.2 -3.2h24.9q3.2 0 3.2 3.2v0.0z" fill="#00a888"/>
+<text x="222.7" y="569.8" font-size="14" fill="#efefef" text-anchor="middle">9</text>
+<text x="227.7" y="598.0" font-size="14" fill="#9198a1" text-anchor="end" transform="rotate(-45 227.7 598)">1.5.1</text>
+<path d="M244.3 580v0.0q0 -3.2 3.2 -3.2h24.9q3.2 0 3.2 3.2v0.0z" fill="#00a888"/>
+<text x="260.0" y="569.8" font-size="14" fill="#efefef" text-anchor="middle">9</text>
+<text x="265.0" y="598.0" font-size="14" fill="#9198a1" text-anchor="end" transform="rotate(-45 265.0 598)">1.5.2</text>
+<path d="M281.7 580v-7.9q0 -4.0 4.0 -4.0h23.4q4.0 0 4.0 4.0v7.9z" fill="#00a888"/>
+<text x="297.4" y="561.1" font-size="14" fill="#efefef" text-anchor="middle">33</text>
+<text x="302.4" y="598.0" font-size="14" fill="#9198a1" text-anchor="end" transform="rotate(-45 302.4 598)">1.5.3</text>
+<path d="M319.1 580v-1.4q0 -4.0 4.0 -4.0h23.4q4.0 0 4.0 4.0v1.4z" fill="#00a888"/>
+<text x="334.8" y="567.6" font-size="14" fill="#efefef" text-anchor="middle">15</text>
+<text x="339.8" y="598.0" font-size="14" fill="#9198a1" text-anchor="end" transform="rotate(-45 339.8 598)">1.5.4</text>
+<path d="M356.5 580v-3.9q0 -4.0 4.0 -4.0h23.4q4.0 0 4.0 4.0v3.9z" fill="#00a888"/>
+<text x="372.2" y="565.1" font-size="14" fill="#efefef" text-anchor="middle">22</text>
+<text x="377.2" y="598.0" font-size="14" fill="#9198a1" text-anchor="end" transform="rotate(-45 377.2 598)">1.6.0</text>
+<path d="M393.9 580v-6.4q0 -4.0 4.0 -4.0h23.4q4.0 0 4.0 4.0v6.4z" fill="#00a888"/>
+<text x="409.6" y="562.6" font-size="14" fill="#efefef" text-anchor="middle">29</text>
+<text x="414.6" y="598.0" font-size="14" fill="#9198a1" text-anchor="end" transform="rotate(-45 414.6 598)">1.6.1</text>
+<path d="M431.3 580v-9.3q0 -4.0 4.0 -4.0h23.4q4.0 0 4.0 4.0v9.3z" fill="#00a888"/>
+<text x="447.0" y="559.7" font-size="14" fill="#efefef" text-anchor="middle">37</text>
+<text x="452.0" y="598.0" font-size="14" fill="#9198a1" text-anchor="end" transform="rotate(-45 452.0 598)">1.6.2</text>
+<path d="M468.7 580v-22.3q0 -4.0 4.0 -4.0h23.4q4.0 0 4.0 4.0v22.3z" fill="#00a888"/>
+<text x="484.4" y="546.7" font-size="14" fill="#efefef" text-anchor="middle">73</text>
+<text x="489.4" y="598.0" font-size="14" fill="#9198a1" text-anchor="end" transform="rotate(-45 489.4 598)">1.6.3</text>
+<path d="M506.1 580v-146.0q0 -4.0 4.0 -4.0h23.4q4.0 0 4.0 4.0v146.0z" fill="#00a888"/>
+<text x="521.8" y="423.0" font-size="14" fill="#efefef" text-anchor="middle">417</text>
+<text x="526.8" y="598.0" font-size="14" fill="#9198a1" text-anchor="end" transform="rotate(-45 526.8 598)">1.7.0</text>
+<path d="M543.5 580v-13.3q0 -4.0 4.0 -4.0h23.4q4.0 0 4.0 4.0v13.3z" fill="#00a888"/>
+<text x="559.2" y="555.7" font-size="14" fill="#efefef" text-anchor="middle">48</text>
+<text x="564.2" y="598.0" font-size="14" fill="#9198a1" text-anchor="end" transform="rotate(-45 564.2 598)">1.7.1</text>
+<path d="M580.9 580v-113.3q0 -4.0 4.0 -4.0h23.4q4.0 0 4.0 4.0v113.3z" fill="#00a888"/>
+<text x="596.6" y="455.7" font-size="14" fill="#efefef" text-anchor="middle">326</text>
+<text x="601.6" y="598.0" font-size="14" fill="#9198a1" text-anchor="end" transform="rotate(-45 601.6 598)">1.8.0</text>
+<path d="M618.3 580v-8.2q0 -4.0 4.0 -4.0h23.4q4.0 0 4.0 4.0v8.2z" fill="#00a888"/>
+<text x="634.0" y="560.8" font-size="14" fill="#efefef" text-anchor="middle">34</text>
+<text x="639.0" y="598.0" font-size="14" fill="#9198a1" text-anchor="end" transform="rotate(-45 639.0 598)">1.8.1</text>
+<path d="M655.7 580v-4.6q0 -4.0 4.0 -4.0h23.4q4.0 0 4.0 4.0v4.6z" fill="#00a888"/>
+<text x="671.3" y="564.4" font-size="14" fill="#efefef" text-anchor="middle">24</text>
+<text x="676.3" y="598.0" font-size="14" fill="#9198a1" text-anchor="end" transform="rotate(-45 676.3 598)">1.8.2</text>
+<path d="M693.0 580v-20.1q0 -4.0 4.0 -4.0h23.4q4.0 0 4.0 4.0v20.1z" fill="#00a888"/>
+<text x="708.7" y="548.9" font-size="14" fill="#efefef" text-anchor="middle">67</text>
+<text x="713.7" y="598.0" font-size="14" fill="#9198a1" text-anchor="end" transform="rotate(-45 713.7 598)">1.9.0</text>
+<path d="M730.4 580v-22.6q0 -4.0 4.0 -4.0h23.4q4.0 0 4.0 4.0v22.6z" fill="#00a888"/>
+<text x="746.1" y="546.4" font-size="14" fill="#efefef" text-anchor="middle">74</text>
+<text x="751.1" y="598.0" font-size="14" fill="#9198a1" text-anchor="end" transform="rotate(-45 751.1 598)">1.9.1</text>
+<path d="M767.8 580v-7.9q0 -4.0 4.0 -4.0h23.4q4.0 0 4.0 4.0v7.9z" fill="#00a888"/>
+<text x="783.5" y="561.1" font-size="14" fill="#efefef" text-anchor="middle">33</text>
+<text x="788.5" y="598.0" font-size="14" fill="#9198a1" text-anchor="end" transform="rotate(-45 788.5 598)">1.9.2</text>
+<path d="M805.2 580v-17.9q0 -4.0 4.0 -4.0h23.4q4.0 0 4.0 4.0v17.9z" fill="#00a888"/>
+<text x="820.9" y="551.1" font-size="14" fill="#efefef" text-anchor="middle">61</text>
+<text x="825.9" y="598.0" font-size="14" fill="#9198a1" text-anchor="end" transform="rotate(-45 825.9 598)">1.9.3</text>
+<path d="M842.6 580v-29.5q0 -4.0 4.0 -4.0h23.4q4.0 0 4.0 4.0v29.5z" fill="#00a888"/>
+<text x="858.3" y="539.5" font-size="14" fill="#efefef" text-anchor="middle">93</text>
+<text x="863.3" y="598.0" font-size="14" fill="#9198a1" text-anchor="end" transform="rotate(-45 863.3 598)">1.10.0</text>
+<path d="M20 580H880" stroke="#30363d"/>
+</svg>

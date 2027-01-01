@@ -22,7 +22,10 @@ use tempfile::TempDir;
 /// again as the "ffmpeg", which keeps the same output, and waits for it.
 /// With a file named `stubborn` in the folder, neither stops when asked to
 /// (`SIGINT`). With `apart`, only the "ffmpeg" does not, and it holds no
-/// output of yt-dlp; with `errors`, it holds the error output alone.
+/// output of yt-dlp; with `errors`, it holds the error output alone. With
+/// `closes`, the "yt-dlp" does as the real one with a live stream: once its
+/// ffmpeg stopped, it gives the recording its final name and says so.
+/// Its arguments are left in the file `args`.
 const FAKE: &str = r#"
 use std::io::Write;
 use std::path::PathBuf;
@@ -35,12 +38,13 @@ unsafe extern "C" {
 
 fn stay(dir: &PathBuf, ffmpeg: bool) {
     let only_ffmpeg = dir.join("apart").exists() || dir.join("errors").exists();
+    let closes = !ffmpeg && dir.join("closes").exists();
     #[cfg(unix)]
-    if dir.join("stubborn").exists() || (ffmpeg && only_ffmpeg) {
+    if dir.join("stubborn").exists() || (ffmpeg && only_ffmpeg) || closes {
         // SIGINT (2) is ignored (SIG_IGN is 1).
         unsafe { signal(2, 1) };
     }
-    let _ = (dir, ffmpeg, only_ffmpeg);
+    let _ = (dir, ffmpeg, only_ffmpeg, closes);
 }
 
 fn main() {
@@ -52,6 +56,12 @@ fn main() {
     if args.first().map(String::as_str) == Some("as-ffmpeg") {
         let dir = PathBuf::from(&args[1]);
         stay(&dir, true);
+        // What a program ignores is ignored by the ones it starts: with
+        // `closes`, the "ffmpeg" stops when asked (SIG_DFL is 0).
+        #[cfg(unix)]
+        if dir.join("closes").exists() {
+            unsafe { signal(2, 0) };
+        }
         for beat in 0..300 {
             std::fs::write(dir.join("beat"), beat.to_string()).unwrap();
             // What ffmpeg writes goes where yt-dlp's output goes.
@@ -62,6 +72,7 @@ fn main() {
     }
     let template = args.iter().position(|a| a == "-o").map(|i| &args[i + 1]).unwrap();
     let dir = PathBuf::from(template).parent().unwrap().to_path_buf();
+    std::fs::write(dir.join("args"), args.join("\n")).unwrap();
     stay(&dir, false);
     let itself = std::env::current_exe().unwrap();
     let mut ffmpeg = Command::new(itself);
@@ -75,6 +86,11 @@ fn main() {
     let mut ffmpeg = ffmpeg.spawn().unwrap();
     println!("KGETPROG 5.0%|1.00MiB/s|00:30");
     let _ = ffmpeg.wait();
+    if dir.join("closes").exists() {
+        let recording = dir.join("recording.mp4");
+        std::fs::write(&recording, "video").unwrap();
+        println!("KGETSAVED {}", recording.display());
+    }
 }
 "#;
 
@@ -160,7 +176,76 @@ fn stopped(case: &str, kind: &str, stop: impl FnOnce(&JobManager, u64)) -> Downl
     let then = beat(dir.path());
     std::thread::sleep(Duration::from_millis(1500));
     assert_eq!(beat(dir.path()), then, "{case}: the ffmpeg is still alive");
+    the_name_of_a_live_recording_has_its_second(dir.path());
     state
+}
+
+/// A live stream that is paused closes its recording: the run is in the
+/// history with that file, which can be opened, and the job is paused.
+#[cfg(unix)]
+fn a_paused_recording_is_in_the_history() {
+    use kget::queue::{DownloadHistory, EntryStatus, HistoryQuery};
+    let dir = TempDir::new().unwrap();
+    std::fs::write(dir.path().join("closes"), "").unwrap();
+    let m = manager();
+    m.set_record_history(true);
+    let mut job = DownloadJob::new("https://www.youtube.com/watch?v=bbbbbbbbbbb");
+    job.output = Some(dir.path().to_string_lossy().into_owned());
+    let id = m.submit(job);
+    let alive = wait_for(Duration::from_secs(60), || {
+        beat(dir.path()).filter(|n| *n >= 3)
+    });
+    assert!(alive.is_some(), "the fake ffmpeg never started");
+    m.pause(id).unwrap();
+    let state = wait_for(Duration::from_secs(15), || {
+        let state = m.get(id)?.state;
+        (state != DownloadState::Running).then_some(state)
+    });
+    assert_eq!(state, Some(DownloadState::Paused));
+
+    // The job has the file, as the queue and the apps show it.
+    let info = m.get(id).unwrap();
+    let recording = dir.path().join("recording.mp4");
+    assert_eq!(
+        info.path.as_deref().map(Path::new),
+        Some(recording.as_path())
+    );
+    // Without `kept_existing`: no client may delete the recording for the
+    // job, which records into another file when it is resumed.
+    assert_eq!((info.progress.bytes, info.kept_existing), (5, None));
+
+    let runs = wait_for(Duration::from_secs(5), || {
+        let query = HistoryQuery::new().status(EntryStatus::Cancelled);
+        Some(DownloadHistory::query(&query).unwrap()).filter(|runs| !runs.is_empty())
+    })
+    .expect("the paused run is not in the history");
+    let names: Vec<_> = runs.iter().map(|e| e.filename.as_str()).collect();
+    assert_eq!(names, ["recording.mp4"]);
+    assert_eq!(runs[0].bytes_total, Some(5));
+}
+
+/// Each recording of a live stream gets a file of its own: yt-dlp is asked
+/// for a name with the date and time to the second, for a live stream alone,
+/// and all of it from one reading of the clock.
+fn the_name_of_a_live_recording_has_its_second(dir: &Path) {
+    let args = std::fs::read_to_string(dir.join("args")).unwrap();
+    let args: Vec<&str> = args.lines().collect();
+    let after = |flag: &str| args[args.iter().position(|a| *a == flag).unwrap() + 1];
+    let (from, to) = after("--parse-metadata").split_once(':').unwrap();
+    assert_eq!(to, "(?s)^live(?P<kget_name>.+)$");
+    let stamp = from
+        .strip_prefix("%(is_live&live|)s%(fulltitle)s ")
+        .unwrap();
+    let digits: String = stamp
+        .chars()
+        .map(|c| if c.is_ascii_digit() { '0' } else { c })
+        .collect();
+    assert_eq!(digits, "0000-00-00 00_00_00", "{stamp}");
+    assert!(
+        after("-o").ends_with("%(kget_name,title)s.%(ext)s"),
+        "{}",
+        after("-o")
+    );
 }
 
 /// One test, one case after the other: `kill_running` stops every program
@@ -183,6 +268,9 @@ fn stopping_a_video_stops_the_ffmpeg_that_ytdlp_started() {
             assert_eq!(cancelled, DownloadState::Cancelled, "{kind}");
         }
     }
+
+    #[cfg(unix)]
+    a_paused_recording_is_in_the_history();
 
     // KGet quits (a second Ctrl+C, the end of the daemon, the app closed).
     let quit = stopped("quit", "stubborn", |_, _| kget::process::kill_running());
