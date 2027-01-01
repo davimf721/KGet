@@ -345,6 +345,36 @@ fn parse_errors_keep_the_session_alive() {
     assert!(lines[3]["result"]["tools"].is_array());
 }
 
+/// `"0"` as text is not "wait forever": it used to be read as "not given",
+/// and the download started with the default time.
+#[test]
+fn a_torrent_time_of_the_wrong_type_is_an_error() {
+    let env = Env::new();
+    let mut s = Session::start(&env);
+    let url = "http://127.0.0.1:9/a.iso";
+    let wrong = [
+        ("torrent_stall_timeout_secs", json!("0")),
+        ("torrent_stall_timeout_secs", json!(-5)),
+        ("seed_time_secs", json!("3600")),
+        ("seed_time_secs", json!(1.5)),
+    ];
+    for (id, (key, value)) in (20..).zip(wrong) {
+        let r = s.tool(
+            id,
+            "download",
+            json!({"url": url, "wait": false, key: value}),
+        );
+        assert_eq!(r["result"]["isError"], true, "{key}: {r}");
+        let text = r["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains(key), "{text}");
+    }
+    let list = s.tool(30, "list_downloads", json!({}));
+    assert!(
+        list.to_string().contains("0 download job(s)"),
+        "nothing was queued: {list}"
+    );
+}
+
 #[test]
 fn scheduling_without_a_daemon_is_refused() {
     // `--no-daemon`: the queue lives in this process and would vanish with

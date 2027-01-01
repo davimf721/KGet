@@ -315,6 +315,20 @@ fn str_arg<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
         .filter(|s| !s.trim().is_empty())
 }
 
+/// A whole number of seconds, or nothing when `key` is not given (or is
+/// `null`). A value of another type is an error: read as "not given", it
+/// would start the download with the default and say nothing.
+fn secs_arg(args: &Value, key: &str) -> Result<Option<u64>, RpcError> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v.as_u64().map(Some).ok_or_else(|| {
+            RpcError::invalid_params(format!(
+                "'{key}' must be a whole number of seconds (0 or more), not {v}"
+            ))
+        }),
+    }
+}
+
 fn job_id(args: &Value) -> Result<u64, RpcError> {
     args.get("id")
         .and_then(Value::as_u64)
@@ -440,10 +454,8 @@ fn download(ctx: &ToolContext, args: &Value) -> Result<ToolResult, RpcError> {
         select: str_arg(args, "select").map(str::to_string),
         select_glob: str_list_arg(args, "select_glob")?,
         seed_ratio: args.get("seed_ratio").and_then(Value::as_f64),
-        seed_time_secs: args.get("seed_time_secs").and_then(Value::as_u64),
-        torrent_stall_timeout_secs: args
-            .get("torrent_stall_timeout_secs")
-            .and_then(Value::as_u64),
+        seed_time_secs: secs_arg(args, "seed_time_secs")?,
+        torrent_stall_timeout_secs: secs_arg(args, "torrent_stall_timeout_secs")?,
         scheduled_at: match str_arg(args, "start_at") {
             Some(at) => Some(
                 crate::runner::parse_start_time(at)
@@ -826,6 +838,20 @@ fn config(ctx: &ToolContext) -> Result<ToolResult, RpcError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn seconds_are_a_whole_number_or_an_error() {
+        let args = json!({ "a": 0, "b": 90, "c": null });
+        assert_eq!(secs_arg(&args, "a").unwrap(), Some(0));
+        assert_eq!(secs_arg(&args, "b").unwrap(), Some(90));
+        assert_eq!(secs_arg(&args, "c").unwrap(), None);
+        assert_eq!(secs_arg(&args, "missing").unwrap(), None);
+        for wrong in [json!("0"), json!(-1), json!(1.5), json!(true), json!([60])] {
+            let e = secs_arg(&json!({ "a": wrong }), "a").unwrap_err();
+            assert_eq!(e.code, crate::daemon::protocol::codes::INVALID_PARAMS);
+            assert!(e.message.contains("'a'"), "{}", e.message);
+        }
+    }
 
     /// The archive chooses the names: they must not fill the agent's context.
     #[test]
