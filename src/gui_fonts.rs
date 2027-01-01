@@ -221,25 +221,49 @@ mod tests {
         let ctx = egui::Context::default();
         let _ = ctx.run(Default::default(), |_| {});
         let mut missing = Vec::new();
-        for (file, code) in [
+        let screens = [
             ("gui.rs", include_str!("gui.rs")),
             ("gui_history.rs", include_str!("gui_history.rs")),
             ("gui_login.rs", include_str!("gui_login.rs")),
             ("gui_pattern.rs", include_str!("gui_pattern.rs")),
+            ("gui_privacy.rs", include_str!("gui_privacy.rs")),
             ("gui_rules.rs", include_str!("gui_rules.rs")),
+            ("gui_saved.rs", include_str!("gui_saved.rs")),
             ("gui_settings.rs", include_str!("gui_settings.rs")),
             ("gui_torrent.rs", include_str!("gui_torrent.rs")),
+            ("gui_tray.rs", include_str!("gui_tray.rs")),
             ("gui_update.rs", include_str!("gui_update.rs")),
             ("gui_when_done.rs", include_str!("gui_when_done.rs")),
             ("gui_zip.rs", include_str!("gui_zip.rs")),
-        ] {
+        ];
+        // A new screen has to come into the list. This file draws no text.
+        let mut listed: Vec<_> = screens.iter().map(|(file, _)| file.to_string()).collect();
+        listed.push("gui_fonts.rs".into());
+        listed.sort();
+        let src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut there: Vec<_> = std::fs::read_dir(src)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|f| f.starts_with("gui") && f.ends_with(".rs"))
+            .collect();
+        there.sort();
+        assert_eq!(listed, there, "the list of screens in this test");
+        for (file, code) in screens {
             // Git may check the files out with CRLF on Windows.
             let code = code.replace("\r\n", "\n");
             let code = code.split("#[cfg(test)]\nmod tests").next().unwrap();
+            // The arrow that `action_text` takes away is never drawn.
+            let code = code.replace("strip_prefix(\"→ \")", "");
             for c in code.chars().filter(|c| !c.is_ascii()) {
                 if !draws(&ctx, &c.to_string()) {
                     missing.push((file, c));
                 }
+            }
+        }
+        // In the errors of the library, which the window shows as they are.
+        for c in ['–', '—', '…'] {
+            if !draws(&ctx, &c.to_string()) {
+                missing.push(("library", c));
             }
         }
         assert!(missing.is_empty(), "{missing:?}");

@@ -20,6 +20,7 @@ Everyone else whose work is in KGet, most recent first.
 
 - Automatic `Referer` for servers that reject downloads without one ([#13](https://github.com/davimf721/KGet/pull/13))
 - URL patterns such as `[01-10]` and `{us,eu}`, with `--glob` ([#14](https://github.com/davimf721/KGet/pull/14))
+- Verification of a resumed download: the last bytes of the `.part` are downloaded again and compared ([#15](https://github.com/davimf721/KGet/pull/15))
 - `--preview-zip`, which lists the files of a remote ZIP without downloading it ([#16](https://github.com/davimf721/KGet/pull/16))
 - Video and audio detection in the browser extension ([#19](https://github.com/davimf721/KGet/pull/19))
 - `--remux`, which copies a media file into another container without re-encoding ([#17](https://github.com/davimf721/KGet/pull/17))

@@ -55,7 +55,7 @@ and `xdg-utils` (opening files and folders).
 
 ## The main window
 
-<!-- SCREENSHOT: desktop-sidebar.png: the sidebar with the filters, Rules & Tags, Settings and the queue status at the bottom -->
+<img src="images/desktop-sidebar.png" alt="The sidebar: the filters with their counts, Rules &amp; Tags, Settings and the queue status" width="180">
 
 The sidebar on the left has:
 
@@ -80,6 +80,8 @@ When a newer KGet is out, the status bar also shows a notice, "KGet 1.10.0 is av
   for permission or your password. Downloads that run in the app stop, and **Resume** continues them; a daemon is
   started again with its queue. If the update fails, the old version opens and says why. When something else has to
   update KGet, such as the AUR or `cargo install`, the button is **How to Update** and shows the command.
+  Installed with the Windows `.msi` or winget, KGet does not update while another `kget` of the same installation is
+  open, and the window lists what to close. The browser extension does not get in the way.
 - **×** hides the notice until the next start.
 
 The text of the notice is a link to the release page, with what is new. Nothing is downloaded before you click
@@ -143,7 +145,7 @@ The patterns were contributed by [yehia2amer](https://github.com/yehia2amer)
 
 ## Download cards
 
-<!-- SCREENSHOT: desktop-cards.png: cards in several states (downloading with the speed graph, completed with SHA256, failed with its error) -->
+![Download cards: downloading with the speed graph, completed with its SHA256, failed with its error, and paused](images/desktop-cards.png)
 
 Each download is a card with its name, its type (TORRENT, ISO, TURBO), its state and its link. A running download
 shows the progress bar, the percent, a small speed graph, the speed and the time left. The buttons depend on the
@@ -170,7 +172,7 @@ the `.kget` state of a turbo download) instead of starting over.
 queue until then. A scheduled download that comes back [after a restart](#unfinished-downloads-after-a-restart) is
 Paused: Resume keeps its start time if it is still to come.
 
-<!-- SCREENSHOT: desktop-bandwidth.png: the bottom of the sidebar with a limit, its profile and the Metered network switch -->
+<img src="images/desktop-bandwidth.png" alt="The bottom of the sidebar: a 2.0 MB/s limit from the Daytime profile, when it changes, and the Metered network switch" width="180">
 
 The bottom of the sidebar shows the speed limit in force: "No speed limit", "Limit 2.0 MB/s" with the time-of-day
 profile in force, and when it changes next. In metered mode it says "Metered network: 256 KB/s" or "Metered
@@ -186,7 +188,7 @@ network: downloads paused". The profiles and the metered settings live in the `b
 On Windows, and on Linux desktops with a tray, KGet puts an icon in the system tray. Its menu shows how many
 downloads are active and has **Open KGet**, **Pause All** and **Quit KGet**; a left click opens the window.
 
-<!-- SCREENSHOT: desktop-tray.png: the tray menu with the active count, Open KGet, Pause All and Quit KGet -->
+![The tray menu on Xfce: 2 active downloads, Open KGet, Pause All and Quit KGet](images/desktop-tray.png)
 
 Closing the window then keeps KGet running in the tray, and downloads continue (a notification says so the first
 time). **Quit KGet** ends the app. When downloads run in the app and some are running or queued, the app asks first,
@@ -199,7 +201,7 @@ The app shows a system notification when a download completes or fails.
 
 ## History
 
-<!-- SCREENSHOT: desktop-history.png: the history with the search field and More Filters open -->
+![The history with the search field and the extra filters open](images/desktop-history.png)
 
 **History**, in the sidebar, lists the recorded downloads, newest first, with the filters of `kget --history`. Times
 are those of your computer's clock. It shows at most 500 at once and says "(first 500 shown)" when more match.
@@ -230,7 +232,7 @@ too. Only that piece takes disk space on file systems with sparse files (APFS, e
 on another file system or make room for it. You can delete the files you did not select once the download and any
 seeding are done: that shared piece is needed to seed or check the torrent again.
 
-<!-- SCREENSHOT: desktop-torrent-files.png: the Choose Files window with some files ticked -->
+![The Choose Files window with some of the torrent's files ticked](images/desktop-torrent-files.png)
 
 A running torrent's card shows its peers, upload speed and ratio. **Swarm** opens the details (**Hide Swarm**
 closes them): peers, seeders and leechers, speeds, downloaded and uploaded, ratio, seeding time, files and tracker.
@@ -244,7 +246,7 @@ offline), or a peer is connected but sends nothing. KGet connects again by itsel
 **Rules & Tags** shows and changes the smart rules, as `kget --rules` does. They sort downloads into folders and
 tag them by domain, extension, category, protocol, MIME type, URL pattern or size.
 
-<!-- SCREENSHOT: desktop-rules.png: the rules list and the New rule form -->
+![The rules list and the New rule form](images/desktop-rules.png)
 
 - **Organize downloads** turns the rules on or off; **Built-in rules** turns on the rules that come with KGet,
   which are listed under yours and apply after them.
@@ -273,7 +275,7 @@ command.
 
 ## Settings
 
-<!-- SCREENSHOT: desktop-settings.png: the Settings tab -->
+![The Settings tab](images/desktop-settings.png)
 
 **Settings** holds settings the command line saves with `kget --save-config`, and two of the app's own:
 
@@ -304,7 +306,7 @@ When a server refuses the login (or asks for one), the download fails and a **Lo
 name and password and press **Log In**, and the download starts again with them. The card's **Log In** button opens
 the window again.
 
-<!-- SCREENSHOT: desktop-login.png: the Log In window with a user name filled in and the keychain box -->
+![The Log In window with a user name filled in and the keychain box](images/desktop-login.png)
 
 - **Save the password in the system keychain** saves it (Windows Credential Manager, or the Secret Service on
   Linux) once the server accepts it. It uses the same entry as `kget --credentials add`, such as
@@ -351,7 +353,7 @@ Without the daemon, downloads run in the app ("Downloads run in this app") and s
 
 ## When the queue finishes
 
-<!-- SCREENSHOT: desktop-when-done.png: the When the queue finishes window with Shut down chosen, and the countdown with Cancel -->
+![The When the queue finishes window with Shut down chosen, and the countdown with Cancel](images/desktop-when-done.png)
 
 With the daemon, the bottom of the sidebar says what the daemon does once no download is left queued, scheduled,
 running or paused: "When done: nothing", "When done: shut down (once)". **Change** opens the **When the queue

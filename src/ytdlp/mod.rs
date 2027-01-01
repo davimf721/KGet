@@ -11,8 +11,11 @@
 //! 1. `KGET_YTDLP_PATH` (explicit path, highest priority)
 //! 2. `ytdlp_path` in `config.json`
 //! 3. every directory of `PATH`
-//! 4. `/opt/homebrew/bin`, `/usr/local/bin`, `/opt/local/bin`,
-//!    `~/.local/bin` and `~/Library/Python/*/bin`
+//! 4. on macOS and Linux: `/opt/homebrew/bin`, `/usr/local/bin`,
+//!    `/opt/local/bin`, `~/.local/bin` and `~/Library/Python/*/bin`;
+//!    on Windows: the folders of winget, Scoop, Chocolatey, pipx and
+//!    `pip --user`, because an app that was open during the installation
+//!    keeps the old `PATH`
 //!
 //! The search runs no external process and its result is cached.
 //!
@@ -43,6 +46,7 @@ const CANDIDATES: &[&str] = if cfg!(windows) {
     &["yt-dlp", "youtube-dl"]
 };
 
+#[cfg(not(windows))]
 const FALLBACK_DIRS: &[&str] = &["/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin"];
 
 /// Known video platform URL patterns.
@@ -85,23 +89,95 @@ fn is_executable(p: &Path) -> bool {
     }
 }
 
+/// Common install locations outside `PATH`.
+#[cfg(not(windows))]
+fn fallback_dirs() -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = FALLBACK_DIRS.iter().map(PathBuf::from).collect();
+    if let Some(home) = dirs::home_dir() {
+        // pipx / pip --user (Linux and macOS)
+        out.push(home.join(".local/bin"));
+        // pip --user on macOS: ~/Library/Python/3.x/bin
+        out.extend(subdirs(&home.join("Library/Python")).map(|d| d.join("bin")));
+    }
+    out
+}
+
+/// Common install locations outside `PATH`.
+#[cfg(windows)]
+fn fallback_dirs() -> Vec<PathBuf> {
+    windows_fallback_dirs(dirs::home_dir(), |name| {
+        std::env::var_os(name)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    })
+}
+
+/// The Windows install locations, with the home folder and the environment
+/// passed in.
+///
+/// A folder directly under `C:\ProgramData` is never guessed: any user of the
+/// computer can create one there and put a program in it. The shared folders
+/// of Scoop and Chocolatey count only when their variables name them.
+#[cfg(windows)]
+fn windows_fallback_dirs(
+    home: Option<PathBuf>,
+    var: impl Fn(&str) -> Option<PathBuf>,
+) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Some(local) = var("LOCALAPPDATA") {
+        let winget = local.join("Microsoft").join("WinGet");
+        out.push(winget.join("Links"));
+        // Where winget may not create links, the program stays in its package
+        // folder: yt-dlp.yt-dlp_*\yt-dlp.exe, yt-dlp.FFmpeg_*\ffmpeg-*\bin.
+        for package in subdirs(&winget.join("Packages")) {
+            let ours = package
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with("yt-dlp."));
+            if ours {
+                out.extend(subdirs(&package).map(|d| d.join("bin")));
+                out.push(package);
+            }
+        }
+    }
+    if let Some(files) = var("ProgramFiles") {
+        out.push(files.join("WinGet").join("Links"));
+    }
+    if let Some(scoop) = var("SCOOP").or_else(|| home.as_ref().map(|h| h.join("scoop"))) {
+        out.push(scoop.join("shims"));
+    }
+    if let Some(scoop) = var("SCOOP_GLOBAL") {
+        out.push(scoop.join("shims"));
+    }
+    if let Some(choco) = var("ChocolateyInstall") {
+        out.push(choco.join("bin"));
+    }
+    if let Some(home) = home {
+        // pipx
+        out.push(home.join(".local").join("bin"));
+    }
+    if let Some(roaming) = var("APPDATA") {
+        // pip --user: %APPDATA%\Python\Python3xx\Scripts
+        out.extend(subdirs(&roaming.join("Python")).map(|d| d.join("Scripts")));
+    }
+    out
+}
+
+/// The entries of `dir`; none if it cannot be read.
+fn subdirs(dir: &Path) -> impl Iterator<Item = PathBuf> {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+}
+
 /// Directories searched, in order: `PATH`, then common install locations.
 pub fn ytdlp_search_dirs() -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = std::env::var_os("PATH")
         .map(|p| std::env::split_paths(&p).collect())
         .unwrap_or_default();
 
-    out.extend(FALLBACK_DIRS.iter().map(PathBuf::from));
-    if let Some(home) = dirs::home_dir() {
-        // pipx / pip --user (Linux and macOS)
-        out.push(home.join(".local/bin"));
-        // pip --user on macOS: ~/Library/Python/3.x/bin
-        if let Ok(rd) = std::fs::read_dir(home.join("Library/Python")) {
-            for e in rd.flatten() {
-                out.push(e.path().join("bin"));
-            }
-        }
-    }
+    out.extend(fallback_dirs());
     let mut seen = std::collections::HashSet::new();
     out.retain(|d| !d.as_os_str().is_empty() && seen.insert(d.clone()));
     out
@@ -224,19 +300,33 @@ pub fn ytdlp_binary() -> Option<String> {
     CACHE.get_or_init(locate_ytdlp).clone()
 }
 
+/// How to install yt-dlp on this platform.
+pub const YTDLP_INSTALL_HINT: &str = if cfg!(windows) {
+    "winget install yt-dlp.yt-dlp, or: scoop install yt-dlp"
+} else if cfg!(target_os = "macos") {
+    "brew install yt-dlp, or: pipx install yt-dlp"
+} else {
+    "pipx install yt-dlp, or your distribution's package manager"
+};
+
 /// Error message listing the searched locations and how to fix it.
 pub fn ytdlp_not_found_message() -> String {
-    let extra = [
-        "/opt/homebrew/bin",
-        "/usr/local/bin",
-        "/opt/local/bin",
-        "~/.local/bin",
-    ];
+    let (searched, example) = if cfg!(windows) {
+        (
+            " the folders of winget, Scoop, Chocolatey, pipx and pip",
+            r"C:\path\to\yt-dlp.exe",
+        )
+    } else {
+        (
+            ": /opt/homebrew/bin, /usr/local/bin, /opt/local/bin, ~/.local/bin",
+            "/path/to/yt-dlp",
+        )
+    };
     format!(
-        "yt-dlp not found. Searched PATH and: {}\n\
-         Install with: brew install yt-dlp  (or: pipx install yt-dlp)\n\
-         Or set {YTDLP_PATH_ENV}=/path/to/yt-dlp",
-        extra.join(", ")
+        "yt-dlp not found. Searched PATH and{searched}\n\
+         Install with: {YTDLP_INSTALL_HINT}\n\
+         Or set {YTDLP_PATH_ENV}={example}\n\
+         If KGet was already open, restart it afterwards."
     )
 }
 
@@ -384,11 +474,38 @@ pub fn parse_ytdlp_line(line: &str) -> VideoEvent {
     VideoEvent::Log(line.to_string())
 }
 
+/// How long yt-dlp and its ffmpeg have to stop by themselves when a download
+/// is cancelled, before they are stopped at once.
+const STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The name of the file: the title, and for a live stream the field that
+/// [`live_name`] makes.
+const OUTPUT_TEMPLATE: &str = "%(kget_name,title)s.%(ext)s";
+
+/// The `--parse-metadata` argument that, for a live stream alone, sets the
+/// field `kget_name` to the title with the date and time `now`, to the second.
+///
+/// yt-dlp puts the date and the minute in the title of a live stream, and
+/// takes a file that already has the name for the whole video: a stream that
+/// was paused and recorded again in the same minute ended as complete, with
+/// the first recording alone. With the second, each recording has a file of
+/// its own. The whole date and time come from this one reading of the clock
+/// (the plain title is `fulltitle`): a minute from yt-dlp and a second read
+/// later could name two recordings alike at the turn of a minute.
+fn live_name(now: chrono::DateTime<chrono::Local>) -> String {
+    let stamp = now.format("%Y-%m-%d %H_%M_%S");
+    format!("%(is_live&live|)s%(fulltitle)s {stamp}:(?s)^live(?P<kget_name>.+)$")
+}
+
 /// Download a video URL using yt-dlp and return the path of the saved file.
 ///
 /// stdout is parsed into [`VideoEvent`]s; stderr is drained on a separate
 /// thread (so yt-dlp can never block on a full pipe) and its last error line
 /// is included in the returned error.
+///
+/// yt-dlp runs in a process group of its own (a Job Object on Windows), so a
+/// Ctrl+C in the terminal does not reach it: a program that wants to stop it
+/// uses [`download_video_with_cancel`].
 pub fn download_video<F>(
     url: &str,
     output_dir: &str,
@@ -401,8 +518,8 @@ where
     download_video_with_cancel(url, output_dir, quality, None, on_event)
 }
 
-/// Like [`download_video`]; setting `cancel` to `true` kills yt-dlp and
-/// returns [`KgetError::Cancelled`](crate::KgetError::Cancelled).
+/// Like [`download_video`]; setting `cancel` to `true` stops yt-dlp, with
+/// the ffmpeg it started, and returns [`KgetError::Cancelled`](crate::KgetError::Cancelled).
 pub fn download_video_with_cancel<F>(
     url: &str,
     output_dir: &str,
@@ -417,7 +534,7 @@ where
     let bin = ytdlp_binary().ok_or_else(ytdlp_not_found_message)?;
     let output_dir = crate::utils::expand_tilde(output_dir);
     std::fs::create_dir_all(&output_dir)?;
-    let template = Path::new(&output_dir).join("%(title)s.%(ext)s");
+    let template = Path::new(&output_dir).join(OUTPUT_TEMPLATE);
 
     let ffmpeg = ffmpeg_binary();
     let format = if ffmpeg.is_some() {
@@ -430,6 +547,8 @@ where
     let mut cmd = Command::new(&bin);
     cmd.arg("-f")
         .arg(format)
+        .arg("--parse-metadata")
+        .arg(live_name(chrono::Local::now()))
         .arg("-o")
         .arg(&template)
         .arg("--no-playlist")
@@ -456,11 +575,16 @@ where
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("Failed to start {bin}: {e}"))?;
+    // In a tree of its own: yt-dlp downloads some videos through ffmpeg (a
+    // live stream, for one), and that ffmpeg holds the same output pipes.
+    let (mut child, started) =
+        crate::process::spawn(&mut cmd).map_err(|e| format!("Failed to start {bin}: {e}"))?;
 
     let stderr = child.stderr.take().ok_or("yt-dlp stderr unavailable")?;
+    // Each is set when that output ended: nothing that holds it is left.
+    let out_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let err_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let ended = err_done.clone();
     let stderr_tail = std::thread::spawn(move || {
         let mut tail = VecDeque::with_capacity(20);
         for line in BufReader::new(stderr).lines().map_while(Result::ok) {
@@ -469,26 +593,43 @@ where
             }
             tail.push_back(line);
         }
+        ended.store(true, Ordering::Relaxed);
         tail.into_iter().collect::<Vec<_>>().join("\n")
     });
 
     let stdout = child.stdout.take();
+    // Stop yt-dlp, with the ffmpeg it started, when the download is cancelled
+    // (Ctrl+C, Pause in the app). Stopping yt-dlp alone left ffmpeg
+    // downloading, and the reading below waited for it to end.
     let child = std::sync::Arc::new(std::sync::Mutex::new(child));
-    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    // Kill yt-dlp when the download is cancelled (Ctrl+C, Pause in the app).
+    // Kept until the end also when nothing can cancel: KGet stops it when
+    // it quits (`process::kill_running`).
+    let started = std::sync::Arc::new(started);
     let watcher = cancel.clone().map(|cancel| {
-        let child = child.clone();
-        let done = done.clone();
+        let (out_done, err_done) = (out_done.clone(), err_done.clone());
+        let (child, started) = (child.clone(), started.clone());
         std::thread::spawn(move || {
-            while !done.load(Ordering::Relaxed) {
-                if cancel.load(Ordering::Relaxed) {
-                    if let Ok(mut c) = child.lock() {
-                        let _ = c.kill();
-                    }
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(200));
+            let is = |flag: &std::sync::atomic::AtomicBool| flag.load(Ordering::Relaxed);
+            while !is(&out_done) && !is(&cancel) {
+                std::thread::sleep(std::time::Duration::from_millis(100));
             }
+            if !is(&cancel) {
+                return;
+            }
+            // First as Ctrl+C in a terminal does, so that ffmpeg closes its
+            // file: for as long as one of the outputs is held by somebody.
+            if started.interrupt() {
+                let asked = std::time::Instant::now();
+                while !(is(&out_done) && is(&err_done)) && asked.elapsed() < STOP_GRACE {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            }
+            // Then at once, always: a program that holds neither output may
+            // be left, and one that ignored the request. yt-dlp is only
+            // waited for after this thread ends, so the tree is still its own.
+            started.kill();
+            // Where the tree could not be made, yt-dlp at least.
+            let _ = crate::guard::lock(&child).kill();
         })
     });
 
@@ -502,16 +643,16 @@ where
             on_event(ev);
         }
     }
-
-    let status = child
-        .lock()
-        .map_err(|_| "yt-dlp process lock poisoned")?
-        .wait()
-        .map_err(|e| format!("yt-dlp process error: {e}"))?;
-    done.store(true, Ordering::Relaxed);
+    // After the watcher: once yt-dlp is waited for, the number of its tree
+    // can belong to another program.
+    out_done.store(true, Ordering::Relaxed);
     if let Some(w) = watcher {
         let _ = w.join();
     }
+    let status = crate::guard::lock(&child)
+        .wait()
+        .map_err(|e| format!("yt-dlp process error: {e}"))?;
+    drop(started);
     let err_tail = stderr_tail.join().unwrap_or_default();
     if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
         return Err(Box::new(crate::KgetError::Cancelled));
@@ -546,6 +687,29 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The date and time of a live recording's name are one reading of
+    /// the clock: the minute cannot be of one moment and the second of
+    /// another, which named two recordings alike at the turn of a minute.
+    #[test]
+    fn the_name_of_a_live_recording_is_one_reading_of_the_clock() {
+        use chrono::TimeZone;
+        let at = |h, m, s| {
+            chrono::Local
+                .with_ymd_and_hms(2026, 12, 31, h, m, s)
+                .unwrap()
+        };
+        let name = live_name(at(17, 21, 59));
+        let (from, to) = name.split_once(':').unwrap();
+        assert_eq!(from, "%(is_live&live|)s%(fulltitle)s 2026-12-31 17_21_59");
+        assert_eq!(to, "(?s)^live(?P<kget_name>.+)$");
+        // A second later, in the next minute, and a minute earlier.
+        assert!(live_name(at(17, 22, 0)).contains(" 2026-12-31 17_22_00:"));
+        assert_ne!(live_name(at(17, 21, 0)), live_name(at(17, 22, 0)));
+        // The minute that yt-dlp puts in the title is not in the name.
+        assert!(!OUTPUT_TEMPLATE.contains("%(title)s%("));
+        assert!(OUTPUT_TEMPLATE.starts_with("%(kget_name,title)s"));
+    }
 
     #[test]
     fn parses_progress_and_saved_lines() {
@@ -623,6 +787,69 @@ mod tests {
             cfg!(target_os = "macos")
         );
         assert_eq!(FFMPEG_INSTALL_HINT.contains("winget"), cfg!(windows));
+    }
+
+    #[test]
+    fn ytdlp_message_fits_the_platform() {
+        let msg = ytdlp_not_found_message();
+        assert!(msg.contains(YTDLP_INSTALL_HINT), "{msg}");
+        assert!(msg.contains(YTDLP_PATH_ENV), "{msg}");
+        assert_eq!(msg.contains("winget"), cfg!(windows), "{msg}");
+        assert_eq!(msg.contains("/opt/homebrew"), !cfg!(windows), "{msg}");
+        assert_eq!(msg.contains("brew install"), cfg!(target_os = "macos"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_install_folders() {
+        let tmp = tempfile::tempdir().unwrap();
+        let t = tmp.path();
+        let packages = t.join(r"local\Microsoft\WinGet\Packages");
+        let ytdlp = packages.join("yt-dlp.yt-dlp_Source");
+        let ffmpeg = packages.join(r"yt-dlp.FFmpeg_Source\ffmpeg-n8\bin");
+        let other = packages.join("Other.Tool_Source");
+        let pip = t.join(r"roaming\Python\Python313\Scripts");
+        for d in [&ytdlp, &ffmpeg, &other, &pip] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let base = |name: &str| match name {
+            "LOCALAPPDATA" => Some(t.join("local")),
+            "APPDATA" => Some(t.join("roaming")),
+            "ProgramFiles" => Some(t.join("files")),
+            "ProgramData" => Some(t.join("data")),
+            _ => None,
+        };
+        let home = t.join("home");
+
+        let dirs = windows_fallback_dirs(Some(home.clone()), base);
+        for d in [
+            t.join(r"local\Microsoft\WinGet\Links"),
+            ytdlp,
+            ffmpeg,
+            t.join(r"files\WinGet\Links"),
+            home.join(r"scoop\shims"),
+            home.join(r".local\bin"),
+            pip,
+        ] {
+            assert!(dirs.contains(&d), "{d:?} missing in {dirs:?}");
+        }
+        assert!(!dirs.contains(&other), "{dirs:?}");
+        // Any user can create folders in ProgramData: nothing is guessed there.
+        assert!(!dirs.iter().any(|d| d.starts_with(t.join("data"))));
+
+        // The variables of Scoop and Chocolatey say where they are.
+        let dirs = windows_fallback_dirs(Some(home.clone()), |name| match name {
+            "SCOOP" => Some(t.join("my-scoop")),
+            "SCOOP_GLOBAL" => Some(t.join("all-scoop")),
+            "ChocolateyInstall" => Some(t.join("choco")),
+            _ => base(name),
+        });
+        for d in [r"my-scoop\shims", r"all-scoop\shims", r"choco\bin"] {
+            assert!(dirs.contains(&t.join(d)), "{d} missing in {dirs:?}");
+        }
+        assert!(!dirs.contains(&home.join(r"scoop\shims")));
+
+        assert!(windows_fallback_dirs(None, |_| None).is_empty());
     }
 
     #[test]

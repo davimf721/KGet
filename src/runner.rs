@@ -129,6 +129,12 @@ pub struct DownloadJob {
     /// Torrent file selection and seeding limits
     #[serde(skip_serializing_if = "TorrentJobOptions::is_default")]
     pub torrent: TorrentJobOptions,
+    /// Torrent: seconds without a byte after which the download gives up
+    /// with the error `torrent_stalled` (`--torrent-stall-timeout`). `None`:
+    /// 10 minutes for a torrent that has nothing and 60 for one that has
+    /// some data. 0: it waits forever.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub torrent_stall_timeout_secs: Option<u64>,
     /// HTTP version of a turbo download (`--http-version`); `None` = the
     /// configuration's `optimization.http_version`, else auto
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -183,6 +189,7 @@ impl DownloadJob {
             duplicates: None,
             dedupe: false,
             torrent: TorrentJobOptions::default(),
+            torrent_stall_timeout_secs: None,
             http_version: None,
             auto_referer: None,
         }
@@ -435,6 +442,13 @@ pub(crate) fn run_job_with(
         Ok(()) => place(&mut job),
         Err(_) => None,
     };
+    // The queue did it when it placed the job.
+    if rule_check.is_ok()
+        && placed.is_none()
+        && let Some(file) = target_file(&job)
+    {
+        crate::place::recover(&file, None);
+    }
     if rule_check.is_ok()
         && placed.is_none()
         && needs_free_name(&job)
@@ -443,11 +457,6 @@ pub(crate) fn run_job_with(
         let free = utils::numbered_path(&file, Path::exists);
         job.output = Some(free.to_string_lossy().into_owned());
     }
-    let name = FinalName {
-        overwrite: job.overwrite == OverwritePolicy::Overwrite,
-        placed,
-        chosen: Arc::default(),
-    };
     let job = &job;
     let ctx = &ruled_ctx;
     if job.lost_link_secret() {
@@ -480,9 +489,25 @@ pub(crate) fn run_job_with(
             ctx
         }
     };
+    let name = FinalName {
+        overwrite: job.overwrite == OverwritePolicy::Overwrite,
+        placed,
+        checks: has_checksum(job).then(|| {
+            Arc::new(Checks {
+                job: job.clone(),
+                ctx: ctx.clone(),
+                reporter: reporter.clone(),
+                proto,
+                sha256: Mutex::default(),
+            })
+        }),
+        chosen: Arc::default(),
+    };
     let creds = Arc::new(credential_resolver(job, ctx, reporter));
     let started = std::time::Instant::now();
     let mut content_sha: Option<String> = None;
+    // The file that a job which did not complete left with its final name
+    let mut closed: Option<PathBuf> = None;
     let mut skipped = false;
     // `--no-clobber` kept an existing file: it was not downloaded, so it is
     // neither checked nor removed, and no checksum is claimed for it.
@@ -517,23 +542,40 @@ pub(crate) fn run_job_with(
             Ok(Outcome::Saved(Some(path)))
         }
         Ok(None) => {
-            let mut first = None;
-            let result = FirstFile::keep(job, proto).and_then(|file| {
-                first = file;
-                dispatch(
-                    job, ctx, reporter, proto, &creds, &mut kept, &mut first, &name, reserve,
-                )
-            });
-            let result = result.and_then(|outcome| {
+            let result = dispatch(job, ctx, reporter, proto, &creds, &mut kept, &name, reserve);
+            if result.is_err()
+                && let Some(path) = name.chosen()
+            {
+                // Saved, but its checksum could not be found; or a live
+                // stream that was stopped and closed its recording.
+                named(&path);
+                // The recording that a stopped live stream closed is the
+                // file of the job, as the one of a complete download is:
+                // the queue and the apps show it, with its size. Without
+                // `kept_existing`, which lets a client delete the file: the
+                // job goes on when it is resumed, into another file, and a
+                // client that still has this path would delete a recording
+                // that cannot be made again.
+                if proto == Protocol::Video
+                    && ctx.cancelled()
+                    && let Ok(meta) = std::fs::metadata(&path)
+                    && meta.is_file()
+                {
+                    reporter.emit(&JsonEvent::Saved {
+                        path: path.to_string_lossy().into_owned(),
+                        bytes: meta.len(),
+                        kept_existing: None,
+                    });
+                }
+                closed = Some(path);
+            }
+            result.and_then(|outcome| {
                 // Before `dedupe_after`, which may put a link to an older
                 // file in the place of the one this job downloaded.
                 if let Outcome::Saved(Some(path)) = &outcome {
                     existed = kept || untouched_since(path, job_started);
                     if !existed {
                         named(path);
-                    }
-                    if let Some(first) = &mut first {
-                        first.saved(path);
                     }
                 }
                 // Checksums and dedupe apply to single files, not hf:// directories.
@@ -553,18 +595,16 @@ pub(crate) fn run_job_with(
                     if kept {
                         note_kept(job, reporter, path);
                     } else {
-                        let verified =
-                            post_verify(job, ctx, reporter, proto, path, first.is_some())?;
+                        let verified = match name.checked() {
+                            Some(sha256) => sha256,
+                            None => verify_saved(job, ctx, reporter, proto, path)?,
+                        };
                         checked = has_checksum(job);
                         content_sha = dedupe_after(job, reporter, path, verified);
                     }
                 }
                 Ok(outcome)
-            });
-            if let (Ok(_), Some(first)) = (&result, first) {
-                first.discard();
-            }
-            result
+            })
         }
     };
     // Offer to save / save accepted passwords once the progress output is done.
@@ -583,6 +623,7 @@ pub(crate) fn run_job_with(
             FileCheck {
                 sha256: content_sha,
                 checked,
+                closed: closed.filter(|_| proto == Protocol::Video),
             },
         );
     }
@@ -684,6 +725,8 @@ pub fn error_code(e: &(dyn Error + Send + Sync + 'static), cancelled: bool) -> (
     match e.downcast_ref::<KgetError>() {
         Some(k) => (k.code(), k.is_retryable(&[408, 429, 500, 502, 503, 504])),
         None if cancelled => ("cancelled".into(), false),
+        // Its peers may be back later.
+        None if e.is::<crate::torrent::Stalled>() => ("torrent_stalled".into(), true),
         None => ("error".into(), true),
     }
 }
@@ -743,6 +786,8 @@ struct FileCheck {
     sha256: Option<String>,
     /// A checksum asked for was checked.
     checked: bool,
+    /// The recording that a live stream closed when it was stopped
+    closed: Option<PathBuf>,
 }
 
 /// History entry for a finished job (best-effort; never fails the download).
@@ -789,7 +834,13 @@ fn record_history(
             (EntryStatus::Completed, None)
         }
         Ok(Outcome::HandedOff) => (EntryStatus::HandedOff, None),
-        Err(_) if cancelled => (EntryStatus::Cancelled, None),
+        Err(_) if cancelled => {
+            // The stopped recording of a live stream is a file to open.
+            if let Some(p) = check.closed.as_deref().filter(|p| p.is_file()) {
+                entry.set_saved_file(p);
+            }
+            (EntryStatus::Cancelled, None)
+        }
         Err(e) => (EntryStatus::Failed, Some(e.to_string())),
     };
     // Duration (and so the average speed) includes checksum verification.
@@ -814,102 +865,6 @@ fn record_history(
 /// `--sha256`, `--checksum` or `--checksum-url` was given.
 fn has_checksum(job: &DownloadJob) -> bool {
     job.sha256.is_some() || job.checksum.is_some() || job.checksum_url.is_some()
-}
-
-/// The file a job replaces, kept under a second name while its checksum can
-/// still fail: [`post_verify`] runs once the new file is in its place.
-/// Dropped, it brings the first file back, unless another program put a file
-/// there in the meantime.
-struct FirstFile {
-    file: PathBuf,
-    kept: PathBuf,
-    /// The [`file_mark`](crate::jobs::file_mark) of the file this job put
-    /// there
-    new: Option<String>,
-}
-
-impl FirstFile {
-    /// `None` when `job` replaces nothing or its engine checks the file
-    /// before it takes the place of the first one.
-    fn keep(job: &DownloadJob, proto: Protocol) -> Result<Option<Self>, BoxError> {
-        match target_file(job) {
-            Some(file) if Self::needed(job, proto) => Self::keep_file(file),
-            _ => Ok(None),
-        }
-    }
-
-    fn needed(job: &DownloadJob, proto: Protocol) -> bool {
-        let checked_later = job.checksum.is_some()
-            || job.checksum_url.is_some()
-            || (job.sha256.is_some() && !engine_checks_sha256(proto));
-        checked_later && job.overwrite == OverwritePolicy::Overwrite
-    }
-
-    fn keep_file(file: PathBuf) -> Result<Option<Self>, BoxError> {
-        Self::link(file).map_err(|e| format!("Cannot keep the existing file: {e}").into())
-    }
-
-    fn link(file: PathBuf) -> std::io::Result<Option<Self>> {
-        // Short, as `<name>.old` could be too long for the file system.
-        let name = file.file_name().unwrap_or_default().to_string_lossy();
-        let id = hex::encode(&<sha2::Sha256 as sha2::Digest>::digest(name.as_bytes())[..6]);
-        let kept = file.with_file_name(format!(".kget-{id}.old"));
-        // Left by a KGet that was killed. The file may have changed since, and
-        // nothing tells which one is good: keep both.
-        if kept.is_file() {
-            if !file.exists() {
-                std::fs::rename(&kept, &file)?;
-            } else if same_content(&kept, &file)? {
-                std::fs::remove_file(&kept)?;
-            } else {
-                std::fs::rename(&kept, utils::numbered_path(&file, Path::exists))?;
-            }
-        }
-        if !file.is_file() {
-            return Ok(None);
-        }
-        crate::dedupe::link_or_copy(&file, &kept)?;
-        Ok(Some(Self {
-            file,
-            kept,
-            new: None,
-        }))
-    }
-
-    /// The job saved its file as `path`, not checked yet.
-    fn saved(&mut self, path: &Path) {
-        if path == self.file {
-            self.new = crate::jobs::file_mark(path);
-        }
-    }
-
-    /// The new file is good.
-    fn discard(self) {
-        let _ = std::fs::remove_file(&self.kept);
-    }
-}
-
-fn same_content(a: &Path, b: &Path) -> std::io::Result<bool> {
-    if std::fs::metadata(a)?.len() != std::fs::metadata(b)?.len() {
-        return Ok(false);
-    }
-    let hash = |p| compute_checksum(p, &ChecksumAlgorithm::Sha256);
-    match (hash(a), hash(b)) {
-        (Ok(a), Ok(b)) => Ok(a == b),
-        (Err(e), _) | (_, Err(e)) => Err(std::io::Error::other(e.to_string())),
-    }
-}
-
-impl Drop for FirstFile {
-    fn drop(&mut self) {
-        let there = crate::jobs::file_mark(&self.file);
-        if there.is_none_or(|there| crate::jobs::is_marked(&there, self.new.as_deref())) {
-            let _ = std::fs::rename(&self.kept, &self.file);
-        } else {
-            // The first file itself, or one of another program.
-            let _ = std::fs::remove_file(&self.kept);
-        }
-    }
 }
 
 /// `path` was last modified more than two seconds before `since`, so it
@@ -941,7 +896,7 @@ fn note_kept(job: &DownloadJob, reporter: &Reporter, path: &Path) {
 /// Whether `proto`'s engine already compared the file with `--sha256`
 /// (and failed on a mismatch): the HTTP engine, which WebDAV and Hugging
 /// Face files also go through. Any other protocol (FTP, SFTP, video,
-/// Ollama...) is checked by [`post_verify`].
+/// Ollama...) is checked by [`verify`].
 fn engine_checks_sha256(proto: Protocol) -> bool {
     matches!(
         proto,
@@ -953,32 +908,22 @@ fn engine_checks_sha256(proto: Protocol) -> bool {
 /// `--sha256` when the engine did not check it ([`engine_checks_sha256`]).
 /// Returns the file's SHA-256 only when it was computed (here or by the
 /// engine), never a value that was only typed in.
-fn post_verify(
+///
+/// `file` has the data and `path` is its final name: the single-file engines
+/// are checked before the file gets it ([`FinalName::save`]).
+fn verify(
     job: &DownloadJob,
     ctx: &RunContext,
     reporter: &Reporter,
     proto: Protocol,
+    file: &Path,
     path: &Path,
-    replaces: bool,
 ) -> Result<Option<String>, BoxError> {
     let mut expected = job.checksum.clone();
     if expected.is_none()
         && let Some(sidecar) = &job.checksum_url
     {
-        // Without its checksum the file may still be good, and large: it is
-        // kept, unless there was one before it, and the error says so.
-        let found = sidecar_checksum(job, ctx, sidecar, path).map_err(|e| {
-            let state = if replaces {
-                "The file that was there before is back; the downloaded one was not checked and is gone".into()
-            } else {
-                format!("The downloaded file was kept, but NOT checked: {}", path.display())
-            };
-            match e {
-                KgetError::SidecarError(m) => KgetError::SidecarError(format!("{m}. {state}")),
-                KgetError::Network(m) => KgetError::Network(format!("{m}. {state}")),
-                e => e,
-            }
-        })?;
+        let found = sidecar_checksum(job, ctx, sidecar, path)?;
         expected = Some(found);
     }
     let typed_sha256 = job.sha256.as_ref().map(|h| h.trim().to_ascii_lowercase());
@@ -1005,11 +950,69 @@ fn post_verify(
     }
     let mut sha256 = typed_sha256.filter(|_| engine_checks_sha256(proto));
     for (algo, want) in checks {
-        if let Some(got) = verify_one(reporter, path, algo, &want)? {
+        if let Some(got) = verify_one(reporter, file, algo, &want)? {
             sha256 = Some(got);
         }
     }
     Ok(sha256)
+}
+
+/// [`verify`] for a file that already has its final name, as the engine gave
+/// it: it is removed on a mismatch, unless another program changed it.
+fn verify_saved(
+    job: &DownloadJob,
+    ctx: &RunContext,
+    reporter: &Reporter,
+    proto: Protocol,
+    path: &Path,
+) -> Result<Option<String>, BoxError> {
+    let mark = crate::jobs::file_mark(path);
+    #[cfg(test)]
+    crate::place::tests::act(crate::place::tests::Moment::Checking, path);
+    verify(job, ctx, reporter, proto, path, path).map_err(|e| {
+        if is_mismatch(&e) {
+            let _ = crate::place::remove_marked(path, mark.as_deref());
+            return e;
+        }
+        with_state(e, &not_checked(path))
+    })
+}
+
+fn is_mismatch(e: &BoxError) -> bool {
+    matches!(
+        e.downcast_ref::<KgetError>(),
+        Some(KgetError::ChecksumMismatch { .. })
+    )
+}
+
+fn not_checked(path: &Path) -> String {
+    format!(
+        "The downloaded file was kept, but NOT checked: {}",
+        path.display()
+    )
+}
+
+/// The checksum could not be found: say what became of the file.
+fn with_state(e: BoxError, state: &str) -> BoxError {
+    match e.downcast::<KgetError>() {
+        Ok(e) => match *e {
+            KgetError::SidecarError(m) => KgetError::SidecarError(format!("{m}. {state}")),
+            KgetError::Network(m) => KgetError::Network(format!("{m}. {state}")),
+            e => e,
+        }
+        .into(),
+        Err(e) => e,
+    }
+}
+
+/// The checksums a job asked for, compared before the file has its name.
+struct Checks {
+    job: DownloadJob,
+    ctx: RunContext,
+    reporter: Reporter,
+    proto: Protocol,
+    /// Set once they are right, with the SHA-256 if it was computed
+    sha256: Mutex<Option<Option<String>>>,
 }
 
 /// The checksum that the file at the URL `sidecar` gives for `path`.
@@ -1043,8 +1046,8 @@ fn sidecar_checksum(
         })
 }
 
-/// Compute `algo` of `path` and compare it with `want`; a mismatch removes
-/// the file and fails. Returns the hash when it is a SHA-256.
+/// Compute `algo` of `path` and compare it with `want`; a mismatch
+/// fails. Returns the hash when it is a SHA-256.
 fn verify_one(
     reporter: &Reporter,
     path: &Path,
@@ -1069,7 +1072,6 @@ fn verify_one(
             ok,
         });
     } else {
-        let _ = std::fs::remove_file(path);
         return Err(Box::new(KgetError::ChecksumMismatch {
             algorithm: algo.name().into(),
             expected: want,
@@ -1117,7 +1119,6 @@ fn dispatch(
     proto: Protocol,
     creds: &Arc<CredentialResolver>,
     kept: &mut bool,
-    first: &mut Option<FirstFile>,
     name: &FinalName,
     reserve: &dyn Fn(&Path) -> PathBuf,
 ) -> Result<Outcome, BoxError> {
@@ -1128,17 +1129,12 @@ fn dispatch(
     let jsonl = reporter.jsonl();
     let quiet = reporter.quiet || jsonl;
     let status = event_status(reporter);
-    // HTTP and WebDAV. The server may choose another name than the one
-    // `first` is for.
-    let mut on_name = |path: &Path, step: NameStep| {
-        if step == NameStep::Start {
+    // HTTP and WebDAV
+    let mut on_name = |path: &Path, step: NameStep<'_>| {
+        let NameStep::Save(part) = step else {
             return Ok(reserve(path));
-        }
-        let path = name.choose(path);
-        if FirstFile::needed(job, proto) && first.as_ref().is_none_or(|f| f.file != path) {
-            *first = FirstFile::keep_file(path.clone())?;
-        }
-        Ok(path)
+        };
+        name.save(part, path)
     };
 
     match proto {
@@ -1190,6 +1186,9 @@ fn dispatch(
                 &job.quality,
                 cancel,
                 |ev| match ev {
+                    // Known also when the download is stopped: a live stream
+                    // that is asked to stop closes its file with this name.
+                    VideoEvent::Saved(path) if name.noted(&path) => {}
                     VideoEvent::Progress(p) if jsonl => {
                         let mut e = crate::guard::lock(&meter).progress(0, None);
                         if let JsonEvent::Progress {
@@ -1398,23 +1397,26 @@ fn dispatch(
                     sink(&JsonEvent::TorrentStats(Box::new(stats)));
                 }) as crate::torrent::StatsCb
             });
-            let outcome = crate::torrent::download_torrent(
-                &job.url,
-                &output_dir,
-                quiet,
-                config.proxy.clone(),
-                optimizer,
-                callbacks,
-                TorrentOptions {
-                    config: config.torrent.clone(),
-                    cancel: Some(ctx.cancel.clone()),
-                    on_files,
-                    on_file_progress,
-                    on_stats,
-                    selection: job.torrent.select.clone(),
-                    seed: job.torrent.seed_limits(&config.torrent),
-                },
-            )?;
+            let patience = job.torrent_stall_timeout_secs;
+            let outcome = crate::torrent::with_stall_timeout(patience, || {
+                crate::torrent::download_torrent(
+                    &job.url,
+                    &output_dir,
+                    quiet,
+                    config.proxy.clone(),
+                    optimizer,
+                    callbacks,
+                    TorrentOptions {
+                        config: config.torrent.clone(),
+                        cancel: Some(ctx.cancel.clone()),
+                        on_files,
+                        on_file_progress,
+                        on_stats,
+                        selection: job.torrent.select.clone(),
+                        seed: job.torrent.seed_limits(&config.torrent),
+                    },
+                )
+            })?;
             Ok(match outcome {
                 TorrentOutcome::Downloaded => Outcome::Saved(None),
                 TorrentOutcome::HandedOff => Outcome::HandedOff,
@@ -1570,40 +1572,140 @@ pub(crate) struct Placed {
     pub(crate) asked: bool,
     /// Reserves a free name in the queue, next to the path it gets
     pub(crate) free: Arc<dyn Fn(&Path) -> PathBuf + Send + Sync>,
+    /// The `.part` is complete and about to get its name: the queue saves so
+    pub(crate) complete: Arc<dyn Fn(&Path) + Send + Sync>,
 }
 
-/// Asked by the engines for the final path right before a complete file takes
-/// it. Whatever happened since the job started, a file that the job may not
-/// replace stays, and the new one gets a free name.
+/// Gives the complete file of an engine its final name. Whatever happened
+/// since the job started, and even at that moment, a file that the job may
+/// not replace stays, and the new one gets a free name.
 #[derive(Clone)]
 pub(crate) struct FinalName {
     /// Without the queue: to replace the file is the policy
     overwrite: bool,
     placed: Option<Placed>,
-    /// The last answer
+    checks: Option<Arc<Checks>>,
+    /// The name the file got
     chosen: Arc<Mutex<Option<PathBuf>>>,
 }
 
 impl FinalName {
-    pub(crate) fn choose(&self, path: &Path) -> PathBuf {
-        let path = match crate::jobs::file_mark(path) {
-            Some(there) if !self.may_replace(path, &there) => match &self.placed {
-                Some(placed) => (placed.free)(path),
-                None => utils::numbered_path(path, |p| p.exists() || crate::jobs::has_part(p)),
-            },
-            _ => path.to_path_buf(),
+    /// Check the complete file `part` and move it to `path`, or to a free name
+    /// next to it. Returns the path it got. One with a wrong checksum is
+    /// removed, and the file at `path` is not touched.
+    pub(crate) fn save(&self, part: &Path, path: &Path) -> Result<PathBuf, BoxError> {
+        let state = crate::download::state_path_for(path);
+        let discard = || {
+            let _ = std::fs::remove_file(part);
+            let _ = std::fs::remove_file(&state);
         };
-        *self.chosen.lock().unwrap_or_else(|e| e.into_inner()) = Some(path.clone());
-        path
+        // Without its checksum the file may still be good, and large: it is
+        // kept, unless it would replace one, and the error says so.
+        let unchecked = match self.check(part, path) {
+            Err(e) if is_mismatch(&e) => {
+                discard();
+                return Err(e);
+            }
+            result => result.err(),
+        };
+        // Each time another program took the name first. No limit would be a
+        // loop without end on a disk that answers wrong.
+        for _ in 0..1_000 {
+            let there = Self::there(path);
+            let replace = there.as_ref().is_some_and(|m| self.may_replace(path, m));
+            if replace && let Some(e) = unchecked {
+                discard();
+                let state = "The file that was there before was not touched; the downloaded one was not checked and is gone";
+                return Err(with_state(e, state));
+            }
+            let to = match &there {
+                Some(_) if !replace => self.free(path),
+                _ => path.to_path_buf(),
+            };
+            if let Some(placed) = &self.placed {
+                (placed.complete)(part);
+            }
+            #[cfg(test)]
+            crate::place::tests::act(crate::place::tests::Moment::Chosen, &to);
+            let moved = match there.filter(|_| replace) {
+                // Asked for, whatever file is there.
+                _ if self.replaces_any(path) && unchecked.is_none() => {
+                    std::fs::rename(part, &to).map(|()| true)
+                }
+                Some(mark) => crate::place::replace_marked(part, &to, &mark),
+                None => match crate::place::rename_new(part, &to) {
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+                    done => done.map(|()| true),
+                },
+            };
+            if moved.map_err(|e| crate::download::not_moved(part, &to, &e))? {
+                *crate::guard::lock(&self.chosen) = Some(to.clone());
+                return match unchecked {
+                    Some(e) => {
+                        let _ = std::fs::remove_file(&state);
+                        Err(with_state(e, &not_checked(&to)))
+                    }
+                    None => Ok(to),
+                };
+            }
+        }
+        Err(format!("No free name next to {}", path.display()).into())
     }
 
-    fn may_replace(&self, path: &Path, there: &str) -> bool {
+    fn check(&self, part: &Path, path: &Path) -> Result<(), BoxError> {
+        if let Some(c) = &self.checks {
+            #[cfg(test)]
+            crate::place::tests::act(crate::place::tests::Moment::Checking, path);
+            let sha256 = verify(&c.job, &c.ctx, &c.reporter, c.proto, part, path)?;
+            *crate::guard::lock(&c.sha256) = Some(sha256);
+        }
+        Ok(())
+    }
+
+    /// `Some` once [`Self::save`] checked the file, with its SHA-256 if it was
+    /// computed.
+    fn checked(&self) -> Option<Option<String>> {
+        crate::guard::lock(&self.checks.as_ref()?.sha256).clone()
+    }
+
+    /// An engine that names its own file (yt-dlp) says the name it got.
+    /// Always false, for a `match` guard that only takes note.
+    fn noted(&self, path: &str) -> bool {
+        *crate::guard::lock(&self.chosen) = Some(PathBuf::from(path));
+        false
+    }
+
+    /// The path [`Self::save`] gave.
+    fn chosen(&self) -> Option<PathBuf> {
+        crate::guard::lock(&self.chosen).clone()
+    }
+
+    /// The mark of what has the name `path`. A link to a file that does not
+    /// exist has the name too.
+    fn there(path: &Path) -> Option<String> {
+        crate::jobs::file_mark(path)
+            .or_else(|| std::fs::symlink_metadata(path).ok().map(|_| String::new()))
+    }
+
+    fn free(&self, path: &Path) -> PathBuf {
+        match &self.placed {
+            Some(placed) => (placed.free)(path),
+            None => utils::numbered_path(path, |p| utils::is_taken(p) || crate::jobs::has_part(p)),
+        }
+    }
+
+    /// The job was asked to replace what is at `path`, whatever it is.
+    fn replaces_any(&self, path: &Path) -> bool {
         let Some(placed) = &self.placed else {
             return self.overwrite;
         };
         let key = |p: &Path| utils::name_key(Path::new(p.file_name().unwrap_or_default()));
-        crate::jobs::is_marked(there, placed.mark.as_deref())
-            || (placed.asked && key(path) != key(&placed.file))
+        placed.asked && key(path) != key(&placed.file)
+    }
+
+    fn may_replace(&self, path: &Path, there: &str) -> bool {
+        let own = self.placed.as_ref().and_then(|p| p.mark.as_deref());
+        crate::jobs::is_marked(there, own) || self.replaces_any(path)
     }
 
     /// The path the engine was told to use, else `path`.
@@ -2386,49 +2488,32 @@ pub fn wait_until(time: &str, quiet: bool) -> Result<(), BoxError> {
 mod tests {
     use super::*;
 
-    /// A KGet that was killed left its copy; the file may have changed since.
+    /// A video, whose name yt-dlp gives: it is checked under that name.
     #[test]
-    fn a_copy_left_behind_never_costs_a_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("f.bin");
-        let mut job = DownloadJob::new("http://127.0.0.1:9/f.bin");
-        job.output = Some(file.to_string_lossy().into_owned());
+    fn only_the_file_that_was_checked_is_removed() {
+        use crate::place::tests::{Moment, on};
+        let mut job = DownloadJob::new("https://video.example/v");
         job.checksum = Some((ChecksumAlgorithm::Md5, "00".into()));
-        let keep = || FirstFile::keep(&job, Protocol::Http).unwrap().unwrap();
-        let read = |name: &str| std::fs::read_to_string(dir.path().join(name)).ok();
-        let count = || std::fs::read_dir(dir.path()).unwrap().count();
-        // Killed: neither dropped nor discarded.
-        let killed = || std::mem::forget(keep());
-        // Files are replaced by a rename, never written in place.
-        let replace = |text: &str| {
-            let part = dir.path().join("f.bin.part");
-            std::fs::write(&part, text).unwrap();
-            std::fs::rename(&part, &file).unwrap();
-        };
-
-        // Killed before the new file came: the copy is the same file.
-        replace("v1");
-        killed();
-        drop(keep());
-        assert_eq!((read("f.bin").as_deref(), count()), (Some("v1"), 1));
-
-        // Replaced since: both are kept, and the current one comes back.
-        killed();
-        replace("v2");
-        let mut first = keep();
-        replace("bad");
-        first.saved(&file);
-        drop(first);
-        assert_eq!(read("f.bin").as_deref(), Some("v2"));
-        assert_eq!(read("f (1).bin").as_deref(), Some("v1"));
-        assert_eq!(count(), 2);
-
-        // Killed after the bad file was removed.
-        killed();
-        std::fs::remove_file(&file).unwrap();
-        drop(keep());
-        assert_eq!(read("f.bin").as_deref(), Some("v2"));
-        assert_eq!(count(), 2);
+        for changed in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (file, tmp) = (dir.path().join("v.mp4"), dir.path().join("tmp"));
+            std::fs::write(&file, "video").unwrap();
+            if changed {
+                let to = file.clone();
+                on(Moment::Checking, &file, move || {
+                    std::fs::write(&tmp, "theirs").unwrap();
+                    std::fs::rename(&tmp, &to).unwrap();
+                });
+            }
+            let (ctx, reporter) = (RunContext::new(Config::default()), Reporter::default());
+            let e = verify_saved(&job, &ctx, &reporter, Protocol::Video, &file).unwrap_err();
+            assert!(is_mismatch(&e), "{e}");
+            let left = std::fs::read_dir(dir.path()).unwrap().count();
+            assert_eq!(left, usize::from(changed));
+            if changed {
+                assert_eq!(std::fs::read(&file).unwrap(), b"theirs");
+            }
+        }
     }
 
     /// KGE-120: the event behind the JSONL output and the frontends.

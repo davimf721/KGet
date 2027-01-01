@@ -1121,6 +1121,88 @@ fn jsonl_checksum_emits_verifying_phase() {
     assert!(phase < verified);
 }
 
+/// KGE-178: what comes after the final name (extraction, the command of a
+/// rule) only runs on a file whose checksum is right.
+#[test]
+fn nothing_runs_on_a_file_before_its_checksum_is_right() {
+    // A zip with one empty file, `a.txt`.
+    let mut zip = b"PK\x03\x04\x0a\0\0\0\0\0\0\0\x21\0".to_vec();
+    zip.extend([0; 12]);
+    zip.extend(b"\x05\0\0\0a.txt");
+    let start = zip.len() as u32;
+    zip.extend(b"PK\x01\x02\x0a\0\x0a\0\0\0\0\0\0\0\x21\0");
+    zip.extend([0; 12]);
+    zip.extend(b"\x05\0");
+    zip.extend([0; 16]);
+    zip.extend(b"a.txt");
+    let size = zip.len() as u32 - start;
+    zip.extend(b"PK\x05\x06\0\0\0\0\x01\0\x01\0");
+    zip.extend(size.to_le_bytes());
+    zip.extend(start.to_le_bytes());
+    zip.extend([0; 2]);
+    let good = sha256_hex(&zip);
+    let base = serve_body(zip);
+    let url = format!("{base}/f.zip");
+    let config = tempfile::tempdir().unwrap();
+    let rules = serde_json::json!({
+        "rules_enabled": true,
+        "rules": [{
+            "name": "run",
+            "match": { "extensions": ["zip"] },
+            "action": { "run": [common::kget().path(), "--version"] }
+        }]
+    });
+    std::fs::write(config.path().join("config.json"), rules.to_string()).unwrap();
+    for turbo in [false, true] {
+        for right in [true, false] {
+            let case = format!("turbo: {turbo}, right: {right}");
+            let dir = tempfile::tempdir().unwrap();
+            let sum = match right {
+                true => format!("sha256:{good}"),
+                false => format!("sha256:{}", "0".repeat(64)),
+            };
+            let mut cmd = kget_in(config.path());
+            cmd.current_dir(dir.path());
+            cmd.args(["--jsonl", "--extract", "--checksum", &sum, &url]);
+            if turbo {
+                cmd.arg("-a");
+            }
+            let out = cmd.output().unwrap();
+            let text = String::from_utf8_lossy(&out.stdout).into_owned();
+            let events: Vec<serde_json::Value> = text
+                .lines()
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect();
+            let steps: Vec<String> = events
+                .iter()
+                .filter_map(|e| match e["event"].as_str().unwrap() {
+                    "phase" => Some(e["phase"].as_str().unwrap().to_string()),
+                    "verified" => Some(format!("verified {}", e["ok"])),
+                    s @ ("saved" | "rule_command" | "completed" | "error") => Some(s.into()),
+                    _ => None,
+                })
+                .collect();
+            let want: &[&str] = match right {
+                true => &[
+                    "verifying",
+                    "verified true",
+                    "extracting",
+                    "saved",
+                    "rule_command",
+                    "completed",
+                ],
+                false => &["verifying", "verified false", "error"],
+            };
+            assert_eq!(steps, want, "{case}: {text}");
+            assert_eq!(dir.path().join("f.zip").exists(), right, "{case}");
+            if !right {
+                let left = std::fs::read_dir(dir.path()).unwrap().count();
+                assert_eq!(left, 0, "{case}: nothing is left");
+            }
+        }
+    }
+}
+
 #[test]
 fn jsonl_sha256_emits_verifying_phase_simple_and_turbo() {
     let body = b"0123456789abcdef".repeat(64 * 1024);
@@ -1604,7 +1686,32 @@ fn an_unreadable_checksum_file_says_what_became_of_the_download() {
         std::fs::write(&out, "first").unwrap();
         let error = run();
         let message = error["message"].as_str().unwrap();
-        assert!(message.contains("was there before is back"), "{message}");
+        assert!(
+            message.contains("was there before was not touched"),
+            "{message}"
+        );
         assert_eq!(std::fs::read_to_string(&out).unwrap(), "first");
     }
+}
+
+/// `--torrent-stall-timeout` has no parameter in the daemon yet: with
+/// `--via-daemon` it is refused, not dropped, and a bad time is an error.
+#[test]
+fn the_torrent_stall_timeout_is_checked_before_anything_starts() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let magnet = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567";
+    kget_in(dir.path())
+        .args(["--via-daemon", "--torrent-stall-timeout", "0", magnet])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("KGET_TORRENT_STALL_TIMEOUT"));
+    assert!(
+        !dir.path().join("daemon.pid").exists(),
+        "no daemon was started"
+    );
+    kget_in(dir.path())
+        .args(["--torrent-stall-timeout", "soon", magnet])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("--torrent-stall-timeout"));
 }

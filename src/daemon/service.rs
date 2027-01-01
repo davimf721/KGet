@@ -183,7 +183,7 @@ impl Service {
                 .ok()
                 .flatten()
                 .and_then(|v| serde_json::from_str::<WhenDone>(&v).ok());
-            (store.load_all().unwrap_or_default(), metered, when_done)
+            (store.load_marked().unwrap_or_default(), metered, when_done)
         };
         if let Some(setting) = when_done.filter(|w| w.action != WhenDoneAction::Off)
             && self.inner.when_done.set(setting).is_ok()
@@ -200,10 +200,10 @@ impl Service {
                 .info(&format!("metered mode is on ({})", state.mode.as_str()));
         }
         let mut n = 0;
-        for info in saved {
-            let id = info.id;
-            let state = info.state;
-            if self.inner.manager.restore(info) {
+        for job in saved {
+            let id = job.0.id;
+            let state = job.0.state;
+            if self.inner.manager.restore_saved(job) {
                 n += 1;
                 self.logger()
                     .info(&format!("restored job {id} (was {state})"));
@@ -215,6 +215,23 @@ impl Service {
     /// Mirror every state change into the store until the handle is stopped.
     pub fn start_persistence(&self) -> Option<PersistHandle> {
         let store = self.inner.store.clone()?;
+        // Not an owner of the store: the manager outlives the service, and the
+        // database is only joined with its write-ahead file, which may hold a
+        // secret of a link, when its last owner lets go.
+        let (jobs, logger) = (Arc::downgrade(&store), self.inner.logger.clone());
+        self.inner.manager.set_saver(Arc::new(move |job| {
+            let Some(jobs) = jobs.upgrade() else {
+                return;
+            };
+            // The job is read under this lock, as below: a newer state is
+            // never replaced by an older one.
+            let store = crate::guard::lock(&jobs);
+            if let Some((info, partial)) = job()
+                && let Err(e) = store.save_marked(&info, &partial)
+            {
+                logger.warn(&format!("cannot save job {}: {e}", info.id));
+            }
+        }));
         let rx = self.inner.manager.subscribe();
         let stop = Arc::new(AtomicBool::new(false));
         let manager = self.inner.manager.clone();
@@ -223,10 +240,27 @@ impl Service {
         let thread = std::thread::Builder::new()
             .name("kget-daemon-persist".into())
             .spawn(move || {
+                let mut upkeep = Upkeep::default();
                 while !flag.load(Ordering::SeqCst) {
                     let event = match rx.recv_timeout(Duration::from_millis(200)) {
-                        Ok(ev) => ev,
-                        Err(RecvTimeoutError::Timeout) => continue,
+                        Ok(ev) => {
+                            upkeep.event();
+                            ev
+                        }
+                        Err(RecvTimeoutError::Timeout) => {
+                            // The events stopped: once, not after each one.
+                            let failed = crate::guard::catch(|| {
+                                upkeep.rest(&crate::guard::lock(&store), &manager)
+                            });
+                            if failed.unwrap_or(false) {
+                                // Once for each failure, not for each pause.
+                                logger.warn(
+                                    "the upkeep of jobs.db failed; \
+                                     it is tried again after the next change, and on stop",
+                                );
+                            }
+                            continue;
+                        }
                         Err(RecvTimeoutError::Disconnected) => break,
                     };
                     // A panic while logging or saving one event is logged and
@@ -237,20 +271,7 @@ impl Service {
                         logger.warn(&format!("logging job {} panicked", event.id()));
                     }
                     let result = crate::guard::catch(|| {
-                        let store = crate::guard::lock(&store);
-                        match &event {
-                            JobEvent::Removed { id } => store.delete(*id),
-                            JobEvent::State { id, .. }
-                            | JobEvent::Download {
-                                id,
-                                // Started: it may have got another file name.
-                                event: JsonEvent::Saved { .. } | JsonEvent::Started { .. },
-                            } => match manager.get(*id) {
-                                Some(info) => store.save(&info),
-                                None => Ok(()),
-                            },
-                            JobEvent::Download { .. } => Ok(()),
-                        }
+                        mirror(&crate::guard::lock(&store), &manager, &event)
                     });
                     match result {
                         Ok(Ok(())) => {}
@@ -274,16 +295,17 @@ impl Service {
             return;
         };
         let store = store.lock().unwrap_or_else(|e| e.into_inner());
-        for mut info in self.inner.manager.list() {
+        for (mut info, partial) in self.inner.manager.saved_all() {
             let interrupted = !info.state.is_finished() || info.state == DownloadState::Paused;
             if active.contains(&info.id) && interrupted {
                 info.state = DownloadState::Queued;
             }
-            if let Err(e) = store.save(&info) {
+            if let Err(e) = store.save_marked(&info, &partial) {
                 self.logger()
                     .warn(&format!("cannot save job {}: {e}", info.id));
             }
         }
+        let _ = store.tidy();
     }
 
     /// Answer one method call.
@@ -1329,6 +1351,52 @@ fn redact_urls_in(text: &str) -> String {
         .join(" ")
 }
 
+/// The upkeep of the store's file, done when no event came for a moment: many
+/// changes in a row are followed by one upkeep, and one that failed (the
+/// disk is full) is not tried again at every pause, five times a second, but
+/// after the next event. The stop of the daemon tries in any case.
+#[derive(Default)]
+struct Upkeep {
+    failed: bool,
+}
+
+impl Upkeep {
+    fn event(&mut self) {
+        self.failed = false;
+    }
+
+    /// Put the file in order when the queue has nothing left to do: the
+    /// upkeep disturbs no download then. True when it failed just now.
+    fn rest(&mut self, store: &JobStore, manager: &JobManager) -> bool {
+        if self.failed || !manager.wait_idle(Some(Duration::ZERO)) {
+            return false;
+        }
+        self.failed = !store.tidy();
+        self.failed
+    }
+}
+
+/// Write what `event` changed to the store.
+fn mirror(
+    store: &JobStore,
+    manager: &JobManager,
+    event: &JobEvent,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    match event {
+        JobEvent::Removed { id } => store.delete(*id),
+        JobEvent::State { id, .. }
+        | JobEvent::Download {
+            id,
+            // Started: it may have got another file name.
+            event: JsonEvent::Saved { .. } | JsonEvent::Started { .. },
+        } => match manager.saved(*id) {
+            Some((info, partial)) => store.save_marked(&info, &partial),
+            None => Ok(()),
+        },
+        JobEvent::Download { .. } => Ok(()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
 
@@ -1385,6 +1453,79 @@ mod tests {
     }
     use super::*;
     use crate::runner::RunContext;
+
+    /// The upkeep of the file comes once the events stopped, whatever the
+    /// last one was, and once for many: a removal is not followed by its own.
+    #[test]
+    fn the_upkeep_comes_once_after_many_removals() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = JobStore::open(dir.path().join("jobs.db")).unwrap();
+        let m = JobManager::new(crate::Config::default());
+        let job = |id: u64, state: &str| -> JobInfo {
+            serde_json::from_value(json!({
+                "id": id,
+                "job": { "url": "http://me:pw@127.0.0.1:9/f.bin" },
+                "protocol": "http",
+                "state": state,
+                "created_at": 1,
+                "progress": crate::jobs::JobProgress::default(),
+                "handed_off": false,
+            }))
+            .unwrap()
+        };
+        // A job that has not completed is saved as it is.
+        for id in 1..=400 {
+            store.save(&job(id, "paused")).unwrap();
+        }
+        assert_eq!(store.upkeep(), (false, 0));
+
+        for id in 1..=400 {
+            mirror(&store, &m, &JobEvent::Removed { id }).unwrap();
+        }
+        assert!(store.load_all().unwrap().is_empty());
+        assert_eq!(store.upkeep(), (true, 0), "an upkeep for each removal");
+        let mut upkeep = Upkeep::default();
+        assert!(!upkeep.rest(&store, &m));
+        assert_eq!(store.upkeep(), (false, 1));
+        // Nothing changed since: nothing to do.
+        assert!(!upkeep.rest(&store, &m));
+        assert_eq!(store.upkeep(), (false, 1));
+
+        // The same after a change of state; and not while a job is waited for.
+        assert!(m.restore(job(500, "completed")));
+        let changed = JobEvent::State {
+            id: 500,
+            state: DownloadState::Completed,
+            error: None,
+        };
+        store.save(&job(500, "paused")).unwrap();
+        mirror(&store, &m, &changed).unwrap();
+        upkeep.event();
+        assert_eq!(store.upkeep(), (true, 1));
+        assert!(!upkeep.rest(&store, &m));
+        assert_eq!(store.upkeep(), (false, 2));
+
+        // An upkeep that fails (a full disk) says so once and is not tried
+        // again at every pause: after the next event, and when the store is
+        // closed.
+        store.refuse_upkeeps(4);
+        store.save(&job(500, "paused")).unwrap();
+        mirror(&store, &m, &changed).unwrap();
+        upkeep.event();
+        let said: Vec<bool> = (0..50).map(|_| upkeep.rest(&store, &m)).collect();
+        assert_eq!(said.iter().filter(|failed| **failed).count(), 1);
+        assert!(said[0]);
+        assert_eq!(store.upkeep(), (true, 3), "tried again without an event");
+        upkeep.event();
+        assert!(
+            upkeep.rest(&store, &m),
+            "the next event lets it try, and it fails again"
+        );
+        assert_eq!(store.upkeep(), (true, 4));
+        upkeep.event();
+        assert!(!upkeep.rest(&store, &m));
+        assert_eq!(store.upkeep(), (false, 5));
+    }
 
     fn service() -> (Service, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
@@ -1597,9 +1738,9 @@ mod tests {
         };
         assert!(run(1, "failed", false, 40, false), "nothing says it may");
         assert!(!run(2, "failed", true, 40, false), "it was to replace it");
-        // The daemon died after the file got its name, or before.
+        // A daemon of 1.10.0 died: it did not note which file is the job's.
         for state in ["running", "verifying"] {
-            assert!(!run(3, state, false, 40, false), "the job's own file");
+            assert!(run(3, state, false, 40, false), "not known to be its own");
             assert!(run(4, state, false, 40, true), "the job had a .part");
             assert!(run(5, state, false, 1, false), "older than the start");
         }
@@ -2144,6 +2285,378 @@ mod tests {
                 "{engine}"
             );
             assert_eq!(std::fs::read(&file).unwrap(), b"theirs", "{engine}");
+        }
+    }
+
+    /// An FTP server with one file.
+    fn ftp_site(body: Vec<u8>) -> String {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("ftp://{}", listener.local_addr().unwrap());
+        let body = Arc::new(body);
+        std::thread::spawn(move || {
+            for mut out in listener.incoming().flatten() {
+                let body = body.clone();
+                std::thread::spawn(move || {
+                    let lines = BufReader::new(out.try_clone().unwrap()).lines();
+                    let mut data = None;
+                    out.write_all(b"220 hi\r\n").unwrap();
+                    for line in lines.map_while(Result::ok) {
+                        let answer = match line.split(' ').next().unwrap() {
+                            "USER" => "331 password".into(),
+                            "PASS" => "230 in".into(),
+                            "TYPE" => "200 ok".into(),
+                            "SIZE" => format!("213 {}", body.len()),
+                            "PASV" => {
+                                let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                                let port = l.local_addr().unwrap().port();
+                                data = Some(l);
+                                format!("227 ok (127,0,0,1,{},{})", port >> 8, port & 255)
+                            }
+                            "RETR" => {
+                                out.write_all(b"150 sending\r\n").unwrap();
+                                let (mut to, _) = data.take().unwrap().accept().unwrap();
+                                to.write_all(&body).unwrap();
+                                "226 done".into()
+                            }
+                            "QUIT" => "221 bye".into(),
+                            _ => "502 no".to_string(),
+                        };
+                        if out.write_all(format!("{answer}\r\n").as_bytes()).is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        base
+    }
+
+    /// Another program puts its file there after the job chose the name, right
+    /// before the complete file gets it. SFTP saves with the same function.
+    #[test]
+    fn a_file_created_at_the_very_last_moment_is_kept() {
+        use crate::place::tests::{Moment, on};
+        let body = vec![b'm'; 300_000];
+        for engine in ["http", "webdav", "turbo", "ftp"] {
+            for how in ["free", "free twice", "replaced", "removed"] {
+                let case = format!("{engine}, {how}");
+                let u = match engine {
+                    "ftp" => ftp_site(body.clone()),
+                    _ => {
+                        let sent = body.clone();
+                        site(move |_| (sent.clone(), None), |_| {})
+                    }
+                };
+                let (s, dir) = service();
+                let file = dir.path().join("f.bin");
+                let mut p = with_engine(engine, format!("{u}/f.bin"));
+                if matches!(how, "replaced" | "removed") {
+                    std::fs::write(&file, "old").unwrap();
+                    p["overwrite"] = "overwrite".into();
+                }
+                // Another file each time, as a program that saves does.
+                let theirs = |name: &str| {
+                    let (to, tmp) = (dir.path().join(name), dir.path().join("tmp"));
+                    let path = to.clone();
+                    on(Moment::Chosen, &path, move || {
+                        std::fs::write(&tmp, "theirs").unwrap();
+                        std::fs::rename(&tmp, &to).unwrap();
+                    });
+                };
+                match how {
+                    "removed" => {
+                        let gone = file.clone();
+                        on(Moment::Chosen, &file, move || {
+                            std::fs::remove_file(gone).unwrap();
+                        });
+                    }
+                    "free twice" => ["f.bin", "f (1).bin"].map(theirs).into_iter().collect(),
+                    _ => theirs("f.bin"),
+                }
+                let id = s.handle("submit", p).unwrap()["id"].as_u64().unwrap();
+                let m = &s.inner.manager;
+                let done = m.wait(id, Some(Duration::from_secs(20))).unwrap();
+                let error = &done.error;
+                assert_eq!(done.state, DownloadState::Completed, "{case}: {error:?}");
+                let path = PathBuf::from(done.path.unwrap());
+                let (name, kept) = match how {
+                    "removed" => ("f.bin", vec![]),
+                    "free twice" => ("f (2).bin", vec!["f.bin", "f (1).bin"]),
+                    _ => ("f (1).bin", vec!["f.bin"]),
+                };
+                assert_eq!(path.file_name().unwrap(), name, "{case}");
+                assert!(std::fs::read(&path).unwrap() == body, "{case}");
+                for name in &kept {
+                    let text = std::fs::read(dir.path().join(name)).unwrap();
+                    assert_eq!(text, b"theirs", "{case}: {name}");
+                }
+                let files = std::fs::read_dir(dir.path()).unwrap().count();
+                assert_eq!(files, 1 + kept.len(), "{case}: nothing else is left");
+            }
+        }
+    }
+
+    /// Links to nothing have a name too, also `f (1).bin`.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_nothing_put_there_last_is_not_a_free_name() {
+        use crate::place::tests::{Moment, on};
+        let u = site(|_| (b"mine".to_vec(), None), |_| {});
+        let (s, dir) = service();
+        let names = ["f.bin", "f (1).bin"].map(|name| dir.path().join(name));
+        let links = names.clone();
+        on(Moment::Chosen, &names[0], move || {
+            for link in links {
+                std::os::unix::fs::symlink("/nope/x", link).unwrap();
+            }
+        });
+        let p = with_engine("http", format!("{u}/f.bin"));
+        let id = s.handle("submit", p).unwrap()["id"].as_u64().unwrap();
+        let m = &s.inner.manager;
+        let done = m.wait(id, Some(Duration::from_secs(20))).unwrap();
+        assert_eq!(done.state, DownloadState::Completed, "{:?}", done.error);
+        let path = PathBuf::from(done.path.unwrap());
+        assert_eq!(path.file_name().unwrap(), "f (2).bin");
+        for link in names {
+            assert!(std::fs::read_link(link).is_ok());
+        }
+    }
+
+    /// KGet stopped while the file to be replaced was aside and nothing had
+    /// its name. The job cannot finish now, and the person keeps that file.
+    #[test]
+    fn a_job_that_cannot_finish_gives_the_file_aside_its_name_back() {
+        use crate::place::tests::{Moment, REFUSE, on};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let gone = Arc::new(AtomicBool::new(false));
+        let fails = gone.clone();
+        let u = site(
+            move |_| {
+                if fails.load(Ordering::SeqCst) {
+                    std::panic::resume_unwind(Box::new("no answer"));
+                }
+                (b"mine".to_vec(), None)
+            },
+            |_| {},
+        );
+        let (s, dir) = service();
+        let file = dir.path().join("f.bin");
+        std::fs::write(&file, "old").unwrap();
+        // As on a disk that cannot swap: only the job's thread sees this.
+        on(Moment::Chosen, &file, || REFUSE.set(true));
+        on(Moment::Aside, &file, || {
+            std::panic::resume_unwind(Box::new("stopped"))
+        });
+        let mut p = with_engine("http", format!("{u}/f.bin"));
+        p["overwrite"] = "overwrite".into();
+        p["retries"] = 1.into();
+        let id = s.handle("submit", p).unwrap()["id"].as_u64().unwrap();
+        let m = &s.inner.manager;
+        let wait = || m.wait(id, Some(Duration::from_secs(20))).unwrap();
+        assert_eq!(wait().state, DownloadState::Failed);
+        assert!(!file.exists(), "it is aside");
+
+        gone.store(true, Ordering::SeqCst);
+        m.resume(id).unwrap();
+        assert_eq!(wait().state, DownloadState::Failed);
+        assert_eq!(std::fs::read(&file).unwrap(), b"old");
+
+        gone.store(false, Ordering::SeqCst);
+        m.resume(id).unwrap();
+        let done = wait();
+        assert_eq!(done.state, DownloadState::Completed, "{:?}", done.error);
+        assert_eq!(std::fs::read(&file).unwrap(), b"mine");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    /// KGet stops right after the two files swap names, in the job's thread.
+    /// The same link asked again must not continue the first file.
+    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
+    #[test]
+    fn a_job_stopped_during_the_swap_continues_no_other_file() {
+        use crate::place::tests::{Moment, on};
+        let body = vec![b'm'; 300_000];
+        for engine in ["http", "webdav", "turbo", "ftp"] {
+            let u = match engine {
+                "ftp" => ftp_site(body.clone()),
+                _ => {
+                    let sent = body.clone();
+                    site(move |_| (sent.clone(), None), |_| {})
+                }
+            };
+            let (s, dir) = service();
+            let file = dir.path().join("f.bin");
+            std::fs::write(&file, "old").unwrap();
+            on(Moment::Swapped, &file, || {
+                std::panic::resume_unwind(Box::new("stopped"))
+            });
+            for state in [DownloadState::Failed, DownloadState::Completed] {
+                let mut p = with_engine(engine, format!("{u}/f.bin"));
+                p["overwrite"] = "overwrite".into();
+                let id = s.handle("submit", p).unwrap()["id"].as_u64().unwrap();
+                let m = &s.inner.manager;
+                let done = m.wait(id, Some(Duration::from_secs(20))).unwrap();
+                assert_eq!(done.state, state, "{engine}: {:?}", done.error);
+                assert!(std::fs::read(&file).unwrap() == body, "{engine}, {state}");
+            }
+            let left: Vec<_> = (std::fs::read_dir(dir.path()).unwrap())
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect();
+            assert!(!left.iter().any(|n| n.ends_with(".swap")), "{left:?}");
+        }
+    }
+
+    /// KGE-178: the daemon is killed right before or after the complete file
+    /// gets its name. What the queue on the disk says at that moment must be
+    /// enough to know the job's file from the one of another program.
+    #[test]
+    fn a_daemon_killed_at_the_name_knows_its_own_file() {
+        use crate::place::tests::{Moment, on};
+        let body = vec![b'm'; 300_000];
+        for engine in ["http", "webdav", "turbo", "ftp"] {
+            for then in ["own", "swapped", "part swapped"] {
+                let case = format!("{engine}, {then}");
+                let u = match engine {
+                    "ftp" => ftp_site(body.clone()),
+                    _ => {
+                        let sent = body.clone();
+                        site(move |_| (sent.clone(), None), |_| {})
+                    }
+                };
+                let config = tempfile::tempdir().unwrap();
+                let downloads = tempfile::tempdir().unwrap();
+                let db = config.path().join("jobs.db");
+                let policy = || PathPolicy::new(downloads.path(), false).unwrap();
+                let start = || {
+                    let m = JobManager::new(crate::Config::default());
+                    m.set_record_history(false);
+                    let store = JobStore::open(&db).unwrap();
+                    let s = Service::with_store(m, policy(), store, Arc::new(Logger::disabled()));
+                    let persist = s.start_persistence().unwrap();
+                    (s, persist)
+                };
+                let (s, persist) = start();
+                let file = downloads.path().join("f.bin");
+                let part = downloads.path().join("f.bin.part");
+                let (tx, rx) = std::sync::mpsc::channel();
+                let (from, saved) = (db.clone(), part.clone());
+                on(Moment::Chosen, &file, move || {
+                    let there = JobStore::open(from).unwrap().load_marked().unwrap();
+                    tx.send((there, std::fs::read(saved).unwrap())).unwrap();
+                });
+                let p = with_engine(engine, format!("{u}/f.bin"));
+                let id = s.handle("submit", p).unwrap()["id"].as_u64().unwrap();
+                let done = s.inner.manager.wait(id, Some(Duration::from_secs(20)));
+                assert_eq!(done.unwrap().state, DownloadState::Completed, "{case}");
+                let (mut jobs, complete) = rx.recv().unwrap();
+                assert!(complete == body, "{case}");
+                persist.stop();
+                drop(s);
+
+                let theirs = downloads.path().join("tmp");
+                std::fs::write(&theirs, "theirs").unwrap();
+                match then {
+                    "swapped" => std::fs::rename(&theirs, &file).unwrap(),
+                    // Killed before the name, and then another `.part`.
+                    "part swapped" => {
+                        std::fs::rename(&theirs, &part).unwrap();
+                        std::fs::rename(&file, downloads.path().join("moved")).unwrap();
+                    }
+                    _ => std::fs::remove_file(&theirs).unwrap(),
+                }
+                let m = JobManager::new(crate::Config::default());
+                m.set_record_history(false);
+                assert_eq!(jobs.len(), 1, "{case}");
+                assert!(!jobs[0].0.state.is_finished(), "{case}");
+                assert!(m.restore_saved(jobs.remove(0)));
+                let done = m.wait(id, Some(Duration::from_secs(20))).unwrap();
+                assert_eq!(
+                    done.state,
+                    DownloadState::Completed,
+                    "{case}: {:?}",
+                    done.error
+                );
+                let path = PathBuf::from(done.path.unwrap());
+                assert!(std::fs::read(&path).unwrap() == body, "{case}");
+                let name = if then == "swapped" {
+                    "f (1).bin"
+                } else {
+                    "f.bin"
+                };
+                assert_eq!(path.file_name().unwrap(), name, "{case}");
+                if then == "swapped" {
+                    assert_eq!(std::fs::read(&file).unwrap(), b"theirs", "{case}");
+                }
+            }
+        }
+    }
+
+    /// Another program puts its file at the final name while the checksum is
+    /// compared. The download does not have that name yet.
+    #[test]
+    fn a_file_created_during_the_checksum_is_kept() {
+        use crate::place::tests::{Moment, on};
+        let body = vec![b'm'; 300_000];
+        let good = hex::encode(&<sha2::Sha256 as sha2::Digest>::digest(&body)[..]);
+        for engine in ["http", "webdav", "turbo", "ftp"] {
+            for sum in ["right", "wrong", "missing"] {
+                for old in [false, true] {
+                    let case = format!("{engine}, {sum} checksum, file there: {old}");
+                    let text = match sum {
+                        "right" => format!("{good}  f.bin\n"),
+                        "wrong" => format!("{}  f.bin\n", "0".repeat(64)),
+                        _ => "nothing".into(),
+                    };
+                    let sent = body.clone();
+                    let http = site(
+                        move |path| match path {
+                            "/sum" => (text.clone().into(), None),
+                            _ => (sent.clone(), None),
+                        },
+                        |_| {},
+                    );
+                    let u = match engine {
+                        "ftp" => ftp_site(body.clone()),
+                        _ => http.clone(),
+                    };
+                    let (s, dir) = service();
+                    let file = dir.path().join("f.bin");
+                    let mut p = with_engine(engine, format!("{u}/f.bin"));
+                    p["checksum_url"] = format!("{http}/sum").into();
+                    if old {
+                        std::fs::write(&file, "old").unwrap();
+                        p["overwrite"] = "overwrite".into();
+                    }
+                    let (to, tmp) = (file.clone(), dir.path().join("tmp"));
+                    let seen = Arc::new(Mutex::new(None));
+                    let saw = seen.clone();
+                    on(Moment::Checking, &file, move || {
+                        *saw.lock().unwrap() = Some(std::fs::read(&to).ok());
+                        std::fs::write(&tmp, "theirs").unwrap();
+                        std::fs::rename(&tmp, &to).unwrap();
+                    });
+                    let id = s.handle("submit", p).unwrap()["id"].as_u64().unwrap();
+                    let m = &s.inner.manager;
+                    let done = m.wait(id, Some(Duration::from_secs(20))).unwrap();
+                    let want = match sum {
+                        "right" => DownloadState::Completed,
+                        _ => DownloadState::Failed,
+                    };
+                    assert_eq!(done.state, want, "{case}: {:?}", done.error);
+                    let before = old.then(|| b"old".to_vec());
+                    let seen = seen.lock().unwrap().clone();
+                    assert_eq!(seen, Some(before), "{case}: while it is checked");
+                    assert_eq!(std::fs::read(&file).unwrap(), b"theirs", "{case}");
+                    // Without its checksum, the file is kept: it may be good.
+                    let ours = dir.path().join("f (1).bin");
+                    let kept = sum != "wrong";
+                    assert_eq!(ours.exists(), kept, "{case}");
+                    assert!(!kept || std::fs::read(&ours).unwrap() == body, "{case}");
+                    let files = std::fs::read_dir(dir.path()).unwrap().count();
+                    assert_eq!(files, 1 + usize::from(kept), "{case}: nothing is left");
+                }
+            }
         }
     }
 

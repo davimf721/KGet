@@ -189,6 +189,11 @@ pub(crate) fn real_folder(path: &std::path::Path) -> std::path::PathBuf {
         .unwrap_or_else(|| folder.to_path_buf())
 }
 
+/// Something has the name `path`, even a link to a file that does not exist.
+pub(crate) fn is_taken(path: &std::path::Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok()
+}
+
 /// The first of `name (1).ext`, `name (2).ext`... next to `path` that is not
 /// `taken`.
 pub(crate) fn numbered_path(

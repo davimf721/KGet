@@ -340,6 +340,19 @@ impl fmt::Debug for JobManager {
     }
 }
 
+/// A job as the daemon keeps it on the disk: what clients see of it, and the
+/// mark of its partial data (see `Entry::partial`), which they do not.
+pub(crate) type Saved = (JobInfo, Option<String>);
+
+/// The mark of a job whose partial data nothing is known about: one that
+/// KGet 1.10.0 or older saved, or that [`JobManager::restore`] was given.
+pub(crate) fn not_known() -> Option<String> {
+    Some(String::new())
+}
+
+/// Saves the job that the function gives, at once.
+pub(crate) type Saver = Arc<dyn Fn(&dyn Fn() -> Option<Saved>) + Send + Sync>;
+
 struct Inner {
     state: Mutex<State>,
     changed: Condvar,
@@ -348,6 +361,8 @@ struct Inner {
     /// Global limit shared by every job
     limiter: RateLimiter,
     subscribers: Mutex<Vec<Sender<JobEvent>>>,
+    /// See [`JobManager::set_saver`]
+    saver: Mutex<Option<Saver>>,
     next_id: AtomicU64,
 }
 
@@ -584,7 +599,7 @@ impl State {
         };
         let mut free = None;
         if foreign || taken(&key, file) {
-            let path = utils::numbered_path(file, |p| taken(&key_of(p), p) || p.exists());
+            let path = utils::numbered_path(file, |p| taken(&key_of(p), p) || utils::is_taken(p));
             key = key_of(&path);
             free = Some(path.to_string_lossy().into_owned());
         }
@@ -663,6 +678,12 @@ struct Entry {
     cancel: Arc<AtomicBool>,
     /// Why the running job was asked to stop
     stop: Option<DownloadState>,
+    /// The job wrote data that it did not finish saving: an opaque mark of
+    /// its `.part`, up to date once that is complete. It tells a daemon that
+    /// was killed which files are the job's. `None`: nothing was written yet,
+    /// or the job completed. Empty: not known ([`not_known`]). Not a part of
+    /// [`JobInfo`], which code outside builds field by field.
+    partial: Option<String>,
 }
 
 impl Entry {
@@ -744,12 +765,11 @@ pub(crate) fn is_marked(there: &str, expected: Option<&str>) -> bool {
     !there.is_empty() && expected == Some(there)
 }
 
-/// The file at `path` was written at `since` (Unix seconds) or later.
-fn changed_since(path: &Path, since: Option<u64>) -> bool {
-    let written = std::fs::metadata(path).and_then(|m| m.modified()).ok();
-    written
-        .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
-        .is_some_and(|at| since.is_some_and(|since| at.as_secs() >= since))
+/// Both marks are known and have another file number: one file grows, but is
+/// never the other. Not the disk's number, which may change with a restart.
+fn is_another(there: &str, noted: &str) -> bool {
+    let number = |mark: &str| mark.rsplit('-').next().map(str::to_string);
+    !there.is_empty() && !noted.is_empty() && number(there) != number(noted)
 }
 
 /// The partial data of a download to `path` is there.
@@ -793,6 +813,7 @@ impl JobManager {
             timer: Condvar::new(),
             limiter: RateLimiter::default(),
             subscribers: Mutex::new(Vec::new()),
+            saver: Mutex::new(None),
             next_id: AtomicU64::new(1),
         });
         {
@@ -806,6 +827,13 @@ impl JobManager {
             _handles: Arc::new(Handles(Arc::downgrade(&inner))),
             inner,
         }
+    }
+
+    /// `saver` writes a job to the disk. It is called, and waited for, when
+    /// the job has its first data and right before its file gets the final
+    /// name: events are saved too late for a daemon that is killed.
+    pub(crate) fn set_saver(&self, saver: Saver) {
+        *crate::guard::lock(&self.inner.saver) = Some(saver);
     }
 
     /// Record finished jobs in the persistent download history (default
@@ -980,6 +1008,7 @@ impl JobManager {
                     completed: None,
                     cancel: Arc::new(AtomicBool::new(false)),
                     stop: None,
+                    partial: None,
                 },
             );
             if st.enqueue(id, at) {
@@ -1000,7 +1029,13 @@ impl JobManager {
     /// when that time passed while no process was running.
     ///
     /// Returns `false` (and changes nothing) when the id is already in use.
-    pub fn restore(&self, mut info: JobInfo) -> bool {
+    pub fn restore(&self, info: JobInfo) -> bool {
+        self.restore_saved((info, not_known()))
+    }
+
+    /// [`JobManager::restore`], with the mark of the partial data that the
+    /// job had when it was saved.
+    pub(crate) fn restore_saved(&self, (mut info, partial): Saved) -> bool {
         let id = info.id;
         let queued = matches!(
             info.state,
@@ -1009,18 +1044,26 @@ impl JobManager {
         let was_running = queued && info.state != DownloadState::Queued;
         if queued {
             info.state = DownloadState::Queued;
-            info.job.resume = was_running || continues(&info);
+            // Killed before it wrote anything: a `.part` is of another link.
+            info.job.resume = continues(&info) || (was_running && partial.is_some());
+            // Nor is one that took the place of the job's own.
+            let part = runner::target_file(&info.job)
+                .and_then(|f| file_mark(&crate::download::part_path_for(&f)));
+            if let (true, Some(there), Some(noted)) = (was_running, part, &partial)
+                && is_another(&there, noted)
+            {
+                info.job.resume = false;
+                info.progress = JobProgress::default();
+            }
             info.finished_at = None;
             info.error = None;
         }
-        // Stopped between the final name and the end of the job: with no
-        // `.part` left, a file written since it started is the job's own.
+        // Killed between the final name and the end of the job.
         if was_running
-            && let Some(file) = runner::target_file(&info.job)
-            && changed_since(&file, info.started_at)
-            && !has_part(&file)
+            && let Some(there) = runner::target_file(&info.job).and_then(|f| file_mark(&f))
+            && is_marked(&there, partial.as_deref())
         {
-            info.replaces = file_mark(&file);
+            info.replaces = Some(there);
         }
         // It may have partial data there.
         let file = (info.started_at.is_some() && info.job.output.is_some())
@@ -1046,6 +1089,7 @@ impl JobManager {
                     completed: None,
                     cancel: Arc::new(AtomicBool::new(false)),
                     stop: None,
+                    partial,
                 },
             );
             if queued {
@@ -1157,6 +1201,18 @@ impl JobManager {
             .values()
             .map(|e| e.info.clone())
             .collect()
+    }
+
+    /// Job `id` as the daemon saves it.
+    pub(crate) fn saved(&self, id: JobId) -> Option<Saved> {
+        self.inner.saved(id)
+    }
+
+    /// Every job as the daemon saves it.
+    pub(crate) fn saved_all(&self) -> Vec<Saved> {
+        let st = self.inner.lock();
+        let all = st.jobs.values();
+        all.map(|e| (e.info.clone(), e.partial.clone())).collect()
     }
 
     /// Is `path` the output of a job that keeps its name from a new job for
@@ -1449,16 +1505,26 @@ impl Inner {
 
     /// Worker thread body. `first`: the job never started before.
     fn run(self: Arc<Self>, id: JobId, job: DownloadJob, ctx: RunContext, first: bool) {
+        let writes_to: Arc<Mutex<Option<PathBuf>>> = Arc::default();
         let reporter = Reporter {
             quiet: true,
             events: Some({
-                let inner = self.clone();
-                Arc::new(move |ev: &JsonEvent| inner.on_event(id, ev))
+                let (inner, writes_to) = (self.clone(), writes_to.clone());
+                Arc::new(move |ev: &JsonEvent| {
+                    inner.on_event(id, ev);
+                    // The first data, once. The last is noted with the name.
+                    if let JsonEvent::Progress { bytes, total, .. } = ev
+                        && *bytes > 0
+                        && *total != Some(*bytes)
+                        && let Some(file) = crate::guard::lock(&writes_to).take()
+                    {
+                        inner.note_partial(id, &crate::download::part_path_for(&file));
+                    }
+                })
             }),
         };
         // A panic anywhere in a download fails that job only: the slot is
         // freed and the queue keeps going (state locks recover from poison).
-        let before = std::cell::RefCell::new(None);
         let result = crate::guard::catch(|| {
             #[cfg(test)]
             tests::inject_panic(&job);
@@ -1471,9 +1537,14 @@ impl Inner {
                         .output
                         .as_deref()
                         .is_none_or(crate::download::is_dir_like));
+            let recover = |file: &Path| {
+                let own = (self.lock().jobs.get(&id)).and_then(|e| e.info.replaces.clone());
+                crate::place::recover(file, own.as_deref());
+            };
             let place = |job: &mut DownloadJob| {
                 let file = runner::target_file(job)?;
                 // Not under the lock: the disk may be slow.
+                recover(&file);
                 let folder = utils::real_folder(&file);
                 let there = file_mark(&file);
                 let mut st = self.lock();
@@ -1489,32 +1560,30 @@ impl Inner {
                 let mark = st.jobs.get(&id).and_then(|e| e.info.replaces.clone());
                 drop(st);
                 let file = runner::target_file(job).unwrap_or(file);
-                // Only what the job may replace is given back to it.
-                let own = (mark.clone())
-                    .filter(|own| there.as_deref().is_some_and(|m| is_marked(m, Some(own))));
-                before.replace(Some((file.clone(), own)));
                 let inner = self.clone();
                 let free = Arc::new(move |path: &Path| {
                     let folder = utils::real_folder(path);
                     inner.lock().reserve_free(id, path, &folder)
                 });
+                *crate::guard::lock(&writes_to) = Some(file.clone());
+                let inner = self.clone();
+                let complete = Arc::new(move |part: &Path| inner.note_partial(id, part));
                 Some(runner::Placed {
                     file,
                     mark,
                     asked,
                     free,
+                    complete,
                 })
             };
             let reserve = |path: &Path| {
+                recover(path);
                 let folder = utils::real_folder(path);
                 let there = file_mark(path);
                 let mut st = self.lock();
                 let path = st.reserve(id, path, &folder, there.as_deref(), asked);
-                let mark = st.jobs.get(&id).and_then(|e| e.info.replaces.clone());
                 drop(st);
-                let own =
-                    mark.filter(|own| there.as_deref().is_some_and(|m| is_marked(m, Some(own))));
-                before.replace(Some((path.clone(), own)));
+                *crate::guard::lock(&writes_to) = Some(path.clone());
                 path
             };
             let named = |path: &Path| {
@@ -1530,14 +1599,27 @@ impl Inner {
             runner::run_job_with(&job, &ctx, &reporter, &place, &reserve, &named)
         })
         .unwrap_or_else(|msg| Err(format!("Download thread panicked: {msg}").into()));
-        // The new file failed its checksum and the first one is back.
-        if let (Err(_), Some((file, Some(before)))) = (&result, before.into_inner())
-            && file_mark(&file).is_some_and(|mark| is_marked(&mark, Some(&before)))
-            && let Some(entry) = self.lock().jobs.get_mut(&id)
-        {
-            entry.info.replaces = Some(before);
-        }
         self.finish(id, result);
+    }
+
+    /// `part` has data of job `id`: on the disk before anything else happens.
+    fn note_partial(&self, id: JobId, part: &Path) {
+        // Some engines have no `.part` of that name: not known.
+        let mark = file_mark(part).unwrap_or_default();
+        if let Some(entry) = self.lock().jobs.get_mut(&id) {
+            entry.partial = Some(mark);
+        }
+        let saver = crate::guard::lock(&self.saver).clone();
+        if let Some(save) = saver {
+            save(&|| self.saved(id));
+        }
+    }
+
+    /// Job `id` as it is saved.
+    fn saved(&self, id: JobId) -> Option<Saved> {
+        let st = self.lock();
+        let entry = st.jobs.get(&id)?;
+        Some((entry.info.clone(), entry.partial.clone()))
     }
 
     fn on_event(&self, id: JobId, ev: &JsonEvent) {
@@ -1623,6 +1705,7 @@ impl Inner {
                             Outcome::Saved(None) => {}
                             Outcome::HandedOff => entry.info.handed_off = true,
                         }
+                        entry.partial = None;
                         (DownloadState::Completed, None)
                     }
                     (Err(_), Some(stop)) => (stop, None),
@@ -2016,6 +2099,48 @@ mod tests {
         clock.store(2_000, Ordering::SeqCst);
         m.poll_schedule();
         assert!(wait_finished(&m, id).started_at.is_some());
+    }
+
+    /// A killed daemon left the job running. It continues its `.part`, unless
+    /// it is known that nothing was written yet, or that the `.part` is
+    /// another file.
+    #[test]
+    fn a_restored_job_continues_only_its_own_part() {
+        let dir = tempfile::tempdir().unwrap();
+        let part = dir.path().join("f.bin.part");
+        std::fs::write(&part, "half").unwrap();
+        let mark = file_mark(&part).unwrap();
+        // Another disk number, size and date: a restart, and the file grew.
+        let number = mark.rsplit('-').next().unwrap();
+        let earlier = format!("1-2-3-{number}");
+        let saved = || -> JobInfo {
+            serde_json::from_value(json!({
+                "id": 1,
+                "job": { "url": "http://127.0.0.1:9/f.bin", "output": dir.path().join("f.bin") },
+                "protocol": "http",
+                "state": "running",
+                "created_at": 1,
+                "started_at": 1,
+                "progress": JobProgress::default(),
+                "handed_off": false,
+                "scheduled_at": 4_102_444_800_u64, // it does not start
+            }))
+            .unwrap()
+        };
+        for (partial, resumes) in [
+            (not_known(), true), // saved by 1.10.0, or an engine with no such file
+            (None, false),
+            (Some(earlier), true),
+            (Some("4-5-6-7".to_string()), false),
+        ] {
+            let m = JobManager::new(Config::default());
+            assert!(m.restore_saved((saved(), partial.clone())));
+            assert_eq!(m.get(1).unwrap().job.resume, resumes, "{partial:?}");
+        }
+        // Without a mark, as code outside restores: as KGet 1.10.0 did.
+        let m = JobManager::new(Config::default());
+        assert!(m.restore(saved()));
+        assert!(m.get(1).unwrap().job.resume);
     }
 
     #[test]

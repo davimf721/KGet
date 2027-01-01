@@ -416,8 +416,8 @@ fn simple_cancel_mid_body_keeps_part_and_state_and_resumes_byte_identical() {
     );
     assert_eq!(
         srv.log()[0],
-        (format!("bytes={part_len}-"), "\"v1\"".to_string()),
-        "resumed at the exact offset with If-Range"
+        (format!("bytes={}-", part_len - 4096), "\"v1\"".to_string()),
+        "resumed with If-Range, re-reading the last 4 KiB to verify them"
     );
     assert!(!sidecar(&out, ".part").exists());
     assert!(!sidecar(&out, ".kget").exists());
@@ -692,6 +692,45 @@ fn simple_resume_416_with_oversized_part_restarts() {
     assert!(std::fs::read(&out).unwrap() == body);
 }
 
+/// KGE-178: the file is complete and still a `.part` while its checksum is
+/// compared. Run again, it is checked and saved, not downloaded again.
+#[test]
+fn a_download_killed_during_its_checksum_only_checks_again() {
+    let body = pattern(5 * MIB, 21);
+    let sum = {
+        use sha2::Digest;
+        format!("sha256:{}", hex::encode(sha2::Sha256::digest(&body)))
+    };
+    for engine in [&["-c"][..], &["-a"]] {
+        let srv = Server::start(Resource::new(body.clone(), Some("\"v1\""), None));
+        let dir = TempDir::new().unwrap();
+        let out = dir.path().join("f.bin");
+        let url = srv.url("f.bin");
+        common::kill_during_the_checksum(&url, &out, engine);
+        srv.clear_log();
+        let again = common::command()
+            .args(engine)
+            .args(["-q", "--checksum", &sum, "-O"])
+            .arg(&out)
+            .arg(&url)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&again.stderr);
+        assert!(again.status.success(), "{engine:?}: {stderr}");
+        assert!(std::fs::read(&out).unwrap() == body, "{engine:?}");
+        // Plain HTTP only asks for the last 4 KiB again, to verify them.
+        let last_bytes = format!("bytes={}-", body.len() - 4096);
+        let ranges = srv.body_ranges();
+        assert!(
+            ranges.iter().all(|r| *r == last_bytes),
+            "{engine:?} downloaded again: {ranges:?}"
+        );
+        let files = std::fs::read_dir(dir.path()).unwrap().count();
+        assert_eq!(files, 1, "{engine:?}: nothing else is left");
+    }
+}
+
 // ── Stalled connections and timeouts ────────────────────────────────────────
 
 #[test]
@@ -876,8 +915,8 @@ fn cli_simple_write_error_fails_keeps_part_and_resumes_byte_identical() {
     );
     assert_eq!(
         srv.log().last().unwrap().0,
-        format!("bytes={part_len}-"),
-        "resumed after the bytes that reached the disk"
+        format!("bytes={}-", part_len - 4096),
+        "resumed from the bytes that reached the disk, re-reading the last 4 KiB"
     );
 }
 

@@ -46,6 +46,36 @@ La mayoría de las herramientas de descarga son demasiado simples (clones de wge
 
 ---
 
+## Historial de descargas
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../docs/downloads/history-dark.svg">
+  <img src="../docs/downloads/history-light.svg" width="100%" alt="Descargas de KGet desde marzo de 2025: total acumulado en crates.io de KGet y de KelpsGet, su nombre anterior, y descargas de cada release en GitHub">
+</picture>
+
+Ahora en crates.io: [![Descargas de KGet en crates.io](https://img.shields.io/crates/d/Kget?label=KGet&color=257de0)](https://crates.io/crates/Kget)
+[![Descargas de KelpsGet en crates.io](https://img.shields.io/crates/d/kelpsget?label=KelpsGet&color=f47230)](https://crates.io/crates/kelpsget)
+
+<details>
+<summary>Qué se cuenta</summary>
+
+- **Descargas, no personas:** una persona puede descargar varias veces, y los espejos y bots también cuentan.
+- **crates.io:** KGet se llamaba KelpsGet hasta mayo de 2025, y cada nombre tiene su propia cuenta allí.
+  [Mes a mes](../docs/downloads/crates-io.csv).
+- **GitHub:** programas descargados de las [releases](https://github.com/davimf721/KGet/releases). GitHub guarda solo el
+  total de cada archivo, así que no hay historial por fecha. Quedan fuera los checksums, los manifiestos de paquetes y,
+  desde la 1.9.1, los archivos que descargan las pruebas del propio proyecto (la mayoría de los programas de Windows y
+  Linux): GitHub cuenta juntas las pruebas y las personas.
+  [Cada release, con la cuenta completa de GitHub](../docs/downloads/github-releases.csv).
+- **No incluido:** Homebrew compila KGet desde el código fuente, que GitHub no cuenta. Scoop descarga los programas de
+  Windows de arriba.
+
+La imagen se actualiza cada semana.
+
+</details>
+
+---
+
 ## Características
 
 ### Protocolos de Descarga
@@ -188,6 +218,13 @@ lo desactiva) o en KGet > Check for Updates..., y solo la descarga después de q
 [app de escritorio para Windows y Linux](DESKTOP.es.md#la-ventana-principal) hace lo mismo desde su barra de estado.
 `cargo install` conserva las funciones (features de Cargo) con las que se instaló KGet.
 
+**Windows, instalado con el `.msi` o winget:** KGet no se actualiza mientras otro `kget` o la app de la misma
+instalación esté abierto, porque el instalador de Windows lo cerraría sin preguntar e interrumpiría los demás programas
+de su terminal. Muestra qué cerrar, con los números de los procesos (PID), y termina con un error (`update_in_use` con
+`--jsonl`). Detén el daemon con `kget daemon stop` (cierra antes el navegador si su extensión está descargando); la
+app detiene e inicia su daemon sola. `winget upgrade` y un `.msi` que abres tú mismo no pasan por KGet y siguen cerrando
+lo que esté abierto: cierra KGet antes.
+
 ### Protocolos
 
 ```bash
@@ -282,7 +319,8 @@ kget --ytdlp --quality audio https://www.youtube.com/watch?v=dQw4w9WgXcQ
 ```
 
 yt-dlp se busca en `PATH` y después en `/opt/homebrew/bin`, `/usr/local/bin`, `/opt/local/bin` y `~/.local/bin` (así la
-app de macOS encuentra el de Homebrew cuando se abre desde el Dock). Define `KGET_YTDLP_PATH=/ruta/a/yt-dlp` para usar un
+app de macOS encuentra el de Homebrew cuando se abre desde el Dock). En Windows, después de `PATH` se
+busca en las carpetas de winget, Scoop, Chocolatey, pipx y `pip --user`. Define `KGET_YTDLP_PATH=/ruta/a/yt-dlp` para usar un
 binario específico. ffmpeg, que yt-dlp necesita para unir el video y el audio de los mejores formatos, se busca en
 `KGET_FFMPEG_PATH`, después en la carpeta de ese yt-dlp y después en los mismos lugares. Sin él, KGet descarga un formato
 que ya viene en un solo archivo, que puede tener menor calidad. El daemon y las apps buscan ffmpeg una sola vez, así que
@@ -475,6 +513,11 @@ guarda en `daemon.download_dir` (por defecto `~/Downloads`); los clientes no pue
 Windows). Consulta [docs/ARCHITECTURE.md](../docs/ARCHITECTURE.md#daemon-and-mcp) para el protocolo y el modelo de
 seguridad.
 
+Un trabajo de la cola nunca escribe sobre un archivo que no le mandaron reemplazar, ni sobre uno que otro programa crea
+mientras termina: la descarga recibe un nombre libre, como `archivo (1).iso`. En discos que no renombran en un solo
+paso (exFAT y FAT32 en macOS) queda un caso: otro programa que escriba sobre el nombre final en el último instante
+pierde su archivo.
+
 ### Uso desde agentes de IA (MCP)
 
 ```bash
@@ -612,6 +655,7 @@ Ejecuta `kget --help` para la lista completa.
 | `--preview-zip` | Lista los archivos de un ZIP remoto o local sin descargarlo (requiere `Range` HTTP para archivos de más de 8 MiB; respeta `-H`, proxy y `--timeout`; con `--jsonl`, un evento `zip_preview`) |
 | `--select <lista>`, `--select-glob <patrón>` | Torrent: descarga solo algunos archivos (repetible) |
 | `--seed-ratio <r>`, `--seed-time <d>` | Torrent: sigue compartiendo hasta un ratio / durante un tiempo (`30m`, `2h`) |
+| `--torrent-stall-timeout <d>` | Torrent: se rinde (error `torrent_stalled`, lo descargado se conserva) después de este tiempo sin recibir ningún dato (`30m`, `2h`; `0` espera para siempre). Por defecto: 10 minutos sin nada descargado, 60 con algún dato. `KGET_TORRENT_STALL_TIMEOUT=<duración>` vale para toda descarga, también en el servicio y las apps. En ambos, un número sin unidad son minutos |
 | `--max-peers`, `--max-seeds`, `--torrent-port`, `--no-dht` | Ajustes del cliente torrent; `--max-peers` vale por torrent (por defecto: 128). `--save-config` guarda el valor en `peer_limit`, que gana a un `max_peers` editado a mano |
 | `--organize`, `--no-organize` | Aplica (u omite) las reglas inteligentes en esta descarga |
 | `--rules <acción> …` | `list`, `test <url>`, `add clave=valor…`, `remove <nombre>`, `enable\|disable [nombre\|builtins]`, `suggest` (`--ai`, `--apply`) |
@@ -766,6 +810,7 @@ cargo fuzz run url                  # fuzzing (cargo-fuzz, nightly; ver fuzz/)
 - [Arquitectura](../docs/ARCHITECTURE.md)
 - [crates.io](https://crates.io/crates/Kget)
 - [Contribuir](../CONTRIBUTING.md)
+- [Política de privacidad (en inglés)](../PRIVACY.md)
 
 ## Comunidad
 

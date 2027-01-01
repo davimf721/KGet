@@ -1,6 +1,7 @@
 //! Running a program KGet was told to run (a rule's `run` command, the
 //! when-done command): no shell, no stdin, a time limit, and nothing left
-//! behind.
+//! behind. [`spawn`] gives the same "nothing left behind" to a program whose
+//! output KGet reads while it runs (yt-dlp).
 //!
 //! - The program gets its own process group on Unix and a Job Object on
 //!   Windows. At the time limit, when the job is cancelled, or when KGet
@@ -100,6 +101,17 @@ impl Tree {
         }
     }
 
+    /// Ask every process in the tree to stop by itself, as Ctrl+C in a
+    /// terminal does. `false` where that cannot be asked (Windows).
+    fn interrupt(self) -> bool {
+        #[cfg(unix)]
+        if self.pgid > 0 {
+            // SAFETY: plain syscall on a process group KGet created.
+            return unsafe { libc::killpg(self.pgid, libc::SIGINT) } == 0;
+        }
+        false
+    }
+
     /// Stop every process in the tree.
     fn kill(self) {
         #[cfg(unix)]
@@ -128,6 +140,55 @@ pub fn kill_running() {
     for tree in crate::guard::lock(&RUNNING).iter() {
         tree.kill();
     }
+}
+
+/// A program started by [`spawn`], with what it starts. While this lives,
+/// [`kill_running`] stops it too.
+#[derive(Debug)]
+pub(crate) struct Started {
+    tree: Tree,
+}
+
+impl Started {
+    /// Ask the program and what it started to stop by themselves (Unix:
+    /// `SIGINT` to all of them). `false` where there is no such thing.
+    pub fn interrupt(&self) -> bool {
+        self.tree.interrupt()
+    }
+
+    /// Stop the program and everything it started, at once.
+    pub fn kill(&self) {
+        self.tree.kill();
+    }
+}
+
+impl Drop for Started {
+    fn drop(&mut self) {
+        let mut running = crate::guard::lock(&RUNNING);
+        if let Some(i) = running.iter().position(|t| *t == self.tree) {
+            running.swap_remove(i);
+        }
+        drop(running);
+        self.tree.release();
+    }
+}
+
+/// Start `cmd` in a tree of its own: a process group on Unix, a Job Object
+/// on Windows. A program that starts another one (yt-dlp its ffmpeg) is then
+/// stopped together with it, which stopping the program alone does not do.
+pub(crate) fn spawn(cmd: &mut Command) -> std::io::Result<(Child, Started)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    // Registered before it can start anything, so kill_running never
+    // misses it (on Unix the group exists from the spawn).
+    let mut running = crate::guard::lock(&RUNNING);
+    let child = cmd.spawn()?;
+    let tree = Tree::of(&child);
+    running.push(tree);
+    Ok((child, Started { tree }))
 }
 
 /// An anonymous file for the program's output: removed when the last
@@ -176,20 +237,7 @@ pub(crate) fn run(argv: &[OsString], opts: Options) -> Result<Finished, String> 
     if let Some(dir) = opts.cwd {
         cmd.current_dir(dir);
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
-    // Registered before it can start anything, so kill_running never
-    // misses it (on Unix the group exists from the spawn).
-    let mut running = crate::guard::lock(&RUNNING);
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("cannot start {shown}: {e}"))?;
-    let tree = Tree::of(&child);
-    running.push(tree);
-    drop(running);
+    let (mut child, tree) = spawn(&mut cmd).map_err(|e| format!("cannot start {shown}: {e}"))?;
     // Our copies of the output files stay in `stdout` / `stderr`; the
     // command's own copies closed with `cmd`.
     drop(cmd);
@@ -216,13 +264,7 @@ pub(crate) fn run(argv: &[OsString], opts: Options) -> Result<Finished, String> 
         let _ = child.kill();
         let _ = child.wait();
     }
-    {
-        let mut running = crate::guard::lock(&RUNNING);
-        if let Some(i) = running.iter().position(|t| *t == tree) {
-            running.swap_remove(i);
-        }
-    }
-    tree.release();
+    drop(tree);
     let status = outcome?;
     Ok(Finished {
         program: shown,

@@ -48,6 +48,35 @@ Most download tools are either too simple (single-connection wget-clones) or too
 
 ---
 
+## Download history
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/downloads/history-dark.svg">
+  <img src="docs/downloads/history-light.svg" width="100%" alt="Downloads of KGet since March 2025: running total on crates.io for KGet and for KelpsGet, its former name, and downloads of each GitHub release">
+</picture>
+
+Now on crates.io: [![KGet downloads on crates.io](https://img.shields.io/crates/d/Kget?label=KGet&color=257de0)](https://crates.io/crates/Kget)
+[![KelpsGet downloads on crates.io](https://img.shields.io/crates/d/kelpsget?label=KelpsGet&color=f47230)](https://crates.io/crates/kelpsget)
+
+<details>
+<summary>What is counted</summary>
+
+- **Downloads, not people:** one person can download many times, and mirrors and bots count too.
+- **crates.io:** KGet was called KelpsGet until May 2025, and each name has its own count there.
+  [Month by month](docs/downloads/crates-io.csv).
+- **GitHub:** programs downloaded from the [releases](https://github.com/davimf721/KGet/releases). GitHub keeps only a
+  total for each file, so there is no history by date. Checksums and package manifests are left out, and so are, from
+  1.9.1 on, the files that this project's own tests download (most of the Windows and Linux programs): GitHub counts
+  the tests and the people together. [Each release, with GitHub's full count](docs/downloads/github-releases.csv).
+- **Not included:** Homebrew builds KGet from the source code, which GitHub does not count. Scoop downloads the
+  Windows programs above.
+
+The picture is updated every week.
+
+</details>
+
+---
+
 ## Features
 
 ### Download Protocols
@@ -239,6 +268,13 @@ General turns that off) or with KGet > Check for Updates..., and downloads it on
 [desktop app for Windows and Linux](docs/DESKTOP.md#the-main-window) does the same from its status bar.
 `cargo install` keeps the features KGet was installed with.
 
+**Windows, installed with the `.msi` or winget:** KGet does not update while another `kget` or the app of the same
+installation is open, because the Windows installer would close it without asking and interrupt the other programs of
+its terminal. It lists what to close, with the process IDs, and ends with an error (`update_in_use` with `--jsonl`).
+Stop the daemon with `kget daemon stop` (close the browser first if its extension is downloading); the app stops and
+starts its daemon by itself. `winget upgrade` and a `.msi` that you open yourself do not go through KGet, so they still
+close whatever is open: close KGet first.
+
 ### Protocols
 
 ```bash
@@ -333,9 +369,10 @@ kget --ytdlp --quality audio https://www.youtube.com/watch?v=dQw4w9WgXcQ
 
 yt-dlp is looked up in `PATH`, then in `/opt/homebrew/bin`, `/usr/local/bin`,
 `/opt/local/bin` and `~/.local/bin` (so the macOS app finds Homebrew installs
-when opened from the Dock). Set `KGET_YTDLP_PATH=/path/to/yt-dlp` to use a
-specific binary. ffmpeg, which yt-dlp needs to join the video and audio of the
-best formats, is looked up in `KGET_FFMPEG_PATH`, then in the folder of that
+when opened from the Dock). On Windows, the folders of winget, Scoop,
+Chocolatey, pipx and `pip --user` are searched after `PATH` instead. Set
+`KGET_YTDLP_PATH=/path/to/yt-dlp` to use a specific binary. ffmpeg, which
+yt-dlp needs to join the video and audio of the best formats, is looked up in `KGET_FFMPEG_PATH`, then in the folder of that
 yt-dlp, then in the same places. Without it, KGet downloads a format that comes
 as one file, which may be lower quality. The daemon and the apps look for
 ffmpeg once, so restart them after installing it.
@@ -367,6 +404,8 @@ kget --via-daemon --at "23:00" -a https://example.com/large-file.iso
 kget --sha256 abc123def456... https://example.com/file.iso
 kget --checksum sha512:9f86d08… https://example.com/file.iso
 kget --checksum-url https://example.com/file.iso.sha256 https://example.com/file.iso
+
+# The file is checked as <file>.part and gets its name only if the checksum is right (HTTP, WebDAV, FTP, SFTP)
 
 # Auto-extract after download
 kget --extract https://example.com/archive.tar.gz
@@ -526,6 +565,10 @@ The daemon keeps a persistent queue (`jobs.db`), runs `daemon.max_concurrent` jo
 `daemon.allow_outside_download_dir` is set. The macOS app saves its download folder, speed limit and yt-dlp path
 in the same `config.json`. It listens on a `0600` Unix socket (loopback TCP with a token on Windows).
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#daemon-and-mcp) for the protocol and security model.
+
+A job of the queue never writes over a file it was not told to replace, even one that another program creates while
+it finishes: the download gets a free name, such as `file (1).iso`. On disks that cannot rename in one step (exFAT and
+FAT32 on macOS), one case is left: another program that writes over the final name in the last instant loses its file.
 
 `kget queue add --at` takes `HH:MM` (the next time the clock shows it) or a local date and time
 (`"2026-12-20 03:00"`). The job waits in the daemon's queue: `kget queue list` shows it as `scheduled` with its start
@@ -743,6 +786,7 @@ Run `kget --help` for the full list.
 | `--preview-zip` | List the files of a remote or local ZIP without downloading it (needs HTTP `Range` for files over 8 MiB; honours `-H`, proxy and `--timeout`; with `--jsonl`, one `zip_preview` event) |
 | `--select <list>`, `--select-glob <pattern>` | Torrent: download only some files (repeatable) |
 | `--seed-ratio <r>`, `--seed-time <d>` | Torrent: keep seeding until a ratio / for a duration (`30m`, `2h`) |
+| `--torrent-stall-timeout <d>` | Torrent: give up (error `torrent_stalled`, what was downloaded is kept) after this long without any data (`30m`, `2h`; `0` waits forever). Default: 10 minutes with nothing downloaded, 60 with some data. `KGET_TORRENT_STALL_TIMEOUT=<duration>` sets it for every download, also in the daemon and the apps. In both, a number without a unit is minutes |
 | `--max-peers`, `--max-seeds`, `--torrent-port`, `--no-dht` | Torrent client settings; `--max-peers` is per torrent (default 128). `--save-config` saves it as `peer_limit`, which wins over a `max_peers` edited by hand |
 | `--organize`, `--no-organize` | Apply (or skip) the smart rules for this download |
 | `--rules <action> …` | `list`, `test <url>`, `add key=value…`, `remove <name>`, `enable\|disable [name\|builtins]`, `suggest` (`--ai`, `--apply`) |
@@ -936,6 +980,7 @@ Tests use a temporary `KGET_CONFIG_DIR`, so they never change your real configur
 - [crates.io](https://crates.io/crates/Kget)
 - [Contributing](CONTRIBUTING.md)
 - [Security](SECURITY.md)
+- [Privacy policy](PRIVACY.md)
 
 ## Contributors
 
