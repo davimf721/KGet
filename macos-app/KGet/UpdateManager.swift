@@ -273,6 +273,13 @@ private struct SavedDownload: Codable {
     let expectedSHA256: String?
     /// It was running, so it starts again by itself.
     let wasRunning: Bool
+    /// What a paused live stream recorded. Older versions did not save it.
+    let recording: Recording?
+
+    struct Recording: Codable {
+        let path: String
+        let bytes: Int64
+    }
 
     static func withoutAccessData(_ url: String) -> String {
         if UrlPattern.hasBrokenLogin(url) { return UrlPattern.shown(url) }
@@ -308,6 +315,10 @@ extension DownloadManager {
     func stopOwn(goOnLater: Bool, defaults: UserDefaults = .standard, done: @escaping () -> Void) {
         let saved = ownUnfinished.map { row in
             var download = row
+            var recording: SavedDownload.Recording?
+            if row.status == .paused, row.isRecording {
+                recording = .init(path: row.fullFilePath, bytes: (row.savedFile?["bytes"] as? NSNumber)?.int64Value ?? 0)
+            }
             download.forgetSavedFile() // when it goes on, it records another
             let url = SavedDownload.withoutAccessData(download.url)
             return SavedDownload(
@@ -315,7 +326,8 @@ extension DownloadManager {
                 outputPath: download.outputPath, fullFilePath: download.fullFilePath,
                 progress: download.progress, isISO: download.isISO, isTorrent: download.isTorrent,
                 verifyIntegrity: download.verifyIntegrity, isAdvanced: download.isAdvanced,
-                expectedSHA256: download.expectedSHA256, wasRunning: goOnLater && download.status != .paused)
+                expectedSHA256: download.expectedSHA256, wasRunning: goOnLater && download.status != .paused,
+                recording: recording)
         }
         if let data = try? JSONEncoder().encode(saved), !saved.isEmpty {
             defaults.set(data, forKey: Self.savedKey)
@@ -342,6 +354,8 @@ extension DownloadManager {
             if item.hadAccessData {
                 download.status = .failed
                 download.error = "KGet does not keep sign-in details. Add the link again."
+            } else if let recording = item.recording {
+                download.showRecording(path: recording.path, bytes: recording.bytes)
             }
             downloads.insert(download, at: 0)
             if item.wasRunning && !item.hadAccessData { resumeDownload(download) }

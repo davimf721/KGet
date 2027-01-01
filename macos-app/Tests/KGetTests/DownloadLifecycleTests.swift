@@ -459,7 +459,6 @@ final class DownloadLifecycleTests: KGetTestCase {
         XCTAssertTrue(has("a.bin"))
     }
 
-    /// Only Dismiss takes it away, or the next one.
     func testTheNoticeOfAFileDoesNotHideAnError() throws {
         manager.fileNotice = "It stayed."
         manager.queueAction("pause", 1)
@@ -472,6 +471,7 @@ final class DownloadLifecycleTests: KGetTestCase {
         XCTAssertNil(manager.fileNotice)
     }
 
+    /// Only Dismiss takes it away, or the next one.
     func testOtherActionsKeepTheNoticeOfAFileThatStayed() throws {
         manager.fileNotice = "It stayed."
         manager.queueError = "An older error."
@@ -602,6 +602,66 @@ final class DownloadLifecycleTests: KGetTestCase {
         XCTAssertEqual(manager.downloads.map(\.status), [.paused])
         XCTAssertEqual(manager.downloads[0].progress, 0)
         XCTAssertTrue(has("rec1.mp4"))
+    }
+
+    func testAPausedRecordingCanBeOpenedAfterTheAppOpensAgain() throws {
+        let id = try pausedRecording(kept: "")
+        let name = "kget-\(UUID().uuidString)", defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        func reopen() {
+            var stopped = false
+            manager.stopOwn(goOnLater: true, defaults: defaults) { stopped = true }
+            XCTAssertTrue(waitUntil { stopped })
+            manager.downloads = []
+            manager.resumeAfterUpdate(defaults: defaults)
+            XCTAssertEqual(manager.downloads.map(\.status), [.paused])
+        }
+        // Twice: what comes back is saved again.
+        for _ in 0..<2 {
+            reopen()
+            XCTAssertEqual(download(id).filename, "rec1.mp4")
+            XCTAssertEqual(download(id).downloadedSize, Formatters.formatBytes(2048))
+            XCTAssertTrue(download(id).canOpenFile)
+        }
+
+        // Gone while the app was closed.
+        let file = dir.appendingPathComponent("rec1.mp4"), away = dir.appendingPathComponent("away.mp4")
+        try FileManager.default.moveItem(at: file, to: away)
+        reopen()
+        XCTAssertFalse(download(id).canOpenFile)
+        try FileManager.default.moveItem(at: away, to: file)
+        reopen()
+
+        manager.resumeDownload(download(id))
+        XCTAssertTrue(waitUntil { self.has("rec2.part") && self.status(id) == .downloading })
+        XCTAssertEqual(download(id).filename, "watch")
+        XCTAssertFalse(download(id).canOpenFile)
+        manager.pauseDownload(download(id))
+        XCTAssertTrue(waitUntil { self.download(id).filename == "rec2.mp4" }, download(id).filename)
+
+        // "Delete File" keeps it, and says so.
+        reopen()
+        manager.deleteDownload(download(id), deleteFile: true)
+        XCTAssertTrue(waitUntil { self.manager.downloads.isEmpty })
+        XCTAssertTrue(has("rec1.mp4") && has("rec2.mp4"))
+        XCTAssertEqual(manager.fileNotice, "“rec2.mp4” was not deleted, because it is the recording of a live stream "
+            + "that was stopped. You can delete it in Finder.")
+    }
+
+    func testDownloadsSavedByAnOlderVersionComeBack() throws {
+        let name = "kget-\(UUID().uuidString)", defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let old = """
+        [{"id":"\(UUID().uuidString)","url":"https://example.com/a.bin","hadAccessData":false,"outputPath":"\(dir.path)",
+          "fullFilePath":"\(dir.path)/a.bin","progress":40,"isISO":false,"isTorrent":false,"verifyIntegrity":false,
+          "isAdvanced":true,"wasRunning":false}]
+        """
+        defaults.set(Data(old.utf8), forKey: "downloadsToResumeAfterUpdate")
+        manager.resumeAfterUpdate(defaults: defaults)
+        XCTAssertEqual(manager.downloads.map(\.filename), ["a.bin"])
+        XCTAssertEqual(manager.downloads.map(\.status), [.paused])
+        XCTAssertEqual(manager.downloads.first?.progress, 40)
+        XCTAssertEqual(manager.downloads.first?.canOpenFile, false)
     }
 
     /// The engine does not say the file is only of this download.
