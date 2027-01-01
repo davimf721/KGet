@@ -353,6 +353,50 @@ fn host_starts_the_daemon() {
     c.shutdown().unwrap();
 }
 
+/// The extension follows the daemon and starts it again when it ends, as
+/// background.js does. `kget daemon stop` stopped the one it was asked to.
+#[test]
+fn daemon_stop_ends_when_the_extension_starts_another_one() {
+    let dirs = Dirs::new();
+    dirs.write_config();
+    let mut host = Host::start(
+        &dirs,
+        &["/x/com.kget.native_host.json", DEFAULT_FIREFOX_EXTENSION_ID],
+    );
+    let subscribe = json!({"type": "subscribe"});
+    let r = host.request(subscribe.clone());
+    assert_eq!(r["ok"], true, "{r}");
+    let first = dirs.paths().read_pid().unwrap();
+
+    let start = Instant::now();
+    let stop = dirs
+        .command()
+        .args(["daemon", "stop"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    host.wait_event(|m| m["type"] == "event_stream_closed");
+    let r = host.request(subscribe);
+    assert_eq!(r["ok"], true, "{r}");
+    let second = dirs.paths().read_pid().unwrap();
+    let out = stop.wait_with_output().unwrap();
+    let took = start.elapsed();
+    let text = String::from_utf8_lossy(&out.stdout) + String::from_utf8_lossy(&out.stderr);
+
+    DaemonClient::connect(&dirs.paths())
+        .expect("the second daemon runs")
+        .shutdown()
+        .unwrap();
+    assert_ne!(first, second);
+    assert!(
+        out.status.success() && text.contains("KGet daemon stopped"),
+        "{} after {took:?}: {text}",
+        out.status
+    );
+    assert!(text.contains("browser extension"), "{text}");
+}
+
 #[test]
 fn unknown_callers_are_refused() {
     let dirs = Dirs::new();
