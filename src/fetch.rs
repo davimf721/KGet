@@ -394,6 +394,13 @@ pub fn dir_size(dir: &std::path::Path) -> u64 {
     };
     entries
         .flatten()
+        // Not a file of the download: the lock of one that is running, or
+        // that was killed.
+        .filter(|e| {
+            !e.file_name()
+                .to_string_lossy()
+                .ends_with(crate::dest_lock::LOCK_SUFFIX)
+        })
         .map(|e| match e.file_type() {
             Ok(t) if t.is_dir() => dir_size(&e.path()),
             Ok(t) if t.is_file() => e.metadata().map(|m| m.len()).unwrap_or(0),

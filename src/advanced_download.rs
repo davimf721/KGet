@@ -745,11 +745,16 @@ impl AdvancedDownloader {
         {
             std::fs::create_dir_all(parent)?;
         }
+        // One writer for each destination, from before `.part` and `.kget`
+        // are looked at.
+        let lock = crate::dest_lock::acquire(Path::new(&self.output_path))?;
 
         let (client, remote) = self.probe_main()?;
 
         let Some(total_size) = remote.size.filter(|_| remote.accepts_ranges) else {
             self.log("Range requests not supported, falling back to single-threaded download");
+            // The single stream takes the lock itself.
+            drop(lock);
             return self.download_single_stream(is_iso);
         };
 
@@ -826,6 +831,7 @@ impl AdvancedDownloader {
                 self.log(&format!("{e}; restarting with a single connection"));
                 let _ = std::fs::remove_file(&part);
                 let _ = std::fs::remove_file(&state_path);
+                drop(lock);
                 return self.download_single_stream(is_iso);
             }
             if matches!(e.downcast_ref::<KgetError>(), Some(KgetError::Cancelled)) {
@@ -838,6 +844,7 @@ impl AdvancedDownloader {
 
         self.finish(&part, total_size, is_iso)?;
         let _ = std::fs::remove_file(&state_path);
+        drop(lock);
         Ok(())
     }
 

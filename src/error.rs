@@ -180,7 +180,10 @@ impl From<Box<dyn std::error::Error + Send + Sync>> for KgetError {
         };
         // What the server did will not change by asking again: neither is an
         // error to retry, and whoever called gets the whole explanation.
-        if e.is::<crate::download::EndNotConfirmed>() || e.is::<crate::download::RangeIgnored>() {
+        if e.is::<crate::download::EndNotConfirmed>()
+            || e.is::<crate::download::RangeIgnored>()
+            || e.is::<crate::dest_lock::DestinationInUse>()
+        {
             return KgetError::Protocol(e.to_string());
         }
         let msg = e.to_string();

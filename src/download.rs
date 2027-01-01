@@ -260,6 +260,10 @@ pub(crate) fn download_to_path_with(
         return Ok(pre_path);
     }
 
+    // One writer for each destination, from before its `.part` is looked at.
+    let mut locks = crate::dest_lock::DestLocks::default();
+    locks.take(&pre_path)?;
+
     let mut downloaded: u64 = if options.resume {
         std::fs::metadata(part_path_for(&pre_path))
             .map(|m| m.len())
@@ -686,6 +690,8 @@ pub(crate) fn download_to_path_with(
                     }
                 }
                 ensure_parent_dir(&path, quiet_mode)?;
+                // The name may be another one now, and its folder a new one.
+                locks.take(&path)?;
                 print(&format!("Saving to: {}", path.display()), quiet_mode);
                 let needed = match range_total {
                     Some(total) => Some(total - downloaded),
