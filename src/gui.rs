@@ -3526,8 +3526,24 @@ impl KGetGui {
         let mut action: Option<(u64, &'static str)> = None;
         let item_width = ui.available_width();
         let status_color = c.status_color(&download.status);
-        // Then "Copy URL" goes beside the link, to leave room for the name.
+        // Then the buttons for the link and the file go beside the link, to
+        // leave room for the name.
         let narrow = item_width < 700.0;
+        let has_file = download.status == DownloadStatus::Completed || download.opens_recording();
+        // From the right.
+        let file_buttons = |ui: &mut egui::Ui| {
+            let mut clicked = None;
+            if has_file && ui.small_button("Show in Folder").clicked() {
+                clicked = Some((download.id, "open"));
+            }
+            if has_file && ui.small_button("Open").clicked() {
+                clicked = Some((download.id, "open_file"));
+            }
+            if copy_url_button(ui, &download.url) {
+                clicked = Some((download.id, "copy_url"));
+            }
+            clicked
+        };
 
         egui::Frame::new()
             .fill(c.card)
@@ -3564,17 +3580,6 @@ impl KGetGui {
                                     action = Some((download.id, "cancel"));
                                 }
                             }
-                            DownloadStatus::Completed => {
-                                if ui.small_button("Remove").clicked() {
-                                    action = Some((download.id, "remove"));
-                                }
-                                if ui.small_button("Show in Folder").clicked() {
-                                    action = Some((download.id, "open"));
-                                }
-                                if ui.small_button("Open").clicked() {
-                                    action = Some((download.id, "open_file"));
-                                }
-                            }
                             DownloadStatus::Failed | DownloadStatus::Cancelled => {
                                 if ui.small_button("Remove").clicked() {
                                     action = Some((download.id, "remove"));
@@ -3596,24 +3601,15 @@ impl KGetGui {
                                     action = Some((download.id, "retry"));
                                 }
                             }
-                            DownloadStatus::Pending => {
+                            DownloadStatus::Completed | DownloadStatus::Pending => {
                                 if ui.small_button("Remove").clicked() {
                                     action = Some((download.id, "remove"));
                                 }
                             }
                         }
 
-                        if download.opens_recording() {
-                            if ui.small_button("Show in Folder").clicked() {
-                                action = Some((download.id, "open"));
-                            }
-                            if ui.small_button("Open").clicked() {
-                                action = Some((download.id, "open_file"));
-                            }
-                        }
-
-                        if !narrow && copy_url_button(ui, &download.url) {
-                            action = Some((download.id, "copy_url"));
+                        if !narrow {
+                            action = file_buttons(ui).or(action);
                         }
                         ui.add_space(8.0);
                         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -3631,9 +3627,7 @@ impl KGetGui {
                 if narrow {
                     ui.horizontal(|ui| {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if copy_url_button(ui, &download.url) {
-                                action = Some((download.id, "copy_url"));
-                            }
+                            action = file_buttons(ui).or(action);
                             let left = egui::Layout::left_to_right(egui::Align::Center);
                             ui.with_layout(left, |ui| {
                                 ui.add(egui::Label::new(url).truncate());
@@ -6195,6 +6189,65 @@ mod tests {
             screen._to_app.send(stop).unwrap();
             assert!(!opens(&mut screen));
         }
+    }
+
+    /// With all the buttons a card can have; 720 points are 1080 pixels at
+    /// 150%.
+    #[test]
+    fn a_narrow_card_shows_the_whole_name_of_a_recording() {
+        let config = TestConfig::new();
+        let dir = tempfile::tempdir().unwrap();
+        let name = "live 2027-01-01 05_30_09.mp4";
+        let file = dir.path().join(name);
+        std::fs::write(&file, "live").unwrap();
+        let mut wrong = Vec::new();
+        for scale in [1.0, 1.5] {
+            for width in (720..=1280).step_by(40) {
+                let size = [width as f32 * scale, 640.0 * scale];
+                let mut screen = AppScreen::new(&config, size, scale);
+                let link = "https://www.youtube.com/watch?v=live";
+                let mut row =
+                    DownloadItem::new(1, link.into(), "/dl/watch".into(), false, false, None);
+                row.status = DownloadStatus::Downloading;
+                screen.gui.downloads = vec![row];
+                for message in [
+                    WorkerToGuiMessage::Saved {
+                        id: 1,
+                        path: file.to_string_lossy().into(),
+                        bytes: 4,
+                        kept_existing: None,
+                    },
+                    WorkerToGuiMessage::Paused { id: 1 },
+                ] {
+                    screen._to_app.send(message).unwrap();
+                }
+                let out = screen.settled();
+                let at = format!("{width} points at {scale}");
+                for text in [
+                    name,
+                    "Copy URL",
+                    "Open",
+                    "Show in Folder",
+                    "Resume",
+                    "Remove",
+                ] {
+                    let whole = out.shapes.iter().any(|s| match &s.shape {
+                        egui::Shape::Text(t) => {
+                            t.galley.text() == text
+                                && !t.galley.elided
+                                && s.clip_rect.contains_rect(t.visual_bounding_rect())
+                        }
+                        _ => false,
+                    });
+                    if !whole {
+                        wrong.push(format!("{at}: not whole: {text}"));
+                    }
+                }
+                let found = [screen.too_wide(&out), screen.overlaps(&out)].concat();
+                wrong.extend(found.iter().map(|w| format!("{at}: {w}")));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     /// Cancelled while the command of a rule ran, a download has said what
