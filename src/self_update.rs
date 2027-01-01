@@ -658,7 +658,7 @@ fn others_among(
     paths: Option<&crate::daemon::DaemonPaths>,
 ) -> Result<Option<String>, UpdateFailed> {
     let exe = std::fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf());
-    let deadline = std::time::Instant::now() + ENDING;
+    let start = std::time::Instant::now();
     loop {
         // Before the process ids are read: one in this list may have written
         // its own by then.
@@ -680,11 +680,13 @@ fn others_among(
             return Ok(None);
         }
         // One that has just been started may be the daemon, or the kget of the
-        // extension, and not have said so yet.
-        let starting = others
-            .iter()
-            .any(|r| Some(r.pid) != daemon && r.age.is_some_and(|age| age < STARTING));
-        if !starting && std::time::Instant::now() >= deadline {
+        // extension, and not have said so yet. With a limit for all of them: new
+        // ones may go on being opened.
+        let starting = start.elapsed() < STARTING
+            && others
+                .iter()
+                .any(|r| Some(r.pid) != daemon && r.age.is_some_and(|age| age < STARTING));
+        if !starting && start.elapsed() >= ENDING {
             return Ok(Some(close_them(&others, daemon, !hosts.is_empty())));
         }
         std::thread::sleep(Duration::from_millis(200));
@@ -1819,6 +1821,25 @@ mod tests {
         let (message, took) = one_open(true, almost, None);
         assert!(message.is_some_and(|m| m.contains("kget.exe (PID 12)")));
         assert!(took >= ENDING && took < STARTING, "{took:?}");
+    }
+
+    /// A script that runs `kget` again and again does not hold the update.
+    #[test]
+    fn does_not_wait_forever_for_new_ones() {
+        let start = std::time::Instant::now();
+        let list = || {
+            assert!(start.elapsed() < STARTING * 2, "it still waits");
+            let mut other = running(
+                100 + start.elapsed().as_secs() as u32,
+                "kget.exe",
+                Some("/kget/kget.exe"),
+            );
+            other.age = Some(Duration::ZERO);
+            Ok(vec![other])
+        };
+        let found = others_among(list, Path::new("/kget/kget.exe"), true, &[], None);
+        assert!(found.unwrap().is_some());
+        assert!(start.elapsed() >= STARTING);
     }
 
     #[test]
