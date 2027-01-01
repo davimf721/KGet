@@ -267,6 +267,7 @@ class DownloadManager: ObservableObject {
     @Published var queueState = DaemonQueue.State.off
     /// Why the last action on a queue job failed.
     @Published var queueError: String?
+    @Published var fileNotice: String?   // why the file of a removed download stayed
     let queue = DaemonQueue()
     /// Jobs to remove once they stop, and whether to delete their file too.
     var queueRemovals: [UInt64: Bool] = [:]
@@ -312,6 +313,9 @@ class DownloadManager: ObservableObject {
     /// Downloads whose resume or retry waits for the interrupted process to exit,
     /// so two kget processes never write the same `.part`/`.kget` at once.
     private var pendingRelaunch: Set<UUID> = []
+    /// Main queue only. Removed with "Delete File" before the engine said
+    /// what it saved; until their process ends.
+    private var removedRecordings: Set<UUID> = []
     /// Where the kget binary is found; tests point it at a fake binary.
     var kgetBinaryPath: () -> String? = BinaryLocator.findKgetBinary
     
@@ -446,8 +450,10 @@ class DownloadManager: ObservableObject {
         }
         pendingRelaunch.remove(id)
         // The old process may have exited without its termination handler having
-        // run yet; that handler then sees a non-current process and leaves these
-        // alone, so clear them here or they leak into the new run.
+        // run yet. It is not the current one from here on: that handler would
+        // take its exit code for the end of the new run, which starts later. It
+        // leaves these alone then, so clear them or they leak into the new run.
+        processes.removeValue(forKey: id)
         stdoutBuffers.removeValue(forKey: id)
         stderrBuffers.removeValue(forKey: id)
         lastStderrError.removeValue(forKey: id)
@@ -468,8 +474,10 @@ class DownloadManager: ObservableObject {
             unconfirmed[download.id]?.deletesFile = deleteFile
         } else if deleteFile, var saved = download.savedFile {
             saved["state"] = "completed"
-            queueError = Self.deleteSavedFile(
+            fileNotice = Self.deleteSavedFile(
                 of: saved, stoppedVideo: download.isVideo && [.paused, .cancelled].contains(download.status))
+        } else if deleteFile, download.isVideo, processes[download.id] != nil {
+            removedRecordings.insert(download.id)
         }
         DispatchQueue.main.async { self.downloads.removeAll { $0.id == download.id } }
     }
@@ -508,7 +516,17 @@ class DownloadManager: ObservableObject {
         NSPasteboard.general.setString(checksum, forType: .string)
     }
 
+    /// The person may have moved or deleted one in Finder.
+    func checkRecordings() {
+        for index in downloads.indices where downloads[index].isRecording {
+            var row = downloads[index]
+            row.checkRecording()
+            if row.recordingExists != downloads[index].recordingExists { downloads[index] = row }
+        }
+    }
+
     func openFile(_ download: Download) {
+        checkRecordings()
         guard FileManager.default.fileExists(atPath: download.fullFilePath) else {
             openFolder(download)
             return
@@ -517,6 +535,7 @@ class DownloadManager: ObservableObject {
     }
 
     func openFolder(_ download: Download) {
+        checkRecordings()
         let fileURL = URL(fileURLWithPath: download.fullFilePath)
         if FileManager.default.fileExists(atPath: download.fullFilePath) {
             NSWorkspace.shared.selectFile(fileURL.path, inFileViewerRootedAtPath: fileURL.deletingLastPathComponent().path)
@@ -1027,8 +1046,15 @@ class DownloadManager: ObservableObject {
 
     /// Main queue only.
     private func handleLine(_ line: String, downloadId: UUID) {
-        guard let ev = KEvent(line: line),
-              let index = downloads.firstIndex(where: { $0.id == downloadId }) else { return }
+        guard let ev = KEvent(line: line) else { return }
+        if ev.event == "saved", removedRecordings.remove(downloadId) != nil, !(ev.raw["kept_existing"] is Bool) {
+            // Says that it stayed; deletes nothing.
+            var stopped = ev.raw
+            stopped["state"] = "cancelled"
+            stopped["protocol"] = "video"
+            fileNotice = Self.deleteSavedFile(of: stopped)
+        }
+        guard let index = downloads.firstIndex(where: { $0.id == downloadId }) else { return }
         Self.apply(ev, to: &downloads[index])
     }
 
@@ -1127,6 +1153,7 @@ class DownloadManager: ObservableObject {
             dl.savedFile = ev.raw
             dl.showsSavedFile = true
             if let path = ev.string("path") { dl.fullFilePath = path }
+            dl.showsRecording(kept: ev.raw["kept_existing"])
             if let bytes = ev.int64("bytes") { dl.downloadedSize = Formatters.formatBytes(bytes) }
         case "completed":
             dl.progress = 100
@@ -1180,6 +1207,7 @@ class DownloadManager: ObservableObject {
         if processes[downloadId] === process {
             processes.removeValue(forKey: downloadId)
         }
+        removedRecordings.remove(downloadId)
         stdoutBuffers.removeValue(forKey: downloadId)
         stderrBuffers.removeValue(forKey: downloadId)
     }
@@ -1313,6 +1341,8 @@ struct Download: Identifiable {
     var savedFile: [String: Any]?    // the app's own `saved` event: `path`, `kept_existing`
     var showsSavedFile = false       // name, size and path are of the file the last run saved
     var isVideo = false              // the engine downloads it with yt-dlp
+    var isRecording = false          // the file it shows is what a stopped live stream recorded
+    var recordingExists = false      // as of the last `checkRecording`
     var scheduledAt: Date?           // the daemon starts it no earlier than this
 
     /// The link as sent to the queue, whose `url` has *** in place of the
@@ -1398,6 +1428,8 @@ struct Download: Identifiable {
         guard showsSavedFile else { return }
         showsSavedFile = false
         savedFile = nil
+        isRecording = false
+        recordingExists = false
         guard isVideo else { return }
         fullFilePath = ((fullFilePath as NSString).deletingLastPathComponent as NSString)
             .appendingPathComponent(FilenameExtractor.extract(from: url))
@@ -1405,6 +1437,21 @@ struct Download: Identifiable {
         totalSize = ""
         expectedBytes = 0
         progress = 0
+    }
+
+    /// `kept`: the `kept_existing` of its file. The engine leaves it out for
+    /// the recording that a stopped live stream closed.
+    mutating func showsRecording(kept: Any?) {
+        isRecording = isVideo && !(kept is Bool)
+        checkRecording()
+    }
+
+    /// Not each time the row is drawn: the disk may be a slow one.
+    mutating func checkRecording() { recordingExists = isRecording && fileExists }
+
+    /// The file of any other download that stopped is not complete.
+    var canOpenFile: Bool {
+        status == .completed || ([.paused, .cancelled].contains(status) && recordingExists)
     }
 
     var fileExists: Bool { FileManager.default.fileExists(atPath: fullFilePath) }
