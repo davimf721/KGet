@@ -23,7 +23,7 @@
         "select": { "indices": ["int"], "globs": ["string"] },
         "seed_ratio": "number|null", "seed_time_secs": "int|null"
       },
-      "auto_referer?": "bool"
+      "auto_referer?": "bool", "torrent_stall_timeout_secs?": "int"
     },
     "job": {
       "id": "int", "job": "@download_job", "protocol": "@protocol", "state": "@state",
@@ -106,7 +106,7 @@
         "extract": true, "include": ["*.gguf"], "exclude": ["*.md"], "revision": "main",
         "hf_cache": true, "tags": ["work"], "organize": true, "duplicates": "link", "dedupe": true,
         "select": "1,3-5", "select_glob": ["*.mkv"], "seed_ratio": 1.5, "seed_time_secs": 60,
-        "scheduled_at": 1797735600, "auto_referer": false
+        "torrent_stall_timeout_secs": 0, "scheduled_at": 1797735600, "auto_referer": false
       },
       "defaults": { "url": "", "advanced": false, "resume": false, "extract": false }
     },

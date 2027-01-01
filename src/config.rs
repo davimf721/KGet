@@ -232,6 +232,13 @@ pub struct TorrentConfig {
     /// Keep seeding after a download for this many seconds
     /// (None = do not seed; `--seed-time`)
     pub seed_time_secs: Option<u64>,
+    /// Seconds without a byte after which a torrent gives up with the error
+    /// `torrent_stalled`. None: 10 minutes for a torrent that has nothing
+    /// and 60 for one that has some data. 0: it waits forever. A job's own
+    /// time (`--torrent-stall-timeout`) and `KGET_TORRENT_STALL_TIMEOUT`
+    /// come before this one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stall_timeout_secs: Option<u64>,
 }
 
 /// `max_peers` of a KGet that did not use it.
@@ -266,6 +273,7 @@ impl Default for TorrentConfig {
             max_upload_slots: default_torrent_max_upload_slots(),
             seed_ratio: None,
             seed_time_secs: None,
+            stall_timeout_secs: None,
         }
     }
 }
@@ -857,6 +865,22 @@ fn lock_for_update(path: &std::path::Path, max: std::time::Duration) -> io::Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `torrent.stall_timeout_secs`: a configuration saved before the key
+    /// existed reads as "not chosen" and is written back without it; 0
+    /// (wait forever) is kept, not taken for "not chosen".
+    #[test]
+    fn the_stall_timeout_of_torrents_is_an_optional_key() {
+        let old: TorrentConfig = serde_json::from_str(r#"{"enabled":true}"#).unwrap();
+        assert_eq!(old.stall_timeout_secs, None);
+        let written = serde_json::to_value(&old).unwrap();
+        assert!(written.get("stall_timeout_secs").is_none(), "{written}");
+
+        let forever: TorrentConfig = serde_json::from_str(r#"{"stall_timeout_secs":0}"#).unwrap();
+        assert_eq!(forever.stall_timeout_secs, Some(0));
+        let written = serde_json::to_value(&forever).unwrap();
+        assert_eq!(written["stall_timeout_secs"], 0);
+    }
 
     #[test]
     fn a_lock_that_is_never_released_is_an_error() {

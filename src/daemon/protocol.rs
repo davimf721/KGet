@@ -86,7 +86,12 @@
 //! `kept_existing` in a finished job's snapshot (KGet 1.10) is true when the
 //! file at `path` was there before the job, which did not download it. A
 //! client that deletes files must do so only when it is false: null or
-//! absent (a job of an older version) means it is not known.
+//! absent means that it may not. That is the case of a job of an older
+//! version, where it is not known, and of a live stream that was paused or
+//! cancelled (KGet 1.11.0): its snapshot has the `path` and the size of the
+//! recording that was closed, and no `kept_existing`, because the job
+//! records into another file when it is resumed and a recording cannot be
+//! downloaded again. `path` is cleared when the job runs again.
 //!
 //! **When the queue finishes** (KGet 1.9): `when_done.set` chooses what the
 //! daemon does once no job is left queued, scheduled, running or paused
@@ -269,16 +274,33 @@ impl From<super::PathError> for RpcError {
 
 /// A daemon older than this client rejects a `submit` field it does not know
 /// (`deny_unknown_fields`), e.g. `scheduled_at` sent to a KGet 1.8 daemon
-/// still running after an upgrade. Turn that into advice; other errors pass
-/// through unchanged.
+/// still running after an upgrade. Turn that into advice, for any field;
+/// other errors pass through unchanged.
 pub fn explain_old_daemon(e: RpcError) -> RpcError {
-    if e.code == codes::INVALID_PARAMS && e.message.contains("unknown field `scheduled_at`") {
-        return RpcError::new(
-            codes::INVALID_PARAMS,
-            "The running KGet daemon is older than this kget and cannot schedule downloads. Restart it (`kget daemon stop`, then `kget daemon`) and try again.",
-        );
+    const RESTART: &str = "Restart it (`kget daemon stop`, then `kget daemon`) and try again.";
+    if e.code != codes::INVALID_PARAMS {
+        return e;
     }
-    e
+    let field = e
+        .message
+        .split_once("unknown field `")
+        .and_then(|(_, rest)| rest.split_once('`'))
+        .map(|(field, _)| field.to_string());
+    match field.as_deref() {
+        Some("scheduled_at") => RpcError::new(
+            codes::INVALID_PARAMS,
+            format!(
+                "The running KGet daemon is older than this kget and cannot schedule downloads. {RESTART}"
+            ),
+        ),
+        Some(field) => RpcError::new(
+            codes::INVALID_PARAMS,
+            format!(
+                "The running KGet daemon is older than this kget and does not know `{field}`. {RESTART}"
+            ),
+        ),
+        None => e,
+    }
 }
 
 /// Successful response.
@@ -426,6 +448,13 @@ pub struct SubmitParams {
     /// Torrent: keep seeding for this many seconds
     #[serde(skip_serializing_if = "Option::is_none")]
     pub seed_time_secs: Option<u64>,
+    /// Torrent: seconds without a byte after which this job gives up with
+    /// the error `torrent_stalled` (0 = it waits forever). Absent: the
+    /// `KGET_TORRENT_STALL_TIMEOUT` of the daemon, else
+    /// `torrent.stall_timeout_secs` of its configuration, else 10 minutes
+    /// for a torrent that has nothing and 60 for one that has some data
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub torrent_stall_timeout_secs: Option<u64>,
     /// Do not start before this time (Unix seconds); see the
     /// [module documentation](self) for the limits
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -512,6 +541,7 @@ impl SubmitParams {
             select_glob: job.torrent.select.globs.clone(),
             seed_ratio: job.torrent.seed_ratio,
             seed_time_secs: job.torrent.seed_time_secs,
+            torrent_stall_timeout_secs: job.torrent_stall_timeout_secs,
             scheduled_at: None,
             auto_referer: job.auto_referer,
         }
@@ -732,6 +762,26 @@ mod tests {
         assert_eq!(e.code, codes::INVALID_PARAMS);
         assert!(e.message.contains("kget daemon stop"), "{}", e.message);
         let other = RpcError::invalid_params("url is required");
+        assert_eq!(explain_old_daemon(other.clone()), other);
+    }
+
+    /// The same advice for any field a newer kget sends: the raw
+    /// "unknown field" of serde says nothing about what to do.
+    #[test]
+    fn old_daemons_rejecting_any_new_field_get_advice() {
+        let old = RpcError::invalid_params(
+            "unknown field `torrent_stall_timeout_secs`, expected one of `url`, `dir`",
+        );
+        let e = explain_old_daemon(old);
+        assert_eq!(e.code, codes::INVALID_PARAMS);
+        assert!(e.message.contains("kget daemon stop"), "{}", e.message);
+        assert!(
+            e.message.contains("`torrent_stall_timeout_secs`"),
+            "{}",
+            e.message
+        );
+        // Not an error about parameters: left as it is.
+        let other = RpcError::new(codes::INTERNAL_ERROR, "unknown field `x`");
         assert_eq!(explain_old_daemon(other.clone()), other);
     }
 

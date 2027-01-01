@@ -155,6 +155,11 @@ struct Args {
     #[arg(long = "seed-time", value_name = "DURATION")]
     seed_time: Option<String>,
 
+    /// Torrent: give up after this long without any data (e.g. 30m, 2h; bare number = minutes;
+    /// 0 = wait forever). Default: 10m with nothing downloaded, 60m with some data
+    #[arg(long = "torrent-stall-timeout", value_name = "DURATION")]
+    torrent_stall_timeout: Option<String>,
+
     /// Expected SHA256 hash for automatic verification after download
     #[arg(long = "sha256")]
     sha256: Option<String>,
@@ -259,6 +264,14 @@ struct Args {
     /// Auto-extract archive after a successful download (.zip, .tar.gz, .7z …)
     #[arg(long = "extract")]
     extract: bool,
+
+    /// Remux a local media file to another container (e.g. mp4, mkv) with ffmpeg, without re-encoding
+    #[arg(
+        long = "remux",
+        value_name = "FORMAT",
+        conflicts_with_all = ["batch", "via_daemon", "preview_zip", "expand_url", "jsonl"]
+    )]
+    remux: Option<String>,
 
     /// List the files inside a remote or local ZIP archive without downloading it
     #[arg(long = "preview-zip", conflicts_with_all = ["batch", "via_daemon"])]
@@ -692,6 +705,9 @@ struct QueueAddArgs {
     /// Torrent: seed for this long (30m, 2h; bare number = minutes)
     #[arg(long = "seed-time", value_name = "DURATION")]
     seed_time: Option<String>,
+    /// Torrent: give up after this long without any data (30m, 2h; 0 waits forever)
+    #[arg(long = "torrent-stall-timeout", value_name = "DURATION")]
+    torrent_stall_timeout: Option<String>,
     /// Start at this local time: HH:MM (next occurrence) or "YYYY-MM-DD HH:MM";
     /// the daemon keeps the schedule even after the terminal is closed
     #[arg(long = "at", value_name = "TIME")]
@@ -756,6 +772,7 @@ impl QueueAddArgs {
             self.seed_ratio.as_deref(),
             self.seed_time.as_deref(),
         )?;
+        job.torrent_stall_timeout_secs = stall_timeout_arg(self.torrent_stall_timeout.as_deref())?;
         job.auto_referer = self.no_auto_referer.then_some(false);
         let urls = if self.glob {
             runner::expand_url_patterns(&job.url)?
@@ -1046,6 +1063,7 @@ impl Args {
         };
         job.dedupe = self.dedupe;
         job.torrent = self.torrent_options()?;
+        job.torrent_stall_timeout_secs = stall_timeout_arg(self.torrent_stall_timeout.as_deref())?;
         job.http_version = self.http_version;
         job.auto_referer = self.no_auto_referer.then_some(false);
         Ok(job)
@@ -1078,6 +1096,26 @@ impl Args {
 // Entry point
 // ============================================================================
 
+/// The seconds of `--torrent-stall-timeout`, of a download and of
+/// `kget queue add`.
+fn stall_timeout_arg(value: Option<&str>) -> Result<Option<u64>, BoxError> {
+    value
+        .map(kget::torrent::selection::parse_duration_secs)
+        .transpose()
+        .map_err(|e| format!("--torrent-stall-timeout: {e}").into())
+}
+
+/// What the terminal shows for an error: its line, and after it what only
+/// the command line can say (the message of a torrent that got no data
+/// names no option, because the apps show it as it is).
+fn error_lines(e: &(dyn Error + 'static)) -> Vec<String> {
+    let mut lines = vec![format!("Error: {}", redact_urls_in_text(&e.to_string()))];
+    if e.is::<kget::torrent::Stalled>() {
+        lines.push(kget::torrent::Stalled::HINT.to_string());
+    }
+    lines
+}
+
 fn main() {
     let code = match real_main() {
         Ok(code) => code,
@@ -1086,12 +1124,79 @@ fn main() {
                 eprintln!("Download cancelled; run the same command again to resume.");
                 130
             } else {
-                eprintln!("Error: {}", redact_urls_in_text(&e.to_string()));
+                for line in error_lines(e.as_ref()) {
+                    eprintln!("{line}");
+                }
                 1
             }
         }
     };
     std::process::exit(code);
+}
+
+/// `kget --remux <FORMAT> <file>`
+fn remux(args: &Args, format: &str) -> Result<i32, BoxError> {
+    use kget::remuxer::{RemuxOptions, RemuxOutcome, remux_lossless_until};
+
+    if args.url.is_empty() {
+        return Err("--remux requires an input file path".into());
+    }
+    if format.is_empty() || !format.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return Err(format!(
+            "Invalid --remux format '{format}': use a file extension like mp4 or mkv"
+        )
+        .into());
+    }
+    let input = std::path::Path::new(&args.url);
+    let output = match &args.output {
+        Some(out) => PathBuf::from(utils::expand_tilde(out)),
+        None => input.with_extension(format),
+    };
+    // ffmpeg chooses the container from the name of the output: a different
+    // extension there would win over the format, without a word.
+    if let Some(named) = output.extension().map(|e| e.to_string_lossy())
+        && !named.eq_ignore_ascii_case(format)
+    {
+        return Err(format!(
+            "--remux {format} and -O '{}' name different formats; use --remux {named} or an output that ends in .{format}",
+            output.display()
+        )
+        .into());
+    }
+    let options = RemuxOptions {
+        target_format: format.to_string(),
+        faststart: true,
+        overwrite: !args.no_clobber,
+    };
+    if !args.quiet {
+        println!("Remuxing {} -> {}...", input.display(), output.display());
+    }
+    // Ctrl+C ends ffmpeg and removes what it wrote; without this the signal
+    // would end kget first and leave the partial output in a hidden folder.
+    let cancel = Arc::new(AtomicBool::new(false));
+    {
+        let cancel = cancel.clone();
+        let _ = ctrlc::set_handler(move || cancel.store(true, Ordering::SeqCst));
+    }
+    let outcome = match remux_lossless_until(&[input], &output, &options, &cancel) {
+        Ok(outcome) => outcome,
+        Err(_) if cancel.load(Ordering::SeqCst) => {
+            if !args.quiet {
+                eprintln!("\nRemux cancelled; nothing was written.");
+            }
+            return Ok(130);
+        }
+        Err(e) => return Err(e),
+    };
+    if !args.quiet {
+        match outcome {
+            RemuxOutcome::Written => println!("Remux completed: {}", output.display()),
+            RemuxOutcome::Kept => {
+                println!("File already exists, skipping: {}", output.display());
+            }
+        }
+    }
+    Ok(0)
 }
 
 /// `kget --preview-zip`; returns the exit code.
@@ -1321,6 +1426,10 @@ fn real_main() -> Result<i32, BoxError> {
         let opts = args.torrent_options()?;
         cli::print_torrent_files(&args.url, &config, &opts.select, args.jsonl)?;
         return Ok(0);
+    }
+
+    if let Some(ref format) = args.remux {
+        return remux(&args, format.trim_start_matches('.'));
     }
 
     if args.preview_zip {
@@ -1599,9 +1708,48 @@ fn detach_owned_console() {
 mod tests {
     use super::*;
 
+    /// The hint of the command line comes after the line of the error, and
+    /// only for the error it is about.
+    #[test]
+    fn the_hint_of_a_stalled_torrent_comes_after_its_error() {
+        let stalled: BoxError = Box::new(kget::torrent::Stalled {
+            secs: 600,
+            has_data: false,
+        });
+        let lines = error_lines(stalled.as_ref());
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[0].starts_with("Error: No data from any peer for 10 min"));
+        assert!(lines[1].contains("--torrent-stall-timeout"));
+
+        let other: BoxError = "no such file".into();
+        assert_eq!(error_lines(other.as_ref()), ["Error: no such file"]);
+    }
+
     fn parse(args: &[&str]) -> Args {
         Args::try_parse_from(std::iter::once("kget").chain(args.iter().copied()))
             .unwrap_or_else(|e| panic!("{args:?}: {e}"))
+    }
+
+    /// `kget queue add --torrent-stall-timeout` reaches the daemon as the
+    /// job's own time; without it the job names none.
+    #[test]
+    fn queue_add_sends_the_stall_timeout_of_the_job() {
+        let magnet = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567";
+        let params = |args: &[&str]| {
+            let all: Vec<&str> = ["queue", "add"].iter().chain(args).copied().collect();
+            match parse(&all).command {
+                Some(Command::Queue {
+                    action: QueueAction::Add(a),
+                }) => a.params(),
+                _ => panic!("{all:?}: not queue add"),
+            }
+        };
+        let of = |args: &[&str]| params(args).unwrap()[0].torrent_stall_timeout_secs;
+        assert_eq!(of(&[magnet]), None);
+        assert_eq!(of(&[magnet, "--torrent-stall-timeout", "2h"]), Some(7200));
+        assert_eq!(of(&[magnet, "--torrent-stall-timeout", "0"]), Some(0));
+        let bad = params(&[magnet, "--torrent-stall-timeout", "soon"]).unwrap_err();
+        assert!(bad.to_string().contains("--torrent-stall-timeout"), "{bad}");
     }
 
     #[test]

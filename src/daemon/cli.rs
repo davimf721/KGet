@@ -147,16 +147,50 @@ pub fn stop() -> Result<i32, BoxError> {
         println!("The KGet daemon is not running.");
         return Ok(0);
     };
+    let stopping = paths.read_pid();
     c.shutdown()?;
-    // Wait for the socket to go away (jobs are paused and saved first).
+    // Wait for this one to go away (jobs are paused and saved first). Another
+    // may start right after it, so what counts is whose process id is in the
+    // file. Whether the process still exists does not: on Unix one that ended
+    // stays until its parent collects it, which an older kget does not do.
     for _ in 0..100 {
-        if DaemonClient::connect(&paths).is_err() && !paths.pid().exists() {
+        let now = paths.read_pid();
+        if now.is_some() && now != stopping {
+            println!("KGet daemon stopped.");
+            println!("{}", started_again(now, extension_is_open(&paths)));
+            return Ok(0);
+        }
+        if now.is_none() && DaemonClient::connect(&paths).is_err() {
             println!("KGet daemon stopped; unfinished jobs resume on the next start.");
+            if extension_is_open(&paths) {
+                println!("{}", started_again(None, true));
+            }
             return Ok(0);
         }
         std::thread::sleep(Duration::from_millis(100));
     }
     Err("The daemon did not stop within 10 seconds".into())
+}
+
+fn extension_is_open(paths: &DaemonPaths) -> bool {
+    !crate::native_host::open_hosts(&paths.runtime_dir).is_empty()
+}
+
+/// What [`stop`] says about the next daemon: `pid` when it already runs.
+/// `extension`: the browser extension is using KGet.
+fn started_again(pid: Option<u32>, extension: bool) -> String {
+    match (pid, extension) {
+        (Some(pid), true) => format!(
+            "Another one was started right after it (pid {pid}), probably by the browser \
+             extension. Close the browser before you stop it."
+        ),
+        (Some(pid), false) => format!(
+            "Another one was started right after it (pid {pid}) by another program that uses KGet."
+        ),
+        (None, _) => "The browser extension is using KGet and may start it again; close the \
+                      browser to keep it stopped."
+            .into(),
+    }
 }
 
 /// `kget queue add`.
@@ -893,6 +927,27 @@ fn scheduled_start(j: &Value) -> Option<u64> {
 
 fn print_job_line(j: &Value) {
     println!("{}", job_line(j));
+    if let Some(why) = waiting_line(j) {
+        println!("{why}");
+    }
+}
+
+/// Why a running torrent gets nothing, and for how long: a line under its
+/// row in `kget queue list`. The apps show the same.
+fn waiting_line(j: &Value) -> Option<String> {
+    let torrent = &j["progress"]["torrent"];
+    let why: crate::events::TorrentStall = serde_json::from_value(torrent["stall"].clone()).ok()?;
+    if j["state"] != "running" {
+        return None;
+    }
+    let time = torrent["stalled_secs"]
+        .as_u64()
+        .map(|secs| match secs {
+            0..60 => format!(" ({secs} s)"),
+            _ => format!(" ({} min)", secs / 60),
+        })
+        .unwrap_or_default();
+    Some(format!("{:>5}  {}{time}", "", why.text()))
 }
 
 /// One row of `kget queue list`, aligned with the header.
@@ -1199,6 +1254,32 @@ pub fn daemon_running() -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// The row of a running torrent that gets nothing is followed by the
+    /// reason that the daemon already sends.
+    #[test]
+    fn the_list_says_why_a_torrent_waits() {
+        let job = |state: &str, torrent: Value| serde_json::json!({ "id": 3, "state": state, "progress": { "torrent": torrent } });
+        let stalled = serde_json::json!({ "stall": "no_peers", "stalled_secs": 130 });
+        let line = super::waiting_line(&job("running", stalled.clone())).unwrap();
+        assert_eq!(line, "       No peers found yet (2 min)");
+        let soon = serde_json::json!({ "stall": "waiting", "stalled_secs": 20 });
+        let line = super::waiting_line(&job("running", soon)).unwrap();
+        assert!(
+            line.ends_with("waiting for a peer to send data (20 s)"),
+            "{line}"
+        );
+        // Not after it stopped, nor while data comes, nor for another download.
+        assert_eq!(super::waiting_line(&job("paused", stalled)), None);
+        assert_eq!(
+            super::waiting_line(&job("running", serde_json::json!({ "peers": 4 }))),
+            None
+        );
+        assert_eq!(
+            super::waiting_line(&serde_json::json!({ "id": 1, "state": "running" })),
+            None
+        );
+    }
+
     use super::*;
 
     /// Part of the `--jsonl` contract (`tests/contract/jsonl-v1.json`).

@@ -86,6 +86,19 @@ the browser extension's native host.
   `127.0.0.1` with a random token kept in an owner-only file (`daemon.tcp`).
 - **Queue:** queued, running and paused jobs are saved in `jobs.db` (SQLite),
   so a restarted daemon resumes them. A lock file keeps a single instance.
+  Events are saved a moment after they happen, so two facts are written at
+  once, before the job goes on: that its `.part` has data, and the mark of the
+  complete `.part` right before it gets the final name (column `partial` of
+  `jobs.db`; it is not in `JobInfo` nor in what clients get). A
+  rename keeps the mark, so a daemon that was killed knows its own files from
+  those of another program. A file of another program with the final name is
+  kept; a `.part` that is not the job's is not continued, and the job starts
+  again over it, as a new job does. The mark has the file number, which FAT and
+  exFAT on Linux give anew at each mount: after a power cut there, the job's
+  own `.part` looks like another one and the download starts from zero. A row
+  that an older KGet writes keeps the column as it was, so the mark holds the
+  row's `updated_at` too, and one that does not match is "not known", which is
+  how 1.10.0 treated every job.
 - **Scheduled jobs:** `submit` with `scheduled_at` (Unix seconds) keeps a job
   `queued` until that time without taking a slot; `JobManager` holds them in
   a time-ordered set and a timer thread starts them. The time is part of the
@@ -162,7 +175,7 @@ event also has the `url` it belongs to.
 | `duplicate` | `kind` (`url` \| `content`), `action`, `path`, `existing_id`, `sha256` | The download duplicates an earlier one |
 | `phase` | `phase` (`verifying` \| `extracting`), `algorithm` (verifying only) | Post-transfer phase started. HTTP, WebDAV, FTP and SFTP check the file while it is still `<file>.part`; the final path exists from `saved` on (from `extracting` with `--extract`) |
 | `verified` | `algorithm`, `hash`, `ok` | Checksum result |
-| `saved` | `path`, `bytes` | File in its final location |
+| `saved` | `path`, `bytes`, `kept_existing` | File in its final location. Usually followed by `completed`; a live stream that is paused or cancelled closes its recording and sends `saved` in a run that then ends as cancelled (an `error` with code `cancelled` in `--jsonl`), without `kept_existing` |
 | `completed` | — | Job succeeded |
 | `error` | `code`, `message`, `retryable` | Job failed |
 
@@ -170,7 +183,10 @@ The `code` of `error` comes from `KgetError::code`: `network`, `io`,
 `checksum_mismatch`, `protocol`, `cancelled`, `http_<status>` (`http_404`,
 `http_401`…), `sidecar`, `auth_failed` (the FTP or SFTP server refused the
 login; HTTP and WebDAV use `http_401`), `link_secret_removed` (the link was
-saved without its secret, `?token=***`; see below) or `error`. New codes may be added, so
+saved without its secret, `?token=***`; see below) or `error`. Two codes are not of a
+`KgetError`: `torrent_stalled` (no data from any peer for the time the torrent waits) and
+`end_not_confirmed` (a server that names no size answered the request after the last
+bytes with an error; the partial download is kept). New codes may be added, so
 treat an unknown one like `error`.
 
 `kget --via-daemon --jsonl` relays the daemon job's download events in the

@@ -416,8 +416,8 @@ fn simple_cancel_mid_body_keeps_part_and_state_and_resumes_byte_identical() {
     );
     assert_eq!(
         srv.log()[0],
-        (format!("bytes={part_len}-"), "\"v1\"".to_string()),
-        "resumed at the exact offset with If-Range"
+        (format!("bytes={}-", part_len - 4096), "\"v1\"".to_string()),
+        "resumed with If-Range, re-reading the last 4 KiB to verify them"
     );
     assert!(!sidecar(&out, ".part").exists());
     assert!(!sidecar(&out, ".kget").exists());
@@ -719,11 +719,11 @@ fn a_download_killed_during_its_checksum_only_checks_again() {
         let stderr = String::from_utf8_lossy(&again.stderr);
         assert!(again.status.success(), "{engine:?}: {stderr}");
         assert!(std::fs::read(&out).unwrap() == body, "{engine:?}");
-        // Plain HTTP asks for what comes after the end, and gets a 416.
-        let after_the_end = format!("bytes={}-", body.len());
+        // Plain HTTP only asks for the last 4 KiB again, to verify them.
+        let last_bytes = format!("bytes={}-", body.len() - 4096);
         let ranges = srv.body_ranges();
         assert!(
-            ranges.iter().all(|r| *r == after_the_end),
+            ranges.iter().all(|r| *r == last_bytes),
             "{engine:?} downloaded again: {ranges:?}"
         );
         let files = std::fs::read_dir(dir.path()).unwrap().count();
@@ -915,8 +915,8 @@ fn cli_simple_write_error_fails_keeps_part_and_resumes_byte_identical() {
     );
     assert_eq!(
         srv.log().last().unwrap().0,
-        format!("bytes={part_len}-"),
-        "resumed after the bytes that reached the disk"
+        format!("bytes={}-", part_len - 4096),
+        "resumed from the bytes that reached the disk, re-reading the last 4 KiB"
     );
 }
 

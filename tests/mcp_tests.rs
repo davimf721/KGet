@@ -345,6 +345,79 @@ fn parse_errors_keep_the_session_alive() {
     assert!(lines[3]["result"]["tools"].is_array());
 }
 
+/// An argument of the wrong type is an error that names it, and nothing is
+/// queued. Each one used to be read as "not given": `"0"` as text was not
+/// "wait forever" but the default time, a checksum sent as a number was a
+/// download without any check, a `start_at` as a number started at once and
+/// a `select` as a number downloaded the whole torrent.
+#[test]
+fn an_argument_of_the_wrong_type_is_an_error() {
+    let env = Env::new();
+    let mut s = Session::start(&env);
+    let url = "http://127.0.0.1:9/a.iso";
+    let wrong = [
+        ("torrent_stall_timeout_secs", json!("0")),
+        ("torrent_stall_timeout_secs", json!(-5)),
+        ("seed_time_secs", json!("3600")),
+        ("seed_time_secs", json!(1.5)),
+        ("checksum", json!(123)),
+        ("start_at", json!(1_900_000_000)),
+        ("select", json!(3)),
+    ];
+    for (id, (key, value)) in (20..).zip(wrong) {
+        let r = s.tool(
+            id,
+            "download",
+            json!({"url": url, "wait": false, key: value}),
+        );
+        assert_eq!(r["result"]["isError"], true, "{key}: {r}");
+        let text = r["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains(key), "{text}");
+        if key == "start_at" {
+            // `download_status` shows it as a number: say what is expected.
+            assert!(text.contains("RFC 3339"), "{text}");
+        }
+    }
+    let list = s.tool(40, "list_downloads", json!({}));
+    assert_eq!(
+        list["result"]["structuredContent"]["jobs"],
+        json!([]),
+        "nothing was queued: {list}"
+    );
+
+    // The other tools too.
+    for (id, (tool, args)) in (50..).zip([
+        ("download_status", json!({"id": "1"})),
+        ("list_downloads", json!({"limit": "5"})),
+        ("search_history", json!({"limit": "5"})),
+        ("verify_checksum", json!({"path": 5})),
+        ("preview_zip", json!({"path": "a.zip", "limit": "5"})),
+    ]) {
+        let r = s.tool(id, tool, args);
+        assert_eq!(r["result"]["isError"], true, "{tool}: {r}");
+        let text = r["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("must be"), "{tool}: {text}");
+    }
+    // A whole number written as 5.0 is one, and `null` is "not given".
+    let r = s.tool(60, "list_downloads", json!({"limit": 5.0, "state": null}));
+    assert_eq!(r["result"]["isError"], false, "{r}");
+
+    // A list given as a single text is a list of one, as it always was:
+    // whatever the download then does, it is not refused for its type.
+    let lists = ["tags", "include", "exclude", "select_glob"];
+    for (id, key) in (70..).step_by(2).zip(lists) {
+        for (id, value) in [(id, json!("a")), (id + 1, json!(["a", "b"]))] {
+            let r = s.tool(
+                id,
+                "download",
+                json!({"url": url, "wait": false, key: value}),
+            );
+            let text = r["result"]["content"][0]["text"].as_str().unwrap();
+            assert!(!text.contains(&format!("'{key}' must be")), "{text}");
+        }
+    }
+}
+
 #[test]
 fn scheduling_without_a_daemon_is_refused() {
     // `--no-daemon`: the queue lives in this process and would vanish with

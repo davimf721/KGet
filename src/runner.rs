@@ -129,6 +129,14 @@ pub struct DownloadJob {
     /// Torrent file selection and seeding limits
     #[serde(skip_serializing_if = "TorrentJobOptions::is_default")]
     pub torrent: TorrentJobOptions,
+    /// Torrent: seconds without a byte after which the download gives up
+    /// with the error `torrent_stalled` (`--torrent-stall-timeout`). `None`:
+    /// the time of `KGET_TORRENT_STALL_TIMEOUT`, else the one of
+    /// `torrent.stall_timeout_secs` in the configuration, else 10 minutes
+    /// for a torrent that has nothing and 60 for one that has some data.
+    /// 0: it waits forever.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub torrent_stall_timeout_secs: Option<u64>,
     /// HTTP version of a turbo download (`--http-version`); `None` = the
     /// configuration's `optimization.http_version`, else auto
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -183,6 +191,7 @@ impl DownloadJob {
             duplicates: None,
             dedupe: false,
             torrent: TorrentJobOptions::default(),
+            torrent_stall_timeout_secs: None,
             http_version: None,
             auto_referer: None,
         }
@@ -499,6 +508,8 @@ pub(crate) fn run_job_with(
     let creds = Arc::new(credential_resolver(job, ctx, reporter));
     let started = std::time::Instant::now();
     let mut content_sha: Option<String> = None;
+    // The file that a job which did not complete left with its final name
+    let mut closed: Option<PathBuf> = None;
     let mut skipped = false;
     // `--no-clobber` kept an existing file: it was not downloaded, so it is
     // neither checked nor removed, and no checksum is claimed for it.
@@ -537,8 +548,28 @@ pub(crate) fn run_job_with(
             if result.is_err()
                 && let Some(path) = name.chosen()
             {
-                // Saved, but its checksum could not be found.
+                // Saved, but its checksum could not be found; or a live
+                // stream that was stopped and closed its recording.
                 named(&path);
+                // The recording that a stopped live stream closed is the
+                // file of the job, as the one of a complete download is:
+                // the queue and the apps show it, with its size. Without
+                // `kept_existing`, which lets a client delete the file: the
+                // job goes on when it is resumed, into another file, and a
+                // client that still has this path would delete a recording
+                // that cannot be made again.
+                if proto == Protocol::Video
+                    && ctx.cancelled()
+                    && let Ok(meta) = std::fs::metadata(&path)
+                    && meta.is_file()
+                {
+                    reporter.emit(&JsonEvent::Saved {
+                        path: path.to_string_lossy().into_owned(),
+                        bytes: meta.len(),
+                        kept_existing: None,
+                    });
+                }
+                closed = Some(path);
             }
             result.and_then(|outcome| {
                 // Before `dedupe_after`, which may put a link to an older
@@ -594,6 +625,7 @@ pub(crate) fn run_job_with(
             FileCheck {
                 sha256: content_sha,
                 checked,
+                closed: closed.filter(|_| proto == Protocol::Video),
             },
         );
     }
@@ -695,6 +727,12 @@ pub fn error_code(e: &(dyn Error + Send + Sync + 'static), cancelled: bool) -> (
     match e.downcast_ref::<KgetError>() {
         Some(k) => (k.code(), k.is_retryable(&[408, 429, 500, 502, 503, 504])),
         None if cancelled => ("cancelled".into(), false),
+        // Its peers may be back later.
+        None if e.is::<crate::torrent::Stalled>() => ("torrent_stalled".into(), true),
+        // The server answered with an error that is not a passing one.
+        None if e.is::<crate::download::EndNotConfirmed>() => ("end_not_confirmed".into(), false),
+        // The same request gets the same answer.
+        None if e.is::<crate::download::RangeIgnored>() => ("error".into(), false),
         None => ("error".into(), true),
     }
 }
@@ -754,6 +792,8 @@ struct FileCheck {
     sha256: Option<String>,
     /// A checksum asked for was checked.
     checked: bool,
+    /// The recording that a live stream closed when it was stopped
+    closed: Option<PathBuf>,
 }
 
 /// History entry for a finished job (best-effort; never fails the download).
@@ -800,7 +840,13 @@ fn record_history(
             (EntryStatus::Completed, None)
         }
         Ok(Outcome::HandedOff) => (EntryStatus::HandedOff, None),
-        Err(_) if cancelled => (EntryStatus::Cancelled, None),
+        Err(_) if cancelled => {
+            // The stopped recording of a live stream is a file to open.
+            if let Some(p) = check.closed.as_deref().filter(|p| p.is_file()) {
+                entry.set_saved_file(p);
+            }
+            (EntryStatus::Cancelled, None)
+        }
         Err(e) => (EntryStatus::Failed, Some(e.to_string())),
     };
     // Duration (and so the average speed) includes checksum verification.
@@ -1146,6 +1192,9 @@ fn dispatch(
                 &job.quality,
                 cancel,
                 |ev| match ev {
+                    // Known also when the download is stopped: a live stream
+                    // that is asked to stop closes its file with this name.
+                    VideoEvent::Saved(path) if name.noted(&path) => {}
                     VideoEvent::Progress(p) if jsonl => {
                         let mut e = crate::guard::lock(&meter).progress(0, None);
                         if let JsonEvent::Progress {
@@ -1354,23 +1403,26 @@ fn dispatch(
                     sink(&JsonEvent::TorrentStats(Box::new(stats)));
                 }) as crate::torrent::StatsCb
             });
-            let outcome = crate::torrent::download_torrent(
-                &job.url,
-                &output_dir,
-                quiet,
-                config.proxy.clone(),
-                optimizer,
-                callbacks,
-                TorrentOptions {
-                    config: config.torrent.clone(),
-                    cancel: Some(ctx.cancel.clone()),
-                    on_files,
-                    on_file_progress,
-                    on_stats,
-                    selection: job.torrent.select.clone(),
-                    seed: job.torrent.seed_limits(&config.torrent),
-                },
-            )?;
+            let patience = job.torrent_stall_timeout_secs;
+            let outcome = crate::torrent::with_stall_timeout(patience, || {
+                crate::torrent::download_torrent(
+                    &job.url,
+                    &output_dir,
+                    quiet,
+                    config.proxy.clone(),
+                    optimizer,
+                    callbacks,
+                    TorrentOptions {
+                        config: config.torrent.clone(),
+                        cancel: Some(ctx.cancel.clone()),
+                        on_files,
+                        on_file_progress,
+                        on_stats,
+                        selection: job.torrent.select.clone(),
+                        seed: job.torrent.seed_limits(&config.torrent),
+                    },
+                )
+            })?;
             Ok(match outcome {
                 TorrentOutcome::Downloaded => Outcome::Saved(None),
                 TorrentOutcome::HandedOff => Outcome::HandedOff,
@@ -1526,6 +1578,8 @@ pub(crate) struct Placed {
     pub(crate) asked: bool,
     /// Reserves a free name in the queue, next to the path it gets
     pub(crate) free: Arc<dyn Fn(&Path) -> PathBuf + Send + Sync>,
+    /// The `.part` is complete and about to get its name: the queue saves so
+    pub(crate) complete: Arc<dyn Fn(&Path) + Send + Sync>,
 }
 
 /// Gives the complete file of an engine its final name. Whatever happened
@@ -1574,6 +1628,9 @@ impl FinalName {
                 Some(_) if !replace => self.free(path),
                 _ => path.to_path_buf(),
             };
+            if let Some(placed) = &self.placed {
+                (placed.complete)(part);
+            }
             #[cfg(test)]
             crate::place::tests::act(crate::place::tests::Moment::Chosen, &to);
             let moved = match there.filter(|_| replace) {
@@ -1615,6 +1672,13 @@ impl FinalName {
     /// computed.
     fn checked(&self) -> Option<Option<String>> {
         crate::guard::lock(&self.checks.as_ref()?.sha256).clone()
+    }
+
+    /// An engine that names its own file (yt-dlp) says the name it got.
+    /// Always false, for a `match` guard that only takes note.
+    fn noted(&self, path: &str) -> bool {
+        *crate::guard::lock(&self.chosen) = Some(PathBuf::from(path));
+        false
     }
 
     /// The path [`Self::save`] gave.

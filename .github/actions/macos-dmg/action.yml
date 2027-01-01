@@ -139,7 +139,7 @@ runs:
         bash scripts/notarize.sh "$DMG"
         spctl --assess --type open --context context:primary-signature --verbose=2 "$DMG"
 
-    - uses: actions/upload-artifact@v4
+    - uses: actions/upload-artifact@v7
       with:
         name: ${{ inputs.artifact-name }}
         path: release/*.dmg

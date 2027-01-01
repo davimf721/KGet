@@ -25,7 +25,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
 /// How long [`DaemonClient::ensure_running`] waits for a new daemon.
-const START_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const START_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Default time a request may wait for the daemon's answer.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -336,5 +336,17 @@ pub fn spawn_daemon(exe: &Path, extra_args: &[String]) -> std::io::Result<u32> {
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
         cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
     }
-    Ok(cmd.spawn()?.id())
+    let child = cmd.spawn()?;
+    let pid = child.id();
+    // On Unix a process that ended stays in the list until its parent
+    // collects it, and what waits for the daemon to be gone would wait for as
+    // long as this program runs. The thread ends with the daemon.
+    #[cfg(unix)]
+    {
+        let mut child = child;
+        let _ = std::thread::Builder::new()
+            .name("kget-daemon-collect".into())
+            .spawn(move || child.wait());
+    }
+    Ok(pid)
 }

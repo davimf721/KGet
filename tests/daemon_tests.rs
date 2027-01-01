@@ -934,6 +934,101 @@ fn via_daemon_at_hands_the_schedule_to_the_daemon() {
     daemon.shutdown(&dirs);
 }
 
+/// The time of a job is in the queue file, not only in the memory of the
+/// daemon that took the job: after a restart each job has the one it was
+/// given, 0 (wait forever) is still 0 and not "none", and a job that named
+/// no time still has none.
+#[cfg(unix)]
+#[test]
+fn the_stall_timeout_of_a_job_survives_a_restart() {
+    let dirs = Dirs::new();
+    let daemon = Daemon::start(&dirs, &[], &[]);
+    // Scheduled for tomorrow: the torrents never start.
+    let spec = time_spec_tomorrow();
+    let magnet = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567";
+    for time in [Some("2h"), Some("0"), None] {
+        let mut args = vec!["add", "--at", &spec, magnet];
+        if let Some(time) = time {
+            args.extend(["--torrent-stall-timeout", time]);
+        }
+        let (ok, out, err) = queue_cli(&dirs, &args);
+        assert!(ok, "{out}{err}");
+    }
+    let timeouts = |dirs: &Dirs| -> Vec<Value> {
+        let c = client(dirs);
+        (1..=3)
+            .map(|id| {
+                let job = c.get(id).unwrap();
+                assert_eq!(job["state"], "queued", "{job}");
+                job["job"]["torrent_stall_timeout_secs"].clone()
+            })
+            .collect()
+    };
+    let before = timeouts(&dirs);
+    assert_eq!(before, [json!(7200), json!(0), Value::Null]);
+
+    daemon.shutdown(&dirs);
+    let daemon = Daemon::start(&dirs, &[], &[]);
+    assert_eq!(timeouts(&dirs), before);
+    daemon.shutdown(&dirs);
+}
+
+/// The time after which a torrent without data gives up reaches the daemon
+/// as the job's own, from `kget queue add` and from `kget --via-daemon`
+/// (which refused the option before the daemon had the parameter). 0, which
+/// waits forever, is not lost on the way.
+#[cfg(unix)]
+#[test]
+fn the_stall_timeout_of_a_torrent_reaches_the_daemon() {
+    let dirs = Dirs::new();
+    let daemon = Daemon::start(&dirs, &[], &[]);
+    let c = client(&dirs);
+    // Scheduled for tomorrow: the torrents never start.
+    let spec = time_spec_tomorrow();
+    let magnet = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567";
+    let timeout = |id: u64| {
+        let job = c.get(id).unwrap();
+        assert_eq!(job["state"], "queued", "{job}");
+        job["job"]["torrent_stall_timeout_secs"].clone()
+    };
+
+    let add = |args: &[&str]| {
+        let out = dirs
+            .command()
+            .args(["queue", "add", "--at", &spec, magnet])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    add(&["--torrent-stall-timeout", "2h"]);
+    assert_eq!(timeout(1), json!(7200));
+    add(&["--torrent-stall-timeout", "0"]);
+    assert_eq!(timeout(2), json!(0));
+    add(&[]);
+    assert!(timeout(3).is_null(), "a job that names no time has none");
+
+    let args = [
+        "--via-daemon",
+        "--at",
+        &spec,
+        "--torrent-stall-timeout",
+        "0",
+        magnet,
+    ];
+    let mut run = ClientRun::spawn(&dirs, &args);
+    run.expect_line("Scheduled job 4 for");
+    assert_eq!(timeout(4), json!(0));
+    run.interrupt();
+    assert_eq!(run.exit_code(Duration::from_secs(5)), 130);
+
+    daemon.shutdown(&dirs);
+}
+
 /// Without --via-daemon, `kget --at` still waits in this terminal; with a
 /// daemon running it only prints a hint.
 #[test]
@@ -1806,6 +1901,117 @@ async fn a_replacement_that_fails_its_checksum_brings_the_first_file_back() {
     assert_eq!(again["state"], "completed", "{again:#}");
     assert_eq!(files(), first, "nothing else is left in the folder");
     daemon.shutdown(&dirs);
+}
+
+/// KGE-178: the daemon is killed while a job connects, and nothing of the job
+/// is on the disk. What another program puts there is not the job's.
+#[test]
+fn a_daemon_killed_while_a_job_connects_takes_no_file_of_another_program() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let body = vec![b'm'; 300_000];
+    for (engine, there) in [
+        ("plain", "f.bin"),
+        ("turbo", "f.bin"),
+        ("plain", "f.bin.part"),
+        ("turbo", "f.bin.part"),
+    ] {
+        let case = format!("{engine}, {there}");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/f.bin", listener.local_addr().unwrap());
+        let (asked, open) = (
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let (count, answer, sent) = (asked.clone(), open.clone(), body.clone());
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                count.fetch_add(1, Ordering::SeqCst);
+                let (answer, sent) = (answer.clone(), sent.clone());
+                std::thread::spawn(move || {
+                    let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
+                    let first = lines.next().and_then(Result::ok).unwrap_or_default();
+                    let range = (lines.map_while(Result::ok).take_while(|l| !l.is_empty()))
+                        .find_map(|l| {
+                            l.to_lowercase()
+                                .strip_prefix("range: bytes=")
+                                .map(String::from)
+                        });
+                    if !answer.load(Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_secs(60));
+                        return;
+                    }
+                    let (from, to) = range.as_deref().and_then(|r| r.split_once('-')).map_or(
+                        (0, sent.len()),
+                        |(from, to)| {
+                            let to = to.parse().map_or(sent.len(), |to: usize| to + 1);
+                            (from.parse().unwrap(), to.min(sent.len()))
+                        },
+                    );
+                    let status = match &range {
+                        Some(_) => format!(
+                            "206 Partial Content\r\nContent-Range: bytes {from}-{}/{}",
+                            to - 1,
+                            sent.len()
+                        ),
+                        None => "200 OK".into(),
+                    };
+                    let head = format!(
+                        "HTTP/1.1 {status}\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\n\
+                         Connection: close\r\n\r\n",
+                        to - from
+                    );
+                    let _ = stream.write_all(head.as_bytes());
+                    if !first.starts_with("HEAD") {
+                        let _ = stream.write_all(&sent[from..to]);
+                    }
+                });
+            }
+        });
+
+        let dirs = Dirs::new();
+        let mut daemon = Daemon::start(&dirs, &[], &[]);
+        let c = client(&dirs);
+        let params = json!({ "url": url, "advanced": engine == "turbo", "retries": 1 });
+        let id = c.submit(&serde_json::from_value(params).unwrap()).unwrap()["id"]
+            .as_u64()
+            .unwrap();
+        let start = Instant::now();
+        while asked.load(Ordering::SeqCst) == 0 {
+            assert!(
+                start.elapsed() < Duration::from_secs(20),
+                "{case}: no request"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // The queue on the disk says that the job runs.
+        std::thread::sleep(Duration::from_millis(1_100));
+        daemon.child.kill().unwrap();
+        drop(daemon);
+        assert_eq!(
+            std::fs::read_dir(&dirs.downloads).unwrap().count(),
+            0,
+            "{case}"
+        );
+        std::fs::write(dirs.downloads.join(there), "theirs").unwrap();
+
+        open.store(true, Ordering::SeqCst);
+        let _daemon = Daemon::start(&dirs, &[], &[]);
+        let c = client(&dirs);
+        let done = wait_state(&c, id, &["completed", "failed"]);
+        assert_eq!(done["state"], "completed", "{case}: {done}");
+        let path = PathBuf::from(done["path"].as_str().unwrap());
+        assert!(
+            std::fs::read(&path).unwrap() == body,
+            "{case}: the data of the link"
+        );
+        if there == "f.bin" {
+            assert_eq!(path.file_name().unwrap(), "f (1).bin", "{case}");
+            let kept = std::fs::read(dirs.downloads.join(there)).unwrap();
+            assert_eq!(kept, b"theirs", "{case}");
+        }
+    }
 }
 
 /// Clients open a connection per request: a long list of links must not wait

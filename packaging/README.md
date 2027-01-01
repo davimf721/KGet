@@ -33,6 +33,9 @@ Status: the first submission, 1.9.0, is
 [microsoft/winget-pkgs#509773](https://github.com/microsoft/winget-pkgs/pull/509773), open and in review (CLA
 accepted). Until a moderator merges it, `winget install davimf721.KGet` finds nothing, and the READMEs say so.
 
+The manifest's `PrivacyUrl`, which winget requires, is [PRIVACY.md](../PRIVACY.md) on `main`: do not move or rename
+that file, and update it when KGet starts to store or send something new.
+
 First release:
 
 1. Fork [microsoft/winget-pkgs](https://github.com/microsoft/winget-pkgs) on GitHub.

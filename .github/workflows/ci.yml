@@ -28,12 +28,16 @@ jobs:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     # Time limits in this file are several times the slowest run seen: they are
-    # there to end a job that hangs, not a slow one.
-    timeout-minutes: 60
+    # there to end a job that hangs, not a slow one. The jobs that install the
+    # .msi on Windows have less room: there the runner itself disappears now and
+    # then, and the limits of the steps do nothing. GitHub notices by itself only
+    # after some 50 minutes; the job's limit ends the wait sooner. Their slowest
+    # good runs took 23 (this one), 20 and 15 minutes.
+    timeout-minutes: ${{ matrix.os == 'windows-latest' && 35 || 60 }}
     # KGET_CONFIG_DIR is not set here on purpose: with KGET_TEST, a test that
     # would open the real configuration of a developer stops and fails.
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
@@ -92,6 +96,58 @@ jobs:
       - name: GUI build
         if: runner.os != 'macOS'
         run: cargo check --features gui
+      # The fake programs of video_cancel_tests show that the processes end;
+      # what is left in the folder, and what Resume does, comes from the real
+      # yt-dlp and ffmpeg. The last two steps of Linux, so that a failure of the
+      # network (apt, PyPI) stops no other check, and yt-dlp only on the PATH
+      # of the second, so that no other test finds it. yt-dlp is pinned by
+      # version and by the hash of its wheel on PyPI (it has no dependency
+      # without extras): change both together.
+      #
+      # apt only leaves a mirror that fails, not one that is slow, so each try
+      # has a time limit and the next one skips the first mirror of the runner's
+      # list. What was downloaded is kept. Only the download is ever cut short:
+      # the installation uses what is on the disk. No cache: on a good day all
+      # of this takes some 10 seconds, and ffmpeg is always Ubuntu's current one.
+      - name: Install ffmpeg and yt-dlp
+        if: runner.os == 'Linux'
+        timeout-minutes: 15
+        run: |
+          fetch_ffmpeg() {
+            sudo timeout -k 10 180 apt-get update &&
+              sudo timeout -k 10 180 apt-get install -y --no-install-recommends --download-only ffmpeg
+          }
+          fetch_yt_dlp() {
+            timeout -k 10 60 "$RUNNER_TEMP/yt-dlp/bin/pip" install --quiet --only-binary :all: \
+              --require-hashes -r "$RUNNER_TEMP/yt-dlp.txt"
+          }
+          three_times() {
+            for try in 1 2 3; do
+              if "$@"; then return 0; fi
+              echo "::warning::$1: try $try of 3 failed or took too long"
+              if [ "$1" = fetch_ffmpeg ] && [ -f /etc/apt/apt-mirrors.txt ]; then
+                sudo sed -i '/priority:1$/d' /etc/apt/apt-mirrors.txt
+              fi
+              sleep 5
+            done
+            return 1
+          }
+          three_times fetch_ffmpeg
+          sudo apt-get install -y --no-install-recommends --no-download ffmpeg
+          python3 -m venv "$RUNNER_TEMP/yt-dlp"
+          echo "yt-dlp==2026.12.12 --hash=sha256:76b13e5485f34841bf10807be1103bb9d8e0551c0aef9aedbfd0e8eb69d9d974" > "$RUNNER_TEMP/yt-dlp.txt"
+          three_times fetch_yt_dlp
+          ffmpeg -version | head -n 1
+          "$RUNNER_TEMP/yt-dlp/bin/yt-dlp" --version
+      # The test was built by "Tests", so this limit is for the test alone.
+      - name: Live stream with the real yt-dlp and ffmpeg
+        if: runner.os == 'Linux'
+        timeout-minutes: 10
+        env:
+          KGET_LIVE_TEST_REQUIRED: "1"
+        run: |
+          export PATH="$RUNNER_TEMP/yt-dlp/bin:$PATH"
+          cargo test --test live_stream_cancel_tests -- --nocapture
       # Linux and Windows releases ship the desktop app as `kget-gui`; build it
       # here too so a break shows up before release day. Linux is covered by
       # the gui-linux job, in the same container the release uses.
@@ -143,9 +199,10 @@ jobs:
         timeout-minutes: 15
         shell: pwsh
         run: ./scripts/test-windows-installer.ps1 -Msi installer/KGet-ci.msi -UpgradeMsi installer/KGet-ci-9.9.9.msi -UpgradeVersion 9.9.9 -LogDir "$env:RUNNER_TEMP/msiexec-logs"
+      # Also when the job reaches its limit, which counts as cancelled.
       - name: Keep the msiexec logs
-        if: failure() && runner.os == 'Windows'
-        uses: actions/upload-artifact@v4
+        if: (failure() || cancelled()) && runner.os == 'Windows'
+        uses: actions/upload-artifact@v7
         with:
           name: msiexec-logs-${{ github.run_attempt }}
           path: ${{ runner.temp }}/msiexec-logs
@@ -181,7 +238,7 @@ jobs:
     outputs:
       changed: ${{ steps.diff.outputs.changed }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - id: diff
@@ -210,9 +267,9 @@ jobs:
     needs: windows-update-changes
     if: needs.windows-update-changes.outputs.changed == 'true'
     runs-on: windows-latest
-    timeout-minutes: 45
+    timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       # Not in bash: its Git perl cannot configure OpenSSL.
@@ -248,9 +305,9 @@ jobs:
     needs: windows-update-changes
     if: needs.windows-update-changes.outputs.changed == 'true'
     runs-on: windows-latest
-    timeout-minutes: 60
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       # Not in bash: its Git perl cannot configure OpenSSL.
@@ -307,7 +364,7 @@ jobs:
           apt-get update
           apt-get install -y --no-install-recommends build-essential pkg-config perl curl git \
             ca-certificates libxkbcommon-dev libwayland-dev libx11-dev dpkg-dev file desktop-file-utils
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -377,7 +434,7 @@ jobs:
           cargo build --locked --bin kget
           VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           bash scripts/build-linux-packages.sh "$VERSION" target/debug/kget target/debug/kget-gui packages
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: linux-packages-ci
           path: packages/*
@@ -394,7 +451,7 @@ jobs:
           bash scripts/build-linux-packages.sh "$OLD_VERSION" target/debug/kget target/debug/kget-gui old
           cp target/debug/kget target/debug/kget-gui old/
           strip --strip-unneeded old/kget old/kget-gui
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: needs.windows-update-changes.outputs.changed == 'true'
         with:
           name: linux-old-ci
@@ -415,8 +472,8 @@ jobs:
       # To mount the AppImage (FUSE), as on a desktop.
       options: --privileged
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
           name: linux-old-ci
           path: old
@@ -441,7 +498,7 @@ jobs:
           HOME: /home/ana
         run: |
           runuser -u ana -- dbus-run-session -- xvfb-run -a -s "-screen 0 1280x1024x24" \
-            python3 -B scripts/test-app-update.py --old-version "$OLD_VERSION" --files old standalone app-alone appimage deb
+            python3 -B scripts/test-app-update.py --old-version "$OLD_VERSION" --files old standalone app-alone appimage deb standalone-browser
 
   linux-packages-test:
     name: Linux packages (install test, clean Ubuntu 22.04)
@@ -450,8 +507,8 @@ jobs:
     timeout-minutes: 20
     container: mirror.gcr.io/library/ubuntu:22.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
           name: linux-packages-ci
           path: packages
@@ -464,7 +521,7 @@ jobs:
     name: Changelog fragments
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Test the tool and check changelog.d/
         run: |
           python3 -B scripts/changelog_test.py
@@ -486,7 +543,7 @@ jobs:
     outputs:
       changed: ${{ steps.diff.outputs.changed }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - id: diff
@@ -511,7 +568,7 @@ jobs:
     name: Package manifests (winget and Scoop schemas)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Test the Scoop bucket update
         run: python3 -B scripts/scoop_bucket_test.py
       - name: Fill the manifests from fake release files
@@ -525,7 +582,7 @@ jobs:
           python3 -m venv venv
           venv/bin/pip install --quiet jsonschema==4.26.0 pyyaml==6.0.5
           venv/bin/python -B scripts/check-package-manifests.py --out out
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: package-manifests-ci
           path: out
@@ -542,7 +599,7 @@ jobs:
     if: needs.packaging-changes.outputs.changed == 'true'
     runs-on: windows-latest
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: package-manifests-ci
           path: out
@@ -602,8 +659,8 @@ jobs:
     steps:
       - name: Install base-devel and namcap
         run: pacman -Syu --noconfirm --needed base-devel namcap python git
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
           name: linux-packages-ci
           path: packages
@@ -636,7 +693,7 @@ jobs:
     name: Fuzz (smoke)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@nightly
       - uses: Swatinem/rust-cache@v2
         with:
@@ -653,7 +710,7 @@ jobs:
           done
       - name: Upload crash artifacts
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: fuzz-artifacts
           path: fuzz/artifacts
@@ -662,7 +719,7 @@ jobs:
     name: Security audit
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: taiki-e/install-action@v2
         with:
@@ -675,7 +732,7 @@ jobs:
     runs-on: macos-latest
     # No KGET_CONFIG_DIR here either: see the rust job.
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -696,7 +753,7 @@ jobs:
     name: macOS app (SwiftPM)
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Build SwiftUI app
         run: cd macos-app && swift build -c release
       # The app's queue is tested against a real daemon. Running it once first
@@ -723,7 +780,7 @@ jobs:
     outputs:
       changed: ${{ steps.diff.outputs.changed }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - id: diff
@@ -752,7 +809,7 @@ jobs:
     runs-on: macos-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: ./.github/actions/macos-dmg
         with:
           artifact-name: macos-dmg-test

@@ -11,10 +11,11 @@
 # have installed, and with the code of this checkout built as -OldVersion, so
 # a change that breaks `kget update` fails before it is released.
 #
-# Rounds: a standalone kget.exe with kget-gui.exe next to it, the .msi, and
-# Scoop. Not covered: cargo install (it compiles KGet from crates.io) and
-# winget, which is hidden from the .msi round: a package there can be behind
-# the GitHub release, so the version to expect would not be known.
+# Rounds: a standalone kget.exe with kget-gui.exe next to it, the .msi, the
+# .msi with another kget open (only this checkout), and Scoop. Not covered:
+# cargo install (it compiles KGet from crates.io) and winget, which is hidden
+# from the .msi rounds: a package there can be behind the GitHub release, so
+# the version to expect would not be known.
 #
 # GITHUB_TOKEN, if set, is used only to read the latest release.
 
@@ -182,6 +183,114 @@ function Test-Msi([string] $name, [string] $file) {
     Check (-not (Test-Path $InstallDir)) 'uninstalled'
 }
 
+# Another kget of the .msi installation is open: Windows Installer would close
+# it, and with it interrupt every program of its terminal (a Ctrl+C). So
+# `kget update` refuses, says what to close, and works once it is closed.
+# All of it in one terminal, with a console of its own: the second kget, a
+# program that writes down the Ctrl+C it gets, and a kget copied by hand,
+# which is not in the way. The kget of a browser extension, in a console of its
+# own as browsers start it, is not in the way either.
+function Test-InUse([string] $file) {
+    Write-Host '== Windows installer, another kget open'
+    Set-Content (Join-Path $Work 'listener.py') @"
+import signal, sys, time
+def got(n, _):
+    with open(sys.argv[1], "a") as f:
+        f.write(signal.Signals(n).name + "\n")
+signal.signal(signal.SIGINT, got)
+signal.signal(signal.SIGBREAK, got)
+open(sys.argv[1] + ".ready", "w").close()
+end = time.time() + 600
+while time.time() < end:
+    time.sleep(0.05)
+"@
+    Set-Content (Join-Path $Work 'terminal.ps1') @'
+param([string] $Out, [string] $Kget, [string] $Elsewhere)
+$second = Start-Process $Kget -NoNewWindow -PassThru -ArgumentList 'mcp'
+$other = Start-Process $Elsewhere -NoNewWindow -PassThru -ArgumentList 'mcp'
+Start-Process python -NoNewWindow -ArgumentList (Join-Path $PSScriptRoot 'listener.py'), $Out
+while (-not (Test-Path "$Out.ready")) { Start-Sleep -Milliseconds 100 }
+Start-Sleep 2
+& $Kget update *> "$Out.refused"
+$code = $LASTEXITCODE
+& $Kget update --jsonl > "$Out.jsonl" 2> "$Out.jsonl-errors"
+Set-Content "$Out.first" "$($second.Id) $($other.Id) $code $LASTEXITCODE"
+while (-not (Test-Path "$Out.go")) { Start-Sleep -Milliseconds 200 }
+& $Kget update *> "$Out.update"
+Set-Content "$Out.last" $LASTEXITCODE
+Start-Sleep 600
+'@
+    Invoke-Msiexec @('/i', "`"$file`"")
+    $cli = Join-Path $InstallDir 'kget.exe'
+    $elsewhere = Join-Path $Work 'elsewhere'
+    New-Item -ItemType Directory $elsewhere | Out-Null
+    $elsewhere = (Copy-Item $cli $elsewhere -PassThru).FullName
+    $out = Join-Path $Work 'in-use.txt'
+    $path = $env:PATH
+    $env:PATH = ($path -split ';' | Where-Object { $_ -and -not (Test-Path (Join-Path $_ 'winget.exe')) }) -join ';'
+    $alive = { param($id) [bool] (Get-Process -Id $id -ErrorAction SilentlyContinue) }
+    $interrupted = { if (Test-Path $out) { (Get-Content $out) -join ', ' } else { 'nothing' } }
+    $shell = $null
+    try {
+        $browser = Start-Process $cli -WindowStyle Hidden -PassThru -ArgumentList 'native-host', 'manifest.json', 'kget@davimf721.github.io'
+        $shell = Start-Process pwsh -WindowStyle Hidden -PassThru -ArgumentList '-NoProfile', '-File',
+            (Join-Path $Work 'terminal.ps1'), '-Out', $out, '-Kget', "`"$cli`"", '-Elsewhere', $elsewhere
+        if (-not (Wait-Until { Test-Path "$out.first" } 120)) {
+            throw 'kget update did not answer in the terminal'
+        }
+        Start-Sleep 1
+        $second, $other, $code, $jsonCode = -split (Get-Content -Raw "$out.first")
+        $text = (Get-Content -Raw "$out.refused").Trim()
+        Write-Host ($text -replace '(?m)^', '    | ')
+        Check ($code -eq '1') "kget update refuses: exit code $code"
+        Check ($text.Contains("kget.exe (PID $second)")) "it names the other kget, PID $second"
+        Check (-not $text.Contains("PID $other)")) 'and not the one copied by hand'
+        Check ((& $alive $browser.Id) -and -not $text.Contains("PID $($browser.Id))")) 'nor the one of the browser, which is running'
+        Check (-not $text.Contains('Downloading') -and -not $text.Contains('Starting the installer')) 'nothing was downloaded or started'
+        $last = Get-Content "$out.jsonl" | Select-Object -Last 1
+        Write-Host "    | $last"
+        $event = $last | ConvertFrom-Json
+        Check ($jsonCode -eq '1' -and $event.event -eq 'error' -and $event.code -eq 'update_in_use') `
+            "with --jsonl: exit code $jsonCode, $($event.event) $($event.code)"
+        Check (& $alive $second) 'the other kget is still running'
+        Check ((& $interrupted) -eq 'nothing') "the other program of the terminal got $(& $interrupted)"
+        $entry = KGetEntries
+        Check ($entry.Count -eq 1 -and $entry[0].DisplayVersion -eq $OldVersion) "Windows still lists KGet $OldVersion"
+        Stop-Process -Id $second -Force
+
+        # The daemon is another kget too.
+        $daemon = Start-Process $cli -ArgumentList 'daemon' -WindowStyle Hidden -PassThru
+        $null = $daemon.WaitForExit(60000)
+        $r = Invoke-Update $cli
+        Check ($r.Code -eq 1 -and $r.Text.Contains('is the daemon: stop it with kget daemon stop')) 'with the daemon running, it says how to stop it'
+        Check ($r.Text.Contains('close the browser first')) 'and that the browser may start it again'
+        $r = Invoke-Program $cli @('daemon', 'stop') 60
+        Check ($r.Code -eq 0) "kget daemon stop: $($r.Text)"
+
+        Check (& $alive $browser.Id) 'the kget of the browser is still running'
+        New-Item -ItemType File "$out.go" | Out-Null
+        $done = Wait-Until {
+            $e = KGetEntries
+            $e.Count -eq 1 -and $e[0].DisplayVersion -eq $Latest -and -not (Test-MsiBusy)
+        } 240
+        if (Test-Path "$out.update") { Write-Host ((Get-Content -Raw "$out.update").Trim() -replace '(?m)^', '    | ') }
+        Check $done "with only the kget of the browser open, Windows lists KGet $Latest, once"
+        $version = VersionOf $cli
+        Check ($version -eq $Latest) "kget is now $version (expected $Latest)"
+        Check ((& $interrupted) -eq 'nothing') "the other program of the terminal got $(& $interrupted)"
+        Check (& $alive $other) 'the kget copied by hand is still running'
+    }
+    finally {
+        $env:PATH = $path
+        Get-CimInstance Win32_Process -Filter "Name = 'python.exe'" | Where-Object { $_.CommandLine -like '*listener.py*' } |
+            ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+        if ($shell) { Stop-Process -Id $shell.Id -Force -ErrorAction SilentlyContinue }
+        Get-Process kget -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+        Start-Sleep 1
+        foreach ($entry in KGetEntries) { Invoke-Msiexec @('/x', $entry.PSChildName) }
+    }
+}
+
 function Invoke-Scoop([string[]] $arguments) {
     & (Join-Path $ScoopDir 'shims\scoop.ps1') @arguments 2>&1 | ForEach-Object { Write-Host "    | $_" }
 }
@@ -307,6 +416,7 @@ try {
     Test-Standalone 'this checkout' $Kget $true
     Test-Msi "published $OldVersion" $OldMsi
     Test-Msi 'this checkout' $Msi
+    Test-InUse $Msi
     Install-Scoop
     Test-Scoop "published $OldVersion" $OldCli ([version] $OldVersion -gt [version] '1.9.2')
     Test-Scoop 'this checkout' $Kget $true

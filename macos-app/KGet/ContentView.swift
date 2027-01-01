@@ -120,6 +120,9 @@ struct ContentView: View {
             useAdvancedMode = downloadManager.useAdvancedByDefault
             downloadManager.countCleanedLinks()
         }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            downloadManager.checkRecordings()
+        }
         .alert("Remove Download", isPresented: $showDeleteAlert, presenting: downloadToDelete) { dl in
             Button("Remove") { downloadManager.deleteDownload(dl, deleteFile: false) }
             Button("Remove and Delete File", role: .destructive) { downloadManager.deleteDownload(dl, deleteFile: true) }
@@ -700,7 +703,7 @@ struct QueueNotice: View {
             }
         case .error(let error):
             notice(error) {
-                Button("Dismiss") { downloadManager.queueError = nil }
+                Button("Dismiss") { downloadManager.dismissNotice() }
             }
         case .old(let version):
             notice("The download queue still runs KGet \(version). "
@@ -883,7 +886,7 @@ struct DownloadRowView: View {
                 }.buttonStyle(.plain).help("Copy SHA256")
             }
 
-            if download.status == .completed {
+            if download.canOpenFile {
                 Button { downloadManager.openFile(download) } label: {
                     Image(systemName: "doc").foregroundStyle(.secondary)
                 }.buttonStyle(.plain).help("Open")
@@ -986,7 +989,7 @@ struct DownloadRowView: View {
     @ViewBuilder
     private var contextMenuContent: some View {
         Button(download.copiesWithoutSecret ? "Copy URL Without Its Secret" : "Copy URL") { downloadManager.copyURL(download) }
-        if download.status == .completed {
+        if download.canOpenFile {
             Button("Open") { downloadManager.openFile(download) }
             Button("Show in Finder") { downloadManager.openFolder(download) }
         }

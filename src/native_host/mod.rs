@@ -516,6 +516,71 @@ fn launch_file_manager(path: &Path, select: bool) -> bool {
     matches!(open(action, path.as_os_str()), Ok(true))
 }
 
+const OPEN_PREFIX: &str = "native-host-";
+const OPEN_SUFFIX: &str = ".lock";
+
+/// Says that this process is a native host, for the update on Windows and for
+/// `kget daemon stop`: a file with the process id in its name, locked while
+/// the process runs. Of one that was killed, the file stays without the lock,
+/// so its id is not taken for that of a later process.
+struct Open {
+    path: PathBuf,
+    _locked: std::fs::File,
+}
+
+impl Open {
+    fn announce(dir: &Path) -> std::io::Result<Self> {
+        use fs2::FileExt;
+        crate::daemon::create_private_dir(dir)?;
+        for (_, path) in open_files(dir).into_iter().filter(|(_, p)| !is_locked(p)) {
+            let _ = std::fs::remove_file(path);
+        }
+        let path = dir.join(format!("{OPEN_PREFIX}{}{OPEN_SUFFIX}", std::process::id()));
+        let file = std::fs::File::create(&path)?;
+        file.lock_exclusive()?;
+        Ok(Self {
+            path,
+            _locked: file,
+        })
+    }
+}
+
+impl Drop for Open {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// The process ids of the native hosts that are running. They download
+/// nothing (the daemon does) and the extension starts another one at its next
+/// request, so they may be closed.
+pub(crate) fn open_hosts(dir: &Path) -> Vec<u32> {
+    open_files(dir)
+        .into_iter()
+        .filter(|(_, path)| is_locked(path))
+        .map(|(pid, _)| pid)
+        .collect()
+}
+
+fn open_files(dir: &Path) -> Vec<(u32, PathBuf)> {
+    let files = std::fs::read_dir(dir).into_iter().flatten().flatten();
+    files
+        .filter_map(|file| {
+            let name = file.file_name();
+            let pid = name.to_str()?.strip_prefix(OPEN_PREFIX)?;
+            Some((pid.strip_suffix(OPEN_SUFFIX)?.parse().ok()?, file.path()))
+        })
+        .collect()
+}
+
+fn is_locked(path: &Path) -> bool {
+    use fs2::FileExt;
+    let in_use = fs2::lock_contended_error().raw_os_error();
+    std::fs::File::open(path)
+        .and_then(|file| file.try_lock_exclusive())
+        .is_err_and(|e| e.raw_os_error() == in_use)
+}
+
 /// `kget native-host <caller…>`: check the caller and serve stdin/stdout.
 /// Returns the process exit code.
 pub fn run(caller_args: &[String]) -> Result<i32, BoxError> {
@@ -525,6 +590,11 @@ pub fn run(caller_args: &[String]) -> Result<i32, BoxError> {
         eprintln!("kget native-host: {msg}");
         return Ok(2);
     }
+    // Without the file, the update on Windows asks to close it, and `kget
+    // daemon stop` cannot say who started the daemon again.
+    let _open = crate::daemon::DaemonPaths::resolve()
+        .and_then(|paths| Open::announce(&paths.runtime_dir))
+        .ok();
     let connect: Connector =
         Box::new(|| DaemonClient::ensure_running().map(|c| Arc::new(c) as Arc<dyn Backend>));
     let host = NativeHost::new(connect, Box::new(std::io::stdout()));
@@ -542,6 +612,26 @@ mod tests {
     use super::*;
     use crate::daemon::{PathPolicy, Service};
     use crate::jobs::JobManager;
+
+    #[test]
+    fn only_hosts_that_are_running_count_as_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path().join("made by the host");
+        assert!(open_hosts(&dir).is_empty());
+        let open = Open::announce(&dir).unwrap();
+        // One that was killed: its file stays, without the lock.
+        let killed = dir.join("native-host-7.lock");
+        std::fs::write(&killed, "").unwrap();
+        for other in ["native-host-x.lock", "native-host-8", "daemon.lock"] {
+            std::fs::write(dir.join(other), "").unwrap();
+        }
+        assert_eq!(open_hosts(&dir), [std::process::id()]);
+        drop(open);
+        assert!(open_hosts(&dir).is_empty());
+        assert!(killed.exists());
+        let _open = Open::announce(&dir).unwrap();
+        assert!(!killed.exists() && dir.join("daemon.lock").exists());
+    }
 
     #[test]
     fn caller_must_be_allowed() {

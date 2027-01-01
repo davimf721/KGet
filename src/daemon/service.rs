@@ -183,7 +183,7 @@ impl Service {
                 .ok()
                 .flatten()
                 .and_then(|v| serde_json::from_str::<WhenDone>(&v).ok());
-            (store.load_all().unwrap_or_default(), metered, when_done)
+            (store.load_marked().unwrap_or_default(), metered, when_done)
         };
         if let Some(setting) = when_done.filter(|w| w.action != WhenDoneAction::Off)
             && self.inner.when_done.set(setting).is_ok()
@@ -200,10 +200,10 @@ impl Service {
                 .info(&format!("metered mode is on ({})", state.mode.as_str()));
         }
         let mut n = 0;
-        for info in saved {
-            let id = info.id;
-            let state = info.state;
-            if self.inner.manager.restore(info) {
+        for job in saved {
+            let id = job.0.id;
+            let state = job.0.state;
+            if self.inner.manager.restore_saved(job) {
                 n += 1;
                 self.logger()
                     .info(&format!("restored job {id} (was {state})"));
@@ -215,6 +215,23 @@ impl Service {
     /// Mirror every state change into the store until the handle is stopped.
     pub fn start_persistence(&self) -> Option<PersistHandle> {
         let store = self.inner.store.clone()?;
+        // Not an owner of the store: the manager outlives the service, and the
+        // database is only joined with its write-ahead file, which may hold a
+        // secret of a link, when its last owner lets go.
+        let (jobs, logger) = (Arc::downgrade(&store), self.inner.logger.clone());
+        self.inner.manager.set_saver(Arc::new(move |job| {
+            let Some(jobs) = jobs.upgrade() else {
+                return;
+            };
+            // The job is read under this lock, as below: a newer state is
+            // never replaced by an older one.
+            let store = crate::guard::lock(&jobs);
+            if let Some((info, partial)) = job()
+                && let Err(e) = store.save_marked(&info, &partial)
+            {
+                logger.warn(&format!("cannot save job {}: {e}", info.id));
+            }
+        }));
         let rx = self.inner.manager.subscribe();
         let stop = Arc::new(AtomicBool::new(false));
         let manager = self.inner.manager.clone();
@@ -223,10 +240,27 @@ impl Service {
         let thread = std::thread::Builder::new()
             .name("kget-daemon-persist".into())
             .spawn(move || {
+                let mut upkeep = Upkeep::default();
                 while !flag.load(Ordering::SeqCst) {
                     let event = match rx.recv_timeout(Duration::from_millis(200)) {
-                        Ok(ev) => ev,
-                        Err(RecvTimeoutError::Timeout) => continue,
+                        Ok(ev) => {
+                            upkeep.event();
+                            ev
+                        }
+                        Err(RecvTimeoutError::Timeout) => {
+                            // The events stopped: once, not after each one.
+                            let failed = crate::guard::catch(|| {
+                                upkeep.rest(&crate::guard::lock(&store), &manager)
+                            });
+                            if failed.unwrap_or(false) {
+                                // Once for each failure, not for each pause.
+                                logger.warn(
+                                    "the upkeep of jobs.db failed; \
+                                     it is tried again after the next change, and on stop",
+                                );
+                            }
+                            continue;
+                        }
                         Err(RecvTimeoutError::Disconnected) => break,
                     };
                     // A panic while logging or saving one event is logged and
@@ -237,20 +271,7 @@ impl Service {
                         logger.warn(&format!("logging job {} panicked", event.id()));
                     }
                     let result = crate::guard::catch(|| {
-                        let store = crate::guard::lock(&store);
-                        match &event {
-                            JobEvent::Removed { id } => store.delete(*id),
-                            JobEvent::State { id, .. }
-                            | JobEvent::Download {
-                                id,
-                                // Started: it may have got another file name.
-                                event: JsonEvent::Saved { .. } | JsonEvent::Started { .. },
-                            } => match manager.get(*id) {
-                                Some(info) => store.save(&info),
-                                None => Ok(()),
-                            },
-                            JobEvent::Download { .. } => Ok(()),
-                        }
+                        mirror(&crate::guard::lock(&store), &manager, &event)
                     });
                     match result {
                         Ok(Ok(())) => {}
@@ -274,16 +295,17 @@ impl Service {
             return;
         };
         let store = store.lock().unwrap_or_else(|e| e.into_inner());
-        for mut info in self.inner.manager.list() {
+        for (mut info, partial) in self.inner.manager.saved_all() {
             let interrupted = !info.state.is_finished() || info.state == DownloadState::Paused;
             if active.contains(&info.id) && interrupted {
                 info.state = DownloadState::Queued;
             }
-            if let Err(e) = store.save(&info) {
+            if let Err(e) = store.save_marked(&info, &partial) {
                 self.logger()
                     .warn(&format!("cannot save job {}: {e}", info.id));
             }
         }
+        let _ = store.tidy();
     }
 
     /// Answer one method call.
@@ -775,6 +797,7 @@ impl Service {
             job.torrent.seed_ratio = Some(r);
         }
         job.torrent.seed_time_secs = p.seed_time_secs;
+        job.torrent_stall_timeout_secs = p.torrent_stall_timeout_secs;
 
         let policy = &self.inner.policy;
         let proto = job.protocol();
@@ -1329,6 +1352,52 @@ fn redact_urls_in(text: &str) -> String {
         .join(" ")
 }
 
+/// The upkeep of the store's file, done when no event came for a moment: many
+/// changes in a row are followed by one upkeep, and one that failed (the
+/// disk is full) is not tried again at every pause, five times a second, but
+/// after the next event. The stop of the daemon tries in any case.
+#[derive(Default)]
+struct Upkeep {
+    failed: bool,
+}
+
+impl Upkeep {
+    fn event(&mut self) {
+        self.failed = false;
+    }
+
+    /// Put the file in order when the queue has nothing left to do: the
+    /// upkeep disturbs no download then. True when it failed just now.
+    fn rest(&mut self, store: &JobStore, manager: &JobManager) -> bool {
+        if self.failed || !manager.wait_idle(Some(Duration::ZERO)) {
+            return false;
+        }
+        self.failed = !store.tidy();
+        self.failed
+    }
+}
+
+/// Write what `event` changed to the store.
+fn mirror(
+    store: &JobStore,
+    manager: &JobManager,
+    event: &JobEvent,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    match event {
+        JobEvent::Removed { id } => store.delete(*id),
+        JobEvent::State { id, .. }
+        | JobEvent::Download {
+            id,
+            // Started: it may have got another file name.
+            event: JsonEvent::Saved { .. } | JsonEvent::Started { .. },
+        } => match manager.saved(*id) {
+            Some((info, partial)) => store.save_marked(&info, &partial),
+            None => Ok(()),
+        },
+        JobEvent::Download { .. } => Ok(()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
 
@@ -1385,6 +1454,79 @@ mod tests {
     }
     use super::*;
     use crate::runner::RunContext;
+
+    /// The upkeep of the file comes once the events stopped, whatever the
+    /// last one was, and once for many: a removal is not followed by its own.
+    #[test]
+    fn the_upkeep_comes_once_after_many_removals() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = JobStore::open(dir.path().join("jobs.db")).unwrap();
+        let m = JobManager::new(crate::Config::default());
+        let job = |id: u64, state: &str| -> JobInfo {
+            serde_json::from_value(json!({
+                "id": id,
+                "job": { "url": "http://me:pw@127.0.0.1:9/f.bin" },
+                "protocol": "http",
+                "state": state,
+                "created_at": 1,
+                "progress": crate::jobs::JobProgress::default(),
+                "handed_off": false,
+            }))
+            .unwrap()
+        };
+        // A job that has not completed is saved as it is.
+        for id in 1..=400 {
+            store.save(&job(id, "paused")).unwrap();
+        }
+        assert_eq!(store.upkeep(), (false, 0));
+
+        for id in 1..=400 {
+            mirror(&store, &m, &JobEvent::Removed { id }).unwrap();
+        }
+        assert!(store.load_all().unwrap().is_empty());
+        assert_eq!(store.upkeep(), (true, 0), "an upkeep for each removal");
+        let mut upkeep = Upkeep::default();
+        assert!(!upkeep.rest(&store, &m));
+        assert_eq!(store.upkeep(), (false, 1));
+        // Nothing changed since: nothing to do.
+        assert!(!upkeep.rest(&store, &m));
+        assert_eq!(store.upkeep(), (false, 1));
+
+        // The same after a change of state; and not while a job is waited for.
+        assert!(m.restore(job(500, "completed")));
+        let changed = JobEvent::State {
+            id: 500,
+            state: DownloadState::Completed,
+            error: None,
+        };
+        store.save(&job(500, "paused")).unwrap();
+        mirror(&store, &m, &changed).unwrap();
+        upkeep.event();
+        assert_eq!(store.upkeep(), (true, 1));
+        assert!(!upkeep.rest(&store, &m));
+        assert_eq!(store.upkeep(), (false, 2));
+
+        // An upkeep that fails (a full disk) says so once and is not tried
+        // again at every pause: after the next event, and when the store is
+        // closed.
+        store.refuse_upkeeps(4);
+        store.save(&job(500, "paused")).unwrap();
+        mirror(&store, &m, &changed).unwrap();
+        upkeep.event();
+        let said: Vec<bool> = (0..50).map(|_| upkeep.rest(&store, &m)).collect();
+        assert_eq!(said.iter().filter(|failed| **failed).count(), 1);
+        assert!(said[0]);
+        assert_eq!(store.upkeep(), (true, 3), "tried again without an event");
+        upkeep.event();
+        assert!(
+            upkeep.rest(&store, &m),
+            "the next event lets it try, and it fails again"
+        );
+        assert_eq!(store.upkeep(), (true, 4));
+        upkeep.event();
+        assert!(!upkeep.rest(&store, &m));
+        assert_eq!(store.upkeep(), (false, 5));
+    }
 
     fn service() -> (Service, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
@@ -1597,9 +1739,9 @@ mod tests {
         };
         assert!(run(1, "failed", false, 40, false), "nothing says it may");
         assert!(!run(2, "failed", true, 40, false), "it was to replace it");
-        // The daemon died after the file got its name, or before.
+        // A daemon of 1.10.0 died: it did not note which file is the job's.
         for state in ["running", "verifying"] {
-            assert!(!run(3, state, false, 40, false), "the job's own file");
+            assert!(run(3, state, false, 40, false), "not known to be its own");
             assert!(run(4, state, false, 40, true), "the job had a .part");
             assert!(run(5, state, false, 1, false), "older than the start");
         }
@@ -2366,6 +2508,91 @@ mod tests {
         }
     }
 
+    /// KGE-178: the daemon is killed right before or after the complete file
+    /// gets its name. What the queue on the disk says at that moment must be
+    /// enough to know the job's file from the one of another program.
+    #[test]
+    fn a_daemon_killed_at_the_name_knows_its_own_file() {
+        use crate::place::tests::{Moment, on};
+        let body = vec![b'm'; 300_000];
+        for engine in ["http", "webdav", "turbo", "ftp"] {
+            for then in ["own", "swapped", "part swapped"] {
+                let case = format!("{engine}, {then}");
+                let u = match engine {
+                    "ftp" => ftp_site(body.clone()),
+                    _ => {
+                        let sent = body.clone();
+                        site(move |_| (sent.clone(), None), |_| {})
+                    }
+                };
+                let config = tempfile::tempdir().unwrap();
+                let downloads = tempfile::tempdir().unwrap();
+                let db = config.path().join("jobs.db");
+                let policy = || PathPolicy::new(downloads.path(), false).unwrap();
+                let start = || {
+                    let m = JobManager::new(crate::Config::default());
+                    m.set_record_history(false);
+                    let store = JobStore::open(&db).unwrap();
+                    let s = Service::with_store(m, policy(), store, Arc::new(Logger::disabled()));
+                    let persist = s.start_persistence().unwrap();
+                    (s, persist)
+                };
+                let (s, persist) = start();
+                let file = downloads.path().join("f.bin");
+                let part = downloads.path().join("f.bin.part");
+                let (tx, rx) = std::sync::mpsc::channel();
+                let (from, saved) = (db.clone(), part.clone());
+                on(Moment::Chosen, &file, move || {
+                    let there = JobStore::open(from).unwrap().load_marked().unwrap();
+                    tx.send((there, std::fs::read(saved).unwrap())).unwrap();
+                });
+                let p = with_engine(engine, format!("{u}/f.bin"));
+                let id = s.handle("submit", p).unwrap()["id"].as_u64().unwrap();
+                let done = s.inner.manager.wait(id, Some(Duration::from_secs(20)));
+                assert_eq!(done.unwrap().state, DownloadState::Completed, "{case}");
+                let (mut jobs, complete) = rx.recv().unwrap();
+                assert!(complete == body, "{case}");
+                persist.stop();
+                drop(s);
+
+                let theirs = downloads.path().join("tmp");
+                std::fs::write(&theirs, "theirs").unwrap();
+                match then {
+                    "swapped" => std::fs::rename(&theirs, &file).unwrap(),
+                    // Killed before the name, and then another `.part`.
+                    "part swapped" => {
+                        std::fs::rename(&theirs, &part).unwrap();
+                        std::fs::rename(&file, downloads.path().join("moved")).unwrap();
+                    }
+                    _ => std::fs::remove_file(&theirs).unwrap(),
+                }
+                let m = JobManager::new(crate::Config::default());
+                m.set_record_history(false);
+                assert_eq!(jobs.len(), 1, "{case}");
+                assert!(!jobs[0].0.state.is_finished(), "{case}");
+                assert!(m.restore_saved(jobs.remove(0)));
+                let done = m.wait(id, Some(Duration::from_secs(20))).unwrap();
+                assert_eq!(
+                    done.state,
+                    DownloadState::Completed,
+                    "{case}: {:?}",
+                    done.error
+                );
+                let path = PathBuf::from(done.path.unwrap());
+                assert!(std::fs::read(&path).unwrap() == body, "{case}");
+                let name = if then == "swapped" {
+                    "f (1).bin"
+                } else {
+                    "f.bin"
+                };
+                assert_eq!(path.file_name().unwrap(), name, "{case}");
+                if then == "swapped" {
+                    assert_eq!(std::fs::read(&file).unwrap(), b"theirs", "{case}");
+                }
+            }
+        }
+    }
+
     /// Another program puts its file at the final name while the checksum is
     /// compared. The download does not have that name yet.
     #[test]
@@ -2803,7 +3030,14 @@ mod tests {
         p.select_glob = vec!["*.mkv".into()];
         p.seed_ratio = Some(1.5);
         p.seed_time_secs = Some(60);
+        assert_eq!(
+            s.build_job(p.clone()).unwrap().torrent_stall_timeout_secs,
+            None,
+            "a job that names no time takes the one of the daemon"
+        );
+        p.torrent_stall_timeout_secs = Some(0);
         let job = s.build_job(p.clone()).unwrap();
+        assert_eq!(job.torrent_stall_timeout_secs, Some(0));
         assert_eq!(job.torrent.select.indices, vec![0, 2, 3]);
         assert_eq!(job.torrent.select.globs, vec!["*.mkv"]);
         assert_eq!(job.torrent.seed_ratio, Some(1.5));
@@ -2812,6 +3046,7 @@ mod tests {
         let back = SubmitParams::from_job(&job, &root);
         assert_eq!(back.select.as_deref(), Some("1,3,4"));
         assert_eq!(back.seed_ratio, Some(1.5));
+        assert_eq!(back.torrent_stall_timeout_secs, Some(0));
         p.seed_ratio = Some(0.0);
         assert_eq!(s.build_job(p).unwrap_err().code, codes::INVALID_PARAMS);
     }
