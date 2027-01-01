@@ -9,7 +9,9 @@
 //!
 //! The file never holds a password: a password in the URL is dropped (the
 //! user name stays, so a password saved in the keychain is found again), and
-//! a login typed in the app is not written. Jobs of the daemon are not kept
+//! a login typed in the app is not written. Nor does it hold the secret of a
+//! link (`?token=...`), unless `privacy.hide_link_secrets` is off: such a
+//! download comes back asking for its link. Jobs of the daemon are not kept
 //! here; the daemon keeps its own queue.
 //!
 //! Writes are atomic (a temporary file, flushed, then renamed), so a crash
@@ -45,7 +47,7 @@ pub struct SavedRecording {
 /// One unfinished download.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SavedDownload {
-    /// URL without a password
+    /// URL without a password or the secrets of its query
     pub url: String,
     pub output_path: String,
     pub filename: String,
@@ -154,6 +156,25 @@ pub fn without_password(url: &str) -> String {
         Ok(_) => url.to_string(),
         // Not a valid URL (a port too high), but it can hold a password.
         Err(_) => kget::queue::redact_url(url),
+    }
+}
+
+/// `url` as it is saved: without its password, and without the secrets of its
+/// query while `privacy.hide_link_secrets` is on. Without one of those it no
+/// longer downloads ([`kget::privacy::link_secret_removed`]).
+pub fn without_secrets(url: &str) -> String {
+    let url = without_password(url);
+    if !url.contains(['?', '#']) {
+        return url;
+    }
+    let hidden = kget::queue::redact_url(&url);
+    if kget::privacy::link_secret_removed(&hidden) {
+        return hidden;
+    }
+    // What follows the # is not sent: without its secret the link still works.
+    match (url.split_once('#'), hidden.split_once('#')) {
+        (Some((link, _)), Some((_, fragment))) => format!("{link}#{fragment}"),
+        _ => url,
     }
 }
 
