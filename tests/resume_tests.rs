@@ -1679,3 +1679,70 @@ fn a_smaller_piece_from_byte_zero_never_replaces_a_larger_part() {
     let part = std::fs::read(dir.path().join("f.bin.part")).unwrap();
     assert_same(&part, &body[..50_000]);
 }
+
+/// That error is not one to try again: the same request gets the same
+/// answer. `--jsonl` said `retryable: true`, and a program that obeys the
+/// field would have asked for ever.
+#[test]
+fn a_server_that_cannot_continue_is_not_worth_another_try() {
+    let body = pattern(100_000);
+    let file = body.clone();
+    let srv = stubborn(10, move |_, _| capped(&file, 0, 5000, "*"));
+    let dir = TempDir::new().unwrap();
+    let out = dir.path().join("f.bin");
+    std::fs::write(dir.path().join("f.bin.part"), &body[..50_000]).unwrap();
+    let options = DownloadOptions {
+        resume: true,
+        retries: 3,
+        quiet_mode: true,
+        output_path: Some(out.to_string_lossy().into_owned()),
+        ..Default::default()
+    };
+    let e = kget::download_to_path(
+        &format!("{}/f.bin", srv.base),
+        ProxyConfig::default(),
+        Optimizer::new(),
+        options,
+        None,
+    )
+    .unwrap_err();
+    assert!(e.to_string().contains("ignored the range request"), "{e}");
+    assert_eq!(
+        kget::runner::error_code(e.as_ref(), false),
+        ("error".to_string(), false)
+    );
+    // For the library too, with the message whole.
+    let e = kget::KgetError::from(e);
+    assert!(!e.is_retryable(&[403, 503]), "{e:?}");
+    assert!(e.to_string().contains("ignored the range request"), "{e}");
+}
+
+/// `kget::builder()` took "the server did not confirm the end" for an error
+/// to try again: the second attempt was refused at once, and whoever called
+/// got a plain 403 without the explanation. It now ends at the first one.
+#[test]
+fn the_builder_does_not_retry_an_end_that_was_not_confirmed() {
+    let body = pattern(50_000);
+    let file = body.clone();
+    let srv = scripted(move |_, range| match start_of(range) {
+        Some(s) if s >= file.len() => {
+            let mut r = Reply::ok(b"");
+            r.status = "403 Forbidden";
+            r
+        }
+        s => capped(&file, s.unwrap_or(0), file.len(), "*"),
+    });
+    let dir = TempDir::new().unwrap();
+    let err = kget::builder(format!("{}/f.bin", srv.base))
+        .output(dir.path().join("f.bin").to_string_lossy())
+        .quiet(true)
+        .download()
+        .unwrap_err();
+    let text = err.to_string();
+    assert!(text.contains("did not confirm the end"), "{text}");
+    assert!(text.contains("size or checksum"), "{text}");
+    assert!(!err.is_retryable(&[403, 503]), "{err:?}");
+    assert_eq!(*srv.ranges.lock().unwrap(), ["", "bytes=50000-"]);
+    let part = std::fs::read(dir.path().join("f.bin.part")).unwrap();
+    assert_same(&part, &body);
+}
