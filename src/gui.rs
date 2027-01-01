@@ -9,6 +9,8 @@ use std::time::Instant;
 // Entry point
 // ============================================================================
 
+#[path = "gui_browsers.rs"]
+mod browsers;
 #[path = "gui_fonts.rs"]
 mod fonts;
 #[path = "gui_history.rs"]
@@ -175,6 +177,11 @@ pub fn run(config: kget::config::Config, initial_url: Option<String>) -> Result<
             None
         }
     };
+
+    // KGet may have been updated since the browser got the extension.
+    if let Err(e) = kget::native_host::extension::refresh() {
+        eprintln!("KGet: could not update the folder of the browser extension: {e}");
+    }
 
     let (download_tx, download_rx_worker) = mpsc::channel::<DownloadCommand>();
     let (status_tx_worker, status_rx_hub) = mpsc::channel::<WorkerToGuiMessage>();
@@ -1589,6 +1596,8 @@ pub struct KGetGui {
     // Rules tab
     rules: rules_tab::RulesView,
     settings: settings_tab::SettingsView,
+    /// The browser extension, at the end of the Settings tab
+    browsers: browsers::BrowsersView,
 
     /// The "Log In" window, while open
     login_dialog: Option<login::LoginDialog>,
@@ -1687,6 +1696,7 @@ impl KGetGui {
             sidebar_tab: SidebarTab::Downloads,
             history: history::HistoryView::new(),
             rules: rules_tab::RulesView::new(),
+            browsers: browsers::BrowsersView::default(),
             settings: settings_tab::SettingsView::new(),
             login_dialog: None,
             when_done: None,
@@ -2890,8 +2900,10 @@ impl KGetGui {
         let settings_selected = self.sidebar_tab == SidebarTab::Settings;
         if Self::render_sidebar_item(ui, row, "Settings", 0, settings_selected, c) {
             if !settings_selected {
-                // `kget --save-config` may have changed them meanwhile.
+                // `kget --save-config` or `kget native-host` may have changed
+                // them meanwhile.
                 self.settings.invalidate();
+                self.browsers.invalidate();
             }
             self.sidebar_tab = SidebarTab::Settings;
         }
@@ -4359,7 +4371,11 @@ impl eframe::App for KGetGui {
                     let daemon = self.daemon.is_some();
                     let applied = egui::ScrollArea::vertical()
                         .auto_shrink([false, false])
-                        .show(ui, |ui| self.settings.show(ui, &c, daemon))
+                        .show(ui, |ui| {
+                            let applied = self.settings.show(ui, &c, daemon);
+                            self.browsers.show(ui, &c, daemon);
+                            applied
+                        })
                         .inner;
                     if let Some(applied) = applied {
                         self.output_path = applied.folder;

@@ -953,7 +953,7 @@ fn native_host_command(n: &NativeHostArgs) -> Result<i32, BoxError> {
             &InstallOptions {
                 browsers: browsers(browser)?,
                 extension_ids: extension_id.clone(),
-                exe: std::env::current_exe()?,
+                exe: install::stable_exe()?,
                 only_present: browser.eq_ignore_ascii_case("all"),
             },
             &Layout::resolve()?,

@@ -223,6 +223,7 @@ mod tests {
         let mut missing = Vec::new();
         let screens = [
             ("gui.rs", include_str!("gui.rs")),
+            ("gui_browsers.rs", include_str!("gui_browsers.rs")),
             ("gui_history.rs", include_str!("gui_history.rs")),
             ("gui_login.rs", include_str!("gui_login.rs")),
             ("gui_pattern.rs", include_str!("gui_pattern.rs")),

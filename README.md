@@ -663,6 +663,9 @@ for the link being typed.
 
 ### Browser extension
 
+In the desktop app for Windows or Linux, open **Settings** and go to **Browser extension**: connect your browser, then
+follow the steps to load the extension from the folder it gives you. From the command line:
+
 ```bash
 kget native-host install                    # register with every installed browser
 kget native-host install --browser firefox  # or chrome, chromium, edge, brave

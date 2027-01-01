@@ -23,6 +23,7 @@
 //! `$KGET_NATIVE_HOST_DIR/<browser>/`, the launcher next to them, and the
 //! registry is not touched.
 
+use super::at;
 use serde_json::{Value, json};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -110,6 +111,36 @@ impl Browser {
             Browser::Firefox => "Mozilla",
         };
         format!(r"HKCU\Software\{vendor}\NativeMessagingHosts\{HOST_NAME}")
+    }
+
+    /// Page where the browser loads an unpacked extension. Browsers refuse
+    /// to open it from another program, so users have to paste it.
+    pub fn extensions_page(self) -> &'static str {
+        match self {
+            Browser::Chrome | Browser::Chromium => "chrome://extensions",
+            Browser::Edge => "edge://extensions",
+            Browser::Brave => "brave://extensions",
+            Browser::Firefox => "about:debugging#/runtime/this-firefox",
+        }
+    }
+
+    /// Whether the browser seems installed: its program on Windows, its
+    /// profile directory elsewhere. Can miss portable and Store installs.
+    pub fn is_installed(self, layout: &Layout) -> bool {
+        if layout.os != Os::Windows {
+            return layout.browser_present(self);
+        }
+        let exe = match self {
+            Browser::Chrome => r"Google\Chrome\Application\chrome.exe",
+            Browser::Chromium => r"Chromium\Application\chrome.exe",
+            Browser::Edge => r"Microsoft\Edge\Application\msedge.exe",
+            Browser::Brave => r"BraveSoftware\Brave-Browser\Application\brave.exe",
+            Browser::Firefox => r"Mozilla Firefox\firefox.exe",
+        };
+        ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"]
+            .iter()
+            .filter_map(std::env::var_os)
+            .any(|root| Path::new(&root).join(exe).is_file())
     }
 }
 
@@ -317,6 +348,94 @@ pub fn launcher_script(os: Os, exe: &Path) -> String {
     }
 }
 
+/// The kget executable a [`launcher_script`] runs.
+fn launcher_target(os: Os, script: &str) -> Option<PathBuf> {
+    script.lines().find_map(|line| {
+        let exe = if os == Os::Windows {
+            line.strip_prefix('"')?
+                .strip_suffix("\" native-host %*")?
+                .replace("%%", "%")
+        } else {
+            line.strip_prefix("exec '")?
+                .strip_suffix("' native-host \"$@\"")?
+                .replace(r"'\''", "'")
+        };
+        Some(PathBuf::from(exe))
+    })
+}
+
+/// How a browser is registered, see [`registration`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Registration {
+    /// The browser does not know the host
+    Missing,
+    /// The browser starts this kget
+    Current,
+    /// The browser starts another kget, or another program
+    Other(PathBuf),
+    /// The browser starts a file that is no longer there
+    Gone(PathBuf),
+}
+
+/// The manifest `browser` reads, with its path; `None` when it has none.
+/// On Windows the registry says where it is.
+fn registered_manifest(browser: Browser, layout: &Layout) -> Option<(PathBuf, Value)> {
+    let path = if layout.uses_registry() {
+        registry_value(&browser.registry_key())?
+    } else {
+        layout.manifest_path(browser)
+    };
+    let manifest = serde_json::from_slice(&std::fs::read(&path).ok()?).ok()?;
+    Some((path, manifest))
+}
+
+/// The extension IDs that `manifest` allows.
+fn manifest_ids(manifest: &Value) -> Vec<String> {
+    let list = |key: &str| manifest[key].as_array().into_iter().flatten();
+    let origins = list("allowed_origins").filter_map(|v| {
+        let id = v.as_str()?.strip_prefix("chrome-extension://")?;
+        let id = id.strip_suffix('/').unwrap_or(id);
+        is_chrome_extension_id(id).then(|| id.to_string())
+    });
+    let addons = list("allowed_extensions").filter_map(|v| {
+        let id = v.as_str()?;
+        is_firefox_extension_id(id).then(|| id.to_string())
+    });
+    origins.chain(addons).collect()
+}
+
+/// Whether `browser` is registered, and with which kget: follows what the
+/// browser does, from its manifest to the launcher and the executable.
+/// `exe` is the executable that counts as [`Registration::Current`].
+pub fn registration(browser: Browser, layout: &Layout, exe: &Path) -> Registration {
+    let Some((manifest_path, manifest)) = registered_manifest(browser, layout) else {
+        return Registration::Missing;
+    };
+    let Some(program) = manifest["path"].as_str() else {
+        return Registration::Missing;
+    };
+    let same = |a: &Path, b: &Path| {
+        a == b || (layout.os == Os::Windows && a.as_os_str().eq_ignore_ascii_case(b))
+    };
+    // On Windows it may be relative to the manifest.
+    let program = manifest_path.with_file_name(program);
+    let target = if same(&program, &layout.launcher_path()) {
+        std::fs::read_to_string(&program)
+            .ok()
+            .and_then(|script| launcher_target(layout.os, &script))
+            .unwrap_or(program)
+    } else {
+        program
+    };
+    if !target.is_file() {
+        Registration::Gone(target)
+    } else if same(&target, exe) {
+        Registration::Current
+    } else {
+        Registration::Other(target)
+    }
+}
+
 /// The origins in the allowlist at `layout`, or the default extension IDs
 /// when there is none.
 pub fn load_allowlist(layout: &Layout) -> Vec<String> {
@@ -334,13 +453,25 @@ pub fn default_origins() -> Vec<String> {
     ]
 }
 
+/// The path of this kget that stays valid after it exits: inside an AppImage
+/// the image file, because the running executable is in a temporary mount.
+pub fn stable_exe() -> io::Result<PathBuf> {
+    let probe = crate::self_update::Probe::current()?;
+    if let (Some(image), Some(dir)) = (probe.appimage, probe.appdir)
+        && probe.exe.starts_with(dir)
+    {
+        return Ok(image);
+    }
+    std::env::current_exe()
+}
+
 /// What to register.
 #[derive(Debug, Clone)]
 pub struct InstallOptions {
     /// Browsers to register with
     pub browsers: Vec<Browser>,
     /// Extra extension IDs (Chromium IDs and/or Firefox add-on IDs); the
-    /// default IDs are always included
+    /// default IDs and the ones a browser already allows are always included
     pub extension_ids: Vec<String>,
     /// The kget executable the launcher runs
     pub exe: PathBuf,
@@ -361,28 +492,46 @@ pub fn install(opts: &InstallOptions, layout: &Layout) -> io::Result<Vec<String>
             ));
         }
     }
+    let add = |ids: &mut Vec<String>, more: Vec<String>| {
+        for id in more {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+    };
     let mut ids = vec![
         DEFAULT_CHROME_EXTENSION_ID.to_string(),
         DEFAULT_FIREFOX_EXTENSION_ID.to_string(),
     ];
-    for id in &opts.extension_ids {
-        if !ids.contains(id) {
-            ids.push(id.clone());
-        }
-    }
+    add(&mut ids, opts.extension_ids.clone());
 
     let mut report = Vec::new();
-    std::fs::create_dir_all(&layout.support_dir)?;
+    let mut manifests = Vec::new();
+    for &browser in &opts.browsers {
+        if opts.only_present && !layout.browser_present(browser) {
+            report.push(format!("{}: skipped (not installed)", browser.label()));
+            continue;
+        }
+        let mut allowed = ids.clone();
+        if let Some((_, manifest)) = registered_manifest(browser, layout) {
+            add(&mut allowed, manifest_ids(&manifest));
+        }
+        manifests.push((browser, allowed));
+    }
+
+    std::fs::create_dir_all(&layout.support_dir).map_err(at(&layout.support_dir))?;
     let launcher = layout.launcher_path();
     crate::config::write_atomic(
         &launcher,
         launcher_script(layout.os, &opts.exe).as_bytes(),
         false,
-    )?;
+    )
+    .map_err(at(&launcher))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755))?;
+        std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755))
+            .map_err(at(&launcher))?;
     }
     report.push(format!("launcher: {}", launcher.display()));
 
@@ -391,7 +540,7 @@ pub fn install(opts: &InstallOptions, layout: &Layout) -> io::Result<Vec<String>
         .ok()
         .and_then(|b| serde_json::from_slice::<Vec<String>>(&b).ok())
         .unwrap_or_default();
-    for id in &ids {
+    for id in ids.iter().chain(manifests.iter().flat_map(|(_, ids)| ids)) {
         let origin = if is_chrome_extension_id(id) {
             chrome_origin(id)
         } else {
@@ -402,22 +551,19 @@ pub fn install(opts: &InstallOptions, layout: &Layout) -> io::Result<Vec<String>
         }
     }
     let list = serde_json::to_vec_pretty(&origins).map_err(io::Error::other)?;
-    crate::config::write_atomic(&layout.allowlist_path(), &list, false)?;
+    let allowlist = layout.allowlist_path();
+    crate::config::write_atomic(&allowlist, &list, false).map_err(at(&allowlist))?;
     report.push(format!(
         "allowed origins: {} ({})",
         origins.join(", "),
-        layout.allowlist_path().display()
+        allowlist.display()
     ));
 
-    for &browser in &opts.browsers {
-        if opts.only_present && !layout.browser_present(browser) {
-            report.push(format!("{}: skipped (not installed)", browser.label()));
-            continue;
-        }
+    for (browser, ids) in manifests {
         let path = layout.manifest_path(browser);
         let manifest = manifest_json(browser, &launcher, &ids);
         let text = serde_json::to_vec_pretty(&manifest).map_err(io::Error::other)?;
-        crate::config::write_atomic(&path, &text, false)?;
+        crate::config::write_atomic(&path, &text, false).map_err(at(&path))?;
         report.push(format!("{}: {}", browser.label(), path.display()));
         if layout.uses_registry() {
             let key = browser.registry_key();
@@ -438,7 +584,7 @@ pub fn uninstall(browsers: &[Browser], layout: &Layout) -> io::Result<Vec<String
         match std::fs::remove_file(&path) {
             Ok(()) => report.push(format!("{}: removed {}", browser.label(), path.display())),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
+            Err(e) => return Err(at(&path)(e)),
         }
         if layout.uses_registry() {
             let key = browser.registry_key();
@@ -460,12 +606,56 @@ pub fn uninstall(browsers: &[Browser], layout: &Layout) -> io::Result<Vec<String
     Ok(report)
 }
 
+/// The default value of `key` (`HKCU\...`). `reg query` would print it in the
+/// code page of the console, which loses letters of some user names.
+#[cfg(windows)]
+fn registry_value(key: &str) -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW};
+    let key: Vec<u16> = key
+        .strip_prefix(r"HKCU\")?
+        .encode_utf16()
+        .chain([0])
+        .collect();
+    let mut value = vec![0u16; 32 * 1024];
+    let mut bytes = (value.len() * 2) as u32;
+    // SAFETY: `key` ends in NUL and `value` has `bytes` bytes.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            key.as_ptr(),
+            std::ptr::null(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            value.as_mut_ptr().cast(),
+            &mut bytes,
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return None;
+    }
+    let len = value.iter().position(|c| *c == 0)?;
+    Some(std::ffi::OsString::from_wide(&value[..len]).into())
+}
+
+#[cfg(not(windows))]
+fn registry_value(_key: &str) -> Option<PathBuf> {
+    None
+}
+
 /// Run `reg.exe` with `args`, failing on a non-zero exit status.
 fn run_reg(args: &[&str]) -> io::Result<()> {
-    let out = std::process::Command::new("reg")
-        .args(args)
-        .stdin(std::process::Stdio::null())
-        .output()?;
+    let mut cmd = std::process::Command::new("reg");
+    cmd.args(args).stdin(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // The GUI has no console, so reg.exe would open its own window.
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let out = cmd.output()?;
     if out.status.success() {
         Ok(())
     } else {
@@ -572,5 +762,108 @@ mod tests {
         assert!(sh.contains(r#"exec '/opt/it'\''s here/kget' native-host "$@""#));
         let bat = launcher_script(Os::Windows, Path::new(r"C:\100%\kget.exe"));
         assert!(bat.contains(r#""C:\100%%\kget.exe" native-host %*"#));
+    }
+
+    #[test]
+    fn launcher_target_round_trips() {
+        for (os, exe) in [
+            (Os::Linux, "/opt/it's here/kget"),
+            (Os::MacOs, "/Applications/KGet.app/kget"),
+            (Os::Windows, r"C:\100%\kget.exe"),
+        ] {
+            let exe = Path::new(exe);
+            let script = launcher_script(os, exe);
+            assert_eq!(launcher_target(os, &script).as_deref(), Some(exe));
+        }
+        assert_eq!(launcher_target(Os::Linux, "#!/bin/sh\n"), None);
+    }
+
+    #[test]
+    fn install_keeps_the_extension_ids_a_browser_allows() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut layout = layout(Os::Linux);
+        layout.support_dir = dir.path().to_path_buf();
+        layout.override_dir = Some(dir.path().to_path_buf());
+        let custom = "abcdefghijklmnopabcdefghijklmnop";
+        let connect = |browser, ids: &[&str]| {
+            let opts = InstallOptions {
+                browsers: vec![browser],
+                extension_ids: ids.iter().map(|i| i.to_string()).collect(),
+                exe: dir.path().join("kget"),
+                only_present: false,
+            };
+            install(&opts, &layout).unwrap();
+            manifest_ids(&registered_manifest(browser, &layout).unwrap().1)
+        };
+        let both = [DEFAULT_CHROME_EXTENSION_ID, custom];
+        assert_eq!(connect(Browser::Chrome, &[custom]), both);
+        std::fs::remove_file(layout.allowlist_path()).unwrap();
+        assert_eq!(connect(Browser::Chrome, &[]), both);
+        assert!(load_allowlist(&layout).contains(&chrome_origin(custom)));
+        // Only for the browser that has it.
+        assert_eq!(connect(Browser::Edge, &[]), both[..1]);
+    }
+
+    #[test]
+    fn an_error_says_which_file_it_is_about() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut layout = layout(Os::Linux);
+        layout.support_dir = dir.path().join("support");
+        layout.override_dir = Some(dir.path().to_path_buf());
+        // A file where the folder of the manifest goes.
+        std::fs::write(dir.path().join("edge"), "").unwrap();
+        let opts = InstallOptions {
+            browsers: vec![Browser::Edge],
+            extension_ids: Vec::new(),
+            exe: dir.path().join("kget"),
+            only_present: false,
+        };
+        let error = install(&opts, &layout).unwrap_err().to_string();
+        let path = layout.manifest_path(Browser::Edge);
+        assert!(error.contains(&path.display().to_string()), "{error}");
+    }
+
+    #[test]
+    fn registration_follows_install_and_uninstall() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let layout = Layout {
+            os: Os::current(),
+            home: root.clone(),
+            config_home: root.clone(),
+            support_dir: root.clone(),
+            override_dir: Some(root.clone()),
+        };
+        let (exe, other) = (root.join("kget"), root.join("other-kget"));
+        std::fs::write(&exe, "").unwrap();
+        let status = |b, exe: &Path| registration(b, &layout, exe);
+        assert_eq!(status(Browser::Edge, &exe), Registration::Missing);
+
+        let opts = InstallOptions {
+            browsers: vec![Browser::Edge],
+            extension_ids: Vec::new(),
+            exe: exe.clone(),
+            only_present: false,
+        };
+        install(&opts, &layout).unwrap();
+        assert_eq!(status(Browser::Edge, &exe), Registration::Current);
+        assert_eq!(
+            status(Browser::Edge, &other),
+            Registration::Other(exe.clone())
+        );
+        assert_eq!(status(Browser::Chrome, &exe), Registration::Missing);
+
+        // KGet was moved, or an AppImage has a new name.
+        std::fs::remove_file(&exe).unwrap();
+        assert_eq!(status(Browser::Edge, &exe), Registration::Gone(exe.clone()));
+        // The manifest starts something else, whatever the launcher says.
+        std::fs::write(&exe, "").unwrap();
+        std::fs::write(&other, "").unwrap();
+        let manifest = manifest_json(Browser::Edge, &other, &[]);
+        std::fs::write(layout.manifest_path(Browser::Edge), manifest.to_string()).unwrap();
+        assert_eq!(status(Browser::Edge, &exe), Registration::Other(other));
+
+        uninstall(&[Browser::Edge], &layout).unwrap();
+        assert_eq!(status(Browser::Edge, &exe), Registration::Missing);
     }
 }

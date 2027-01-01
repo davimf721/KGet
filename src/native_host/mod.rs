@@ -46,9 +46,11 @@
 //! - Only `http`, `https`, `ftp`, `ftps` and `magnet` URLs are accepted.
 //! - `open` refuses executables and scripts (use `reveal`).
 
+pub mod extension;
 pub mod framing;
 pub mod install;
 
+use crate::daemon::DaemonPaths;
 use crate::daemon::client::DaemonClient;
 use crate::daemon::protocol::{RpcError, SubmitParams, SubscribeParams, codes};
 use crate::daemon::service::Backend;
@@ -595,8 +597,12 @@ pub fn run(caller_args: &[String]) -> Result<i32, BoxError> {
     let _open = crate::daemon::DaemonPaths::resolve()
         .and_then(|paths| Open::announce(&paths.runtime_dir))
         .ok();
-    let connect: Connector =
-        Box::new(|| DaemonClient::ensure_running().map(|c| Arc::new(c) as Arc<dyn Backend>));
+    let connect: Connector = Box::new(|| {
+        let paths = DaemonPaths::resolve().map_err(RpcError::internal)?;
+        let exe = install::stable_exe().map_err(RpcError::internal)?;
+        let client = DaemonClient::ensure_running_with(&paths, &exe, &[])?;
+        Ok(Arc::new(client) as Arc<dyn Backend>)
+    });
     let host = NativeHost::new(connect, Box::new(std::io::stdout()));
     match host.run(std::io::stdin().lock()) {
         Ok(()) => Ok(0),
@@ -604,6 +610,24 @@ pub fn run(caller_args: &[String]) -> Result<i32, BoxError> {
             eprintln!("kget native-host: {e}");
             Ok(1)
         }
+    }
+}
+
+/// Adds `path` to an error, which does not say where it happened.
+fn at(path: &std::path::Path) -> impl FnOnce(std::io::Error) -> std::io::Error + '_ {
+    move |e| std::io::Error::new(e.kind(), format!("{}: {e}", path.display()))
+}
+
+/// Run `args` (without the program name) if they start the native host or the
+/// daemon it needs, as the browser and [`run`] do. The desktop app calls this
+/// first, so the extension works on a computer that only has `kget-gui`.
+pub fn run_from_app(args: &[String]) -> Option<Result<i32, BoxError>> {
+    match args {
+        [command, caller @ ..] if command == "native-host" => Some(run(caller)),
+        [command, foreground] if command == "daemon" && foreground == "--foreground" => {
+            Some(crate::daemon::run(Default::default()).map(|()| 0))
+        }
+        _ => None,
     }
 }
 
