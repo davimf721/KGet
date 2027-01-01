@@ -618,8 +618,12 @@ fn resume_never_appends_a_206_without_content_range() {
     assert_eq!(ranges, ["bytes=45904-", ""]);
 }
 
+/// A server that answers everything with a 206 that has no `Content-Range`.
+/// In a resume nothing of it is appended. To the request for the whole file
+/// that follows, it is what a 200 would be: nothing in it says that a part
+/// is missing, so what the server sent is the file. Two requests, no loop.
 #[test]
-fn a_server_that_always_sends_bad_206s_fails_instead_of_looping() {
+fn a_server_that_always_sends_206s_without_content_range_ends_in_two_requests() {
     let body = pattern(100_000);
     let file = body.clone();
     let srv = scripted(move |_, _| {
@@ -627,11 +631,9 @@ fn a_server_that_always_sends_bad_206s_fails_instead_of_looping() {
         r.content_range = None;
         r
     });
-    let (result, ranges, dir) = resume(&srv, &body[..50_000]);
-    let err = result.unwrap_err();
-    assert!(err.contains("206"), "{err}");
+    let (result, ranges, _dir) = resume(&srv, &body[..50_000]);
+    assert_same(&result.unwrap(), &body[70_000..]);
     assert_eq!(ranges, ["bytes=45904-", ""]);
-    assert!(!dir.path().join("f.bin").exists());
 }
 
 /// `file` from `start`, at most `cap` bytes, with `total` in `Content-Range`.
@@ -1330,4 +1332,106 @@ fn a_cut_download_goes_on_in_pieces_to_the_size_first_named() {
     let ranges = srv.ranges.lock().unwrap().clone();
     assert_eq!(ranges[..3], ["", "bytes=50000-", "bytes=55000-"]);
     assert_eq!(ranges.len(), 11, "{ranges:?}");
+}
+
+// ── A 206 to a request for the whole file ───────────────────────────────────
+
+/// A download that has no `.part`: the result and the requested ranges.
+fn fresh(srv: &Server) -> (Result<Vec<u8>, String>, Vec<String>, TempDir) {
+    let dir = TempDir::new().unwrap();
+    let out = dir.path().join("f.bin");
+    let opts = DownloadOptions {
+        retries: 3,
+        ..Default::default()
+    };
+    let result =
+        simple(&format!("{}/f.bin", srv.base), &out, opts).map(|_| std::fs::read(&out).unwrap());
+    let ranges = srv.ranges.lock().unwrap().clone();
+    (result, ranges, dir)
+}
+
+/// [`capped_server`] of unknown size that also answers the request for the
+/// whole file with a 206, from byte 0.
+fn always_partial(file: Vec<u8>, cap: usize) -> Server {
+    scripted(move |_, range| match start_of(range).unwrap_or(0) {
+        s if s < file.len() => capped(&file, s, cap, "*"),
+        _ => {
+            let mut r = Reply::ok(b"");
+            r.status = "416 Range Not Satisfiable";
+            r.content_range = Some("bytes */*".into());
+            r
+        }
+    })
+}
+
+/// `bytes 0-N/*` with the whole file in it: it was refused as "206 to a
+/// request for the whole file". The file is saved, and the request for what
+/// comes after it is what shows that it is all there.
+#[test]
+fn a_206_from_byte_0_without_a_size_is_saved() {
+    let body = pattern(30_000);
+    let srv = always_partial(body.clone(), 1_000_000);
+    let (result, ranges, _dir) = fresh(&srv);
+    assert_same(&result.unwrap(), &body);
+    assert_eq!(ranges, ["", "bytes=30000-"]);
+}
+
+/// The same answer from a server that sends 5000 bytes at a time: it is the
+/// first piece, and the others are asked for.
+#[test]
+fn a_206_from_byte_0_without_a_size_is_the_first_piece() {
+    let body = pattern(30_000);
+    let srv = always_partial(body.clone(), 5000);
+    let (result, ranges, _dir) = fresh(&srv);
+    assert_same(&result.unwrap(), &body);
+    assert_eq!(
+        ranges,
+        [
+            "",
+            "bytes=5000-",
+            "bytes=10000-",
+            "bytes=15000-",
+            "bytes=20000-",
+            "bytes=25000-",
+            "bytes=30000-"
+        ]
+    );
+}
+
+/// A 206 with no `Content-Range` to a request for the whole file is taken
+/// as a 200 is. Nothing here shows that the file is whole: the server did
+/// not say where the answer ends.
+#[test]
+fn a_206_without_content_range_to_a_plain_request_is_the_whole_file() {
+    let body = pattern(30_000);
+    let file = body.clone();
+    let srv = scripted(move |_, _| {
+        let mut r = Reply::ok(&file);
+        r.status = "206 Partial Content";
+        r
+    });
+    let (result, ranges, _dir) = fresh(&srv);
+    assert_same(&result.unwrap(), &body);
+    assert_eq!(ranges, [""]);
+}
+
+/// A 206 that says itself that it is a part (`bytes 0-4999/30000`) is still
+/// refused, and so is one that does not start at byte 0.
+#[test]
+fn a_206_that_names_itself_a_part_of_the_file_is_refused() {
+    let body = pattern(30_000);
+    for content_range in ["bytes 0-4999/30000", "bytes 5000-9999/*"] {
+        let file = body.clone();
+        let srv = scripted(move |_, _| {
+            let mut r = Reply::ok(&file[..5000]);
+            r.status = "206 Partial Content";
+            r.content_range = Some(content_range.into());
+            r
+        });
+        let (result, ranges, dir) = fresh(&srv);
+        let err = result.unwrap_err();
+        assert!(err.contains("206"), "{content_range}: {err}");
+        assert_eq!(ranges, [""], "{content_range}");
+        assert!(!dir.path().join("f.bin").exists());
+    }
 }

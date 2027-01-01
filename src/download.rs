@@ -400,6 +400,9 @@ pub(crate) fn download_to_path_with(
         // since a server may send less than what was asked for.
         let mut range_total = None;
         let saved_total = validators.as_ref().and_then(|v| v.total_size);
+        // A 206 to a request for the whole file that starts at byte 0 and
+        // names no size: the first piece of the file, not all of it.
+        let mut first_piece = false;
         let append = match status.as_u16() {
             206 if downloaded > 0 => match content_range {
                 Some((start, _, total))
@@ -432,12 +435,31 @@ pub(crate) fn download_to_path_with(
                     continue;
                 }
             },
-            206 if !has_range_header(&options.extra_headers)
-                && !matches!(content_range, Some((0, end, Some(total))) if total == end + 1) =>
-            {
-                return Err(
-                    "Server answered 206 Partial Content to a request for the whole file".into(),
-                );
+            206 if !has_range_header(&options.extra_headers) => {
+                let named = response
+                    .headers()
+                    .contains_key(reqwest::header::CONTENT_RANGE);
+                match content_range {
+                    // The whole file, as a 200 would send it.
+                    Some((0, end, Some(total))) if total == end + 1 => {}
+                    // From byte 0 and no size: what follows is asked for,
+                    // as after any answer that names none.
+                    Some((0, _, None)) => first_piece = true,
+                    // No `Content-Range`: nothing says that a part is
+                    // missing, and nothing could show it. Taken for the
+                    // whole file, as a 200 is.
+                    None if !named => {}
+                    // It says itself that it is not the whole file.
+                    _ => {
+                        return Err(
+                            "Server answered 206 Partial Content to a request for the whole file"
+                                .into(),
+                        );
+                    }
+                }
+                downloaded = 0;
+                session_start_bytes = 0;
+                false
             }
             416 if downloaded > 0 => {
                 // The .part file already holds the whole resource.
@@ -556,7 +578,8 @@ pub(crate) fn download_to_path_with(
                     .and_then(|v| v.to_str().ok())
                     .and_then(parse_content_disposition_filename);
                 // Of a 206 that names no size, the length is the answer's.
-                match range_total.or_else(|| response.content_length().filter(|_| !append)) {
+                let whole = !append && !first_piece;
+                match range_total.or_else(|| response.content_length().filter(|_| whole)) {
                     Some(len) if !append => print(
                         &format!("Length: {} ({})", len, format_size(len, DECIMAL)),
                         quiet_mode,
@@ -628,6 +651,8 @@ pub(crate) fn download_to_path_with(
         // `Content-Length` of a 206 includes the overlap: use the range.
         let expected_total = if append {
             range_total
+        } else if first_piece {
+            None
         } else {
             response.content_length()
         };
@@ -745,7 +770,7 @@ pub(crate) fn download_to_path_with(
                     std::thread::sleep(http::backoff_delay(attempt));
                     continue;
                 }
-                if append && expected_total.is_none() && downloaded > before {
+                if (append || first_piece) && expected_total.is_none() && downloaded > before {
                     // No size is known, so this answer may be one piece of
                     // the file: ask for what follows it. An answer that
                     // brings nothing, or a 416, is the end; the loop goes
