@@ -1107,6 +1107,7 @@ pub fn download_magnet_native(
         proxy,
         optimizer,
     );
+    let patience = crate::torrent::stall_timeout(&opts.config);
     downloader.set_config(opts.config);
     if let Some(cancel) = opts.cancel {
         downloader.set_cancel_token(cancel);
@@ -1116,7 +1117,7 @@ pub fn download_magnet_native(
     downloader.stats_cb = opts.on_stats;
     downloader.set_selection(opts.selection);
     downloader.set_seed_limits(opts.seed);
-    if let Some(secs) = crate::torrent::stall_timeout() {
+    if let Some(secs) = patience {
         downloader.stall_limits.give_up_after(secs);
     }
 

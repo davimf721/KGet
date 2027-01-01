@@ -126,6 +126,7 @@ pub fn definitions() -> Vec<Value> {
                     "select_glob": { "type": "array", "items": { "type": "string" }, "description": "Torrents only: download just the files whose path matches one of these patterns, e.g. [\"*.mkv\"]." },
                     "seed_ratio": { "type": "number", "exclusiveMinimum": 0, "description": "Torrents only: keep seeding after the download until this upload/size ratio." },
                     "seed_time_secs": { "type": "integer", "minimum": 0, "description": "Torrents only: keep seeding after the download for this many seconds." },
+                    "torrent_stall_timeout_secs": { "type": "integer", "minimum": 0, "description": "Torrents only: give up (error 'torrent_stalled', what was downloaded is kept) after this many seconds without any data; 0 waits forever. Default: the user's setting, else 10 minutes for a torrent that has nothing and 60 for one that has some data." },
                     "start_at": { "type": "string", "description": "Start the download later instead of now: 'HH:MM' (the next time the user's local clock shows it), 'YYYY-MM-DD HH:MM' (user's local time) or an RFC 3339 timestamp. Must be in the future. Needs the KGet daemon (the schedule must outlive this session); without one the call fails. The job waits in the queue as 'queued' with scheduled_at set; wait is ignored." }
                 },
                 "required": ["url"],
@@ -440,6 +441,9 @@ fn download(ctx: &ToolContext, args: &Value) -> Result<ToolResult, RpcError> {
         select_glob: str_list_arg(args, "select_glob")?,
         seed_ratio: args.get("seed_ratio").and_then(Value::as_f64),
         seed_time_secs: args.get("seed_time_secs").and_then(Value::as_u64),
+        torrent_stall_timeout_secs: args
+            .get("torrent_stall_timeout_secs")
+            .and_then(Value::as_u64),
         scheduled_at: match str_arg(args, "start_at") {
             Some(at) => Some(
                 crate::runner::parse_start_time(at)
