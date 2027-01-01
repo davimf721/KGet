@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "Kget"
-version = "1.10.0"
+version = "1.11.0"
 dependencies = [
  "ab_glyph",
  "apple-native-keyring-store",
@@ -3939,7 +3939,7 @@ dependencies = [
 
 [[package]]
 name = "kget-ffi"
-version = "1.10.0"
+version = "1.11.0"
 dependencies = [
  "Kget",
  "tempfile",

@@ -7,6 +7,172 @@ Todos los cambios notables en este proyecto serán documentados en este archivo.
 El formato está basado en [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 y este proyecto se adhiere al [Versionado Semántico](https://semver.org/spec/v2.0.0.html).
 
+## [1.11.0] - 2027-01-01
+
+**Windows, instalado con el `.msi`: cierra KGet antes de actualizar desde la 1.10.0.** El instalador cierra lo que esté
+abierto sin preguntar. A partir de la 1.11.0, KGet se niega a actualizar con otro abierto y muestra qué cerrar.
+También en esta versión: una descarga reanudada ya no termina como completa con parte del archivo faltante, un torrent
+que no recibe datos termina con un error en vez de esperar para siempre, cada grabación de una transmisión en vivo queda
+en un archivo propio, se corrigieron más casos en los que KGet podía tocar el archivo de otro programa, y `kget --remux`
+copia un archivo multimedia a otro formato sin recodificar.
+
+### Añadido
+- **Política de privacidad:** [PRIVACY.md](https://github.com/davimf721/KGet/blob/main/PRIVACY.md) (en inglés) dice qué
+  guarda KGet en tu equipo, qué envía y a quién, y cómo borrarlo. El paquete de winget enlaza a él.
+- **Remux:** `kget --remux <formato> <archivo>` copia un archivo multimedia local a otro
+  contenedor con ffmpeg, sin recodificar y conservando todas las pistas de vídeo, audio y
+  subtítulos. Las pistas de datos, como el timecode de un `.mov` de cámara o teléfono, quedan
+  fuera. Nunca escribe sobre su propia entrada, una ejecución fallida o cancelada (Ctrl+C)
+  deja los archivos existentes como estaban y ningún archivo parcial, y un nombre en `-O` de
+  otro formato que el pedido se rechaza. Para quien usa la biblioteca: `kget::remux_lossless` hace
+  lo mismo, y `remux_lossless_until` se puede cancelar. Contribución de
+  [yehia2amer](https://github.com/yehia2amer) ([#17](https://github.com/davimf721/KGet/pull/17)).
+- **El tiempo que un torrent espera sin datos, en más lugares:** `kget queue add --torrent-stall-timeout <duración>`
+  lo define para un job del servicio, y `--via-daemon` ahora pasa la opción (antes se rechazaba). El `submit` del
+  servicio acepta `torrent_stall_timeout_secs`, y la herramienta `download` del servidor MCP también. Para elegirlo
+  una vez para todo torrent, define `"stall_timeout_secs"` (segundos) en la sección `torrent` de `config.json`. El
+  tiempo del propio job va primero, luego `KGET_TORRENT_STALL_TIMEOUT`, luego la configuración. `0` sigue esperando
+  para siempre, y sin ninguno el tiempo es de 10 minutos para un torrent que no tiene nada y 60 para uno con datos.
+
+### Cambiado
+- **Actualizar la instalación con el `.msi` de Windows pide cerrar KGet antes:** `kget update` y el botón **Update** de
+  la app ya no abren el instalador mientras otro `kget` o `kget-gui` de la misma instalación esté abierto. El instalador
+  lo cerraba sin preguntar y detenía los demás programas de su terminal, como un Ctrl+C. Ahora KGet muestra qué cerrar,
+  con los números de los procesos (PID), y termina con un error (`update_in_use` con `--jsonl`). El daemon cuenta:
+  detenlo con `kget daemon stop` (la app detiene su propio daemon). La extensión del navegador no cuenta: vuelve a
+  iniciar KGet. `winget upgrade` y un `.msi` que abres tú mismo no pasan por KGet y siguen cerrando lo que esté abierto.
+- **Verificación al reanudar:** continuar un `.part` con `-c` vuelve a descargar sus últimos
+  4 KB y los compara con el archivo en disco; si el contenido del servidor cambió, la
+  descarga empieza de nuevo. Una respuesta `206` sin `Content-Range`, o con uno inesperado,
+  nunca se añade. Contribución de
+  [yehia2amer](https://github.com/yehia2amer) ([#15](https://github.com/davimf721/KGet/pull/15)).
+- **Un torrent sin datos ya no espera para siempre:** un torrent que no recibió nada durante 10 minutos, o que se
+  detuvo a la mitad durante 60 minutos, ahora termina con el error `torrent_stalled`, que lo dice y permite
+  reintentar. Lo descargado se conserva, y reintentar continúa desde ahí. `--torrent-stall-timeout <duración>` cambia
+  el tiempo (`0` espera para siempre, como antes); `KGET_TORRENT_STALL_TIMEOUT=<duración>` lo hace para toda descarga,
+  también en el servicio y las apps. En ambos, un número sin unidad son minutos.
+- `kget queue list` muestra, debajo de un torrent en curso, por qué no recibe nada y desde hace cuánto, como ya lo
+  hacen las apps.
+
+### Corregido
+- **Un checksum incorrecto ya no borra el archivo de otro programa:** con `--checksum`, `--checksum-url`, y `--sha256`
+  en FTP y SFTP, el archivo ya tenía su nombre final mientras se comprobaba. Si otro programa ponía allí un archivo
+  propio mientras tanto y el checksum era incorrecto, KGet borraba ese archivo. Ahora la descarga se comprueba mientras
+  todavía es un archivo `.part` y solo recibe el nombre si el checksum es correcto. Un archivo que iba a reemplazar
+  queda intacto hasta entonces.
+- **Un archivo creado en el último instante ya no se pierde:** cuando otro programa creaba un archivo con el nombre de
+  una descarga en el momento en que la descarga terminaba, KGet escribía encima. Ahora ese archivo se conserva y la
+  descarga recibe un nombre libre, como `nombre (1)`. Se aplica a HTTP, turbo, FTP, SFTP y WebDAV. En discos que no
+  renombran en un solo paso (exFAT y FAT32 en macOS) queda un caso: un programa que escriba sobre el nombre final en el
+  último instante pierde su archivo.
+- **Un servicio terminado a la fuerza ya no toma archivos de otros programas como suyos:** si `kget daemon` se cerraba a
+  la fuerza mientras una descarga conectaba, y otro programa ponía un archivo con ese nombre en la carpeta, la descarga
+  reanudada lo reemplazaba, o continuaba un `.part` que no era suyo. Ahora el servicio anota en el disco qué archivo es
+  de la descarga antes de darle el nombre. Un archivo de otro programa con el nombre final se conserva y la descarga
+  recibe un nombre libre. Un `.part` que no es de la descarga ya no se continúa: la descarga empieza de nuevo, sobre
+  él, como lo hace una descarga nueva. Un límite: en un disco FAT o exFAT en Linux, un `.part` no se reconoce como de
+  la descarga después de montar el disco otra vez (un corte de luz, por ejemplo), y esa descarga empieza desde cero.
+  Mientras una descarga terminada toma el lugar de un archivo, ese archivo es por un momento un `.kget-<id>.swap` oculto
+  a su lado. Si KGet se cierra a la fuerza justo entonces, el oculto puede quedar; la siguiente descarga con ese nombre
+  lo borra, o le devuelve un nombre visible.
+- **Pausar y Reanudar una transmisión en vivo (yt-dlp):** cada grabación de una transmisión en vivo ahora tiene un
+  archivo propio, con el segundo del inicio en el nombre (`Título 2026-12-31 17_21_05.mp4`). Antes, Reanudar en el
+  mismo minuto encontraba la primera grabación y daba el trabajo por completado, sin grabar nada más. Lo que queda
+  en la carpeta al pausar o cancelar una transmisión: si yt-dlp y ffmpeg cierran el archivo en cinco segundos, un
+  `.mp4` reproducible, con su nombre final; si no, un `.part`. Reanudar graba desde ese momento en otro archivo: lo
+  transmitido en el intervalo no se graba, y los archivos anteriores no se tocan. El historial muestra la grabación
+  pausada con su archivo.
+- **La lista con una transmisión en vivo en pausa (app de macOS y `kget-gui`):** una grabación en pausa o cancelada
+  muestra el nombre y el tamaño de su archivo, y Reanudar los borra de la lista, porque la próxima grabación es otro
+  archivo. En la app de macOS, "Remove and Delete File" mientras graba de nuevo no elimina ningún archivo: las
+  grabaciones anteriores y la que está en curso quedan en la carpeta. Una grabación detenida tampoco se elimina, y la
+  app lo avisa. Para quien usa la biblioteca (`kget::app`): el nuevo mensaje `WorkerToGuiMessage::Saved` lleva la ruta
+  y el tamaño.
+- **El final de una descarga en la app de macOS, sin la cola:** la última línea del motor podía perderse cuando este
+  terminaba, y la fila quedaba sin el nombre del archivo guardado o sin el mensaje de error.
+- **Abrir una transmisión en vivo detenida (app de macOS y `kget-gui`):** una grabación en pausa o cancelada, con su
+  archivo en su lugar, tiene "Open" y "Show in Finder" ("Show in Folder" en `kget-gui`). Las demás descargas detenidas
+  no: su archivo está incompleto. En la app de macOS, "Remove and Delete File" durante la grabación, sin la cola, ahora
+  también avisa que la grabación quedó, y el aviso de cola no disponible ya no oculta ese mensaje. Para quien usa la
+  biblioteca (`kget::app`): `WorkerToGuiMessage::Saved` también lleva `kept_existing`.
+- **Reanudar en la app de macOS, sin la cola:** Reanudar en el instante en que terminaba la descarga en pausa podía
+  mostrarla como cancelada, sin empezar de nuevo. Las versiones 1.9.0 a 1.10.0 tienen este defecto.
+- **El enlace de una descarga completada podía quedar en el archivo de la cola hasta que el servicio iniciara otra
+  vez:** la cola quita los secretos de un enlace cuando su descarga termina, pero una copia antigua de esa fila podía
+  quedar en espacio no usado de `jobs.db`. Solo el siguiente inicio del servicio la quitaba. Ahora el archivo se
+  reescribe cuando la cola no tiene más que hacer y cuando el servicio se detiene. El archivo siempre fue legible solo
+  por su dueño.
+- **Una descarga reanudada podía terminar como completa con parte del archivo faltando:** con un servidor que no
+  informa el tamaño del archivo al responder una reanudación, y que envía menos de lo pedido, `kget -c` tomaba el
+  final de esa respuesta por el final del archivo. Ahora pide el resto, trozo a trozo, hasta que el servidor dice
+  que no hay más. Un servidor que envía en trozos un archivo de tamaño conocido tampoco agota ya los intentos. Si un
+  servidor así rechaza esa última petición (un enlace de un solo uso, por ejemplo), la descarga termina con su error
+  y el `.part` se conserva: un error no se toma por el final del archivo.
+- **App de escritorio, Rules & Tags:** la carpeta de una regla ya no tiene un cuadrado vacío delante; la línea ahora
+  dice `folder=ISOs tags=linux`.
+- **Una actualización cancelada de la app ya no pide la versión nueva:** si cancelabas mientras la app de escritorio
+  aún descargaba la lista de checksums, KGet pedía la versión nueva y solo entonces se detenía. Ahora se detiene antes
+  de esa petición. En ninguno de los casos se instalaba nada.
+- **Cancelar un video detiene también su ffmpeg:** cuando yt-dlp descargaba con ffmpeg (una transmisión en vivo, por
+  ejemplo), cancelar o pausar detenía solo yt-dlp. ffmpeg seguía descargando, el elemento aparecía como cancelado, y
+  `kget`, Reanudar y la salida de la app esperaban a que ffmpeg terminara solo. Ahora yt-dlp y todo lo que inició se
+  detienen juntos, también cuando el servicio se detiene o la app se cierra. En macOS y Linux primero se les pide
+  parar, para que ffmpeg cierre su archivo, y se detienen de inmediato después de cinco segundos.
+- **yt-dlp en Windows:** KGet también busca yt-dlp y ffmpeg en las carpetas de winget, Scoop, Chocolatey, pipx y
+  `pip --user`, y ya no en carpetas de macOS. Cuando falta yt-dlp, el mensaje dice cómo instalarlo en tu sistema, en
+  lugar de sugerir siempre `brew`.
+  Contribución de [yehia2amer](https://github.com/yehia2amer) ([#167](https://github.com/davimf721/KGet/pull/167)).
+
+### Seguridad
+- **Linux, conexión más segura con el escritorio:** otro programa del mismo usuario podía cortar la conexión de KGet
+  con D-Bus, el canal que usa para las contraseñas guardadas, las notificaciones, el icono de la bandeja y los lectores
+  de pantalla, o hacer que la app de escritorio usara mucha memoria (RUSTSEC-2026-0740, RUSTSEC-2026-0741). KGet ahora
+  usa versiones corregidas de las bibliotecas `zbus` y `zvariant`. También traen la corrección de RUSTSEC-2026-0724
+  que faltaba para el icono de la bandeja y el soporte para lectores de pantalla. El fallo no daba acceso a archivos ni
+  a contraseñas, y macOS y Windows no estaban afectados.
+- **Linux, `zbus` más nuevo:** la biblioteca que KGet usa para hablar con el escritorio tenía un fallo que podía hacer
+  que un programa dejara de responderle (RUSTSEC-2026-0752). En KGet, eso solo podía afectar al icono de la bandeja y al
+  soporte para lectores de pantalla de la app de escritorio, y no conocemos ningún caso. Ahora se usan versiones
+  corregidas; macOS y Windows no estaban afectados.
+
+### Desarrollo
+- **Guía de la app de escritorio:** `docs/DESKTOP.md` y sus traducciones ahora muestran las pantallas que describen,
+  tomadas de la 1.10.0.
+- **Las pruebas nunca tocan tu propio KGet:** algunas pruebas de las versiones hasta la 1.10.0 abrían el historial
+  real del ordenador en el que se ejecutaban, y podían quitar secretos de los enlaces guardados allí. Ahora cada
+  prueba tiene una configuración temporal, y KGet se detiene con un mensaje si `KGET_TEST` está definida y
+  `KGET_CONFIG_DIR` no. Esto incluye `cargo run` en este repositorio: define `KGET_CONFIG_DIR` con una carpeta de
+  pruebas. `run-tests.sh` crea una.
+- **Pruebas de la app de macOS:** los procesos auxiliares de las pruebas terminan solos cuando se interrumpe una
+  ejecución, y cada clase de pruebas usa su propia carpeta de configuración.
+- **Sin dependencias retiradas:** siete paquetes estaban en versiones que sus autores retiraron de crates.io (`serde`,
+  `serde_core`, `serde_derive`, `async-executor`, `clipboard-win`, `owned_ttf_parser` y `pin-project-lite`). Ahora están
+  en versiones corregidas. El fallo de `async-executor`, usado por la app de escritorio en Linux, podía en casos raros
+  usar memoria ya liberada al cerrarse una conexión D-Bus.
+
+### Notas de actualización
+- **Windows, instalado con el `.msi` o winget: cierra todo antes de esta actualización.** La actualización desde la
+  1.10.0 todavía la hace la 1.10.0, que no comprueba qué está abierto. Espera tus descargas o páusalas, sal de la app de
+  escritorio, cierra cualquier `kget` en una terminal y ejecuta `kget daemon stop`. Si no, el instalador los cierra, y
+  otros programas en la misma terminal que un `kget` también pueden detenerse, como con Ctrl+C. Si actualizas desde la
+  ventana de la propia app, deja abierta solo esa ventana.
+- **Los torrents que no reciben datos ahora terminan con un error:** tras 10 minutos sin nada, o 60 minutos detenidos a
+  la mitad. Lo descargado se conserva, y reintentar continúa desde ahí. Para esperar para siempre, como antes, pon
+  `"stall_timeout_secs": 0` en la sección `torrent` de `config.json`, o usa `--torrent-stall-timeout 0` en una sola
+  descarga.
+- **Revisa los archivos que reanudaste con `kget -c`:** con un servidor que no dice el tamaño del archivo al responder a
+  una reanudación, y que envía menos de lo pedido, versiones anteriores podían guardar como completo un archivo
+  incompleto. Es raro, y esta versión no repara esos archivos. Si uno no se abre, o su checksum es incorrecto,
+  descárgalo de nuevo.
+- **El daemon:** si estaba en ejecución durante la actualización, reinícialo (`kget daemon stop` y luego `kget daemon`)
+  para que use la versión nueva.
+- **Biblioteca (cambio incompatible):** tres structs tienen un campo público nuevo: `DownloadJob` y `SubmitParams`
+  tienen `torrent_stall_timeout_secs`, y `TorrentConfig` tiene `stall_timeout_secs`. El código que construye una
+  de ellas escribiendo todos los campos deja de compilar: añade el campo, o termina con `..Default::default()`.
+  El que parte de `DownloadJob::new(url)`, de `SubmitParams::new(url)` o de `TorrentConfig::default()` y cambia
+  campos no necesita cambios. Las configuraciones guardadas y los clientes JSON del servicio no se ven afectados:
+  los tres campos son opcionales.
+
 ## [1.10.0] - 2026-12-27
 
 **Lee esto antes de actualizar.** La primera vez que KGet 1.10.0 abre el historial, quita secretos como `?token=...` de

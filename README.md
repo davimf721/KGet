@@ -1,6 +1,6 @@
 <img width="1000" height="500" alt="KGet Banner" src="https://github.com/user-attachments/assets/d0888e3f-90a2-42d6-a9aa-b216dc36f1f4" />
 
-# KGet v1.10.0
+# KGet v1.11.0
 
 **A fast, modern download manager written in Rust.**  
 HTTP/HTTPS · FTP/SFTP · WebDAV · BitTorrent · Metalink · yt-dlp · Hugging Face · Ollama · CLI · TUI · GUI · MCP · Library
@@ -11,9 +11,10 @@ HTTP/HTTPS · FTP/SFTP · WebDAV · BitTorrent · Metalink · yt-dlp · Hugging 
 [![crates.io](https://img.shields.io/crates/v/Kget.svg)](https://crates.io/crates/Kget)
 [![docs.rs](https://docs.rs/Kget/badge.svg)](https://docs.rs/Kget)
 
-> **1.10** lets the desktop apps for macOS, Windows and Linux update themselves from their own window. The macOS app puts
-> its downloads in the daemon's queue, so they go on with the window closed. Links with a pattern (`f[01-10].zip`) and
-> the files inside a ZIP are shown before the download, and a torrent that stands still says why.
+> **1.11** makes resuming safer: a resumed download no longer ends as complete with part of the file missing, and each
+> recording of a live stream keeps a file of its own. A torrent that gets no data ends with an error instead of waiting
+> forever, and `kget --remux` copies a media file into another container without re-encoding.
+> **Windows, installed with the `.msi`:** close every KGet before you update from 1.10.0.
 > **Updating from 1.9:** secrets such as `?token=...` are removed from the links already in the history, and this cannot
 > be undone. To keep them, [turn this off before updating](#secrets-in-links). See the [CHANGELOG](CHANGELOG.md).
 
@@ -186,14 +187,14 @@ brew trust davimf721/kget
 ### Pre-built binaries
 
 Download the latest release from [Releases](https://github.com/davimf721/KGet/releases):
-- **macOS app** — `KGet-1.10.0-macOS-Native.dmg` (native SwiftUI app for Apple Silicon, no Rust needed)
-- **Windows installer** — `KGet-1.10.0-windows-x64.msi` (desktop app, Start menu shortcut, optional `kget` in PATH)
-- **Linux packages** — `KGet-1.10.0-x86_64.AppImage` (any distro) and `kget_1.10.0_amd64.deb` (Debian, Ubuntu); both need glibc 2.35 or newer
-- **Desktop app without installing** — `kget-1.10.0-linux-x64-gui` / `.tar.gz` (Linux x86_64), `kget-1.10.0-windows-x64-gui.exe` / `.zip` (Windows x64)
-- **macOS CLI** — `kget-1.10.0-macos-arm64` (Apple Silicon) / `kget-1.10.0-macos-x64` (Intel)
-- **Linux CLI** — `kget-1.10.0-linux-x64`, `kget-1.10.0-linux-x64-static` (musl), `kget-1.10.0-linux-arm64`
-- **Windows CLI** — `kget-1.10.0-windows-x64.exe` / `.zip`
-- Verify with `SHA256SUMS-1.10.0.txt`
+- **macOS app** — `KGet-1.11.0-macOS-Native.dmg` (native SwiftUI app for Apple Silicon, no Rust needed)
+- **Windows installer** — `KGet-1.11.0-windows-x64.msi` (desktop app, Start menu shortcut, optional `kget` in PATH)
+- **Linux packages** — `KGet-1.11.0-x86_64.AppImage` (any distro) and `kget_1.11.0_amd64.deb` (Debian, Ubuntu); both need glibc 2.35 or newer
+- **Desktop app without installing** — `kget-1.11.0-linux-x64-gui` / `.tar.gz` (Linux x86_64), `kget-1.11.0-windows-x64-gui.exe` / `.zip` (Windows x64)
+- **macOS CLI** — `kget-1.11.0-macos-arm64` (Apple Silicon) / `kget-1.11.0-macos-x64` (Intel)
+- **Linux CLI** — `kget-1.11.0-linux-x64`, `kget-1.11.0-linux-x64-static` (musl), `kget-1.11.0-linux-arm64`
+- **Windows CLI** — `kget-1.11.0-windows-x64.exe` / `.zip`
+- Verify with `SHA256SUMS-1.11.0.txt`
 
 ### From crates.io
 
@@ -492,7 +493,7 @@ has not finished, or a job the daemon still has in memory, keeps the whole link 
 queue (`jobs.db`) and the desktop app's list of unfinished downloads (`gui-downloads.json`) hold it on disk until the
 download completes; only your user can read these files.
 
-**Updating from KGet 1.9 or older cleans the links that are already saved.** The first time KGet 1.10 opens the
+**Updating from KGet 1.9 or older cleans the links that are already saved.** The first time KGet 1.10 or newer opens the
 history, it removes the secrets from the old links in `history.db`, in what is left of `history.json`
 (`history.json.bak`, `history.json.corrupt`), in the daemon's completed downloads and its log, and in the commands
 typed in the interactive mode (`repl_history.txt`). **Downloads that failed or were cancelled are cleaned too**, if
@@ -520,7 +521,7 @@ To keep whole links, turn this off **before updating**. KGet 1.9 has no command 
 3. Update right away, before using KGet 1.9 again: it does not know this setting, and `--save-config` or `config set` in
    its interactive mode write the file without it.
 
-With KGet 1.10 installed:
+With KGet 1.10 or newer installed:
 
 ```bash
 kget config set privacy.hide_link_secrets false   # keep whole links from now on
@@ -825,13 +826,13 @@ KGet is also a reusable Rust library. Add it to your project:
 
 ```toml
 [dependencies]
-Kget = "1.10.0"
+Kget = "1.11.0"
 
 # Optional: torrent client
-Kget = { version = "1.10.0", features = ["torrent-native"] }
+Kget = { version = "1.11.0", features = ["torrent-native"] }
 
 # Optional: async API
-Kget = { version = "1.10.0", features = ["async"] }
+Kget = { version = "1.11.0", features = ["async"] }
 ```
 
 ### Builder API (recommended)

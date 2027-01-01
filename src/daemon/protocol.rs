@@ -88,7 +88,7 @@
 //! client that deletes files must do so only when it is false: null or
 //! absent means that it may not. That is the case of a job of an older
 //! version, where it is not known, and of a live stream that was paused or
-//! cancelled (KGet 1.10.1): its snapshot has the `path` and the size of the
+//! cancelled (KGet 1.11.0): its snapshot has the `path` and the size of the
 //! recording that was closed, and no `kept_existing`, because the job
 //! records into another file when it is resumed and a recording cannot be
 //! downloaded again. `path` is cleared when the job runs again.

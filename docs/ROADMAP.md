@@ -21,6 +21,13 @@ Not planned for a version yet:
 
 ## Shipped
 
+### v1.11.0
+- `kget --remux <format> <file>` copies a media file into another container without re-encoding.
+- A torrent that gets no data ends with an error that can be tried again, after a time you choose.
+- Each recording of a live stream that was paused and resumed keeps a file of its own, which the apps can open.
+- A resumed download is checked against the server, and no longer ends as complete with part of the file missing.
+- On Windows, KGet installed with the `.msi` does not update while another KGet is open, and lists what to close.
+
 ### v1.10.0
 - The macOS app and the desktop app for Windows and Linux update themselves from their own window.
 - The macOS app puts its downloads in the daemon's queue: they go on with the window closed, and the menu bar panel

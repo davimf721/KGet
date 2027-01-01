@@ -24,6 +24,7 @@ Everyone else whose work is in KGet, most recent first.
 - `--preview-zip`, which lists the files of a remote ZIP without downloading it ([#16](https://github.com/davimf721/KGet/pull/16))
 - Video and audio detection in the browser extension ([#19](https://github.com/davimf721/KGet/pull/19))
 - `--remux`, which copies a media file into another container without re-encoding ([#17](https://github.com/davimf721/KGet/pull/17))
+- yt-dlp and ffmpeg found on Windows in the folders of winget, Scoop, Chocolatey, pipx and `pip --user` ([#167](https://github.com/davimf721/KGet/pull/167))
 
 ### Gladson ([gladson](https://github.com/gladson))
 
