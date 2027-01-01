@@ -39,6 +39,8 @@ required-features = ["gui"]
 [dependencies]
 # Anonymous files for the output of a rule's or the when-done command.
 tempfile = "3.10"
+# Is the remux output the input file? (hard links, case, symlinks)
+same-file = "1.0.6"
 clap = { version = "4.5.60", features = ["derive"] }
 fs2 = "0.4.3"
 humansize = "2.1.3"
