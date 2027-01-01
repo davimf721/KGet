@@ -18,7 +18,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tempfile::TempDir;
 
@@ -32,15 +32,26 @@ fn installed(name: &str) -> Option<PathBuf> {
         .find(|file| file.is_file())
 }
 
+/// The pieces of the stream, without the playlist.
+#[derive(Default)]
+struct Pieces {
+    /// How many were asked for
+    asked: AtomicUsize,
+    /// The server takes the request and does not answer yet
+    held: AtomicBool,
+}
+
 /// A stream that goes on: three pieces from "now", and no end.
-fn serve(piece: Vec<u8>) -> (String, Arc<AtomicUsize>) {
+fn serve(piece: Vec<u8>) -> (String, Arc<AtomicUsize>, Arc<Pieces>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/live.m3u8", listener.local_addr().unwrap());
     let asked = Arc::new(AtomicUsize::new(0));
+    let pieces = Arc::new(Pieces::default());
     let (count, start) = (asked.clone(), Instant::now());
+    let served = pieces.clone();
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
-            let (count, piece) = (count.clone(), piece.clone());
+            let (count, piece, pieces) = (count.clone(), piece.clone(), served.clone());
             std::thread::spawn(move || {
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
                 let mut stream = stream;
@@ -66,6 +77,10 @@ fn serve(piece: Vec<u8>) -> (String, Arc<AtomicUsize>) {
                         }
                         ("application/vnd.apple.mpegurl", list.into_bytes())
                     } else {
+                        pieces.asked.fetch_add(1, Ordering::Relaxed);
+                        while pieces.held.load(Ordering::Relaxed) {
+                            std::thread::sleep(Duration::from_millis(20));
+                        }
                         ("video/mp2t", piece.clone())
                     };
                     let head = format!(
@@ -82,7 +97,7 @@ fn serve(piece: Vec<u8>) -> (String, Arc<AtomicUsize>) {
             });
         }
     });
-    (url, asked)
+    (url, asked, pieces)
 }
 
 fn piece_of_video(ffmpeg: &Path, dir: &Path) -> Vec<u8> {
@@ -175,6 +190,11 @@ fn files(dir: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
         .collect()
 }
 
+/// How many files of `dir` have something in them.
+fn written(dir: &Path) -> usize {
+    files(dir).values().filter(|c| !c.is_empty()).count()
+}
+
 /// Pause, resume in the same minute, pause again: the stream is recorded
 /// again, in another file, and the first recording is as it was left. yt-dlp
 /// names a live stream by the minute, and took the first file for the whole
@@ -196,17 +216,22 @@ fn paused_and_resumed(url: &str, asked: &AtomicUsize) {
     job.output = Some(dir.path().to_string_lossy().into_owned());
     let id = m.submit(job);
 
-    let followed = |case: &str| {
+    // The requests alone do not say that something was recorded: ffmpeg writes
+    // the first byte seconds after the sixth one, and a pause before it opened
+    // the file leaves none.
+    let followed = |case: &str, recordings: usize| {
         let before = asked.load(Ordering::Relaxed);
-        let followed = wait_for(Duration::from_secs(30), || {
-            (asked.load(Ordering::Relaxed) >= before + 6).then_some(())
+        let followed = wait_for(Duration::from_secs(60), || {
+            (asked.load(Ordering::Relaxed) >= before + 6 && written(dir.path()) >= recordings)
+                .then_some(())
         });
         let info = m.get(id).unwrap();
         assert!(
             followed.is_some() && info.state == DownloadState::Running,
-            "{case}: the stream is not being recorded: {:?} {:?}",
+            "{case}: the stream is not being recorded: {:?} {:?} {:?}",
             info.state,
-            info.error
+            info.error,
+            files(dir.path()).keys()
         );
     };
     let pause = |case: &str| {
@@ -218,7 +243,7 @@ fn paused_and_resumed(url: &str, asked: &AtomicUsize) {
         assert_eq!(state, Some(DownloadState::Paused), "{case}");
     };
 
-    followed("first");
+    followed("first", 1);
     pause("first");
     let first = files(dir.path());
     assert_eq!(first.len(), 1, "{:?}", first.keys());
@@ -232,7 +257,7 @@ fn paused_and_resumed(url: &str, asked: &AtomicUsize) {
     }
 
     m.resume(id).unwrap();
-    followed("resumed");
+    followed("resumed", 2);
     pause("resumed");
     let both = files(dir.path());
     assert_eq!(both.len(), 2, "{:?}", both.keys());
@@ -267,6 +292,46 @@ fn paused_and_resumed(url: &str, asked: &AtomicUsize) {
     eprintln!("recordings: {:?}; history: {named:?}", both.keys());
 }
 
+/// Paused before the first byte of the stream arrived: there is no file, the
+/// job does not say that there is one, and Resume records as usual.
+fn paused_before_the_first_piece(url: &str, pieces: &Pieces) {
+    let dir = TempDir::new().unwrap();
+    let m = JobManager::with_concurrency(kget::Config::default(), 1);
+    m.set_record_history(false);
+    let mut job = DownloadJob::new(url);
+    job.protocol = Some(Protocol::Video);
+    job.output = Some(dir.path().to_string_lossy().into_owned());
+    let pause = |id| {
+        m.pause(id).unwrap();
+        let state = wait_for(Duration::from_secs(15), || {
+            let state = m.get(id)?.state;
+            (state != DownloadState::Running).then_some(state)
+        });
+        assert_eq!(state, Some(DownloadState::Paused));
+    };
+
+    pieces.held.store(true, Ordering::Relaxed);
+    let before = pieces.asked.load(Ordering::Relaxed);
+    let id = m.submit(job);
+    let asked = wait_for(Duration::from_secs(60), || {
+        (pieces.asked.load(Ordering::Relaxed) > before).then_some(())
+    });
+    assert!(asked.is_some(), "no piece was asked for: {:?}", m.get(id));
+    pause(id);
+    let left = files(dir.path());
+    assert!(left.is_empty(), "{:?}", left.keys());
+    assert_eq!(m.get(id).unwrap().path, None);
+
+    pieces.held.store(false, Ordering::Relaxed);
+    m.resume(id).unwrap();
+    let recorded = wait_for(Duration::from_secs(60), || {
+        (written(dir.path()) == 1).then_some(())
+    });
+    assert!(recorded.is_some(), "nothing recorded: {:?}", m.get(id));
+    pause(id);
+    assert_eq!(written(dir.path()), 1, "{:?}", files(dir.path()).keys());
+}
+
 /// One test, one case after the other: `kill_running` stops every program
 /// that KGet started.
 #[test]
@@ -288,9 +353,10 @@ fn stopping_a_live_stream_stops_its_download() {
         std::env::set_var("KGET_FFMPEG_PATH", &ffmpeg);
     }
     let scratch = TempDir::new().unwrap();
-    let (url, asked) = serve(piece_of_video(&ffmpeg, scratch.path()));
+    let (url, asked, pieces) = serve(piece_of_video(&ffmpeg, scratch.path()));
 
     paused_and_resumed(&url, &asked);
+    paused_before_the_first_piece(&url, &pieces);
 
     let paused = stopped("pause", &url, &asked, |m, id| m.pause(id).unwrap());
     assert_eq!(paused, DownloadState::Paused);
