@@ -972,6 +972,7 @@ Tests use a temporary `KGET_CONFIG_DIR`, so they never change your real configur
 - [crates.io](https://crates.io/crates/Kget)
 - [Contributing](CONTRIBUTING.md)
 - [Security](SECURITY.md)
+- [Privacy policy](PRIVACY.md)
 
 ## Contributors
 

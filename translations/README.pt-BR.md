@@ -795,6 +795,7 @@ cargo fuzz run url                  # fuzzing (cargo-fuzz, nightly; veja fuzz/)
 - [Arquitetura](../docs/ARCHITECTURE.md)
 - [crates.io](https://crates.io/crates/Kget)
 - [Contribuindo](../CONTRIBUTING.md)
+- [Política de privacidade (em inglês)](../PRIVACY.md)
 
 ## Comunidade
 
