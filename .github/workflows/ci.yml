@@ -355,13 +355,24 @@ jobs:
           7z x $archive "-o$(Join-Path $env:RUNNER_TEMP 'mesa')" -y | Out-Null
           if ($LASTEXITCODE -ne 0) { throw '7z could not extract Mesa' }
       - name: Update the open app
-        timeout-minutes: 25
+        timeout-minutes: 16
         shell: pwsh
         env:
           GITHUB_TOKEN: ${{ github.token }}
           GALLIUM_DRIVER: llvmpipe
           PYTHONUTF8: "1"
-        run: python -B scripts/test-app-update.py --old-version $env:OLD_VERSION --files old --mesa "$env:RUNNER_TEMP/mesa/x64" standalone app-alone msi scoop standalone-browser msi-browser scoop-browser
+        run: |
+          ./scripts/run-with-limit.ps1 -Seconds 720 -LogDir "$env:RUNNER_TEMP/app-update-logs" -Script scripts/test-app-update.py -Arguments `
+            '--old-version', $env:OLD_VERSION, '--files', 'old', '--mesa', "$env:RUNNER_TEMP/mesa/x64",
+            'standalone', 'app-alone', 'msi', 'scoop', 'standalone-browser', 'msi-browser', 'scoop-browser'
+      - name: Keep the logs of the app update
+        if: failure() || cancelled()
+        uses: actions/upload-artifact@v7
+        with:
+          name: app-update-logs-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/app-update-logs
+          if-no-files-found: ignore
+          retention-days: 7
 
   gui-linux:
     name: Desktop app (Linux, Ubuntu 22.04 container)

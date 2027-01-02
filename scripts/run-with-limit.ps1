@@ -1,4 +1,4 @@
-# Runs a PowerShell test script with a time limit, for the CI steps that install
+# Runs a PowerShell or Python test script with a time limit, for the CI steps that install
 # the .msi on Windows. What the script prints goes to the screen and to a file
 # at the same time. At the limit it prints what there is to see (processes,
 # Windows Installer's state and logs, the files of the test and of the update,
@@ -59,7 +59,8 @@ function Show-State {
         if ($mutex) { $mutex.Dispose() }
         $busy
     }
-    $work = @(Get-ChildItem $Temp -Directory -Filter 'kget-*' | ForEach-Object FullName)
+    # test-windows-update.ps1 names its folder kget-update-test-*; test-app-update.py, ku*.
+    $work = @(Get-ChildItem $Temp -Directory | Where-Object { $_.Name -match '^(kget-|ku)' } | ForEach-Object FullName)
     Show-Part 'Files of the test and of the update' {
         Get-ChildItem $Temp -Force -File | Where-Object { $_.Name -like '.kget-update-*' -or $_.Name -like 'KGet-*.msi' } |
             ForEach-Object { "$($_.Length) $($_.LastWriteTime.ToString('HH:mm:ss')) $($_.FullName)" }
@@ -102,9 +103,11 @@ Set-ItemProperty $policy -Name Logging -Value 'voicewarmup!'
 
 $out = Join-Path $LogDir 'output.txt'
 $err = Join-Path $LogDir 'errors.txt'
-$words = @('-NoProfile', '-NonInteractive', '-File', (Resolve-Path $Script).Path) + $Arguments |
+$env:PYTHONUNBUFFERED = '1' # or the file gets the output only at the end
+$program, $first = if ($Script -like '*.py') { 'python', @('-B') } else { 'pwsh', @('-NoProfile', '-NonInteractive', '-File') }
+$words = $first + (Resolve-Path $Script).Path + $Arguments |
     ForEach-Object { if ($_ -match '\s') { "`"$_`"" } else { $_ } }
-$p = Start-Process pwsh -ArgumentList $words -NoNewWindow -PassThru -RedirectStandardOutput $out -RedirectStandardError $err
+$p = Start-Process $program -ArgumentList $words -NoNewWindow -PassThru -RedirectStandardOutput $out -RedirectStandardError $err
 $null = $p.Handle # without it, ExitCode can be empty
 $ended = $false
 while (-not $ended -and ((Get-Date) - $Start).TotalSeconds -lt $Seconds) {
