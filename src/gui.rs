@@ -2572,6 +2572,7 @@ impl KGetGui {
         new_download.options = download.options.clone();
         new_download.save_login = download.save_login.clone();
         new_download.local = self.daemon.is_none();
+        new_download.keeps_link = download.keeps_link;
         if scheduled_at.is_none() {
             new_download.status = DownloadStatus::Downloading;
             new_download.start_time = Some(Instant::now());
@@ -4901,8 +4902,25 @@ mod tests {
                 assert!(on_disk().contains(GUI_FIXTURE), "{wrong}: {}", on_disk());
                 assert!(on_disk().contains("b.zip?token=***"), "{}", on_disk());
                 assert!(!on_disk().contains("new-one"), "{}", on_disk());
-                let list = saved::load(&path).unwrap();
-                saved::save(&path, &list[..1]).unwrap();
+                app.downloads.pop();
+                // Resume: the queue does not know it, so a new card takes its
+                // place. The same happens after a login.
+                for logs_in in [false, true] {
+                    let id = app.downloads[0].id;
+                    if logs_in {
+                        let login = kget::app::Login {
+                            user: "me".into(),
+                            password: "pw".into(),
+                        };
+                        app.log_in(id, login, None);
+                    } else {
+                        app.restart_download(id);
+                    }
+                    assert_ne!(app.downloads[0].id, id, "another card");
+                    app.downloads[0].status = DownloadStatus::Paused;
+                    app.persist_saved(true);
+                    assert!(on_disk().contains(GUI_FIXTURE), "{wrong}: {}", on_disk());
+                }
             }
 
             // Corrected: cleaned, as any old list.
