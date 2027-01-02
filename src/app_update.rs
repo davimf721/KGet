@@ -514,7 +514,7 @@ impl Change {
                 package.check()?;
                 let mut msiexec = Command::new(find("msiexec")?);
                 msiexec.arg("/i").arg(&package.path);
-                msiexec.args(["/passive", "/norestart"]);
+                msiexec.args(su::MSI_OPTIONS);
                 let out = run_installer(msiexec, "the installer", msi_exit)?;
                 if out.done == Done::Restart {
                     // A file in use is still the old one: do not look at it.

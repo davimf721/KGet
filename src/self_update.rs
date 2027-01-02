@@ -605,6 +605,12 @@ const ENDING: Duration = Duration::from_secs(2);
 /// A daemon may take this long to write its process id: one that has just
 /// been started first waits for the one that is stopping.
 const STARTING: Duration = crate::daemon::client::START_TIMEOUT;
+/// winget may take this long to say whether it has KGet. Without an answer
+/// the .msi updates the same installation.
+const WINGET_ANSWER: Duration = Duration::from_secs(20);
+/// How msiexec installs the update: without questions, and without restarting
+/// Windows, which `/passive` alone does when a file was in use, with no warning.
+pub(crate) const MSI_OPTIONS: [&str; 2] = ["/passive", "/norestart"];
 
 /// Why [`execute_steps`] did not update.
 #[derive(Debug)]
@@ -949,7 +955,7 @@ pub(crate) fn execute_steps(
                 refuse_in_test(test, step)?;
                 nothing_open()?;
                 let mut via_winget = false;
-                if winget_has_package() {
+                if winget_has_package(&winget_list(), WINGET_ANSWER, status) {
                     let args: Vec<String> = ["upgrade", "--id", WINGET_ID, "-e"]
                         .map(String::from)
                         .to_vec();
@@ -970,11 +976,7 @@ pub(crate) fn execute_steps(
                     let msi = dir.join(asset);
                     file.persist(&msi)
                         .map_err(|e| UpdateFailed(format!("cannot save {asset}: {e}")))?;
-                    let args = vec![
-                        "/i".to_string(),
-                        msi.to_string_lossy().into_owned(),
-                        "/passive".to_string(),
-                    ];
+                    let args = msi_args(&msi);
                     // Again: the download may have taken long.
                     nothing_open()?;
                     status(format!(
@@ -982,6 +984,13 @@ pub(crate) fn execute_steps(
                         args.join(" ")
                     ));
                     start_detached("msiexec", &args)?;
+                    // kget ends before the installer does, so it never sees
+                    // the exit code that asks for a restart (3010).
+                    status(
+                        "The installer does not restart Windows. If a file was in use, the old \
+                         version stays until you restart it yourself."
+                            .into(),
+                    );
                 }
                 outcome = Outcome::Started;
             }
@@ -1553,14 +1562,39 @@ fn ere_escape(text: &str) -> String {
     out
 }
 
-fn winget_has_package() -> bool {
-    Command::new("winget")
-        .args(["list", "--id", WINGET_ID, "-e", "--disable-interactivity"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+/// The arguments of msiexec that install `msi`.
+fn msi_args(msi: &Path) -> Vec<String> {
+    let mut args = vec!["/i".to_string(), msi.to_string_lossy().into_owned()];
+    args.extend(MSI_OPTIONS.map(String::from));
+    args
+}
+
+/// The command that asks winget whether it has KGet.
+fn winget_list() -> Vec<std::ffi::OsString> {
+    let words = ["winget", "list", "--id", WINGET_ID, "-e"];
+    let mut command: Vec<_> = words.map(Into::into).to_vec();
+    command.push("--disable-interactivity".into());
+    command
+}
+
+/// Does `list` ([`winget_list`]) say that winget has KGet? One that does not
+/// answer within `limit` is ended, with what it started, and counts as no.
+fn winget_has_package(
+    list: &[std::ffi::OsString],
+    limit: Duration,
+    status: &dyn Fn(String),
+) -> bool {
+    let start = std::time::Instant::now();
+    match crate::process::run(list, crate::process::Options::timeout(limit)) {
+        Ok(finished) => finished.status.success(),
+        Err(e) => {
+            // Without winget on the machine there is nothing to tell.
+            if start.elapsed() >= limit {
+                status(format!("{e}; using the installer instead"));
+            }
+            false
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -1962,12 +1996,61 @@ mod tests {
         assert_eq!(ended.unwrap(), None);
     }
 
-    /// Not a test: the other kget of the one above.
-    #[cfg(windows)]
+    /// Not a test: the other kget of the one above, and a winget that hangs.
     #[test]
-    #[ignore = "started by finds_another_kget_of_the_same_folder_and_not_of_another"]
+    #[ignore = "a program that other tests start"]
     fn waits_to_be_ended() {
         std::thread::sleep(Duration::from_secs(60));
+    }
+
+    /// A winget that never answers, one that fails and one that is not there.
+    /// The first is this test program, in `waits_to_be_ended`.
+    #[test]
+    fn a_winget_that_does_not_answer_is_ended_and_the_installer_used() {
+        let ask = |list: &[std::ffi::OsString], limit: Duration| {
+            let said = std::cell::RefCell::new(Vec::new());
+            let start = std::time::Instant::now();
+            let has = winget_has_package(list, limit, &|m| said.borrow_mut().push(m));
+            (has, said.into_inner(), start.elapsed())
+        };
+        let this = std::env::current_exe().unwrap();
+        let program = |words: &[&str]| {
+            let mut list = vec![this.clone().into_os_string()];
+            list.extend(words.iter().map(Into::into));
+            list
+        };
+        let hangs = program(&[
+            "--exact",
+            "self_update::tests::waits_to_be_ended",
+            "--ignored",
+        ]);
+        let (has, said, took) = ask(&hangs, Duration::from_secs(1));
+        assert!(!has);
+        assert!(took < Duration::from_secs(20), "{took:?}");
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(
+            said[0].ends_with("did not finish in 1 s and was stopped; using the installer instead"),
+            "{said:?}"
+        );
+
+        let long = Duration::from_secs(60);
+        let (has, said, _) = ask(&program(&["--no-such-option"]), long);
+        assert!(!has && said.is_empty(), "{said:?}");
+        let (has, said, _) = ask(&["kget-no-such-winget".into()], long);
+        assert!(!has && said.is_empty(), "{said:?}");
+        let (has, said, _) = ask(&program(&["--list", "--exact", "none"]), long);
+        assert!(has && said.is_empty(), "{said:?}");
+    }
+
+    #[test]
+    fn the_installer_never_restarts_windows() {
+        let msi = Path::new("C:\\Users\\Ana Maria\\KGet-9.9.9-windows-x64.msi");
+        let mut words = vec!["msiexec".to_string()];
+        words.extend(msi_args(msi));
+        assert_eq!(
+            windows_command_line(&words),
+            "msiexec /i \"C:\\Users\\Ana Maria\\KGet-9.9.9-windows-x64.msi\" /passive /norestart"
+        );
     }
 
     #[test]
