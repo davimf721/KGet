@@ -196,9 +196,12 @@ jobs:
           ./scripts/build-windows-installer.ps1 -Version 9.9.9 -Kget target/debug/kget.exe -KgetGui target/debug/kget-gui.exe -Out installer/KGet-ci-9.9.9.msi
       - name: Windows installer (silent install, uninstall)
         if: runner.os == 'Windows'
-        timeout-minutes: 15
+        timeout-minutes: 10
         shell: pwsh
-        run: ./scripts/test-windows-installer.ps1 -Msi installer/KGet-ci.msi -UpgradeMsi installer/KGet-ci-9.9.9.msi -UpgradeVersion 9.9.9 -LogDir "$env:RUNNER_TEMP/msiexec-logs"
+        run: |
+          $logs = "$env:RUNNER_TEMP/msiexec-logs"
+          ./scripts/run-with-limit.ps1 -Seconds 360 -LogDir $logs -Script scripts/test-windows-installer.ps1 -Arguments `
+            '-Msi', 'installer/KGet-ci.msi', '-UpgradeMsi', 'installer/KGet-ci-9.9.9.msi', '-UpgradeVersion', '9.9.9', '-LogDir', $logs
       # Also when the job reaches its limit, which counts as cancelled.
       - name: Keep the msiexec logs
         if: (failure() || cancelled()) && runner.os == 'Windows'
@@ -253,7 +256,7 @@ jobs:
           # HEAD is the merge of the pull request into its base.
           git diff --name-only "$BASE" HEAD > changed.txt
           cat changed.txt
-          if grep -E '^(src/(app_update|self_update|update|cli|main|http|credentials|system_open|single_instance|gui|gui_update|bin/kget-gui)\.rs|scripts/(test-windows-update|build-windows-installer)\.ps1|scripts/(test-app-update\.py|build-linux-packages\.sh)|Cargo\.lock|\.github/workflows/ci\.yml)$|^(src/daemon|packaging/(windows|linux|scoop))/' changed.txt > /dev/null; then
+          if grep -E '^(src/(app_update|self_update|update|cli|main|http|credentials|system_open|single_instance|gui|gui_update|bin/kget-gui)\.rs|scripts/(test-windows-update|run-with-limit|build-windows-installer)\.ps1|scripts/(test-app-update\.py|build-linux-packages\.sh)|Cargo\.lock|\.github/workflows/ci\.yml)$|^(src/daemon|packaging/(windows|linux|scoop))/' changed.txt > /dev/null; then
             echo "changed=true" >> "$GITHUB_OUTPUT"
           else
             echo "changed=false" >> "$GITHUB_OUTPUT"
@@ -291,12 +294,27 @@ jobs:
           $gui = Join-Path $env:RUNNER_TEMP 'kget-gui.exe'
           Invoke-WebRequest "https://github.com/davimf721/KGet/releases/download/v$env:OLD_VERSION/kget-$env:OLD_VERSION-windows-x64-gui.exe" -OutFile $gui
           ./scripts/build-windows-installer.ps1 -Version $env:OLD_VERSION -Kget target/debug/kget.exe -KgetGui $gui -Out installer/KGet-old.msi
+      # The script ends itself at 8 minutes and says what was running (it takes
+      # 1 to 2.5). The limit of the step is for a script that cannot even do
+      # that. Neither acts when the runner disappears: see the job "Rust".
       - name: Update to the latest release
-        timeout-minutes: 15
+        timeout-minutes: 12
         shell: pwsh
         env:
           GITHUB_TOKEN: ${{ github.token }}
-        run: ./scripts/test-windows-update.ps1 -OldVersion $env:OLD_VERSION -Kget target/debug/kget.exe -Msi installer/KGet-old.msi
+        run: |
+          $logs = "$env:RUNNER_TEMP/update-logs"
+          ./scripts/run-with-limit.ps1 -Seconds 480 -LogDir $logs -Script scripts/test-windows-update.ps1 -Arguments `
+            '-OldVersion', $env:OLD_VERSION, '-Kget', 'target/debug/kget.exe', '-Msi', 'installer/KGet-old.msi', '-LogDir', $logs
+      # Also when the job reaches its limit, which counts as cancelled.
+      - name: Keep the logs of the update
+        if: failure() || cancelled()
+        uses: actions/upload-artifact@v7
+        with:
+          name: update-logs-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/update-logs
+          if-no-files-found: ignore
+          retention-days: 7
 
   # The open desktop app updates itself to the latest release and opens again;
   # see scripts/test-app-update.py. The Linux one is app-update-linux.
@@ -337,13 +355,24 @@ jobs:
           7z x $archive "-o$(Join-Path $env:RUNNER_TEMP 'mesa')" -y | Out-Null
           if ($LASTEXITCODE -ne 0) { throw '7z could not extract Mesa' }
       - name: Update the open app
-        timeout-minutes: 25
+        timeout-minutes: 16
         shell: pwsh
         env:
           GITHUB_TOKEN: ${{ github.token }}
           GALLIUM_DRIVER: llvmpipe
           PYTHONUTF8: "1"
-        run: python -B scripts/test-app-update.py --old-version $env:OLD_VERSION --files old --mesa "$env:RUNNER_TEMP/mesa/x64" standalone app-alone msi scoop standalone-browser msi-browser scoop-browser
+        run: |
+          ./scripts/run-with-limit.ps1 -Seconds 720 -LogDir "$env:RUNNER_TEMP/app-update-logs" -Script scripts/test-app-update.py -Arguments `
+            '--old-version', $env:OLD_VERSION, '--files', 'old', '--mesa', "$env:RUNNER_TEMP/mesa/x64",
+            'standalone', 'app-alone', 'msi', 'scoop', 'standalone-browser', 'msi-browser', 'scoop-browser'
+      - name: Keep the logs of the app update
+        if: failure() || cancelled()
+        uses: actions/upload-artifact@v7
+        with:
+          name: app-update-logs-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/app-update-logs
+          if-no-files-found: ignore
+          retention-days: 7
 
   gui-linux:
     name: Desktop app (Linux, Ubuntu 22.04 container)
