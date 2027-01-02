@@ -533,19 +533,35 @@ fn copy_url_button(ui: &mut egui::Ui, url: &str) -> bool {
     button.clicked()
 }
 
+/// An error without its details, which come after an empty line.
+fn without_details(error: &str) -> &str {
+    error.split("\n\n").next().unwrap_or(error)
+}
+
 /// The error line of a card: cut to fit, the whole text on hover (servers
-/// and paths make it long) and a button that copies it.
+/// and paths make it long) and a button that copies it. An error with details
+/// has a first part made to be read: it takes the lines it needs.
 fn error_row(ui: &mut egui::Ui, error: &str, color: egui::Color32) {
-    ui.horizontal(|ui| {
-        let shown = ui.label(
-            egui::RichText::new(format!("Error: {}", ellipsize(error, 90)))
-                .size(11.0)
-                .color(color),
-        );
+    let brief = without_details(error);
+    let text = |shown: &str| {
+        egui::RichText::new(format!("Error: {shown}"))
+            .size(11.0)
+            .color(color)
+    };
+    let hover = |shown: egui::Response| {
         shown.on_hover_ui(|ui| {
             ui.set_max_width(480.0);
             ui.label(error);
         });
+    };
+    let has_details = brief.len() < error.len();
+    if has_details {
+        hover(ui.add(egui::Label::new(text(brief)).wrap()));
+    }
+    ui.horizontal(|ui| {
+        if !has_details {
+            hover(ui.label(text(&ellipsize(error, 90))));
+        }
         if ui
             .small_button("Copy Error")
             .on_hover_text("Copy the whole error")
@@ -627,7 +643,7 @@ fn spawn_status_hub(
                     true
                 }
                 WorkerToGuiMessage::Error { message: text, .. } => {
-                    send_native_notification("Download failed", text);
+                    send_native_notification("Download failed", without_details(text));
                     true
                 }
                 WorkerToGuiMessage::Cancelled { .. }
@@ -1968,7 +1984,7 @@ impl KGetGui {
                     self.status_text = if download.needs_login {
                         format!("Log in to download {}", download.filename)
                     } else {
-                        format!("Error: {message}")
+                        format!("Error: {}", without_details(&message))
                     };
                     self.history.invalidate();
                 }
@@ -6680,6 +6696,52 @@ mod tests {
             assert!(!told(&screen.settled()));
             assert_eq!(screen.gui.downloads[0].status, DownloadStatus::Downloading);
         }
+    }
+
+    /// The short text is whole on the card; the details are for the pointer.
+    #[test]
+    fn an_error_with_details_shows_its_first_part_whole() {
+        let short = "Another download is already saving this file. Nothing was changed. \
+                     Try again only if it stops before the end.";
+        at_every_size(|screen, at| {
+            let mut row = DownloadItem::new(
+                1,
+                "https://example.com/a.zip".into(),
+                "/d/a.zip".into(),
+                false,
+                false,
+                None,
+            );
+            row.status = DownloadStatus::Downloading;
+            screen.gui.downloads = vec![row];
+            let message = format!("{short}\n\nAnother KGet (process 42) has /d/a.zip");
+            screen
+                ._to_app
+                .send(WorkerToGuiMessage::Error { id: 1, message })
+                .unwrap();
+            let out = screen.settled();
+            let texts: Vec<&str> = (out.shapes.iter())
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if !t.galley.elided => Some(t.galley.text()),
+                    _ => None,
+                })
+                .collect();
+            let line = format!("Error: {short}");
+            assert!(texts.contains(&line.as_str()), "{at}: {texts:?}");
+            for what in [line.as_str(), "Copy Error"] {
+                let inside = out.shapes.iter().any(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text() == what => {
+                        let rect = t.visual_bounding_rect();
+                        rect.right() <= screen.size.x && s.clip_rect.contains_rect(rect)
+                    }
+                    _ => false,
+                });
+                assert!(inside, "{at}: {what} does not fit");
+            }
+            assert!(!texts.iter().any(|t| t.contains("process 42")), "{at}");
+            let whole = screen.gui.downloads[0].error.as_deref().unwrap();
+            assert!(whole.contains("process 42"));
+        });
     }
 
     /// A screen whose worker is the test, saving into `folder`.

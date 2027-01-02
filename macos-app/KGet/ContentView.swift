@@ -809,7 +809,7 @@ struct DownloadRowView: View {
             if let error = download.error {
                 HStack(spacing: 4) {
                     Image(systemName: "exclamationmark.triangle.fill").font(.caption2)
-                    Text(error).font(.caption).lineLimit(2).textSelection(.enabled)
+                    Text(download.shownError ?? error).font(.caption).lineLimit(3).textSelection(.enabled)
                 }
                 .help(error)
                 .foregroundStyle(.red)

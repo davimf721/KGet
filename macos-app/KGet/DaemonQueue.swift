@@ -781,7 +781,8 @@ extension DownloadManager {
             }
             // A failure comes with the job's state; before that, it is an
             // attempt the engine may repeat.
-            if name != "error" { Self.apply(KEvent(event: name, raw: raw), to: &row) }
+            let event = KEvent(event: name, raw: raw)
+            if name == "error" { row.noteFileInUse(event) } else { Self.apply(event, to: &row) }
             downloads[index] = row
         case "removed":
             dropJob(id)

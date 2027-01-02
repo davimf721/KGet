@@ -1145,6 +1145,7 @@ class DownloadManager: ObservableObject {
             dl.progress = 100
         case "error":
             if let message = ev.string("message") { dl.error = message }
+            dl.noteFileInUse(ev)
         default:
             break
         }
@@ -1339,6 +1340,22 @@ struct Download: Identifiable {
     var linkSecretRemoved = false    // the queue, or the saved list, no longer has the whole link
     var keepsWholeLink = false       // the list had it whole, with `hidingIsInDoubt`
     var cameBackCut = false          // the saved list had no password or secret of its link
+
+    /// The engine's text of a refusal because another download writes to the
+    /// file. Known by the event's code: the daemon's list has only the text.
+    var inUseError: String?
+
+    mutating func noteFileInUse(_ error: KEvent) {
+        if error.string("code") == "destination_in_use" { inUseError = error.string("message") }
+    }
+
+    /// For the row, which has three lines; `error` is the whole text.
+    var shownError: String? {
+        guard let error, error == inUseError else { return error }
+        // Not "after it finishes": Retry would replace the complete file.
+        return "Another download is already saving this file. Nothing was changed. "
+            + "Try again only if it stops before the end."
+    }
 
     /// For the screen; `url` may have a user, a password and other secrets.
     var shownURL: String {
