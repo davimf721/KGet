@@ -319,7 +319,9 @@ extension DownloadManager {
     func stopOwn(goOnLater: Bool, defaults: UserDefaults = .standard, done: @escaping () -> Void) {
         // From here on all are paused, also those that go on by themselves.
         keepsPausedIn = nil
-        let saved = ownUnfinished.map { Self.saved($0, wasRunning: goOnLater && $0.status != .paused) }
+        let unfinished = Set(ownUnfinished.map(\.id))
+        let saved = downloads.filter { unfinished.contains($0.id) || $0.asksForLink }
+            .map { Self.saved($0, wasRunning: goOnLater && $0.isInFlight && $0.status != .paused) }
         if let data = try? JSONEncoder().encode(saved), !saved.isEmpty {
             defaults.set(data, forKey: Self.savedKey)
         }
@@ -336,7 +338,7 @@ extension DownloadManager {
         let secretless = row.withoutLinkSecret
         let url = secretless ?? SavedDownload.withoutAccessData(download.url)
         return SavedDownload(
-            id: download.id, url: url, hadAccessData: secretless != nil || url != download.url,
+            id: download.id, url: url, hadAccessData: row.asksForLink || secretless != nil || url != download.url,
             outputPath: download.outputPath, fullFilePath: download.fullFilePath,
             progress: download.progress, isISO: download.isISO, isTorrent: download.isTorrent,
             verifyIntegrity: download.verifyIntegrity, isAdvanced: download.isAdvanced,
@@ -350,7 +352,8 @@ extension DownloadManager {
     func keepPaused(_ rows: [Download]) {
         guard let defaults = keepsPausedIn else { return }
         let paused = rows.filter {
-            $0.status == .paused && $0.queueJobId == nil && unconfirmed[$0.id] == nil && !hasProcess($0.id)
+            ($0.status == .paused || $0.asksForLink) && $0.queueJobId == nil && unconfirmed[$0.id] == nil
+                && !hasProcess($0.id)
         }.map { Self.saved($0, wasRunning: false) }
         guard paused != keptPaused else { return }
         keptPaused = paused
@@ -389,6 +392,7 @@ extension DownloadManager {
                 download.showRecording(path: recording.path, bytes: recording.bytes)
             } else if item.hadAccessData {
                 download.status = .failed
+                download.cameBackCut = true
                 download.error = download.linkSecretRemoved
                     ? "For your safety, this link was saved without the part that may hold a secret. Add the link again."
                     : "KGet does not keep sign-in details. Add the link again."

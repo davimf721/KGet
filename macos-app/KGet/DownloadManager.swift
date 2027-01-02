@@ -1338,12 +1338,16 @@ struct Download: Identifiable {
     var engineURL: String?           // from `started` events, without secrets
     var linkSecretRemoved = false    // the queue, or the saved list, no longer has the whole link
     var keepsWholeLink = false       // the list had it whole, with `hidingIsInDoubt`
+    var cameBackCut = false          // the saved list had no password or secret of its link
 
     /// For the screen; `url` may have a user, a password and other secrets.
     var shownURL: String {
         if queueJobId != nil { return UrlPattern.shown(url) }
         return engineURL ?? LinkSecrets.shown(url)
     }
+
+    /// Stays in the saved list until the person removes it or it downloads.
+    var asksForLink: Bool { cameBackCut && status == .failed }
 
     /// What is saved of a link with a secret (`?token=...`); nil without one.
     /// Only the engine knows the names: until it gave its form, any query counts.

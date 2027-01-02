@@ -760,9 +760,32 @@ final class DownloadLifecycleTests: KGetTestCase {
             XCTAssertEqual(next.downloads.last?.url, links.last?.0)
             next.retryDownload(next.downloads[0])
             XCTAssertEqual(next.needsLinkFor, "a.bin", "asks for the link")
-            // The app ends again: the one that can go on is still there.
-            let again = try XCTUnwrap(defaults.data(forKey: key))
-            XCTAssertEqual(try JSONDecoder().decode([SavedDownload].self, from: again).map(\.url), [links[4].0])
+            // The app ends again, in any way: all are still there, and ask again.
+            for quits in [false, true] {
+                let last = DownloadManager()
+                last.showNotifications = false
+                last.kgetBinaryPath = { nil }
+                last.resumeAfterUpdate(defaults: defaults)
+                XCTAssertEqual(last.downloads.map(\.status), [.failed, .failed, .failed, .failed, .paused], end)
+                XCTAssertEqual(last.downloads.map(\.linkSecretRemoved), [true, true, false, true, false])
+                XCTAssertEqual(last.downloads.filter { $0.error?.contains("Add the link again") == true }.count, 4)
+                if quits { last.stopForUpdate(defaults: defaults) {} }
+                let text = String(decoding: try XCTUnwrap(defaults.data(forKey: key)), as: UTF8.self)
+                XCTAssertFalse(text.contains("s3cret"), end)
+                XCTAssertFalse(text.contains("\"wasRunning\":true"), "they do not go on by themselves")
+            }
+            // Until the person removes them.
+            let removed = DownloadManager()
+            removed.showNotifications = false
+            removed.kgetBinaryPath = { nil }
+            removed.resumeAfterUpdate(defaults: defaults)
+            removed.downloads.removeAll { !$0.asksForLink }
+            XCTAssertTrue(removed.ownUnfinished.isEmpty, "nothing to ask about when quitting")
+            XCTAssertEqual(removed.queueAtQuit(stopsOwn: true, defaults: defaults) {}, .terminateNow)
+            let left = try XCTUnwrap(defaults.data(forKey: key))
+            XCTAssertEqual(try JSONDecoder().decode([SavedDownload].self, from: left).count, 4)
+            removed.downloads.removeAll()
+            XCTAssertNil(defaults.data(forKey: key))
         }
 
         // Turned off in Settings, Privacy: the secret stays, a password does not.
