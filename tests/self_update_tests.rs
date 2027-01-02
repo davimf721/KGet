@@ -109,6 +109,95 @@ fn standalone() -> (TempDir, std::path::PathBuf) {
     (dir, exe)
 }
 
+/// Ends with the test, also when it fails.
+struct Daemon(std::process::Child);
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// The daemon of `exe`, once it answers in `config`.
+fn daemon(exe: &Path, config: &Path) -> Daemon {
+    let daemon = std::process::Command::new(exe)
+        .args(["daemon", "--foreground"])
+        .env("KGET_TEST", "1")
+        .env("KGET_CONFIG_DIR", config)
+        .env("KGET_KEYCHAIN", "off")
+        .env_remove("KGET_RUNTIME_DIR")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("start the daemon");
+    let daemon = Daemon(daemon);
+    let paths = kget::daemon::DaemonPaths::in_dirs(config, config);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while kget::daemon::client::DaemonClient::connect(&paths).is_err() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the daemon did not start"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    daemon
+}
+
+/// What `kget update` says about the daemon, as `status` events.
+fn said_of_the_daemon(out: &Output) -> Vec<String> {
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).expect("every line is JSON"))
+        .filter(|e| e["event"] == "status")
+        .map(|e| e["message"].as_str().unwrap().to_string())
+        .filter(|m| m.contains("daemon"))
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_old_daemon_that_goes_on_is_told_and_not_stopped() {
+    let server = MockServer::start().await;
+    fake_release(&server, &sha256(NEW)).await;
+    let (_dir, exe) = standalone();
+    std::fs::copy(env!("CARGO_BIN_EXE_kget"), &exe).unwrap();
+    // A short path: on Unix a socket goes in there.
+    let config = tempfile::Builder::new().prefix("ku").tempdir().unwrap();
+    let env = [
+        ("KGET_CONFIG_DIR", config.path()),
+        ("KGET_RUNTIME_DIR", config.path()),
+    ];
+
+    let mut running = daemon(&exe, config.path());
+    let out = update_with(&server, &exe, &["--jsonl", "--yes"], &env);
+    assert!(out.status.success(), "{}", text(&out));
+    assert_eq!(std::fs::read(&exe).unwrap(), NEW);
+    let said = said_of_the_daemon(&out);
+    assert_eq!(said.len(), 1, "{}", text(&out));
+    let version = format!("still {} ", env!("CARGO_PKG_VERSION"));
+    assert!(said[0].contains(&version), "{said:?}");
+    assert!(said[0].contains("kget daemon stop"), "{said:?}");
+    assert!(running.0.try_wait().unwrap().is_none(), "it was stopped");
+    drop(running);
+
+    // The daemon of another kget is not its business.
+    let (_other_dir, other) = standalone();
+    std::fs::copy(env!("CARGO_BIN_EXE_kget"), &other).unwrap();
+    let running = daemon(&other, config.path());
+    std::fs::write(&exe, b"old kget").unwrap();
+    let out = update_with(&server, &exe, &["--jsonl", "--yes"], &env);
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(said_of_the_daemon(&out).is_empty(), "{}", text(&out));
+    drop(running);
+
+    // Without one there is nothing to say.
+    std::fs::write(&exe, b"old kget").unwrap();
+    let out = update_with(&server, &exe, &["--jsonl", "--yes"], &env);
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(said_of_the_daemon(&out).is_empty(), "{}", text(&out));
+}
+
 fn text(o: &Output) -> String {
     format!(
         "{}{}",

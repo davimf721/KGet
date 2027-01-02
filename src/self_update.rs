@@ -890,6 +890,9 @@ pub(crate) fn execute_steps(
             None => Ok(()),
         }
     };
+    // Before an installer closes them.
+    let extension = crate::daemon::DaemonPaths::resolve()
+        .is_ok_and(|p| !crate::native_host::open_hosts(&p.runtime_dir).is_empty());
     let mut outcome = Outcome::Updated;
     let sums = std::cell::OnceCell::new();
     let fetch = |asset: &str, dir: &Path| -> Result<tempfile::NamedTempFile, UpdateFailed> {
@@ -1060,7 +1063,50 @@ pub(crate) fn execute_steps(
             }
         }
     }
+    let old = crate::app_update::old_daemon(&updated_files(steps), &release.info.latest);
+    let started = outcome == Outcome::Started;
+    if let Some(notice) = daemon_notice(old.as_deref(), started, extension) {
+        status(notice);
+    }
     Ok(outcome)
+}
+
+/// What the daemon of this installation runs from.
+fn updated_files(steps: &[Step]) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = Probe::current().map(|p| p.exe).into_iter().collect();
+    files.extend(steps.iter().filter_map(|step| match step {
+        Step::Replace { target, .. } => Some(target.clone()),
+        Step::ReplaceApp { bundle, .. } => Some(bundle.clone()),
+        _ => None,
+    }));
+    files
+}
+
+/// What `kget update` says about the daemon, which it does not stop. `old`:
+/// the version of one that is running. `started`: an installer goes on after
+/// `kget` ends, and the browser `extension`, if it is in use, may start the old
+/// daemon again meanwhile.
+fn daemon_notice(old: Option<&str>, started: bool, extension: bool) -> Option<String> {
+    let restart =
+        "run kget daemon stop. It starts again when it is needed, and its downloads go on.";
+    if let Some(old) = old {
+        let when = if started {
+            "once the update ends, "
+        } else {
+            ""
+        };
+        return Some(format!(
+            "The KGet daemon that is running is still {old} and goes on in that version until it \
+             is restarted: {when}{restart}"
+        ));
+    }
+    (started && extension).then(|| {
+        format!(
+            "The browser extension is using KGet and may start the old daemon again during the \
+             update. It would go on in the old version until it is restarted: once the update \
+             ends, {restart}"
+        )
+    })
 }
 
 fn release_sums(
@@ -2040,6 +2086,30 @@ mod tests {
         assert!(!has && said.is_empty(), "{said:?}");
         let (has, said, _) = ask(&program(&["--list", "--exact", "none"]), long);
         assert!(has && said.is_empty(), "{said:?}");
+    }
+
+    #[test]
+    fn tells_about_a_daemon_that_goes_on_in_the_old_version() {
+        let running = daemon_notice(Some("1.0"), false, false).unwrap();
+        assert!(running.contains("still 1.0"), "{running}");
+        // Now, not once something ends.
+        assert!(
+            running.contains("restarted: run kget daemon stop."),
+            "{running}"
+        );
+        // With an installer, also about one that may come back.
+        for old in [Some("1.0"), None] {
+            let later = daemon_notice(old, true, true).unwrap();
+            assert!(
+                later.contains("once the update ends, run kget daemon stop."),
+                "{later}"
+            );
+        }
+        // Nothing to say.
+        assert_eq!(daemon_notice(None, true, false), None);
+        assert_eq!(daemon_notice(None, false, false), None);
+        // The files are in place already: what it starts is the new one.
+        assert_eq!(daemon_notice(None, false, true), None);
     }
 
     #[test]

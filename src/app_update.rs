@@ -1448,6 +1448,16 @@ fn daemon_that_answers(paths: &crate::daemon::DaemonPaths, limit: Duration) -> O
     }
 }
 
+/// The version of the daemon that goes on after an update to `version` if it
+/// is an old one and not surely of another installation. It is only looked at.
+/// `owned`: the files and folders that were updated.
+pub(crate) fn old_daemon(owned: &[PathBuf], version: &str) -> Option<String> {
+    let paths = crate::daemon::DaemonPaths::resolve().ok()?;
+    let daemon = daemon_that_answers(&paths, Duration::ZERO)?;
+    let old = daemon.version != version && whose_daemon(&daemon, owned, false) != Whose::Another;
+    old.then_some(daemon.version)
+}
+
 /// Of which installation is a daemon?
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Whose {
