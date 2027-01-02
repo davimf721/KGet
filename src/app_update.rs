@@ -11,7 +11,8 @@
 //! 3. Once `<pid>` is gone, a daemon of this installation is stopped (its
 //!    jobs are saved), the new version is put in place, and with
 //!    `--relaunch` the app is opened again. If that fails, the old version
-//!    is kept and opened.
+//!    is kept and opened. The browser extension may start the old daemon
+//!    again meanwhile: it is stopped too, and the new one started.
 //!
 //! What step 3 does depends on how KGet was installed ([`Change`]):
 //!
@@ -105,7 +106,8 @@ pub struct LastUpdate {
     pub version: String,
     pub updated: bool,
     /// When updated: `update_restart`, if Windows has to restart to finish,
-    /// or nothing. When not: `update_cancelled` (the password or permission
+    /// `update_old_daemon`, if the daemon of the old version goes on, or
+    /// nothing. When not: `update_cancelled` (the password or permission
     /// window was closed), `update_no_permission`, `update_app_open` (the
     /// app did not quit; it was not opened again), `update_scoop_behind` (Scoop
     /// does not have that version yet), `update_in_use` (Scoop and the
@@ -256,15 +258,31 @@ pub fn run_engine(config: &Config, args: &EngineArgs) -> i32 {
         work,
     } = ready;
     let (owned, kget) = (change.owned(&app), app.kget.clone());
+    let msi = matches!(change, Change::Msi(_));
+    let start_daemon = || match &kget {
+        Some(kget) => crate::daemon::client::spawn_daemon(kget, &[])
+            .map(|_| ())
+            .map_err(|e| e.to_string()),
+        None => Ok(()), // the macOS app starts it
+    };
     let steps = Steps {
         app_quit: Box::new(|| wait_for_exit(args.app_pid, QUIT_LIMIT) && !app.is_open()),
         stop_daemon: Box::new(|| stop_daemon_of(&owned)),
         change: Box::new(|| change.apply(&app, &version)),
-        start_daemon: Box::new(|| match &kget {
-            Some(kget) => crate::daemon::client::spawn_daemon(kget, &[])
-                .map(|_| ())
-                .map_err(|e| e.to_string()),
-            None => Ok(()), // the macOS app starts it
+        start_daemon: Box::new(start_daemon),
+        renew_daemon: Box::new(|stopped| {
+            if kget.is_none() {
+                return Ok(None); // the macOS app looks at its version
+            }
+            let paths = crate::daemon::DaemonPaths::resolve().map_err(|e| e.to_string())?;
+            renew_daemon(
+                &version,
+                stopped,
+                |limit| daemon_that_answers(&paths, limit),
+                |daemon| whose_daemon(daemon, &owned, msi),
+                |daemon| stop_daemon(&paths, daemon.pid),
+                start_daemon,
+            )
         }),
         record: Box::new(write_result),
         relaunch: Box::new(|| if args.relaunch { app.open() } else { Ok(()) }),
@@ -1141,7 +1159,10 @@ struct Steps<'a> {
     /// `true`: it was running, and has to be started again
     stop_daemon: Box<dyn FnOnce() -> Result<bool, String> + 'a>,
     change: Box<dyn FnOnce() -> Result<Done, Failed> + 'a>,
+    /// The one that was stopped, when there is no new version
     start_daemon: Box<dyn FnOnce() -> Result<(), String> + 'a>,
+    /// [`renew_daemon`], after the update
+    renew_daemon: Box<dyn FnOnce(bool) -> Result<Option<String>, String> + 'a>,
     /// Before `relaunch`: the app reads it when it opens
     record: Box<dyn FnOnce(&LastUpdate) + 'a>,
     relaunch: Box<dyn FnOnce() -> Result<(), String> + 'a>,
@@ -1178,13 +1199,33 @@ fn install(app: &Path, version: &str, steps: Steps, log: &mut dyn FnMut(&str)) -
         log(&format!("the daemon was not stopped: {e}"));
         false
     });
-    let done = result((steps.change)());
+    let change = (steps.change)();
+    // Until Windows restarts, the file may still be the old one.
+    let replaced = matches!(change, Ok(Done::Updated));
+    let mut done = result(change);
     match &done.code {
         Some(code) if !done.updated => log(&format!("not updated: {} ({code})", done.message)),
         _ => log(&done.message),
     }
-    if stopped && let Err(e) = (steps.start_daemon)() {
-        log(&format!("the daemon was not started again: {e}"));
+    let daemon = if replaced {
+        (steps.renew_daemon)(stopped)
+    } else if stopped {
+        (steps.start_daemon)().map(|()| None)
+    } else {
+        Ok(None)
+    };
+    match daemon {
+        Ok(None) => {}
+        Ok(Some(old)) => {
+            let notice = format!(
+                "the KGet daemon that is running is still {old}; it changes when you run kget \
+                 daemon stop, or restart the computer"
+            );
+            log(&notice);
+            done.code = Some("update_old_daemon".into());
+            done.message = format!("{}; {notice}", done.message);
+        }
+        Err(e) => log(&format!("the daemon was not started again: {e}")),
     }
     (steps.record)(&done);
     if let Err(e) = (steps.relaunch)() {
@@ -1329,12 +1370,153 @@ fn stop_daemon_of(owned: &[PathBuf]) -> Result<bool, String> {
     if !executable_of(pid).is_some_and(ours) {
         return Ok(false);
     }
-    let client = DaemonClient::connect(&paths).map_err(|e| e.message)?;
+    DaemonClient::connect(&paths).map_err(|e| e.message)?;
+    stop_daemon(&paths, pid).map(|()| true)
+}
+
+/// Stops the daemon `pid`, and no other that took its place.
+fn stop_daemon(paths: &crate::daemon::DaemonPaths, pid: u32) -> Result<(), String> {
+    use crate::daemon::{client::DaemonClient, transport::Endpoint};
+    let endpoint = Endpoint::discover(paths).ok_or("it does not answer")?;
+    if paths.read_pid() != Some(pid) {
+        return Err("another one took its place".into());
+    }
+    // Not `connect`: an old one may speak another protocol.
+    let client = DaemonClient::new(endpoint, paths.clone());
     client.shutdown().map_err(|e| e.message)?;
     if !wait_for_exit(pid, DAEMON_LIMIT) {
         return Err("it did not stop in time".into());
     }
-    Ok(true)
+    Ok(())
+}
+
+/// The daemon that answers, and what it says of itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Daemon {
+    pid: u32,
+    version: String,
+}
+
+/// Waits up to `limit` for one that is starting.
+fn daemon_that_answers(paths: &crate::daemon::DaemonPaths, limit: Duration) -> Option<Daemon> {
+    use crate::daemon::{client::DaemonClient, transport::Endpoint};
+    let start = Instant::now();
+    loop {
+        let said = Endpoint::discover(paths).and_then(|endpoint| {
+            let client = DaemonClient::new(endpoint, paths.clone());
+            client.call("version", serde_json::Value::Null).ok()
+        });
+        let daemon = said.and_then(|said| {
+            Some(Daemon {
+                pid: said["pid"].as_u64()?.try_into().ok()?,
+                version: said["kget"].as_str()?.into(),
+            })
+        });
+        if daemon.is_some() || start.elapsed() >= limit {
+            return daemon;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Of which installation is a daemon?
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Whose {
+    Ours,
+    Another,
+    /// It is left alone, and the person told.
+    Unknown,
+}
+
+/// Like [`stop_daemon_of`], but after the update, which gives the executable
+/// that is running another path. `msi`: Windows Installer did it.
+fn whose_daemon(daemon: &Daemon, owned: &[PathBuf], msi: bool) -> Whose {
+    match executable_of(daemon.pid) {
+        Some(exe) => whose_executable(&exe, &daemon.version, owned, msi),
+        None => Whose::Unknown,
+    }
+}
+
+fn whose_executable(exe: &Path, version: &str, owned: &[PathBuf], msi: bool) -> Whose {
+    let exists = exe.exists();
+    // Linux says so of a file that was replaced.
+    let shown = exe.to_string_lossy();
+    let exe = match shown.strip_suffix(" (deleted)") {
+        Some(before) if !exists => Path::new(before),
+        _ => exe,
+    };
+    let name = |p: &Path| {
+        p.file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned()
+    };
+    // `replace_all` moves it to `kget.old` first.
+    let moved_aside = |o: &PathBuf| {
+        su::is_old_of(&name(exe), &name(o))
+            && matches!((exe.parent(), o.parent()), (Some(a), Some(b)) if is_inside(a, b))
+    };
+    if owned.iter().any(|o| is_inside(exe, o) || moved_aside(o)) {
+        return Whose::Ours;
+    }
+    // Windows Installer moves a file in use to `C:\Config.Msi\<n>.rbf`, until
+    // Windows restarts. No other installation runs at the same time as ours,
+    // and the version is the one that it replaced.
+    let in_config_msi = exe
+        .parent()
+        .is_some_and(|folder| name(folder).eq_ignore_ascii_case("Config.Msi"));
+    if in_config_msi {
+        let ours = msi && version == env!("CARGO_PKG_VERSION");
+        return if ours { Whose::Ours } else { Whose::Unknown };
+    }
+    if exists {
+        Whose::Another
+    } else {
+        Whose::Unknown
+    }
+}
+
+/// Leaves the daemon of `version` running if one was `stopped` for the update
+/// or the old one is back: the browser extension may start it again before its
+/// file is replaced, and then it would go on. Gives the version of an old one
+/// that stays.
+fn renew_daemon(
+    version: &str,
+    stopped: bool,
+    mut answers: impl FnMut(Duration) -> Option<Daemon>,
+    whose: impl Fn(&Daemon) -> Whose,
+    mut stop: impl FnMut(&Daemon) -> Result<(), String>,
+    mut start: impl FnMut() -> Result<(), String>,
+) -> Result<Option<String>, String> {
+    let mut wanted = stopped;
+    let mut limit = Duration::ZERO;
+    let mut old = None;
+    // More than once: the extension may be faster again.
+    for _ in 0..4 {
+        match answers(limit) {
+            Some(daemon) if daemon.version == version => return Ok(None),
+            Some(daemon) => {
+                match whose(&daemon) {
+                    Whose::Another => return Ok(None),
+                    Whose::Unknown => return Ok(Some(daemon.version)),
+                    Whose::Ours => {}
+                }
+                old = Some(daemon.version.clone());
+                if stop(&daemon).is_ok() {
+                    wanted = true;
+                    old = None;
+                }
+            }
+            None if !wanted => return Ok(None),
+            None if !limit.is_zero() => return Err("it did not answer in time".into()),
+            None => {}
+        }
+        if wanted {
+            start()?;
+            limit = crate::daemon::client::START_TIMEOUT;
+        }
+    }
+    Ok(old)
 }
 
 fn is_inside(exe: &Path, folder: &Path) -> bool {
@@ -1476,6 +1658,16 @@ mod tests {
         daemon: Result<bool, String>,
         change: Result<Done, Failed>,
     ) -> (Vec<&'static str>, String, LastUpdate) {
+        run_steps_with(quits, daemon, change, None)
+    }
+
+    /// `old_daemon`: the version of one that stays.
+    fn run_steps_with(
+        quits: bool,
+        daemon: Result<bool, String>,
+        change: Result<Done, Failed>,
+        old_daemon: Option<&str>,
+    ) -> (Vec<&'static str>, String, LastUpdate) {
         let done = RefCell::new(Vec::new());
         let did = |what| done.borrow_mut().push(what);
         let mut log = String::new();
@@ -1493,6 +1685,10 @@ mod tests {
             start_daemon: Box::new(|| {
                 did("start");
                 Ok(())
+            }),
+            renew_daemon: Box::new(|stopped| {
+                did(if stopped { "renew" } else { "look" });
+                Ok(old_daemon.map(String::from))
             }),
             record: Box::new(|r| {
                 did("record");
@@ -1515,12 +1711,138 @@ mod tests {
     #[test]
     fn the_daemon_comes_back_and_the_result_is_there_when_the_app_opens() {
         let (done, log, result) = run_steps(true, Ok(true), Ok(Done::Updated));
-        assert_eq!(done, ["stop", "change", "start", "record", "open"]);
+        assert_eq!(done, ["stop", "change", "renew", "record", "open"]);
         assert!(result.updated && result.code.is_none(), "{result:?}");
         assert_eq!(log, "updating /k/kget-gui to 9.9.9\nupdated to 9.9.9\n");
-        // Without a daemon of this installation none is started.
+        // The old one may have been started meanwhile.
         let (done, ..) = run_steps(true, Ok(false), Ok(Done::Updated));
-        assert_eq!(done, ["stop", "change", "record", "open"]);
+        assert_eq!(done, ["stop", "change", "look", "record", "open"]);
+        // Nothing was replaced: the daemon of before is the right one.
+        let failure = || Err(Failed::new("update_failed", "no"));
+        let (done, ..) = run_steps(true, Ok(true), failure());
+        assert_eq!(done, ["stop", "change", "start", "record", "open"]);
+        let (done, ..) = run_steps(true, Ok(true), Ok(Done::Restart));
+        assert_eq!(done, ["stop", "change", "start", "record", "open"]);
+    }
+
+    #[test]
+    fn an_old_daemon_that_stays_is_told_and_is_not_a_failure() {
+        let (_, log, result) = run_steps_with(true, Ok(true), Ok(Done::Updated), Some("9.9.8"));
+        assert!(result.updated, "{result:?}");
+        assert_eq!(result.code.as_deref(), Some("update_old_daemon"));
+        assert!(result.message.contains("still 9.9.8"), "{result:?}");
+        assert!(log.contains("kget daemon stop"), "{log}");
+    }
+
+    /// [`renew_daemon`] to 2.0 with the daemon `running` at first: what it
+    /// did, and what it gave. `back`: how often the old one is faster.
+    fn renew(
+        stopped: bool,
+        running: Option<&'static str>,
+        whose: Whose,
+        back: usize,
+    ) -> (Vec<&'static str>, Result<Option<String>, String>) {
+        let did = RefCell::new(Vec::new());
+        let now = std::cell::Cell::new(running);
+        let back = std::cell::Cell::new(back);
+        let result = renew_daemon(
+            "2.0",
+            stopped,
+            |_| {
+                now.get().map(|version| Daemon {
+                    pid: 7,
+                    version: version.into(),
+                })
+            },
+            |_| whose,
+            |_| {
+                did.borrow_mut().push("stop");
+                now.set(None);
+                Ok(())
+            },
+            || {
+                did.borrow_mut().push("start");
+                if back.get() > 0 {
+                    back.set(back.get() - 1);
+                    now.set(Some("1.0"));
+                } else if now.get().is_none() {
+                    now.set(Some("2.0"));
+                }
+                Ok(())
+            },
+        );
+        (did.into_inner(), result)
+    }
+
+    #[test]
+    fn an_old_daemon_that_came_back_during_the_update_is_replaced() {
+        use Whose::*;
+        assert_eq!(
+            renew(true, Some("1.0"), Ours, 0),
+            (vec!["stop", "start"], Ok(None))
+        );
+        // Also if none was running before.
+        assert_eq!(
+            renew(false, Some("1.0"), Ours, 0),
+            (vec!["stop", "start"], Ok(None))
+        );
+        assert_eq!(
+            renew(true, None, Ours, 1),
+            (vec!["start", "stop", "start"], Ok(None))
+        );
+        // The usual cases.
+        assert_eq!(renew(true, None, Ours, 0), (vec!["start"], Ok(None)));
+        assert_eq!(renew(true, Some("2.0"), Ours, 0), (vec![], Ok(None)));
+        assert_eq!(renew(false, None, Ours, 0), (vec![], Ok(None)));
+        // Never one that is not ours, or may not be.
+        assert_eq!(renew(true, Some("1.0"), Another, 0), (vec![], Ok(None)));
+        let (did, stays) = renew(true, Some("1.0"), Unknown, 0);
+        assert_eq!((did, stays), (vec![], Ok(Some("1.0".into()))));
+    }
+
+    #[test]
+    fn knows_its_executable_after_the_update_moved_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let kget = dir.path().join("kget");
+        let other = dir.path().join("other");
+        for file in [&kget, &other] {
+            std::fs::write(file, "").unwrap();
+        }
+        let owned = [kget.clone()];
+        let now = env!("CARGO_PKG_VERSION");
+        let whose = |exe: &Path, version, msi| whose_executable(exe, version, &owned, msi);
+        assert_eq!(whose(&kget, now, false), Whose::Ours);
+        assert_eq!(whose(&dir.path().join("kget.old"), now, false), Whose::Ours);
+        for (name, expected) in [("kget", Whose::Ours), ("gone", Whose::Unknown)] {
+            let deleted = dir.path().join(format!("{name} (deleted)"));
+            assert_eq!(whose(&deleted, now, false), expected, "{name}");
+        }
+        assert_eq!(whose(&other, now, true), Whose::Another);
+        // What Windows says of a file that its installer moved.
+        let moved = Path::new("/Config.Msi/22270.rbf");
+        assert_eq!(whose(moved, now, true), Whose::Ours);
+        assert_eq!(whose(moved, "0.1.0", true), Whose::Unknown);
+        assert_eq!(whose(moved, now, false), Whose::Unknown);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_process_whose_file_was_replaced_is_still_ours() {
+        let dir = tempfile::tempdir().unwrap();
+        let sleep = std::fs::canonicalize("/bin/sleep").unwrap();
+        // BusyBox goes by its name.
+        let exe = dir.path().join("sleep");
+        std::fs::copy(sleep, &exe).unwrap();
+        let mut child = Command::new(&exe).arg("30").spawn().unwrap();
+        let new = dir.path().join("new");
+        std::fs::write(&new, "").unwrap();
+        std::fs::rename(new, &exe).unwrap();
+        let found = executable_of(child.id()).unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(!is_inside(&found, &exe), "{found:?}");
+        let whose = whose_executable(&found, "1.0", &[exe], false);
+        assert_eq!(whose, Whose::Ours, "{found:?}");
     }
 
     #[test]
