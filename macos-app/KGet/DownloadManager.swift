@@ -405,6 +405,7 @@ class DownloadManager: ObservableObject {
     /// starts only one process.
     func resumeDownload(_ download: Download) {
         if let job = download.queueJobId { return queueAction("resume", job) }
+        if download.linkSecretRemoved { return needsLinkFor = download.filename }
         DispatchQueue.main.async {
             guard let index = self.downloads.firstIndex(where: { $0.id == download.id }),
                   self.downloads[index].canResume else { return }
@@ -1335,7 +1336,8 @@ struct Download: Identifiable {
     /// secrets. Only in memory.
     var wholeURL: String?
     var engineURL: String?           // from `started` events, without secrets
-    var linkSecretRemoved = false    // the queue no longer has the whole link
+    var linkSecretRemoved = false    // the queue, or the saved list, no longer has the whole link
+    var keepsWholeLink = false       // the list had it whole, with `hidingIsInDoubt`
 
     /// For the screen; `url` may have a user, a password and other secrets.
     var shownURL: String {
@@ -1346,7 +1348,8 @@ struct Download: Identifiable {
     /// What is saved of a link with a secret (`?token=...`); nil without one.
     /// Only the engine knows the names: until it gave its form, any query counts.
     var withoutLinkSecret: String? {
-        guard LinkSecrets.areHidden else { return nil }
+        if linkSecretRemoved { return url }
+        guard LinkSecrets.areHidden, !keepsWholeLink else { return nil }
         if let engineURL { return engineURL.contains("***") ? engineURL : nil }
         let shown = LinkSecrets.shown(url)
         return shown == UrlPattern.shown(url) ? nil : shown

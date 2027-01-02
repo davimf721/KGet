@@ -336,7 +336,7 @@ extension DownloadManager {
         let secretless = row.withoutLinkSecret
         let url = secretless ?? SavedDownload.withoutAccessData(download.url)
         return SavedDownload(
-            id: download.id, url: url, hadAccessData: url != download.url,
+            id: download.id, url: url, hadAccessData: secretless != nil || url != download.url,
             outputPath: download.outputPath, fullFilePath: download.fullFilePath,
             progress: download.progress, isISO: download.isISO, isTorrent: download.isTorrent,
             verifyIntegrity: download.verifyIntegrity, isAdvanced: download.isAdvanced,
@@ -370,6 +370,7 @@ extension DownloadManager {
         guard let data = defaults.data(forKey: Self.savedKey) else { return }
         defaults.removeObject(forKey: Self.savedKey)
         guard let saved = try? JSONDecoder().decode([SavedDownload].self, from: data) else { return }
+        let inDoubt = Self.hidingIsInDoubt
         for item in saved.reversed() {
             // Still in the list when the update stopped before the app quit.
             if let download = downloads.first(where: { $0.id == item.id }) {
@@ -382,14 +383,15 @@ extension DownloadManager {
                 isTorrent: item.isTorrent, verifyIntegrity: item.verifyIntegrity,
                 expectedSHA256: item.expectedSHA256, isAdvanced: item.isAdvanced)
             download.engineURL = item.engineURL
-            download.linkSecretRemoved = item.secretRemoved == true // Retry asks for the link
-            if item.hadAccessData {
+            download.linkSecretRemoved = item.secretRemoved == true // Resume and Retry ask for the link
+            download.keepsWholeLink = inDoubt && !download.linkSecretRemoved
+            if let recording = item.recording, !item.hadAccessData || download.linkSecretRemoved {
+                download.showRecording(path: recording.path, bytes: recording.bytes)
+            } else if item.hadAccessData {
                 download.status = .failed
                 download.error = download.linkSecretRemoved
                     ? "For your safety, this link was saved without the part that may hold a secret. Add the link again."
                     : "KGet does not keep sign-in details. Add the link again."
-            } else if let recording = item.recording {
-                download.showRecording(path: recording.path, bytes: recording.bytes)
             }
             downloads.insert(download, at: 0)
             if item.wasRunning && !item.hadAccessData { resumeDownload(download) }

@@ -792,6 +792,76 @@ final class DownloadLifecycleTests: KGetTestCase {
         XCTAssertFalse(text.contains("s3cret"))
     }
 
+    /// Cleaning has no way back: not when the person may want the secrets kept.
+    func testAnOlderListIsNotCleanedWhileTheSettingIsInDoubt() throws {
+        let name = dir.path + "/prefs", defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let key = "downloadsToResumeAfterUpdate", link = "https://example.com/a.bin?token=s3cret"
+        let config = dir.appendingPathComponent("config")
+        try FileManager.default.createDirectory(at: config, withIntermediateDirectories: true)
+        func open(with settings: String) throws -> DownloadManager {
+            try Data(settings.utf8).write(to: config.appendingPathComponent("config.json"))
+            let next = DownloadManager()
+            next.showNotifications = false
+            next.kgetBinaryPath = { nil }
+            next.resumeAfterUpdate(defaults: defaults)
+            return next
+        }
+        func saved() throws -> String { String(decoding: try XCTUnwrap(defaults.data(forKey: key)), as: UTF8.self) }
+        for wrong in ["{", #"{"privacy": {"hide_link_secrets": "false"}}"#] {
+            defaults.set(Data("""
+            [{"id":"\(UUID().uuidString)","url":"\(link)","hadAccessData":false,"outputPath":"/x","fullFilePath":"/x/a.bin",
+            "progress":5,"isISO":false,"isTorrent":false,"verifyIntegrity":false,"isAdvanced":false,"wasRunning":false}]
+            """.utf8), forKey: key)
+            // Twice: what was kept whole is still whole the next time.
+            for _ in 0..<2 {
+                let app = try open(with: wrong)
+                XCTAssertEqual(app.downloads.map(\.url), [link], wrong)
+                XCTAssertEqual(app.downloads.map(\.canResume), [true])
+                // A new one is saved without its secret all the same.
+                app.downloads.append(Download(id: UUID(), url: "https://example.com/b.bin?token=n3w", outputPath: dir.path,
+                                              fullFilePath: dir.path + "/b.bin", status: .paused, progress: 0, speed: "", eta: ""))
+                XCTAssertTrue(try saved().contains("s3cret"), wrong)
+                XCTAssertTrue(try saved().contains("b.bin"))
+                XCTAssertFalse(try saved().contains("n3w"), wrong)
+                app.downloads.removeLast()
+            }
+            // Corrected: cleaned, as any older list.
+            _ = try open(with: "{}")
+            XCTAssertTrue(try saved().contains("a.bin"))
+            XCTAssertFalse(try saved().contains("s3cret"), wrong)
+        }
+    }
+
+    /// The recording is on the disk: only going on needs the link.
+    func testAPausedRecordingOfALinkWithASecretCanBeOpenedAfterTheAppOpensAgain() throws {
+        let id = try pausedRecording(kept: "")
+        manager.downloads[0].url = "https://example.com/live?token=s3cret"
+        manager.downloads[0].engineURL = "https://example.com/live?token=***"
+        let name = dir.path + "/prefs", defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        for _ in 0..<2 {
+            var stopped = false
+            manager.stopOwn(goOnLater: true, defaults: defaults) { stopped = true }
+            XCTAssertTrue(waitUntil { stopped })
+            let data = try XCTUnwrap(defaults.data(forKey: "downloadsToResumeAfterUpdate"))
+            XCTAssertFalse(String(decoding: data, as: UTF8.self).contains("s3cret"))
+            manager.downloads = []
+            manager.resumeAfterUpdate(defaults: defaults)
+            XCTAssertEqual(manager.downloads.map(\.status), [.paused])
+            XCTAssertEqual(download(id).filename, "rec1.mp4")
+            XCTAssertTrue(download(id).canOpenFile)
+            XCTAssertNil(download(id).error)
+
+            manager.needsLinkFor = nil
+            manager.resumeDownload(download(id))
+            XCTAssertEqual(manager.needsLinkFor, "rec1.mp4", "asks for the link")
+            spin(0.3)
+            XCTAssertEqual(status(id), .paused, "never starts without it")
+        }
+        XCTAssertFalse(has("rec2.part"))
+    }
+
     /// Until the engine gave its form of a link, any query may hold a secret.
     func testALinkTheEngineDidNotSeeYetIsAskedForAgain() throws {
         let name = dir.path + "/prefs", defaults = try XCTUnwrap(UserDefaults(suiteName: name))
