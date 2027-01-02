@@ -813,6 +813,30 @@ final class DownloadLifecycleTests: KGetTestCase {
         XCTAssertEqual(afterACrash(defaults).map(\.asksForLink), [true])
     }
 
+    /// Paused before the engine refused it: the other kget may still go on.
+    func testAPauseDoesNotForgetTheKgetThatWasLeftRunning() throws {
+        let name = dir.path + "/prefs", defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let file = dir.appendingPathComponent("a.bin"), id = UUID()
+        defaults.set(try JSONEncoder().encode([SavedDownload(
+            id: id, url: "https://example.com/a.bin", hadAccessData: false, outputPath: dir.path, fullFilePath: file.path,
+            progress: 0, isISO: false, isTorrent: false, verifyIntegrity: false, isAdvanced: false, expectedSHA256: nil,
+            wasRunning: false, recording: nil, engineURL: "https://example.com/a.bin", secretRemoved: false,
+            runningSince: Date())]), forKey: "downloadsToResumeAfterUpdate")
+        try useProgress(url: "https://example.com/a.bin")
+        manager.resumeAfterUpdate(defaults: defaults)
+        manager.resumeDownload(download(id))
+        XCTAssertTrue(waitUntil { self.download(id).progress == 30 })
+        manager.pauseDownload(download(id))
+        XCTAssertTrue(waitUntil { !self.manager.hasProcess(id) })
+
+        try Data("all".utf8).write(to: file) // the other one ends
+        manager.resumeDownload(download(id))
+        XCTAssertTrue(waitUntil(1) { self.download(id).status == .failed }, "\(download(id).status)")
+        XCTAssertFalse(manager.hasProcess(id))
+        XCTAssertEqual(download(id).error?.contains("is already in the folder"), true)
+    }
+
     func testADownloadThatEndedWithTheAppClosedDoesNotComeBack() throws {
         let name = dir.path + "/prefs", defaults = try XCTUnwrap(UserDefaults(suiteName: name))
         defer { defaults.removePersistentDomain(forName: name) }
