@@ -17,12 +17,14 @@
 # from the .msi rounds: a package there can be behind the GitHub release, so
 # the version to expect would not be known.
 #
-# GITHUB_TOKEN, if set, is used only to read the latest release.
+# GITHUB_TOKEN, if set, is used only to read the latest release. Each msiexec of
+# the test writes a log in -LogDir; CI runs this with run-with-limit.ps1.
 
 param(
     [Parameter(Mandatory)] [string] $OldVersion,
     [Parameter(Mandatory)] [string] $Kget,
-    [Parameter(Mandatory)] [string] $Msi
+    [Parameter(Mandatory)] [string] $Msi,
+    [string] $LogDir
 )
 
 $ErrorActionPreference = 'Stop'
@@ -42,15 +44,29 @@ function Check([bool] $ok, [string] $what) {
 
 # Runs a program and returns its exit code and output. It waits for that
 # program only: what `kget update` leaves running in another window is part of
-# the test. stdin is an empty file, so there is no terminal to ask.
-function Invoke-Program([string] $exe, [string[]] $arguments, [int] $seconds = 300) {
+# the test. stdin is an empty file, so there is no terminal to ask. With -Live
+# the output is also shown while the program runs, line by line.
+function Invoke-Program([string] $exe, [string[]] $arguments, [int] $seconds = 300, [switch] $Live) {
     $out = Join-Path $Work 'stdout.txt'
     $err = Join-Path $Work 'stderr.txt'
     $p = Start-Process $exe -ArgumentList $arguments -PassThru -NoNewWindow `
         -RedirectStandardInput (Join-Path $Work 'empty.txt') `
         -RedirectStandardOutput $out -RedirectStandardError $err
     $null = $p.Handle # without it, ExitCode is empty after the process ends
-    if (-not $p.WaitForExit($seconds * 1000)) {
+    $end = (Get-Date).AddSeconds($seconds)
+    $shown = @{ $out = 0; $err = 0 }
+    do {
+        $ended = $p.WaitForExit(200)
+        if ($Live) {
+            foreach ($file in $out, $err) {
+                $lines = @(Get-Content $file)
+                # The last line may not be complete yet.
+                $until = if ($ended) { $lines.Count } else { $lines.Count - 1 }
+                for (; $shown[$file] -lt $until; $shown[$file]++) { Write-Host "    | $($lines[$shown[$file]])" }
+            }
+        }
+    } until ($ended -or (Get-Date) -ge $end)
+    if (-not $ended) {
         $p.Kill()
         throw "$exe $($arguments -join ' ') did not end in $seconds s"
     }
@@ -66,9 +82,7 @@ function VersionOf([string] $exe) {
 }
 
 function Invoke-Update([string] $exe, [string[]] $extra = @()) {
-    $r = Invoke-Program $exe (@('update') + $extra)
-    Write-Host ($r.Text -replace '(?m)^', '    | ')
-    return $r
+    return Invoke-Program $exe (@('update') + $extra) -Live
 }
 
 function Wait-Until([scriptblock] $done, [int] $seconds) {
@@ -96,9 +110,16 @@ function Test-MsiBusy {
 }
 
 function Invoke-Msiexec([string[]] $arguments) {
-    $log = Join-Path $Work 'msiexec.log'
-    $p = Start-Process msiexec.exe -Wait -PassThru `
-        -ArgumentList ($arguments + @('/qn', '/norestart', '/l*v', "`"$log`""))
+    $script:MsiexecRuns++
+    $log = Join-Path $LogDir "msiexec-$MsiexecRuns.log"
+    # "!" writes each line at once: the log of a hung msiexec has its last lines.
+    $p = Start-Process msiexec.exe -PassThru `
+        -ArgumentList ($arguments + @('/qn', '/norestart', '/l*v!', "`"$log`""))
+    $null = $p.Handle
+    if (-not $p.WaitForExit(180000)) {
+        Get-Content $log -Tail 60
+        throw "msiexec $($arguments -join ' ') did not finish in 180 s"
+    }
     if ($p.ExitCode -notin 0, 3010) {
         Get-Content $log -Tail 60
         throw "msiexec $($arguments -join ' ') exited with $($p.ExitCode)"
@@ -365,6 +386,9 @@ function Test-Scoop([string] $name, [string] $exe, [bool] $fromPowerShell7) {
 if (Test-Path $InstallDir) { throw "KGet is already installed in $InstallDir" }
 New-Item -ItemType Directory $Work | Out-Null
 New-Item -ItemType File (Join-Path $Work 'empty.txt') | Out-Null
+if (-not $LogDir) { $LogDir = $Work }
+New-Item -ItemType Directory -Force $LogDir | Out-Null
+$MsiexecRuns = 0
 $ScoopDir = Join-Path $Work 'scoop'
 $Bucket = Join-Path $ScoopDir 'buckets\kget'
 
