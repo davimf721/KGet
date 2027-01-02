@@ -279,6 +279,9 @@ struct SavedDownload: Codable, Equatable {
     let engineURL: String?
     /// `url` lost its secret (`?token=...`), so it does not download.
     let secretRemoved: Bool?
+    /// Its kget was running since then when the app ended without quitting,
+    /// and may have gone on.
+    let runningSince: Date?
 
     struct Recording: Codable, Equatable {
         let path: String
@@ -328,7 +331,7 @@ extension DownloadManager {
         interruptAll(done: done)
     }
 
-    private static func saved(_ row: Download, wasRunning: Bool) -> SavedDownload {
+    private static func saved(_ row: Download, wasRunning: Bool, runningSince: Date? = nil) -> SavedDownload {
         var download = row
         var recording: SavedDownload.Recording?
         if row.status == .paused, row.isRecording {
@@ -343,18 +346,27 @@ extension DownloadManager {
             progress: download.progress, isISO: download.isISO, isTorrent: download.isTorrent,
             verifyIntegrity: download.verifyIntegrity, isAdvanced: download.isAdvanced,
             expectedSHA256: download.expectedSHA256, wasRunning: wasRunning, recording: recording,
-            engineURL: row.engineURL, secretRemoved: secretless != nil)
+            engineURL: row.engineURL, secretRemoved: secretless != nil, runningSince: runningSince ?? row.leftRunningSince)
     }
 
-    /// Saves the paused downloads when they change, in case the app ends
-    /// without quitting. Not the running ones: after a crash their kget goes
-    /// on, and a second one would write to the same file.
+    /// Saves the paused downloads, and those that run, when they change, in
+    /// case the app ends without quitting. All come back paused: the kget of a
+    /// running one goes on after a crash, and the engine refuses a second one
+    /// on its file. Not for videos and torrents, which it does not refuse.
+    /// Called for every event: the progress of a running one is not followed.
     func keepPaused(_ rows: [Download]) {
         guard let defaults = keepsPausedIn else { return }
-        let paused = rows.filter {
-            ($0.status == .paused || $0.asksForLink) && $0.queueJobId == nil && unconfirmed[$0.id] == nil
-                && !hasProcess($0.id)
-        }.map { Self.saved($0, wasRunning: false) }
+        let known = Dictionary(keptPaused.map { ($0.id, $0) }, uniquingKeysWith: { $1 })
+        let paused = rows.compactMap { row -> SavedDownload? in
+            guard row.queueJobId == nil, unconfirmed[row.id] == nil else { return nil }
+            if row.status == .paused || row.asksForLink, !hasProcess(row.id) { return Self.saved(row, wasRunning: false) }
+            // Until `started`, neither its kind nor the secrets of its link are known.
+            guard row.isInFlight, !row.isVideo, !row.isTorrent, row.engineURL != nil else { return nil }
+            var steady = row
+            let since = known[row.id]?.runningSince
+            if since != nil, let progress = known[row.id]?.progress { steady.progress = progress }
+            return Self.saved(steady, wasRunning: false, runningSince: since ?? Date())
+        }
         guard paused != keptPaused else { return }
         keptPaused = paused
         if paused.isEmpty {
@@ -362,6 +374,28 @@ extension DownloadManager {
         } else if let data = try? JSONEncoder().encode(paused) {
             defaults.set(data, forKey: Self.savedKey)
         }
+    }
+
+    /// Whether the kget left running since then completed this file: it is
+    /// there, newer than that, without a `.part`. An older file of that name
+    /// does not count. Times may be in steps of 2 s on external disks.
+    static func wasFinished(_ path: String, since: Date) -> Bool {
+        var info = stat()
+        guard stat(path, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+              !FileManager.default.fileExists(atPath: path + ".part") else { return false }
+        return Double(info.st_ctimespec.tv_sec) + 2 >= since.timeIntervalSince1970
+    }
+
+    /// A download left running that ended meanwhile: to download it again
+    /// would replace the complete file. Says so, and starts nothing.
+    func endedMeanwhile(_ download: Download) -> Bool {
+        guard let index = downloads.firstIndex(where: { $0.id == download.id }),
+              let since = downloads[index].leftRunningSince, downloads[index].status != .completed,
+              Self.wasFinished(downloads[index].fullFilePath, since: since) else { return false }
+        downloads[index].status = .failed
+        downloads[index].error = "“\(download.filename)” is already in the folder, and was not downloaded again. "
+            + "To replace it, add the link again."
+        return true
     }
 
     /// Brings back what `stopOwn` or `keepPaused` saved, once.
@@ -375,6 +409,7 @@ extension DownloadManager {
         guard let saved = try? JSONDecoder().decode([SavedDownload].self, from: data) else { return }
         var whole: Set<UUID> = []
         for item in saved.reversed() {
+            if let since = item.runningSince, Self.wasFinished(item.fullFilePath, since: since) { continue }
             // Still in the list when the update stopped before the app quit.
             if let download = downloads.first(where: { $0.id == item.id }) {
                 if item.wasRunning { resumeDownload(download) }
@@ -386,6 +421,7 @@ extension DownloadManager {
                 isTorrent: item.isTorrent, verifyIntegrity: item.verifyIntegrity,
                 expectedSHA256: item.expectedSHA256, isAdvanced: item.isAdvanced)
             download.engineURL = item.engineURL
+            download.leftRunningSince = item.runningSince
             download.linkSecretRemoved = item.secretRemoved == true // Resume and Retry ask for the link
             if !download.linkSecretRemoved, download.withoutLinkSecret != nil {
                 download.keepsWholeLink = true

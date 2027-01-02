@@ -696,6 +696,143 @@ final class DownloadLifecycleTests: KGetTestCase {
         XCTAssertNil(defaults.data(forKey: key))
     }
 
+    /// Counts what is written of the list.
+    private final class CountingDefaults: UserDefaults {
+        var writes = 0
+        override func set(_ value: Any?, forKey name: String) { writes += 1; super.set(value, forKey: name) }
+        /// It may call `set` with nil: one write all the same.
+        override func removeObject(forKey name: String) {
+            let before = writes
+            super.removeObject(forKey: name)
+            writes = before + 1
+        }
+    }
+
+    /// What the app shows when it opens with the list as it is in `defaults`.
+    private func afterACrash(_ defaults: UserDefaults) -> [Download] {
+        let next = DownloadManager(), copy = dir.path + "/prefs-copy", kept = UserDefaults(suiteName: copy)!
+        next.showNotifications = false
+        next.kgetBinaryPath = { nil }
+        defer { kept.removePersistentDomain(forName: copy) }
+        kept.set(defaults.data(forKey: "downloadsToResumeAfterUpdate"), forKey: "downloadsToResumeAfterUpdate")
+        next.resumeAfterUpdate(defaults: kept)
+        return next.downloads
+    }
+
+    /// A kget that says it started, sends 300 progress events and waits.
+    private func useProgress(protocol kind: String = "http", url: String) throws {
+        let fake = dir.appendingPathComponent("progress-kget")
+        try """
+        #!/bin/sh
+        trap 'exit 130' INT
+        echo '{"v":1,"event":"started","url":"\(url)","protocol":"\(kind)","output":""}'
+        i=0; while [ $i -lt 300 ]; do i=$((i+1)); echo '{"v":1,"event":"progress","bytes":'$i',"total":1000,"percent":'$((i/10))'}'; done
+        while kill -0 $PPID 2>/dev/null; do sleep 0.05; done
+        """.write(to: fake, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fake.path)
+        manager.kgetBinaryPath = { fake.path }
+    }
+
+    func testADownloadThatRanAtACrashComesBackPausedAndIsNotSavedAtEveryEvent() throws {
+        let name = dir.path + "/prefs", defaults = try XCTUnwrap(CountingDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        manager.resumeAfterUpdate(defaults: defaults)
+        defaults.writes = 0
+        try useProgress(url: "https://example.com/a.bin")
+        XCTAssertTrue(manager.startDownload(url: "https://example.com/a.bin", outputPath: dir.path, advanced: false))
+        XCTAssertTrue(waitUntil { self.manager.downloads.first?.progress == 30 })
+        XCTAssertEqual(defaults.writes, 1, "when it started, and not for its 300 events")
+        let back = afterACrash(defaults)
+        XCTAssertEqual(back.map(\.filename), ["a.bin"])
+        XCTAssertEqual(back.map(\.status), [.paused], "nothing starts by itself")
+
+        let id = manager.downloads[0].id
+        manager.pauseDownload(download(id))
+        XCTAssertTrue(waitUntil { !self.manager.hasProcess(id) })
+        XCTAssertEqual(defaults.writes, 2)
+        XCTAssertEqual(afterACrash(defaults).map(\.progress), [30])
+        manager.deleteDownload(download(id))
+        XCTAssertTrue(waitUntil { self.manager.downloads.isEmpty })
+        XCTAssertEqual(defaults.writes, 3)
+        XCTAssertTrue(afterACrash(defaults).isEmpty)
+        print("WRITES: \(defaults.writes) for start, 300 progress events, pause and remove")
+    }
+
+    func testARunningDownloadIsSavedWithoutSecretsAndVideosAreNot() throws {
+        let name = dir.path + "/prefs", defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        manager.resumeAfterUpdate(defaults: defaults)
+        for (link, shown, asks) in [("https://example.com/a.bin?token=s3cret", "https://example.com/a.bin?token=***", true),
+                                    ("https://me:s3cret@example.com/a.bin", "https://example.com/a.bin", true),
+                                    ("https://example.com/a.bin?page=2", "https://example.com/a.bin?page=2", false)] {
+            try useProgress(url: shown)
+            XCTAssertTrue(manager.startDownload(url: link, outputPath: dir.path, advanced: false))
+            XCTAssertTrue(waitUntil { self.manager.downloads.first?.progress == 30 })
+            let list = String(decoding: try XCTUnwrap(defaults.data(forKey: "downloadsToResumeAfterUpdate")), as: UTF8.self)
+            XCTAssertFalse(list.contains("s3cret"), link)
+            XCTAssertEqual(afterACrash(defaults).map(\.status), [asks ? .failed : .paused], link)
+            XCTAssertEqual(afterACrash(defaults).map(\.asksForLink), [asks], link)
+            manager.deleteDownload(manager.downloads[0])
+            XCTAssertTrue(waitUntil { self.manager.downloads.isEmpty })
+        }
+        try useProgress(protocol: "video", url: "https://example.com/page")
+        XCTAssertTrue(manager.startDownload(url: "https://example.com/page", outputPath: dir.path, advanced: false))
+        XCTAssertTrue(waitUntil { self.manager.downloads.first?.progress == 30 })
+        XCTAssertTrue(afterACrash(defaults).isEmpty)
+    }
+
+    /// Resumed before the engine said that the older list may be cleaned.
+    func testARunningDownloadOfAnOlderListIsCleanedToo() throws {
+        let name = dir.path + "/prefs", defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let key = "downloadsToResumeAfterUpdate", go = dir.appendingPathComponent("go")
+        func saved() -> String { String(decoding: defaults.data(forKey: key) ?? Data(), as: UTF8.self) }
+        let fake = dir.appendingPathComponent("two-kget")
+        try """
+        #!/bin/sh
+        if [ "$1" = config ]; then
+            until [ -e '\(go.path)' ] || ! kill -0 $PPID; do sleep 0.02; done
+            echo '\(Self.sure)'; exit
+        fi
+        trap 'exit 130' INT
+        echo '{"v":1,"event":"started","url":"https://example.com/a.bin?token=***","protocol":"http","output":""}'
+        echo '{"v":1,"event":"progress","bytes":300,"total":1000,"percent":30}'
+        while kill -0 $PPID 2>/dev/null; do sleep 0.05; done
+        """.write(to: fake, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fake.path)
+        manager.kgetBinaryPath = { fake.path }
+        defaults.set(oldList("https://example.com/a.bin?token=s3cret"), forKey: key)
+        manager.resumeAfterUpdate(defaults: defaults)
+        manager.resumeDownload(manager.downloads[0])
+        XCTAssertTrue(waitUntil { self.manager.downloads[0].progress == 30 })
+        XCTAssertTrue(saved().contains("s3cret"), "no answer yet")
+        try Data().write(to: go)
+        XCTAssertTrue(waitUntil { !saved().contains("s3cret") }, saved())
+        XCTAssertTrue(saved().contains("a.bin"))
+        XCTAssertEqual(manager.downloads[0].status, .downloading)
+        XCTAssertEqual(afterACrash(defaults).map(\.asksForLink), [true])
+    }
+
+    func testADownloadThatEndedWithTheAppClosedDoesNotComeBack() throws {
+        let name = dir.path + "/prefs", defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        manager.resumeAfterUpdate(defaults: defaults)
+        try useProgress(url: "https://example.com/a.bin")
+        XCTAssertTrue(manager.startDownload(url: "https://example.com/a.bin", outputPath: dir.path, advanced: false))
+        XCTAssertTrue(waitUntil { self.manager.downloads.first?.progress == 30 })
+        let file = dir.appendingPathComponent("a.bin"), part = dir.appendingPathComponent("a.bin.part")
+        XCTAssertEqual(afterACrash(defaults).count, 1)
+        try Data("part".utf8).write(to: part)
+        XCTAssertEqual(afterACrash(defaults).count, 1, "not complete")
+        try Data("all".utf8).write(to: file)
+        XCTAssertEqual(afterACrash(defaults).count, 1, "complete, but something is half done")
+        try FileManager.default.removeItem(at: part)
+        XCTAssertTrue(afterACrash(defaults).isEmpty)
+
+        XCTAssertFalse(DownloadManager.wasFinished(file.path, since: Date().addingTimeInterval(60)), "an older file")
+        XCTAssertFalse(DownloadManager.wasFinished(dir.path, since: .distantPast), "a folder")
+    }
+
     func testALogoutStopsTheAppsOwnDownloadsAndKeepsThemPaused() throws {
         let name = dir.path + "/prefs", defaults = try XCTUnwrap(UserDefaults(suiteName: name))
         defer { defaults.removePersistentDomain(forName: name) }
