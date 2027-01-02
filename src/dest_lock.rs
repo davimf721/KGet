@@ -30,6 +30,20 @@ pub(crate) struct DestinationInUse {
     path: PathBuf,
     /// The process that has the lock, when its lock file could be read.
     holder: Option<u32>,
+    /// `path` is the folder a video is downloaded to, not a file.
+    video: bool,
+}
+
+impl DestinationInUse {
+    /// The same refusal for a video, whose file has no name yet: `folder` is
+    /// where it is going.
+    pub(crate) fn of_video(self, folder: &Path) -> Self {
+        Self {
+            path: folder.to_path_buf(),
+            holder: self.holder,
+            video: true,
+        }
+    }
 }
 
 impl std::fmt::Display for DestinationInUse {
@@ -37,15 +51,20 @@ impl std::fmt::Display for DestinationInUse {
     /// who uses no terminal.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let path = self.path.display();
+        let (writing, downloading) = if self.video {
+            ("downloading this video to", "this video to")
+        } else {
+            ("writing this file", "this file")
+        };
         match self.holder {
             Some(pid) if pid == std::process::id() => write!(
                 f,
-                "Another download of this KGet is already writing this file: {path}. Nothing \
+                "Another download of this KGet is already {writing}: {path}. Nothing \
                  was changed. Wait for it to finish, or stop it, and try again"
             ),
             Some(pid) => write!(
                 f,
-                "Another KGet (process {pid}) is already downloading this file: {path}. \
+                "Another KGet (process {pid}) is already downloading {downloading}: {path}. \
                  Nothing was changed. Wait for it to finish, or stop it, and try again. If you \
                  see no other KGet, one may have stayed running after its window closed: look \
                  for process {pid} in Activity Monitor, in Task Manager or with `ps -p {pid}` \
@@ -54,7 +73,7 @@ impl std::fmt::Display for DestinationInUse {
             ),
             None => write!(
                 f,
-                "Another KGet is already downloading this file: {path}. Nothing was changed. \
+                "Another KGet is already downloading {downloading}: {path}. Nothing was changed. \
                  Wait for it to finish, or stop it, and try again. If you see no other KGet, \
                  one may have stayed running after its window closed: look for `kget` in \
                  Activity Monitor, in Task Manager or with `ps -ax` (`kget queue list` shows \
@@ -182,6 +201,7 @@ fn acquire_with(
                 return Err(DestinationInUse {
                     path: dest.to_path_buf(),
                     holder: holder_of(&path),
+                    video: false,
                 });
             }
             // A file system without locks. The file just made locks nothing
@@ -389,6 +409,7 @@ mod tests {
         let other = DestinationInUse {
             path: dest.clone(),
             holder: Some(1),
+            video: false,
         }
         .to_string();
         assert!(other.contains("process 1"), "{other}");
@@ -401,6 +422,19 @@ mod tests {
             !other.contains(" -O") && !other.contains("kget -c"),
             "{other}"
         );
+
+        // A video has no file yet: the folder is named, not what stands for
+        // the video in it.
+        let key = dir.path().join("kget-video-0123456789abcdef");
+        let _video = acquire(&key).unwrap();
+        let text = acquire(&key).unwrap_err().of_video(dir.path()).to_string();
+        let folder = dir.path().display().to_string();
+        assert!(
+            text.contains(&format!("downloading this video to: {folder}. ")),
+            "{text}"
+        );
+        assert!(!text.contains("kget-video-"), "{text}");
+        assert!(text.contains("Nothing was changed"), "{text}");
     }
 
     /// One that was left in the folder of a model is not part of its size.

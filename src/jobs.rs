@@ -1039,7 +1039,8 @@ impl JobManager {
         let id = info.id;
         // The lock file of a job that was running when KGet was killed: it
         // locks nothing, and a job that will not run again would leave it.
-        if let Some(file) = runner::target_file(&info.job) {
+        let locked = runner::target_file(&info.job).or_else(|| runner::video_lock(&info.job));
+        if let Some(file) = locked {
             crate::dest_lock::clear_stale(&file);
         }
         let queued = matches!(
@@ -2104,6 +2105,46 @@ mod tests {
         clock.store(2_000, Ordering::SeqCst);
         m.poll_schedule();
         assert!(wait_finished(&m, id).started_at.is_some());
+    }
+
+    /// A killed daemon left the lock file of the video it was downloading:
+    /// restoring the job deletes it, unless somebody has the lock.
+    #[test]
+    fn a_restored_video_job_clears_the_lock_file_left_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = "https://vimeo.com/123";
+        let saved = || -> JobInfo {
+            serde_json::from_value(json!({
+                "id": 1,
+                "job": { "url": url, "output": dir.path() },
+                "protocol": "video",
+                "state": "running",
+                "created_at": 1,
+                "started_at": 1,
+                "progress": JobProgress::default(),
+                "handed_off": false,
+                "scheduled_at": 4_102_444_800_u64, // it does not start
+            }))
+            .unwrap()
+        };
+        let key = crate::ytdlp::lock_key(dir.path().to_str().unwrap(), url);
+        assert_eq!(runner::video_lock(&saved().job), Some(key.clone()));
+        assert_eq!(
+            runner::video_lock(&DownloadJob::new("http://h/a.bin")),
+            None
+        );
+        let lock = crate::dest_lock::lock_path_for(&key).unwrap();
+
+        std::fs::write(&lock, "4242").unwrap();
+        assert!(JobManager::new(Config::default()).restore_saved((saved(), not_known())));
+        assert!(!lock.exists());
+
+        // Another KGet is downloading it now: its lock is left alone.
+        let held = crate::dest_lock::acquire(&key).unwrap();
+        assert!(JobManager::new(Config::default()).restore_saved((saved(), not_known())));
+        assert!(lock.exists());
+        drop(held);
+        assert!(!lock.exists());
     }
 
     /// A killed daemon left the job running. It continues its `.part`, unless

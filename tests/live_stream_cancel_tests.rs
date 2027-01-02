@@ -191,10 +191,13 @@ fn files(dir: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
 }
 
 /// How many files of `dir` have something in them. For while the programs
-/// run: a file that is renamed or removed meanwhile does not count.
+/// run: a file that is renamed or removed meanwhile does not count. Nor does
+/// the lock file of the video, which is there until yt-dlp says that the
+/// video is a live stream: it is no recording.
 fn written(dir: &Path) -> usize {
     let found = std::fs::read_dir(dir).into_iter().flatten().flatten();
     found
+        .filter(|f| !f.file_name().to_string_lossy().ends_with(".kget-lock"))
         .filter(|f| std::fs::metadata(f.path()).is_ok_and(|m| m.len() > 0))
         .count()
 }
@@ -248,6 +251,13 @@ fn paused_and_resumed(url: &str, asked: &AtomicUsize) {
     };
 
     followed("first", 1);
+    // yt-dlp said that this is a live stream, and the lock of the video was
+    // let go: another recording of it would not be refused.
+    let locks: Vec<_> = files(dir.path())
+        .into_keys()
+        .filter(|n| n.ends_with(".kget-lock"))
+        .collect();
+    assert!(locks.is_empty(), "{locks:?}");
     pause("first");
     let first = files(dir.path());
     assert_eq!(first.len(), 1, "{:?}", first.keys());

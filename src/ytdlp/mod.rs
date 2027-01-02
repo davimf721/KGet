@@ -474,6 +474,24 @@ pub fn parse_ytdlp_line(line: &str) -> VideoEvent {
     VideoEvent::Log(line.to_string())
 }
 
+/// What stands for a video in a folder while it is downloaded, for
+/// [`dest_lock`](crate::dest_lock): the name of its file is only known once
+/// yt-dlp has read the page, so two downloads of the same link to the same
+/// folder wrote to the same `.part`, and the first one ended well with a
+/// broken file. The link is in it as a hash alone, of the form that
+/// [`normalize_url`](crate::dedupe::normalize_url) gives.
+pub(crate) fn lock_key(output_dir: &str, url: &str) -> PathBuf {
+    use sha2::Digest;
+    let link = crate::dedupe::normalize_url(url);
+    let hash = sha2::Sha256::digest(link.as_bytes());
+    Path::new(&crate::utils::expand_tilde(output_dir))
+        .join(format!("kget-video-{}", hex::encode(&hash[..8])))
+}
+
+/// The line yt-dlp prints before it downloads, saying whether the video is a
+/// live stream.
+const LIVE_LINE: &str = "KGETLIVE ";
+
 /// How long yt-dlp and its ffmpeg have to stop by themselves when a download
 /// is cancelled, before they are stopped at once.
 const STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
@@ -535,6 +553,15 @@ where
     let output_dir = crate::utils::expand_tilde(output_dir);
     std::fs::create_dir_all(&output_dir)?;
     let template = Path::new(&output_dir).join(OUTPUT_TEMPLATE);
+    // Before yt-dlp is started: a second download of this link to this
+    // folder ends here, and touches nothing.
+    let mut lock = Some(
+        crate::dest_lock::acquire(&lock_key(&output_dir, url)).map_err(|e| {
+            // Whole, for the message: `.` says nothing in an app.
+            let folder = std::path::absolute(&output_dir);
+            e.of_video(&folder.unwrap_or_else(|_| PathBuf::from(&output_dir)))
+        })?,
+    );
 
     let ffmpeg = ffmpeg_binary();
     let format = if ffmpeg.is_some() {
@@ -557,6 +584,8 @@ where
         // Easy-to-parse progress line, independent of language or version
         .arg("--progress-template")
         .arg("download:KGETPROG %(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s")
+        .arg("--print")
+        .arg(format!("before_dl:{LIVE_LINE}%(is_live)s"))
         // Final path, printed after merging/post-processing
         .arg("--print")
         .arg("after_move:KGETSAVED %(filepath)s");
@@ -636,6 +665,15 @@ where
     let mut saved: Option<String> = None;
     if let Some(stdout) = stdout {
         for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if let Some(live) = line.strip_prefix(LIVE_LINE) {
+                // A recording of a live stream has a name of its own, with
+                // the second it began: two of them are two files. Anything
+                // but a plain yes keeps the lock.
+                if live.trim() == "True" {
+                    drop(lock.take());
+                }
+                continue;
+            }
             let ev = parse_ytdlp_line(&line);
             if let VideoEvent::Saved(p) = &ev {
                 saved = Some(p.clone());
@@ -653,6 +691,8 @@ where
         .wait()
         .map_err(|e| format!("yt-dlp process error: {e}"))?;
     drop(started);
+    // Nothing of this download writes any more.
+    drop(lock);
     let err_tail = stderr_tail.join().unwrap_or_default();
     if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
         return Err(Box::new(crate::KgetError::Cancelled));
@@ -709,6 +749,28 @@ mod tests {
         // The minute that yt-dlp puts in the title is not in the name.
         assert!(!OUTPUT_TEMPLATE.contains("%(title)s%("));
         assert!(OUTPUT_TEMPLATE.starts_with("%(kget_name,title)s"));
+    }
+
+    /// The same link, however it is written, is the same video in a folder;
+    /// its lock file has a hash of it, and nothing of the link.
+    #[test]
+    fn a_video_in_a_folder_is_locked_by_a_hash_of_its_link() {
+        let key = lock_key("/d", "https://vimeo.com/123?h=abcdef");
+        assert_eq!(
+            key,
+            lock_key("/d", "HTTPS://me:pw@Vimeo.com:443/123?h=abcdef#t=10")
+        );
+        assert_ne!(key, lock_key("/d", "https://vimeo.com/124?h=abcdef"));
+        assert_ne!(key, lock_key("/e", "https://vimeo.com/123?h=abcdef"));
+        assert_eq!(key.parent(), Some(Path::new("/d")));
+        let lock = crate::dest_lock::lock_path_for(&key).unwrap();
+        let name = lock.file_name().unwrap().to_str().unwrap();
+        let hash = name
+            .strip_prefix(".kget-video-")
+            .and_then(|rest| rest.strip_suffix(".kget-lock"))
+            .unwrap();
+        assert_eq!(hash.len(), 16, "{name}");
+        assert!(hash.bytes().all(|b| b.is_ascii_hexdigit()), "{name}");
     }
 
     #[test]
