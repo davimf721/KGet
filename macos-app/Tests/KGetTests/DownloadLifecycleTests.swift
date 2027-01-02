@@ -798,62 +798,137 @@ final class DownloadLifecycleTests: KGetTestCase {
         XCTAssertEqual(kept.map(\.url), [links[0].0, "https://example.com/c.bin"])
     }
 
-    /// Version 1.11.0 kept the whole link: it goes off the disk when this one opens.
+    /// A kget that answers `config privacy --json` with `answer`.
+    private func privacyKget(_ answer: String) throws -> String {
+        let fake = dir.appendingPathComponent("privacy-kget")
+        try "#!/bin/sh\necho \"$@\" >> '\(dir.path)/asked'\necho '\(answer)'\n".write(to: fake, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fake.path)
+        return fake.path
+    }
+
+    private static let sure = #"{"v":1,"event":"privacy","hide_link_secrets":true,"link_secrets_cleaned":0,"setting_sure":true}"#
+
+    /// As version 1.11.0 saved it, whole.
+    private func oldList(_ link: String) -> Data {
+        Data("""
+        [{"id":"\(UUID().uuidString)","url":"\(link)","hadAccessData":false,"outputPath":"/x","fullFilePath":"/x/a.bin",
+        "progress":5,"isISO":false,"isTorrent":false,"verifyIntegrity":false,"isAdvanced":false,"wasRunning":false}]
+        """.utf8)
+    }
+
     func testASecretInAnOlderListIsRemoved() throws {
         let name = dir.path + "/prefs", defaults = try XCTUnwrap(UserDefaults(suiteName: name))
         defer { defaults.removePersistentDomain(forName: name) }
         let key = "downloadsToResumeAfterUpdate"
-        defaults.set(Data("""
-        [{"id":"\(UUID().uuidString)","url":"https://example.com/a.bin?token=s3cret","hadAccessData":false,
-        "outputPath":"/x","fullFilePath":"/x/a.bin","progress":5,"isISO":false,"isTorrent":false,
-        "verifyIntegrity":false,"isAdvanced":false,"wasRunning":false}]
-        """.utf8), forKey: key)
+        func saved() -> String { String(decoding: defaults.data(forKey: key) ?? Data(), as: UTF8.self) }
+        let kget = try privacyKget(Self.sure)
+        manager.kgetBinaryPath = { kget }
+        defaults.set(oldList("https://example.com/a.bin?token=s3cret"), forKey: key)
         manager.resumeAfterUpdate(defaults: defaults)
+        XCTAssertTrue(waitUntil { !saved().contains("s3cret") })
+        XCTAssertTrue(saved().contains("a.bin"))
         XCTAssertEqual(manager.downloads.map(\.url), ["https://example.com/a.bin?token=s3cret"], "goes on this once")
-        let text = String(decoding: try XCTUnwrap(defaults.data(forKey: key)), as: UTF8.self)
-        XCTAssertTrue(text.contains("a.bin"))
-        XCTAssertFalse(text.contains("s3cret"))
+        XCTAssertEqual(manager.downloads.map(\.canResume), [true])
+        XCTAssertEqual(text(dir.appendingPathComponent("asked")), "config privacy --json\n")
+
+        // Nothing to clean: the engine is not asked.
+        manager.downloads = []
+        defaults.set(oldList("https://example.com/a.bin"), forKey: key)
+        manager.resumeAfterUpdate(defaults: defaults)
+        spin(0.3)
+        XCTAssertEqual(text(dir.appendingPathComponent("asked")), "config privacy --json\n")
     }
 
-    /// Cleaning has no way back: not when the person may want the secrets kept.
-    func testAnOlderListIsNotCleanedWhileTheSettingIsInDoubt() throws {
+    /// Cleaning has no way back: only with a clear answer of the engine.
+    func testAnOlderListIsNotCleanedWithoutAClearAnswer() throws {
         let name = dir.path + "/prefs", defaults = try XCTUnwrap(UserDefaults(suiteName: name))
         defer { defaults.removePersistentDomain(forName: name) }
         let key = "downloadsToResumeAfterUpdate", link = "https://example.com/a.bin?token=s3cret"
-        let config = dir.appendingPathComponent("config")
-        try FileManager.default.createDirectory(at: config, withIntermediateDirectories: true)
-        func open(with settings: String) throws -> DownloadManager {
-            try Data(settings.utf8).write(to: config.appendingPathComponent("config.json"))
-            let next = DownloadManager()
+        func saved() -> String { String(decoding: defaults.data(forKey: key) ?? Data(), as: UTF8.self) }
+        /// What is in the file, whatever `defaults` has in memory.
+        func onDisk() -> String {
+            let data = NSDictionary(contentsOfFile: name + ".plist")?[key] as? Data
+            return String(decoding: data ?? Data("nothing".utf8), as: UTF8.self)
+        }
+        func open(_ answer: String?) throws -> DownloadManager {
+            let next = DownloadManager(), kget = try answer.map(privacyKget)
             next.showNotifications = false
-            next.kgetBinaryPath = { nil }
+            next.kgetBinaryPath = { kget }
             next.resumeAfterUpdate(defaults: defaults)
             return next
         }
-        func saved() throws -> String { String(decoding: try XCTUnwrap(defaults.data(forKey: key)), as: UTF8.self) }
-        for wrong in ["{", #"{"privacy": {"hide_link_secrets": "false"}}"#] {
-            defaults.set(Data("""
-            [{"id":"\(UUID().uuidString)","url":"\(link)","hadAccessData":false,"outputPath":"/x","fullFilePath":"/x/a.bin",
-            "progress":5,"isISO":false,"isTorrent":false,"verifyIntegrity":false,"isAdvanced":false,"wasRunning":false}]
-            """.utf8), forKey: key)
+        for answer in [nil, "", #"{"v":1,"event":"error","code":"error","message":"no","retryable":true}"#,
+                       Self.sure.replacingOccurrences(of: #","setting_sure":true"#, with: ""),
+                       Self.sure.replacingOccurrences(of: #""setting_sure":true"#, with: #""setting_sure":false"#),
+                       Self.sure.replacingOccurrences(of: #""hide_link_secrets":true"#, with: #""hide_link_secrets":false"#)] {
+            defaults.set(oldList(link), forKey: key)
             // Twice: what was kept whole is still whole the next time.
             for _ in 0..<2 {
-                let app = try open(with: wrong)
-                XCTAssertEqual(app.downloads.map(\.url), [link], wrong)
+                let app = try open(answer), what = answer ?? "no kget"
+                spin(0.3)
+                XCTAssertEqual(app.downloads.map(\.url), [link], what)
                 XCTAssertEqual(app.downloads.map(\.canResume), [true])
                 // A new one is saved without its secret all the same.
                 app.downloads.append(Download(id: UUID(), url: "https://example.com/b.bin?token=n3w", outputPath: dir.path,
                                               fullFilePath: dir.path + "/b.bin", status: .paused, progress: 0, speed: "", eta: ""))
-                XCTAssertTrue(try saved().contains("s3cret"), wrong)
-                XCTAssertTrue(try saved().contains("b.bin"))
-                XCTAssertFalse(try saved().contains("n3w"), wrong)
+                XCTAssertTrue(saved().contains("s3cret"), what)
+                XCTAssertTrue(saved().contains("b.bin"))
+                XCTAssertFalse(saved().contains("n3w"), what)
                 app.downloads.removeLast()
+                let file = onDisk(), memory = saved()
+                XCTAssertTrue(file.contains("a.bin"), "\(what)\nfile: \(file)")
+                XCTAssertFalse(file.contains("b.bin") || memory.contains("b.bin"),
+                               "\(what): b.bin was removed\nfile: \(file)\nin memory: \(memory)")
             }
-            // Corrected: cleaned, as any older list.
-            _ = try open(with: "{}")
-            XCTAssertTrue(try saved().contains("a.bin"))
-            XCTAssertFalse(try saved().contains("s3cret"), wrong)
+            // Once it is sure: cleaned, as any older list.
+            let before = saved(), file = onDisk(), app = try open(Self.sure)
+            let opened = app.downloads.map { "\($0.id) \($0.filename)" }
+            XCTAssertTrue(waitUntil { !saved().contains("s3cret") }, answer ?? "no kget")
+            XCTAssertTrue(saved().contains("a.bin"))
+            XCTAssertEqual(app.downloads.count, 1, """
+                \(answer ?? "no kget")
+                saved before: \(before)
+                file before: \(file)
+                rows when opened: \(opened)
+                rows now: \(app.downloads.map { "\($0.id) \($0.filename)" })
+                saved now: \(saved())
+                """)
         }
+    }
+
+    /// The engine may answer late: what was removed meanwhile stays removed.
+    func testALateAnswerAboutAnOlderListBringsNoRemovedRowBack() throws {
+        let name = dir.path + "/prefs", defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let key = "downloadsToResumeAfterUpdate", go = dir.appendingPathComponent("go")
+        let fake = dir.appendingPathComponent("late-kget")
+        try "#!/bin/sh\nuntil [ -e '\(go.path)' ] || ! kill -0 $PPID; do sleep 0.02; done\necho '\(Self.sure)'\n"
+            .write(to: fake, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fake.path)
+        func saved() throws -> [String] {
+            guard let data = defaults.data(forKey: key) else { return [] }
+            return try JSONDecoder().decode([SavedDownload].self, from: data).map(\.url)
+        }
+        let a = "https://example.com/a.bin?token=s3cret", b = "https://example.com/b.bin?token=s3cret"
+        let lists = try [a, b].map { try XCTUnwrap(JSONSerialization.jsonObject(with: oldList($0)) as? [Any]) }
+        defaults.set(try JSONSerialization.data(withJSONObject: lists.flatMap { $0 }), forKey: key)
+        manager.kgetBinaryPath = { fake.path }
+        manager.resumeAfterUpdate(defaults: defaults)
+        XCTAssertEqual(try saved(), [a, b])
+
+        manager.deleteDownload(try XCTUnwrap(manager.downloads.first { $0.url == b }))
+        XCTAssertTrue(waitUntil { self.manager.downloads.count == 1 })
+        XCTAssertEqual(try saved(), [a], "removed at once, with the question pending")
+
+        try Data().write(to: go)
+        XCTAssertTrue(waitUntil { (try? saved().contains { $0.contains("s3cret") }) == false })
+        XCTAssertEqual(try saved().count, 1)
+        XCTAssertEqual(try saved().first?.contains("a.bin"), true)
+        XCTAssertEqual(manager.downloads.map(\.url), [a])
+        let next = DownloadManager()
+        next.kgetBinaryPath = { nil }
+        next.resumeAfterUpdate(defaults: defaults)
+        XCTAssertEqual(next.downloads.count, 1)
     }
 
     /// The recording is on the disk: only going on needs the link.
@@ -890,10 +965,10 @@ final class DownloadLifecycleTests: KGetTestCase {
         let name = dir.path + "/prefs", defaults = try XCTUnwrap(UserDefaults(suiteName: name))
         defer { defaults.removePersistentDomain(forName: name) }
         let key = "downloadsToResumeAfterUpdate", link = "https://www.youtube.com/watch?v=abc"
-        func reopened() -> DownloadManager {
+        func reopened(_ kget: String? = nil) -> DownloadManager {
             let next = DownloadManager()
             next.showNotifications = false
-            next.kgetBinaryPath = { nil }
+            next.kgetBinaryPath = { kget }
             next.resumeAfterUpdate(defaults: defaults)
             return next
         }
@@ -912,11 +987,10 @@ final class DownloadLifecycleTests: KGetTestCase {
 
         // In a list of 1.11.0: whole the first time, and asked for the next
         // one if it did not go on meanwhile.
-        defaults.set(Data("""
-        [{"id":"\(UUID().uuidString)","url":"\(link)","hadAccessData":false,"outputPath":"/x","fullFilePath":"/x/watch",
-        "progress":5,"isISO":false,"isTorrent":false,"verifyIntegrity":false,"isAdvanced":false,"wasRunning":false}]
-        """.utf8), forKey: key)
-        let first = reopened()
+        defaults.set(oldList(link), forKey: key)
+        let kget = try privacyKget(Self.sure)
+        let first = reopened(kget)
+        XCTAssertTrue(waitUntil { !String(decoding: defaults.data(forKey: key) ?? Data(), as: UTF8.self).contains("v=abc") })
         XCTAssertEqual(first.downloads.map(\.url), [link])
         XCTAssertEqual(first.downloads.map(\.canResume), [true])
         assertAsks(reopened())
