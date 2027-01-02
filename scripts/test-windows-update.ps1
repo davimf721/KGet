@@ -196,6 +196,7 @@ function Test-Msi([string] $name, [string] $file, [switch] $HungWinget) {
     try { $r = Invoke-Update $cli } finally { $env:PATH = $path }
     Check ($r.Code -eq 0) "kget update exit code $($r.Code)"
     Check ($r.Text.Contains('Starting the installer: msiexec')) 'it started the installer'
+    Check (-not $r.Text.Contains('daemon')) 'without a daemon or the extension, it says nothing of a daemon'
     if ($HungWinget) {
         Check ($r.Text -match 'winget did not finish in \d+ s and was stopped; using the installer') 'it gave up on a winget that hangs'
         Check (-not (Get-Process winget -ErrorAction SilentlyContinue)) 'and ended it'
@@ -313,7 +314,10 @@ Start-Sleep 600
             $e = KGetEntries
             $e.Count -eq 1 -and $e[0].DisplayVersion -eq $Latest -and -not (Test-MsiBusy)
         } 240
-        if (Test-Path "$out.update") { Write-Host ((Get-Content -Raw "$out.update").Trim() -replace '(?m)^', '    | ') }
+        $said = if (Test-Path "$out.update") { (Get-Content -Raw "$out.update").Trim() } else { '' }
+        Write-Host ($said -replace '(?m)^', '    | ')
+        Check ($said.Contains('may start the old daemon again') -and $said.Contains('kget daemon stop')) `
+            'with the extension in use, it says that the old daemon may come back, and what to do'
         Check $done "with only the kget of the browser open, Windows lists KGet $Latest, once"
         $version = VersionOf $cli
         Check ($version -eq $Latest) "kget is now $version (expected $Latest)"

@@ -265,19 +265,30 @@ pub fn run_engine(config: &Config, args: &EngineArgs) -> i32 {
             .map_err(|e| e.to_string()),
         None => Ok(()), // the macOS app starts it
     };
+    let daemon_pid = || crate::daemon::DaemonPaths::resolve().ok()?.read_pid();
+    let asked = std::cell::Cell::new(None);
     let steps = Steps {
         app_quit: Box::new(|| wait_for_exit(args.app_pid, QUIT_LIMIT) && !app.is_open()),
-        stop_daemon: Box::new(|| stop_daemon_of(&owned)),
+        stop_daemon: Box::new(|| {
+            asked.set(daemon_pid());
+            stop_daemon_of(&owned)
+        }),
         change: Box::new(|| change.apply(&app, &version)),
         start_daemon: Box::new(start_daemon),
-        renew_daemon: Box::new(|stopped| {
+        renew_daemon: Box::new(|stopped, stuck| {
             if kget.is_none() {
                 return Ok(None); // the macOS app looks at its version
             }
             let paths = crate::daemon::DaemonPaths::resolve().map_err(|e| e.to_string())?;
+            if stuck && is_still_there(asked.get(), daemon_pid(), is_running) {
+                // Not once more: the app waits to be opened.
+                // Nor does it say which version it is.
+                return Ok(Some("the old version".into()));
+            }
             renew_daemon(
                 &version,
-                stopped,
+                // One that was stuck did stop, only later.
+                stopped || stuck,
                 |limit| daemon_that_answers(&paths, limit),
                 |daemon| whose_daemon(daemon, &owned, msi),
                 |daemon| stop_daemon(&paths, daemon.pid),
@@ -1157,12 +1168,13 @@ fn asked_to_install(mut input: impl BufRead) -> bool {
 struct Steps<'a> {
     app_quit: Box<dyn FnOnce() -> bool + 'a>,
     /// `true`: it was running, and has to be started again
-    stop_daemon: Box<dyn FnOnce() -> Result<bool, String> + 'a>,
+    stop_daemon: Box<dyn FnOnce() -> Result<bool, NotStopped> + 'a>,
     change: Box<dyn FnOnce() -> Result<Done, Failed> + 'a>,
     /// The one that was stopped, when there is no new version
     start_daemon: Box<dyn FnOnce() -> Result<(), String> + 'a>,
-    /// [`renew_daemon`], after the update
-    renew_daemon: Box<dyn FnOnce(bool) -> Result<Option<String>, String> + 'a>,
+    /// [`renew_daemon`], after the update: was one stopped, or did it not
+    /// stop?
+    renew_daemon: Box<dyn FnOnce(bool, bool) -> Result<Option<String>, String> + 'a>,
     /// Before `relaunch`: the app reads it when it opens
     record: Box<dyn FnOnce(&LastUpdate) + 'a>,
     relaunch: Box<dyn FnOnce() -> Result<(), String> + 'a>,
@@ -1194,11 +1206,12 @@ fn install(app: &Path, version: &str, steps: Steps, log: &mut dyn FnMut(&str)) -
         (steps.record)(&result(Err(Failed::new("update_app_open", message))));
         return false;
     }
-    let stopped = (steps.stop_daemon)().unwrap_or_else(|e| {
+    let stop = (steps.stop_daemon)();
+    if let Err(e) = &stop {
         // It keeps its own open files; the new app can still talk to it.
         log(&format!("the daemon was not stopped: {e}"));
-        false
-    });
+    }
+    let (stopped, stuck) = (stop == Ok(true), stop == Err(NotStopped::Stuck));
     let change = (steps.change)();
     // Until Windows restarts, the file may still be the old one.
     let replaced = matches!(change, Ok(Done::Updated));
@@ -1208,7 +1221,7 @@ fn install(app: &Path, version: &str, steps: Steps, log: &mut dyn FnMut(&str)) -
         _ => log(&done.message),
     }
     let daemon = if replaced {
-        (steps.renew_daemon)(stopped)
+        (steps.renew_daemon)(stopped, stuck)
     } else if stopped {
         (steps.start_daemon)().map(|()| None)
     } else {
@@ -1360,9 +1373,9 @@ fn wait_for_exit(pid: u32, limit: Duration) -> bool {
 
 /// Stops the daemon if its executable is one of `owned`, or inside one of
 /// those folders; `true` if it did. A daemon of another kget is left alone.
-fn stop_daemon_of(owned: &[PathBuf]) -> Result<bool, String> {
+fn stop_daemon_of(owned: &[PathBuf]) -> Result<bool, NotStopped> {
     use crate::daemon::{DaemonPaths, client::DaemonClient};
-    let paths = DaemonPaths::resolve().map_err(|e| e.to_string())?;
+    let paths = DaemonPaths::resolve().map_err(|e| NotStopped::Other(e.to_string()))?;
     let Some(pid) = paths.read_pid().filter(|p| is_running(*p)) else {
         return Ok(false);
     };
@@ -1370,24 +1383,57 @@ fn stop_daemon_of(owned: &[PathBuf]) -> Result<bool, String> {
     if !executable_of(pid).is_some_and(ours) {
         return Ok(false);
     }
-    DaemonClient::connect(&paths).map_err(|e| e.message)?;
+    DaemonClient::connect(&paths).map_err(NotStopped::from)?;
     stop_daemon(&paths, pid).map(|()| true)
 }
 
+/// Why [`stop_daemon`] did not stop it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum NotStopped {
+    /// It is still there after the time it has: do not ask again.
+    Stuck,
+    Other(String),
+}
+
+impl From<crate::daemon::protocol::RpcError> for NotStopped {
+    fn from(e: crate::daemon::protocol::RpcError) -> Self {
+        match e.code {
+            crate::daemon::protocol::codes::TIMEOUT => Self::Stuck,
+            _ => Self::Other(e.message),
+        }
+    }
+}
+
+impl std::fmt::Display for NotStopped {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            Self::Stuck => f.write_str("it did not stop in time"),
+            Self::Other(why) => f.write_str(why),
+        }
+    }
+}
+
 /// Stops the daemon `pid`, and no other that took its place.
-fn stop_daemon(paths: &crate::daemon::DaemonPaths, pid: u32) -> Result<(), String> {
+fn stop_daemon(paths: &crate::daemon::DaemonPaths, pid: u32) -> Result<(), NotStopped> {
     use crate::daemon::{client::DaemonClient, transport::Endpoint};
-    let endpoint = Endpoint::discover(paths).ok_or("it does not answer")?;
+    let other = |why: &str| NotStopped::Other(why.into());
+    let endpoint = Endpoint::discover(paths).ok_or_else(|| other("it does not answer"))?;
     if paths.read_pid() != Some(pid) {
-        return Err("another one took its place".into());
+        return Err(other("another one took its place"));
     }
     // Not `connect`: an old one may speak another protocol.
     let client = DaemonClient::new(endpoint, paths.clone());
-    client.shutdown().map_err(|e| e.message)?;
+    client.shutdown()?;
     if !wait_for_exit(pid, DAEMON_LIMIT) {
-        return Err("it did not stop in time".into());
+        return Err(NotStopped::Stuck);
     }
     Ok(())
+}
+
+/// Is the daemon that did not stop, `asked`, the one of `daemon.pid` `now`? It
+/// may have stopped later, and another one, even the new one, have started.
+fn is_still_there(asked: Option<u32>, now: Option<u32>, runs: impl Fn(u32) -> bool) -> bool {
+    asked.is_some_and(|pid| now == Some(pid) && runs(pid))
 }
 
 /// The daemon that answers, and what it says of itself.
@@ -1417,6 +1463,16 @@ fn daemon_that_answers(paths: &crate::daemon::DaemonPaths, limit: Duration) -> O
         }
         std::thread::sleep(Duration::from_millis(100));
     }
+}
+
+/// The version of the daemon that goes on after an update to `version` if it
+/// is an old one and not surely of another installation. It is only looked at.
+/// `owned`: the files and folders that were updated.
+pub(crate) fn old_daemon(owned: &[PathBuf], version: &str) -> Option<String> {
+    let paths = crate::daemon::DaemonPaths::resolve().ok()?;
+    let daemon = daemon_that_answers(&paths, Duration::ZERO)?;
+    let old = daemon.version != version && whose_daemon(&daemon, owned, false) != Whose::Another;
+    old.then_some(daemon.version)
 }
 
 /// Of which installation is a daemon?
@@ -1485,14 +1541,14 @@ fn renew_daemon(
     stopped: bool,
     mut answers: impl FnMut(Duration) -> Option<Daemon>,
     whose: impl Fn(&Daemon) -> Whose,
-    mut stop: impl FnMut(&Daemon) -> Result<(), String>,
+    mut stop: impl FnMut(&Daemon) -> Result<(), NotStopped>,
     mut start: impl FnMut() -> Result<(), String>,
 ) -> Result<Option<String>, String> {
     let mut wanted = stopped;
     let mut limit = Duration::ZERO;
-    let mut old = None;
-    // More than once: the extension may be faster again.
-    for _ in 0..4 {
+    // More than once: the extension may be faster again. The last time only
+    // looks.
+    for last in [false, false, false, false, true] {
         match answers(limit) {
             Some(daemon) if daemon.version == version => return Ok(None),
             Some(daemon) => {
@@ -1501,22 +1557,25 @@ fn renew_daemon(
                     Whose::Unknown => return Ok(Some(daemon.version)),
                     Whose::Ours => {}
                 }
-                old = Some(daemon.version.clone());
-                if stop(&daemon).is_ok() {
-                    wanted = true;
-                    old = None;
+                if last {
+                    return Ok(Some(daemon.version));
+                }
+                match stop(&daemon) {
+                    Ok(()) => wanted = true,
+                    Err(NotStopped::Stuck) => return Ok(Some(daemon.version)),
+                    Err(NotStopped::Other(_)) => {}
                 }
             }
             None if !wanted => return Ok(None),
             None if !limit.is_zero() => return Err("it did not answer in time".into()),
             None => {}
         }
-        if wanted {
+        if wanted && !last {
             start()?;
             limit = crate::daemon::client::START_TIMEOUT;
         }
     }
-    Ok(old)
+    Ok(None)
 }
 
 fn is_inside(exe: &Path, folder: &Path) -> bool {
@@ -1655,7 +1714,7 @@ mod tests {
     /// Runs [`install`] and returns what it did, the log and the result.
     fn run_steps(
         quits: bool,
-        daemon: Result<bool, String>,
+        daemon: Result<bool, NotStopped>,
         change: Result<Done, Failed>,
     ) -> (Vec<&'static str>, String, LastUpdate) {
         run_steps_with(quits, daemon, change, None)
@@ -1664,7 +1723,7 @@ mod tests {
     /// `old_daemon`: the version of one that stays.
     fn run_steps_with(
         quits: bool,
-        daemon: Result<bool, String>,
+        daemon: Result<bool, NotStopped>,
         change: Result<Done, Failed>,
         old_daemon: Option<&str>,
     ) -> (Vec<&'static str>, String, LastUpdate) {
@@ -1686,8 +1745,12 @@ mod tests {
                 did("start");
                 Ok(())
             }),
-            renew_daemon: Box::new(|stopped| {
-                did(if stopped { "renew" } else { "look" });
+            renew_daemon: Box::new(|stopped, stuck| {
+                did(match (stopped, stuck) {
+                    (true, _) => "renew",
+                    (_, true) => "stuck",
+                    _ => "look",
+                });
                 Ok(old_daemon.map(String::from))
             }),
             record: Box::new(|r| {
@@ -1742,6 +1805,17 @@ mod tests {
         whose: Whose,
         back: usize,
     ) -> (Vec<&'static str>, Result<Option<String>, String>) {
+        renew_with(stopped, running, whose, back, None)
+    }
+
+    /// `fails`: why the daemon does not stop.
+    fn renew_with(
+        stopped: bool,
+        running: Option<&'static str>,
+        whose: Whose,
+        back: usize,
+        fails: Option<NotStopped>,
+    ) -> (Vec<&'static str>, Result<Option<String>, String>) {
         let did = RefCell::new(Vec::new());
         let now = std::cell::Cell::new(running);
         let back = std::cell::Cell::new(back);
@@ -1757,6 +1831,9 @@ mod tests {
             |_| whose,
             |_| {
                 did.borrow_mut().push("stop");
+                if let Some(why) = &fails {
+                    return Err(why.clone());
+                }
                 now.set(None);
                 Ok(())
             },
@@ -1798,6 +1875,39 @@ mod tests {
         assert_eq!(renew(true, Some("1.0"), Another, 0), (vec![], Ok(None)));
         let (did, stays) = renew(true, Some("1.0"), Unknown, 0);
         assert_eq!((did, stays), (vec![], Ok(Some("1.0".into()))));
+    }
+
+    #[test]
+    fn an_old_daemon_that_always_comes_back_is_told() {
+        let (did, stays) = renew(true, Some("1.0"), Whose::Ours, 99);
+        assert_eq!(did, ["stop", "start"].repeat(4));
+        assert_eq!(stays, Ok(Some("1.0".into())));
+    }
+
+    #[test]
+    fn a_daemon_that_stopped_late_is_not_taken_for_the_next_one() {
+        assert!(is_still_there(Some(7), Some(7), |_| true));
+        assert!(!is_still_there(Some(7), Some(8), |_| true), "the next one");
+        assert!(!is_still_there(Some(7), Some(7), |_| false), "it ended");
+        assert!(!is_still_there(Some(7), None, |_| true));
+        assert!(!is_still_there(None, Some(8), |_| true));
+    }
+
+    #[test]
+    fn a_daemon_that_does_not_stop_is_asked_only_once() {
+        let stuck = Some(NotStopped::Stuck);
+        let (did, stays) = renew_with(false, Some("1.0"), Whose::Ours, 0, stuck);
+        assert_eq!((did, stays), (vec!["stop"], Ok(Some("1.0".into()))));
+        // Nor after the update if it did not stop before it.
+        let (done, log, result) =
+            run_steps_with(true, Err(NotStopped::Stuck), Ok(Done::Updated), Some("1.0"));
+        assert_eq!(done, ["stop", "change", "stuck", "record", "open"]);
+        // Any other failure may be over by then: it is looked at again.
+        let other = NotStopped::Other("another one took its place".into());
+        let (done, ..) = run_steps(true, Err(other), Ok(Done::Updated));
+        assert_eq!(done, ["stop", "change", "look", "record", "open"]);
+        assert!(log.contains("still 1.0"), "{log}");
+        assert_eq!(result.code.as_deref(), Some("update_old_daemon"));
     }
 
     #[test]
@@ -1878,7 +1988,8 @@ mod tests {
     fn a_failed_change_opens_the_old_app_and_says_why() {
         let failure = Failed::new("update_no_permission", "no");
         // A daemon that does not stop must not stop the update either.
-        let (done, log, result) = run_steps(true, Err("frozen".into()), Err(failure));
+        let (done, log, result) =
+            run_steps(true, Err(NotStopped::Other("frozen".into())), Err(failure));
         assert_eq!(done, ["stop", "change", "record", "open"]);
         assert_eq!(result.code.as_deref(), Some("update_no_permission"));
         assert!(log.contains("not stopped: frozen"), "{log}");
