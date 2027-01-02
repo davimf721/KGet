@@ -303,6 +303,9 @@ class DownloadManager: ObservableObject {
     private var processes: [UUID: Process] = [:]
     private var lastStderrError: [UUID: String] = [:]
     private var cancellables = Set<AnyCancellable>()
+    /// See `keepPaused`: nil until the saved downloads were read.
+    var keepsPausedIn: UserDefaults?
+    var keptPaused: [SavedDownload] = []
     /// Tests use one of their own.
     var pasteboard = NSPasteboard.general
     private var clipboardChangeCount = NSPasteboard.general.changeCount
@@ -323,6 +326,7 @@ class DownloadManager: ObservableObject {
         loadSettings()
         startClipboardMonitoring()
         connectQueueCallbacks()
+        $downloads.sink { [weak self] in self?.keepPaused($0) }.store(in: &cancellables)
     }
     
     // MARK: - Public API
@@ -401,6 +405,7 @@ class DownloadManager: ObservableObject {
     /// starts only one process.
     func resumeDownload(_ download: Download) {
         if let job = download.queueJobId { return queueAction("resume", job) }
+        if download.linkSecretRemoved { return needsLinkFor = download.filename }
         DispatchQueue.main.async {
             guard let index = self.downloads.firstIndex(where: { $0.id == download.id }),
                   self.downloads[index].canResume else { return }
@@ -1178,6 +1183,9 @@ class DownloadManager: ObservableObject {
         (process.standardError as? Pipe)?.fileHandleForReading.readabilityHandler = nil
     }
 
+    /// Until it ended: a paused one still writes for a moment.
+    func hasProcess(_ id: UUID) -> Bool { processes[id] != nil }
+
     /// Main queue only. `process` must be the download's current process.
     private func cleanupProcess(downloadId: UUID, process: Process) {
         Self.detachPipes(of: process)
@@ -1189,6 +1197,7 @@ class DownloadManager: ObservableObject {
 
     /// Main queue only. Success or failure is decided by the exit code.
     private func finalizeDownload(downloadId: UUID, exitCode: Int32) {
+        defer { keepPaused(downloads) }
         let stderrError = lastStderrError.removeValue(forKey: downloadId)
         guard let index = downloads.firstIndex(where: { $0.id == downloadId }) else { return }
         let status = downloads[index].status
@@ -1327,12 +1336,27 @@ struct Download: Identifiable {
     /// secrets. Only in memory.
     var wholeURL: String?
     var engineURL: String?           // from `started` events, without secrets
-    var linkSecretRemoved = false    // the queue no longer has the whole link
+    var linkSecretRemoved = false    // the queue, or the saved list, no longer has the whole link
+    var keepsWholeLink = false       // the list had it whole, with `hidingIsInDoubt`
+    var cameBackCut = false          // the saved list had no password or secret of its link
 
     /// For the screen; `url` may have a user, a password and other secrets.
     var shownURL: String {
         if queueJobId != nil { return UrlPattern.shown(url) }
         return engineURL ?? LinkSecrets.shown(url)
+    }
+
+    /// Stays in the saved list until the person removes it or it downloads.
+    var asksForLink: Bool { cameBackCut && status == .failed }
+
+    /// What is saved of a link with a secret (`?token=...`); nil without one.
+    /// Only the engine knows the names: until it gave its form, any query counts.
+    var withoutLinkSecret: String? {
+        if linkSecretRemoved { return url }
+        guard LinkSecrets.areHidden, !keepsWholeLink else { return nil }
+        if let engineURL { return engineURL.contains("***") ? engineURL : nil }
+        let shown = LinkSecrets.shown(url)
+        return shown == UrlPattern.shown(url) ? nil : shown
     }
 
     var copiesWithoutSecret: Bool { wholeURL == nil && queueJobId != nil && url.contains("***") }

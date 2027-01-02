@@ -13,7 +13,7 @@ enum QuitChoice { case goOn, pause, cancel }
 /// What the person sees when quitting; tests answer in their place.
 protocol QuitPrompts {
     /// `queued` downloads can go on without the app; `own` run in it, and
-    /// `signIn` of those have a user or password, which is not kept.
+    /// `signIn` of those have a password or a secret, which is not kept.
     func ask(queued: Int, own: Int, signIn: Int) -> QuitChoice
     /// Waits until `left` is 0, showing it if that takes long. False when the
     /// person changes their mind about quitting.
@@ -113,8 +113,12 @@ struct QuitAlerts: QuitPrompts {
 
     static func text(queued: Int, own: Int, signIn: Int) -> String {
         let text = text(queued: queued, own: own)
-        guard signIn > 0 else { return text }
-        return text + "\n\nKGet does not keep sign-in details: "
+        return text + notKept(signIn)
+    }
+
+    static func notKept(_ signIn: Int) -> String {
+        guard signIn > 0 else { return "" }
+        return "\n\nFor your safety, KGet does not keep passwords or the secrets of links: "
             + (signIn == 1 ? "one download needs its link" : "\(signIn) downloads need their links") + " added again."
     }
 
