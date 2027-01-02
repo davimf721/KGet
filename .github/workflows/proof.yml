@@ -1,0 +1,51 @@
+# Temporary: what run-with-limit.ps1 does at the limit, with the published 1.9.1.
+name: Proof of the time limit
+on:
+  push:
+    branches: [ci-update-hang]
+permissions:
+  contents: read
+jobs:
+  limit:
+    name: limit ${{ matrix.name }}
+    runs-on: windows-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: update-25, script: test-windows-update.ps1, seconds: 25 }
+          - { name: update-60, script: test-windows-update.ps1, seconds: 60 }
+          - { name: installer-6, script: test-windows-installer.ps1, seconds: 6 }
+          - { name: installer-full, script: test-windows-installer.ps1, seconds: 360 }
+    steps:
+      - uses: actions/checkout@v7
+      - name: Files of 1.9.1
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release download v1.9.1 -p 'kget-1.9.1-windows-x64.exe' -p 'KGet-1.9.1-windows-x64.msi'
+      - name: Run
+        id: run
+        continue-on-error: true
+        timeout-minutes: 8
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          $logs = "$env:RUNNER_TEMP/update-logs"
+          if ('${{ matrix.script }}' -like '*update*') { $a = '-OldVersion', '1.9.1', '-Kget', 'kget-1.9.1-windows-x64.exe', '-Msi', 'KGet-1.9.1-windows-x64.msi', '-LogDir', $logs }
+          else { $a = '-Msi', 'KGet-1.9.1-windows-x64.msi', '-Version', '1.9.1', '-LogDir', $logs }
+          ./scripts/run-with-limit.ps1 -Seconds ${{ matrix.seconds }} -LogDir $logs -Script scripts/${{ matrix.script }} -Arguments $a
+      - name: What is left
+        shell: pwsh
+        run: |
+          Write-Host "PROOF ${{ matrix.name }} outcome ${{ steps.run.outcome }}"
+          Get-Process kget, kget-gui, msiexec, python -ErrorAction SilentlyContinue | Format-Table Id, Name, StartTime | Out-Host
+          Get-ChildItem "$env:RUNNER_TEMP/update-logs" | ForEach-Object { "PROOF $($_.Length) $($_.Name)" }
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: proof-${{ matrix.name }}
+          path: ${{ runner.temp }}/update-logs
+          retention-days: 2
