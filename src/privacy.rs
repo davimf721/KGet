@@ -175,9 +175,16 @@ pub fn follow_config() {
 /// It is about links that are already on disk. New ones follow
 /// [`hide_link_secrets`].
 pub fn may_clean_links() -> bool {
-    hide_link_secrets()
-        && crate::Config::saved_hide_link_secrets() == Some(true)
-        && setting_in_doubt().is_none()
+    hide_link_secrets() && crate::Config::saved_hide_link_secrets() == Some(true) && setting_sure()
+}
+
+/// Whether what `config.json` says about hiding the secrets of links is
+/// surely what the user wants: the file is not there, or it was read whole
+/// and no name in it [looks like the setting written wrong](setting_in_doubt).
+/// Not sure: a file that cannot be read, or a value that is not `true` or
+/// `false`.
+pub(crate) fn setting_sure() -> bool {
+    crate::Config::saved_hide_link_secrets().is_some() && setting_in_doubt().is_none()
 }
 
 /// The name in `config.json` that looks like `privacy.hide_link_secrets`
@@ -231,7 +238,8 @@ pub fn clean_text_file(path: &Path) {
 
 /// Whether `url` is a link KGet saved or showed without a secret of its
 /// query, so that it cannot be downloaded. A fragment (`#...`) is not sent to
-/// the server and does not count.
+/// the server and does not count; the one of a link inside a parameter is
+/// part of that parameter, and does.
 ///
 /// ```rust
 /// use kget::privacy::link_secret_removed;
@@ -239,23 +247,30 @@ pub fn clean_text_file(path: &Path) {
 /// assert!(link_secret_removed("https://example.com/a.zip?token=***&v=2"));
 /// assert!(!link_secret_removed("https://example.com/a.zip?token=abc"));
 /// assert!(!link_secret_removed("https://example.com/find?q=***"));
+/// assert!(!link_secret_removed("https://example.com/a.zip#token=***"));
+/// assert!(link_secret_removed("https://example.com/go?to=https%3A%2F%2Fh%2Fa%23token%3D***"));
 /// ```
 pub fn link_secret_removed(url: &str) -> bool {
     lost(url, 0)
 }
 
 fn lost(url: &str, depth: usize) -> bool {
-    let link = url.split('#').next().unwrap_or(url);
-    let Some((_, query)) = link.split_once('?') else {
-        return false;
+    let (link, fragment) = match url.split_once('#') {
+        Some((link, fragment)) => (link, Some(fragment)),
+        None => (url, None),
     };
-    query.split(['&', ';']).any(|pair| {
-        let Some((name, value)) = pair.split_once('=') else {
-            return false;
-        };
-        value == HIDDEN && is_secret_name(name)
-            || value == HIDDEN_JWT
-            || nested(value, depth).is_some_and(|link| lost(&link, depth + 1))
+    let query = link.split_once('?').map(|(_, query)| query);
+    // What [`mask`] hides, less the fragment of the link itself.
+    let sent = [query, fragment.filter(|_| depth > 0)];
+    sent.into_iter().flatten().any(|pairs| {
+        pairs.split(['&', ';']).any(|pair| {
+            let Some((name, value)) = pair.split_once('=') else {
+                return false;
+            };
+            value == HIDDEN && is_secret_name(name)
+                || value == HIDDEN_JWT
+                || nested(value, depth).is_some_and(|link| lost(&link, depth + 1))
+        })
     })
 }
 
@@ -505,6 +520,62 @@ fn saved_mark_key(path: &Path) -> std::io::Result<MarkKey> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What is hidden and what is counted as removed are the same thing:
+    /// a link is told to be without a secret exactly when something that is
+    /// sent to the server was hidden in it.
+    #[test]
+    fn a_link_is_counted_as_without_its_secret_when_one_was_hidden() {
+        // Short, as the other tests have it: scanners take a whole one for a
+        // real secret.
+        let jwt = "eyJhbGci.eyJzdWIi.c2ln";
+        let links = [
+            "https://h/a.zip".to_string(),
+            "https://h/a?page=2&id=5f3e".to_string(),
+            "https://h/a?token=s&file=a.zip".to_string(),
+            "https://me:pw@h/a?v=1".to_string(),
+            "https://me:pw@h/a?sig=s".to_string(),
+            format!("https://h/a?t={jwt}&n=1"),
+            // The fragment of the link itself is not sent.
+            "https://h/a#access_token=s&x=1".to_string(),
+            "https://h/a?v=1#token=s".to_string(),
+            "https://h/a?token=s#token=t".to_string(),
+            format!("https://h/a#t={jwt}"),
+            // A link in a parameter: its query and its fragment are sent.
+            "https://h/a?next=%2Fd%3Ftoken%3Ds&v=1".to_string(),
+            "https://h/go?to=https%3A%2F%2Fi%2Fb%23token%3Ds".to_string(),
+            "https://h/go?to=https%3A%2F%2Fi%2Fb%3Fv%3D1%23sig%3Ds&n=1".to_string(),
+            "https://h/go?to=%2Fd%23access_token%3Ds".to_string(),
+            format!("https://h/go?to=https%3A%2F%2Fi%2Fb%23t%3D{jwt}"),
+            "https://h/go?to=https%3A%2F%2Fi%2Fb%23top".to_string(),
+            "https://h/go?to=https%3A%2F%2Fi%2Fb%23page%3D2".to_string(),
+            // Written without the escapes, `#` ends the link itself.
+            "https://h/go?to=https://i/b#token=s".to_string(),
+            // A link in a link in a link.
+            "https://h/go?a=https%3A%2F%2Fi%2Fb%3Fc%3Dhttps%253A%252F%252Fj%252Fd%2523key%253Ds"
+                .to_string(),
+            "magnet:?xt=urn:btih:abc&tr=https%3A%2F%2Ft%2Fa%23passkey%3Ds&dn=x".to_string(),
+            "magnet:?xt=urn:btih:abc&tr=https%3A%2F%2Ft%2Fa%3Fpasskey%3Ds&dn=x".to_string(),
+        ];
+        let sent = |link: &str| link.split('#').next().unwrap_or_default().to_string();
+        let mut removed = 0;
+        for link in &links {
+            let whole = crate::queue::strip_userinfo(link);
+            let saved = crate::queue::redact_url(link);
+            assert_eq!(saved, mask_link(&whole), "{link}");
+            let hidden = sent(&saved) != sent(&whole);
+            assert_eq!(link_secret_removed(&saved), hidden, "{link} -> {saved}");
+            assert!(!link_secret_removed(link), "{link}");
+            assert_eq!(mask_link(&saved), saved, "twice: {link}");
+            removed += usize::from(hidden);
+        }
+        assert_eq!(removed, 12, "of {}", links.len());
+        // The case that was not counted: the secret after the `#` of a link
+        // in a parameter.
+        let saved = mask_link("https://h/go?to=https%3A%2F%2Fi%2Fb%23token%3Ds");
+        assert_eq!(saved, "https://h/go?to=https%3A%2F%2Fi%2Fb%23token%3D***");
+        assert!(link_secret_removed(&saved));
+    }
 
     #[test]
     fn the_secrets_of_a_query_are_hidden_and_the_rest_stays() {

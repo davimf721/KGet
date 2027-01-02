@@ -615,7 +615,11 @@ fn every_jsonl_event_keeps_its_fields() {
         whole_type::<ConfigEvent>(&c, name, &tagged(&c, "event", name, shape));
     }
     for (name, shape) in c.map("privacy_events") {
-        whole_type::<PrivacyEvent>(&c, name, &tagged(&c, "event", name, shape));
+        // `setting_sure` is added by `kget config privacy --json`, which
+        // prints the line: the event of the library does not have it.
+        let mut shape = shape.clone();
+        shape.as_object_mut().unwrap().remove("setting_sure");
+        whole_type::<PrivacyEvent>(&c, name, &tagged(&c, "event", name, &shape));
     }
 }
 
@@ -993,6 +997,7 @@ fn the_command_line_prints_events_of_the_contract() {
     assert_eq!(events[0]["daemon"], "not_running", "{events:#?}");
     let events = dirs.lines(&c, &["config", "privacy", "--json"], &mut seen);
     assert_eq!(events[0]["hide_link_secrets"], true, "{events:#?}");
+    assert_eq!(events[0]["setting_sure"], true, "{events:#?}");
 
     let zip = zip.to_str().unwrap();
     let not_zip = dirs.downloads.join("list.txt");
