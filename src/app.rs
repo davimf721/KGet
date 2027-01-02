@@ -496,7 +496,15 @@ struct Tracked {
     /// may be another one (its queue deleted, another config dir) whose ids
     /// start again at 1: the same id is then a different download.
     identity: (String, Option<String>),
+    /// This run was refused: another download is writing to its file.
+    in_use: bool,
 }
+
+/// What a card says first of a file that another download is writing to. The
+/// engine's own text, with the path and the process, comes after an empty line.
+/// Not "after it finishes": Retry would replace the complete file.
+const IN_USE: &str = "Another download is already saving this file. Nothing was changed. \
+                      Try again only if it stops before the end.";
 
 /// The daemon does not know the method: `DaemonSource` turns an
 /// [`RpcError`](crate::daemon::protocol::RpcError) into its `Display`,
@@ -633,6 +641,7 @@ impl Worker {
                 saved: info.path.clone(),
                 remove_when_done: false,
                 identity: identity(&info.job),
+                in_use: false,
             },
         );
         self.by_gui.insert(gui_id, info.id);
@@ -726,6 +735,7 @@ impl Worker {
                                 saved: None,
                                 remove_when_done: false,
                                 identity,
+                                in_use: false,
                             },
                         );
                         self.by_gui.insert(id, job_id);
@@ -1048,6 +1058,11 @@ fn translate(
                 {
                     Some(WorkerToGuiMessage::LoginRequired { id })
                 }
+                // Also before that state, which has only the text.
+                JsonEvent::Error { code, .. } => {
+                    tracked.in_use = code == "destination_in_use";
+                    None
+                }
                 _ => None,
             };
             (message, false)
@@ -1067,6 +1082,7 @@ fn translate(
             DownloadState::Running => {
                 // Of the run before.
                 tracked.saved = None;
+                tracked.in_use = false;
                 (Some(WorkerToGuiMessage::Started { id }), false)
             }
             DownloadState::Verifying => (
@@ -1084,13 +1100,13 @@ fn translate(
                     .unwrap_or_else(|| tracked.output_path.clone());
                 (Some(WorkerToGuiMessage::Completed { id, path }), true)
             }
-            DownloadState::Failed => (
-                Some(WorkerToGuiMessage::Error {
-                    id,
-                    message: error.unwrap_or_else(|| "Download failed".into()),
-                }),
-                true,
-            ),
+            DownloadState::Failed => {
+                let mut message = error.unwrap_or_else(|| "Download failed".into());
+                if tracked.in_use {
+                    message = format!("{IN_USE}\n\n{message}");
+                }
+                (Some(WorkerToGuiMessage::Error { id, message }), true)
+            }
             DownloadState::Paused => (Some(WorkerToGuiMessage::Paused { id }), true),
             DownloadState::Cancelled => (Some(WorkerToGuiMessage::Cancelled { id }), true),
         },
@@ -1112,6 +1128,7 @@ mod tests {
                 "https://example.com/a.iso".into(),
                 Some("/tmp/a.iso".into()),
             ),
+            in_use: false,
         }
     }
 
@@ -1253,6 +1270,39 @@ mod tests {
         assert!(m.is_none());
         assert!(!wants_login(Protocol::Torrent, "http_401"));
         assert!(!wants_login(Protocol::Ftp, "http_401"));
+    }
+
+    /// Told by the code of the event, never by its text.
+    #[test]
+    fn a_file_that_another_download_saves_is_explained_first() {
+        let mut job = tracked();
+        let error = |code: &str| JobEvent::Download {
+            id: 1,
+            event: JsonEvent::Error {
+                code: code.into(),
+                message: "long text".into(),
+                retryable: false,
+            },
+        };
+        let mut failed = |code: &str| {
+            translate(|_| None, &mut job, state(DownloadState::Running));
+            assert!(translate(|_| None, &mut job, error(code)).0.is_none());
+            let end = JobEvent::State {
+                id: 1,
+                state: DownloadState::Failed,
+                error: Some("long text".into()),
+            };
+            match translate(|_| None, &mut job, end) {
+                (Some(WorkerToGuiMessage::Error { message, .. }), true) => message,
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(
+            failed("destination_in_use"),
+            format!("{IN_USE}\n\nlong text")
+        );
+        // The next run failed for another reason.
+        assert_eq!(failed("error"), "long text");
     }
 
     #[test]

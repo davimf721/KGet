@@ -263,6 +263,46 @@ final class DaemonQueueTests: KGetTestCase {
         XCTAssertTrue(waitUntil { self.manager.downloads.isEmpty })
     }
 
+    /// Another program writes to the file: its lock is held here.
+    func testAFileThatAnotherDownloadSavesIsExplainedAndLeftAlone() throws {
+        try useRealDaemon()
+        connect()
+        // The queue refuses this folder, so the download runs in the app.
+        for (place, inQueue) in [(dir.appendingPathComponent("dl"), true), (try newFolder("own"), false)] {
+            let name = "slow.bin", part = place.appendingPathComponent(name + ".part")
+            try Data("theirs".utf8).write(to: part)
+            let lock = open(place.path + "/.\(name).kget-lock", O_CREAT | O_RDWR | O_CLOEXEC, 0o644)
+            XCTAssertEqual(flock(lock, LOCK_EX | LOCK_NB), 0)
+            XCTAssertEqual(Darwin.write(lock, "4242", 4), 4)
+
+            XCTAssertTrue(manager.startDownload(url: "http://127.0.0.1:\(port)/\(name)", outputPath: place.path, advanced: false))
+            XCTAssertTrue(waitUntil { self.row(name)?.status == .failed }, "\(String(describing: row(name)))")
+            XCTAssertEqual(row(name)?.queueJobId != nil, inQueue)
+            XCTAssertEqual(row(name)?.shownError,
+                           "Another download is already saving this file. Nothing was changed. Try again only if it stops before the end.")
+            XCTAssertEqual(row(name)?.error?.contains("4242"), true, "the whole text, for Copy Error")
+            _ = waitUntil(1) { self.row(name)?.status != .failed }
+            XCTAssertEqual(row(name)?.status, .failed, "does not try again by itself")
+
+            manager.deleteDownload(row(name)!, deleteFile: true)
+            XCTAssertTrue(waitUntil { self.row(name) == nil })
+            XCTAssertEqual(try String(contentsOf: part, encoding: .utf8), "theirs")
+            XCTAssertNil(manager.fileNotice)
+
+            // Refused again; the other one stopped; Retry downloads it.
+            XCTAssertTrue(manager.startDownload(url: "http://127.0.0.1:\(port)/\(name)", outputPath: place.path, advanced: false))
+            XCTAssertTrue(waitUntil { self.row(name)?.status == .failed })
+            close(lock)
+            try FileManager.default.removeItem(at: part)
+            manager.retryDownload(row(name)!)
+            XCTAssertTrue(waitUntil { self.row(name)?.status == .completed }, "\(String(describing: row(name)))")
+            XCTAssertNil(row(name)?.shownError)
+            XCTAssertEqual(try Data(contentsOf: place.appendingPathComponent(name)).count, 1 << 20)
+            manager.deleteDownload(row(name)!)
+            XCTAssertTrue(waitUntil { self.row(name) == nil })
+        }
+    }
+
     func testConnectsAgainAfterADisconnectWhileStarting() throws {
         try useRealDaemon()
         manager.startQueue()
