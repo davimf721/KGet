@@ -250,6 +250,30 @@ async fn a_wrong_checksum_changes_nothing() {
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
 }
 
+/// `retryable` of the `error` event: whether the same may work later.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn says_whether_trying_again_may_work() {
+    for (status, retryable) in [(503, true), (429, true), (404, false)] {
+        let server = MockServer::start().await;
+        // The first one mounted answers.
+        Mock::given(method("GET"))
+            .and(path(format!("/dl/{}", host_asset("99.0.0"))))
+            .respond_with(ResponseTemplate::new(status))
+            .mount(&server)
+            .await;
+        fake_release(&server, &sha256(NEW)).await;
+        let (_dir, exe) = standalone();
+        let out = update(&server, &exe, &["--jsonl", "--yes"]);
+        assert!(!out.status.success(), "{}", text(&out));
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        let last: Value = serde_json::from_str(stdout.lines().last().unwrap()).unwrap();
+        assert_eq!(last["event"], "error", "{stdout}");
+        assert_eq!(last["code"], "update_failed", "{stdout}");
+        assert_eq!(last["retryable"], retryable, "HTTP {status}: {stdout}");
+        assert_eq!(std::fs::read(&exe).unwrap(), b"old kget");
+    }
+}
+
 /// KGE-122: without a terminal nobody can confirm, so the binary stays.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_standalone_binary_needs_yes_without_a_terminal() {

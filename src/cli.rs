@@ -685,6 +685,7 @@ pub fn self_update_with(config: &Config, jsonl: bool, check_only: bool, yes: boo
         }
         Ok(Outcome::Manual(m)) => error("update_manual", m, false),
         Err(su::NotUpdated::InUse(message)) => error(su::IN_USE, message, true),
+        Err(su::NotUpdated::TryAgain(e)) => error("update_failed", e.to_string(), true),
         Err(su::NotUpdated::Failed(e)) => error("update_failed", e.to_string(), false),
     }
 }

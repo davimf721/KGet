@@ -35,7 +35,7 @@
 //! app ready while the old one is open and swaps them after it quits.
 
 use crate::config::ProxyConfig;
-use crate::update::{LatestRelease, ReleaseAsset};
+use crate::update::{LatestRelease, ReleaseAsset, UpdateError};
 use sha2::{Digest, Sha256};
 use std::fmt;
 use std::io::{Read, Write};
@@ -632,7 +632,20 @@ struct Pace {
 pub(crate) enum NotUpdated {
     /// Another `kget` of the installation is open ([`others_open`])
     InUse(String),
+    /// A download failed in a way that may not happen again
+    TryAgain(UpdateFailed),
     Failed(UpdateFailed),
+}
+
+impl From<UpdateError> for NotUpdated {
+    fn from(e: UpdateError) -> Self {
+        let failed = UpdateFailed(e.message);
+        if e.retryable {
+            Self::TryAgain(failed)
+        } else {
+            Self::Failed(failed)
+        }
+    }
 }
 
 impl From<UpdateFailed> for NotUpdated {
@@ -879,7 +892,7 @@ pub fn execute(
 ) -> Result<Outcome, UpdateFailed> {
     execute_steps(steps, release, proxy, jsonl, status).map_err(|e| match e {
         NotUpdated::InUse(message) => UpdateFailed(message),
-        NotUpdated::Failed(e) => e,
+        NotUpdated::TryAgain(e) | NotUpdated::Failed(e) => e,
     })
 }
 
@@ -910,7 +923,7 @@ pub(crate) fn execute_steps(
         .is_ok_and(|p| !crate::native_host::open_hosts(&p.runtime_dir).is_empty());
     let mut outcome = Outcome::Updated;
     let sums = std::cell::OnceCell::new();
-    let fetch = |asset: &str, dir: &Path| -> Result<tempfile::NamedTempFile, UpdateFailed> {
+    let fetch = |asset: &str, dir: &Path| -> Result<tempfile::NamedTempFile, NotUpdated> {
         if sums.get().is_none() {
             let _ = sums.set(release_sums(release, proxy, custom_server)?);
         }
@@ -946,7 +959,11 @@ pub(crate) fn execute_steps(
             let dir = target
                 .parent()
                 .ok_or_else(|| UpdateFailed(format!("{} has no folder", target.display())))?;
-            fetched.insert(i, fetch(asset, dir).map_err(|e| writable_hint(e, dir))?);
+            let file = fetch(asset, dir).map_err(|e| match e {
+                NotUpdated::Failed(e) => NotUpdated::Failed(writable_hint(e, dir)),
+                e => e,
+            })?;
+            fetched.insert(i, file);
         }
     }
     for (i, step) in steps.iter().enumerate() {
@@ -1136,10 +1153,10 @@ fn release_sums(
     release: &LatestRelease,
     proxy: &ProxyConfig,
     custom_server: bool,
-) -> Result<Vec<(String, String)>, UpdateFailed> {
+) -> Result<Vec<(String, String)>, UpdateError> {
     let name = format!("SHA256SUMS-{}.txt", release.info.latest);
-    let url = asset_url(release, &name, custom_server)?;
-    Ok(parse_sums(&download_text(&url, proxy)?))
+    let url = asset_url(release, &name, custom_server).map_err(|e| UpdateError::fatal(e.0))?;
+    Ok(parse_sums(&download_text(SLOWEST, &url, proxy)?))
 }
 
 fn expected_sum<'a>(sums: &'a [(String, String)], asset: &str) -> Result<&'a str, UpdateFailed> {
@@ -1178,13 +1195,14 @@ pub(crate) fn fetch_release_file(
     let custom_server = std::env::var_os(crate::system_open::TEST_ENV).is_some()
         && std::env::var_os(crate::update::UPDATE_URL_ENV).is_some_and(|v| !v.is_empty());
     let other = FetchFailed::Other;
-    let sums = release_sums(release, proxy, custom_server).map_err(other)?;
+    let download = |e: UpdateError| other(UpdateFailed(e.message));
+    let sums = release_sums(release, proxy, custom_server).map_err(download)?;
     let sha256 = expected_sum(&sums, asset).map_err(other)?.to_string();
     let url = asset_url(release, asset, custom_server).map_err(other)?;
     if !go_on() {
         return Err(other(UpdateFailed("the update was cancelled".into())));
     }
-    let file = download_to(&url, dir, proxy, progress).map_err(other)?;
+    let file = download_to(&url, dir, proxy, progress).map_err(download)?;
     checking();
     check_sum(file.path(), asset, &sha256).map_err(FetchFailed::Checksum)?;
     Ok(Fetched { file, sha256 })
@@ -1284,27 +1302,71 @@ fn client(proxy: &ProxyConfig) -> Result<reqwest::blocking::Client, UpdateFailed
     crate::http::build_client(proxy, &opts).map_err(|e| UpdateFailed(e.to_string()))
 }
 
-fn get(url: &str, proxy: &ProxyConfig) -> Result<reqwest::blocking::Response, UpdateFailed> {
-    let resp = client(proxy)?
+fn get(url: &str, proxy: &ProxyConfig) -> Result<reqwest::blocking::Response, UpdateError> {
+    let resp = client(proxy)
+        .map_err(|e| UpdateError::fatal(e.0))?
         .get(url)
         .send()
-        .map_err(|e| UpdateFailed(format!("cannot download {url}: {e}")))?;
+        .map_err(|e| UpdateError::retry(format!("cannot download {url}: {e}")))?;
     if !resp.status().is_success() {
-        return fail(format!(
-            "cannot download {url}: HTTP {}",
-            resp.status().as_u16()
-        ));
+        let status = resp.status().as_u16();
+        return Err(UpdateError {
+            message: format!("cannot download {url}: HTTP {status}"),
+            retryable: matches!(status, 408 | 429 | 500..=599),
+        });
     }
     Ok(resp)
 }
 
-fn download_text(url: &str, proxy: &ProxyConfig) -> Result<String, UpdateFailed> {
-    let mut text = String::new();
-    get(url, proxy)?
-        .take(1 << 20)
-        .read_to_string(&mut text)
-        .map_err(|e| UpdateFailed(format!("cannot read {url}: {e}")))?;
-    Ok(text)
+/// Gives what `resp` sends to `take`, which may stop it with an error. One
+/// slower than `slowest` fails.
+fn read_all(
+    slowest: Pace,
+    url: &str,
+    mut resp: reqwest::blocking::Response,
+    take: &mut dyn FnMut(&[u8]) -> Result<(), UpdateError>,
+) -> Result<(), UpdateError> {
+    let mut buffer = vec![0; 64 * 1024];
+    let (mut since, mut bytes) = (std::time::Instant::now(), 0);
+    loop {
+        let n = match resp.read(&mut buffer) {
+            Ok(0) => return Ok(()),
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            // What reqwest says of it ("error decoding response body") does
+            // not help anyone.
+            Err(_) => {
+                return Err(UpdateError::retry(format!(
+                    "cannot download {url}: the download stopped before the end; try again later"
+                )));
+            }
+        };
+        take(&buffer[..n])?;
+        bytes += n as u64;
+        if since.elapsed() >= slowest.within {
+            if bytes < slowest.bytes {
+                return Err(UpdateError::retry(format!(
+                    "cannot download {url}: too slow, less than {} KB in {} s; try again later",
+                    slowest.bytes / 1024,
+                    slowest.within.as_secs()
+                )));
+            }
+            (since, bytes) = (std::time::Instant::now(), 0);
+        }
+    }
+}
+
+/// A short text: [`SLOWEST`] gives it a minute in all.
+fn download_text(slowest: Pace, url: &str, proxy: &ProxyConfig) -> Result<String, UpdateError> {
+    let mut text = Vec::new();
+    read_all(slowest, url, get(url, proxy)?, &mut |part| {
+        text.extend_from_slice(part);
+        if text.len() > 1 << 20 {
+            return Err(UpdateError::fatal(format!("{url} is too long")));
+        }
+        Ok(())
+    })?;
+    String::from_utf8(text).map_err(|e| UpdateError::fatal(format!("cannot read {url}: {e}")))
 }
 
 /// Download `url` into a new temporary file in `dir`. `progress` gets the
@@ -1315,7 +1377,7 @@ fn download_to(
     dir: &Path,
     proxy: &ProxyConfig,
     progress: &mut dyn FnMut(u64, Option<u64>) -> bool,
-) -> Result<tempfile::NamedTempFile, UpdateFailed> {
+) -> Result<tempfile::NamedTempFile, UpdateError> {
     download_at(SLOWEST, url, dir, proxy, progress)
 }
 
@@ -1326,43 +1388,25 @@ fn download_at(
     dir: &Path,
     proxy: &ProxyConfig,
     progress: &mut dyn FnMut(u64, Option<u64>) -> bool,
-) -> Result<tempfile::NamedTempFile, UpdateFailed> {
+) -> Result<tempfile::NamedTempFile, UpdateError> {
     let mut file = tempfile::Builder::new()
         .prefix(".kget-update-")
         .tempfile_in(dir)
-        .map_err(|e| UpdateFailed(format!("cannot write to {}: {e}", dir.display())))?;
-    let mut resp = get(url, proxy)?;
+        .map_err(|e| UpdateError::fatal(format!("cannot write to {}: {e}", dir.display())))?;
+    let path = file.path().to_path_buf();
+    let cannot_write =
+        |e: std::io::Error| UpdateError::fatal(format!("cannot write {}: {e}", path.display()));
+    let resp = get(url, proxy)?;
     let (mut bytes, total) = (0, resp.content_length());
-    let mut buffer = vec![0; 64 * 1024];
-    let (mut since, mut before) = (std::time::Instant::now(), 0);
-    loop {
-        let n = match resp.read(&mut buffer) {
-            Ok(0) => break,
-            Ok(n) => n,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return fail(format!("cannot download {url}: {e}")),
-        };
-        file.as_file_mut()
-            .write_all(&buffer[..n])
-            .map_err(|e| UpdateFailed(format!("cannot write {}: {e}", file.path().display())))?;
-        bytes += n as u64;
+    read_all(slowest, url, resp, &mut |part| {
+        file.as_file_mut().write_all(part).map_err(cannot_write)?;
+        bytes += part.len() as u64;
         if !progress(bytes, total) {
-            return fail("the update was cancelled");
+            return Err(UpdateError::fatal("the update was cancelled"));
         }
-        if since.elapsed() >= slowest.within {
-            if bytes - before < slowest.bytes {
-                return fail(format!(
-                    "cannot download {url}: too slow, less than {} KB in {} s; try again later",
-                    slowest.bytes / 1024,
-                    slowest.within.as_secs()
-                ));
-            }
-            (since, before) = (std::time::Instant::now(), bytes);
-        }
-    }
-    file.as_file_mut()
-        .flush()
-        .map_err(|e| UpdateFailed(format!("cannot write {}: {e}", file.path().display())))?;
+        Ok(())
+    })?;
+    file.as_file_mut().flush().map_err(cannot_write)?;
     Ok(file)
 }
 
@@ -2135,23 +2179,44 @@ mod tests {
     }
 
     /// A server that sends one byte every 50 ms, `size` in all.
+    fn drips(size: usize) -> String {
+        sends(size, size)
+    }
+
+    /// [`drips`], but it says `size` and ends after `sent`.
+    fn sends(size: usize, sent: usize) -> String {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/file", server.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut client, _) = server.accept().unwrap();
+            let _ = client.read(&mut [0; 4096]);
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {size}\r\n\r\n");
+            let _ = client.write_all(head.as_bytes());
+            for _ in 0..sent {
+                std::thread::sleep(Duration::from_millis(50));
+                if client.write_all(b"x").is_err() {
+                    break;
+                }
+            }
+        });
+        url
+    }
+
+    #[test]
+    fn a_download_that_stops_midway_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let (url, proxy) = (sends(100, 3), ProxyConfig::default());
+        let stopped = download_to(&url, dir.path(), &proxy, &mut |_, _| true).unwrap_err();
+        let expected = "the download stopped before the end; try again later";
+        assert!(stopped.message.ends_with(expected), "{stopped}");
+        assert!(stopped.retryable);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
     #[test]
     fn a_download_that_only_drips_is_stopped_and_a_slow_one_is_not() {
         let download = |size: usize, slowest: Pace| {
-            let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let url = format!("http://{}/file", server.local_addr().unwrap());
-            std::thread::spawn(move || {
-                let (mut client, _) = server.accept().unwrap();
-                let _ = client.read(&mut [0; 4096]);
-                let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {size}\r\n\r\n");
-                let _ = client.write_all(head.as_bytes());
-                for _ in 0..size {
-                    std::thread::sleep(Duration::from_millis(50));
-                    if client.write_all(b"x").is_err() {
-                        break;
-                    }
-                }
-            });
+            let url = drips(size);
             let dir = tempfile::tempdir().unwrap();
             let start = std::time::Instant::now();
             let proxy = ProxyConfig::default();
@@ -2176,6 +2241,23 @@ mod tests {
         );
         assert!(took < Duration::from_secs(15), "{took:?}");
         assert_eq!(left, 0, "the part that was downloaded is removed");
+        // The list of hashes has the same rule.
+        let (url, proxy) = (drips(600), ProxyConfig::default());
+        let start = std::time::Instant::now();
+        let slow = download_text(
+            Pace {
+                bytes: 1024,
+                within,
+            },
+            &url,
+            &proxy,
+        )
+        .unwrap_err();
+        assert!(
+            slow.retryable && slow.message.contains("too slow"),
+            "{slow}"
+        );
+        assert!(start.elapsed() < Duration::from_secs(15));
         // Longer than `within`, and never below the limit.
         let (done, took, _) = download(50, Pace { bytes: 2, within });
         assert_eq!(done.unwrap(), 50);
