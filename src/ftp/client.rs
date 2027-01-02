@@ -233,6 +233,8 @@ impl FtpDownloader {
         if let Some(parent) = final_path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)?;
         }
+        // One writer for each destination, until the file has its name.
+        let _lock = crate::dest_lock::acquire(&final_path)?;
         let part = crate::download::part_path_for(&final_path);
 
         let mut offset = if self.resume {

@@ -745,12 +745,15 @@ impl AdvancedDownloader {
         {
             std::fs::create_dir_all(parent)?;
         }
+        // One writer for each destination, from before `.part` and `.kget`
+        // are looked at.
+        let lock = crate::dest_lock::acquire(Path::new(&self.output_path))?;
 
         let (client, remote) = self.probe_main()?;
 
         let Some(total_size) = remote.size.filter(|_| remote.accepts_ranges) else {
             self.log("Range requests not supported, falling back to single-threaded download");
-            return self.download_single_stream(is_iso);
+            return self.download_single_stream(is_iso, lock);
         };
 
         let part = self.part_path();
@@ -826,7 +829,7 @@ impl AdvancedDownloader {
                 self.log(&format!("{e}; restarting with a single connection"));
                 let _ = std::fs::remove_file(&part);
                 let _ = std::fs::remove_file(&state_path);
-                return self.download_single_stream(is_iso);
+                return self.download_single_stream(is_iso, lock);
             }
             if matches!(e.downcast_ref::<KgetError>(), Some(KgetError::Cancelled)) {
                 self.log("Download paused; run the same command again to resume.");
@@ -838,6 +841,7 @@ impl AdvancedDownloader {
 
         self.finish(&part, total_size, is_iso)?;
         let _ = std::fs::remove_file(&state_path);
+        drop(lock);
         Ok(())
     }
 
@@ -965,7 +969,13 @@ impl AdvancedDownloader {
     }
 
     /// Server without range support (or unknown size): one stream, still via `.part`.
-    fn download_single_stream(&self, is_iso: bool) -> Result<(), BoxError> {
+    /// Go on with one connection, under the `lock` this download has: it is
+    /// never let go on the way, so nobody else gets in.
+    fn download_single_stream(
+        &self,
+        is_iso: bool,
+        lock: crate::dest_lock::DestLock,
+    ) -> Result<(), BoxError> {
         let _ = std::fs::remove_file(self.state_path());
         let progress_cb = self.progress_callback.clone();
         let byte_cb = self.byte_progress_callback.clone();
@@ -997,12 +1007,13 @@ impl AdvancedDownloader {
                 cb(msg);
             }
         };
-        crate::download::download_to_path(
+        crate::download::download_to_path_locked(
             &self.url,
             self.proxy.clone(),
             self.optimizer.clone(),
             options,
             Some(&cb),
+            lock,
         )?;
         self.send_status("Advanced download completed successfully!");
         Ok(())

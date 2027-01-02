@@ -731,6 +731,10 @@ pub fn error_code(e: &(dyn Error + Send + Sync + 'static), cancelled: bool) -> (
         None if e.is::<crate::torrent::Stalled>() => ("torrent_stalled".into(), true),
         // The server answered with an error that is not a passing one.
         None if e.is::<crate::download::EndNotConfirmed>() => ("end_not_confirmed".into(), false),
+        // Another KGet is writing there, and will be for a while.
+        None if e.is::<crate::dest_lock::DestinationInUse>() => {
+            ("destination_in_use".into(), false)
+        }
         // The same request gets the same answer.
         None if e.is::<crate::download::RangeIgnored>() => ("error".into(), false),
         None => ("error".into(), true),
@@ -1494,6 +1498,7 @@ fn dispatch(
                 options,
                 jsonl.then_some(&status as &(dyn Fn(String) + Send + Sync)),
                 &mut on_name,
+                None,
             )?;
 
             let is_iso = path

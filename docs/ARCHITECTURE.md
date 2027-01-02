@@ -17,6 +17,7 @@ commands and events instead of reimplementing download behavior.
 | `src/builder.rs` | `DownloadBuilder` + `BatchBuilder` — fluent entry points (`kget::builder()`, `kget::batch()`); `.download()`, `.spawn()`, `.download_to_bytes()`, `.download_async()`; `BatchBuilder::download_all` runs on a rayon pool |
 | `src/runner.rs` | `run_job(DownloadJob, RunContext, Reporter)` — the dispatcher behind every frontend: protocol, resume, checksum, smart rules, history, extraction; `--batch` runs on a rayon pool (with `builder.rs`, the only direct uses of rayon) |
 | `src/place.rs` | Gives a complete `.part` its final name without covering a file that another program puts there at that moment (exclusive rename or swap of each system, and a reserved name where the disk has neither). `FinalName::save` in `runner.rs` is the only caller: every single-file engine saves through it. Only the download itself is ever called `<name>.part`, also if KGet is killed there: a file on its way out is `.kget-<id>.swap`, which the next job for that name removes or gives a visible name back |
+| `src/dest_lock.rs` | One writer for each destination: whoever is about to write to a file takes the operating system's lock on the hidden `.<name>.kget-lock` next to it, before `.part`, `.kget` or the file are touched, and a second one fails with `destination_in_use`. The lock goes with the process; the file is deleted at the end and means nothing if a kill leaves it there. Single-stream HTTP and WebDAV, turbo (so Metalink and the model downloads), FTP and SFTP take it; torrents and video do not yet. Where the lock file cannot be made, the download goes on without one |
 | `src/jobs.rs` | `JobManager` — in-process download queue with bounded concurrency, pause/resume and `JobEvent` subscribers |
 | `src/daemon/` | Background daemon: serves a `JobManager` over a local socket, persistent queue, client (see below) |
 | `src/mcp/` | MCP server for AI agents (see below) |
@@ -183,10 +184,12 @@ The `code` of `error` comes from `KgetError::code`: `network`, `io`,
 `checksum_mismatch`, `protocol`, `cancelled`, `http_<status>` (`http_404`,
 `http_401`…), `sidecar`, `auth_failed` (the FTP or SFTP server refused the
 login; HTTP and WebDAV use `http_401`), `link_secret_removed` (the link was
-saved without its secret, `?token=***`; see below) or `error`. Two codes are not of a
-`KgetError`: `torrent_stalled` (no data from any peer for the time the torrent waits) and
+saved without its secret, `?token=***`; see below) or `error`. Three codes are not of a
+`KgetError`: `torrent_stalled` (no data from any peer for the time the torrent waits),
 `end_not_confirmed` (a server that names no size answered the request after the last
-bytes with an error; the partial download is kept). New codes may be added, so
+bytes with an error; the partial download is kept) and `destination_in_use` (another
+KGet, or another download of the same one, is writing to that file; nothing was
+changed). New codes may be added, so
 treat an unknown one like `error`.
 
 `kget --via-daemon --jsonl` relays the daemon job's download events in the

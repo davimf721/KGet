@@ -1925,10 +1925,13 @@ fn a_daemon_killed_while_a_job_connects_takes_no_file_of_another_program() {
             Arc::new(AtomicBool::new(false)),
         );
         let (count, answer, sent) = (asked.clone(), open.clone(), body.clone());
+        // What the server did with each request, for the message of a failure.
+        let served = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let notes = served.clone();
         std::thread::spawn(move || {
             for mut stream in listener.incoming().flatten() {
                 count.fetch_add(1, Ordering::SeqCst);
-                let (answer, sent) = (answer.clone(), sent.clone());
+                let (answer, sent, notes) = (answer.clone(), sent.clone(), notes.clone());
                 std::thread::spawn(move || {
                     let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
                     let first = lines.next().and_then(Result::ok).unwrap_or_default();
@@ -1962,10 +1965,14 @@ fn a_daemon_killed_while_a_job_connects_takes_no_file_of_another_program() {
                          Connection: close\r\n\r\n",
                         to - from
                     );
-                    let _ = stream.write_all(head.as_bytes());
-                    if !first.starts_with("HEAD") {
-                        let _ = stream.write_all(&sent[from..to]);
-                    }
+                    let wrote = stream.write_all(head.as_bytes()).and_then(|()| {
+                        if first.starts_with("HEAD") {
+                            return Ok(());
+                        }
+                        stream.write_all(&sent[from..to])
+                    });
+                    let note = format!("{} {range:?}: {from}..{to} {wrote:?}", first.trim());
+                    notes.lock().unwrap().push(note);
                 });
             }
         });
@@ -1989,18 +1996,36 @@ fn a_daemon_killed_while_a_job_connects_takes_no_file_of_another_program() {
         std::thread::sleep(Duration::from_millis(1_100));
         daemon.child.kill().unwrap();
         drop(daemon);
-        assert_eq!(
-            std::fs::read_dir(&dirs.downloads).unwrap().count(),
-            0,
-            "{case}"
+        // No `.part`, no `.kget`, no data. The lock of the destination is
+        // all that a kill may leave: one file with that name, holding the
+        // number of the process and nothing else. It locks nothing.
+        let left: Vec<String> = std::fs::read_dir(&dirs.downloads)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            left.iter().all(|n| n == ".f.bin.kget-lock"),
+            "{case}: {left:?}"
         );
+        for name in &left {
+            let text = std::fs::read_to_string(dirs.downloads.join(name)).unwrap();
+            assert!(
+                (1..=10).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_digit()),
+                "{case}: {text:?}"
+            );
+        }
         std::fs::write(dirs.downloads.join(there), "theirs").unwrap();
 
         open.store(true, Ordering::SeqCst);
         let _daemon = Daemon::start(&dirs, &[], &[]);
         let c = client(&dirs);
         let done = wait_state(&c, id, &["completed", "failed"]);
-        assert_eq!(done["state"], "completed", "{case}: {done}");
+        assert_eq!(
+            done["state"],
+            "completed",
+            "{case}: {done}\nthe server: {:#?}",
+            served.lock().unwrap()
+        );
         let path = PathBuf::from(done["path"].as_str().unwrap());
         assert!(
             std::fs::read(&path).unwrap() == body,
@@ -2011,6 +2036,19 @@ fn a_daemon_killed_while_a_job_connects_takes_no_file_of_another_program() {
             let kept = std::fs::read(dirs.downloads.join(there)).unwrap();
             assert_eq!(kept, b"theirs", "{case}");
         }
+        // The download after the kill went on to the end, and the lock that
+        // the kill left is gone: the folder has the file of the link and
+        // the one of the other program, nothing else.
+        let end: Vec<String> = std::fs::read_dir(&dirs.downloads)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        let saved = path.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(end.contains(&saved), "{case}: {end:?}");
+        assert!(
+            end.iter().all(|n| *n == saved || n == there),
+            "{case}: {end:?}"
+        );
     }
 }
 

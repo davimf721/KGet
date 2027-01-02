@@ -103,6 +103,7 @@ pub mod config_set;
 pub mod credentials;
 pub mod daemon;
 pub mod dedupe;
+pub(crate) mod dest_lock;
 pub mod download;
 pub mod error;
 pub mod events;
