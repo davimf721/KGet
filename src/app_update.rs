@@ -1443,21 +1443,24 @@ struct Daemon {
     version: String,
 }
 
+/// `Stuck`: it took the question and gave no answer in time.
+fn ask_daemon(paths: &crate::daemon::DaemonPaths) -> Result<Daemon, NotStopped> {
+    use crate::daemon::{client::DaemonClient, transport::Endpoint};
+    let none = || NotStopped::Other("no daemon answers".into());
+    let client = DaemonClient::new(Endpoint::discover(paths).ok_or_else(none)?, paths.clone());
+    let said = client.call("version", serde_json::Value::Null)?;
+    let pid = said["pid"].as_u64().and_then(|pid| pid.try_into().ok());
+    Ok(Daemon {
+        pid: pid.ok_or_else(none)?,
+        version: said["kget"].as_str().ok_or_else(none)?.into(),
+    })
+}
+
 /// Waits up to `limit` for one that is starting.
 fn daemon_that_answers(paths: &crate::daemon::DaemonPaths, limit: Duration) -> Option<Daemon> {
-    use crate::daemon::{client::DaemonClient, transport::Endpoint};
     let start = Instant::now();
     loop {
-        let said = Endpoint::discover(paths).and_then(|endpoint| {
-            let client = DaemonClient::new(endpoint, paths.clone());
-            client.call("version", serde_json::Value::Null).ok()
-        });
-        let daemon = said.and_then(|said| {
-            Some(Daemon {
-                pid: said["pid"].as_u64()?.try_into().ok()?,
-                version: said["kget"].as_str()?.into(),
-            })
-        });
+        let daemon = ask_daemon(paths).ok();
         if daemon.is_some() || start.elapsed() >= limit {
             return daemon;
         }
@@ -1465,14 +1468,33 @@ fn daemon_that_answers(paths: &crate::daemon::DaemonPaths, limit: Duration) -> O
     }
 }
 
-/// The version of the daemon that goes on after an update to `version` if it
-/// is an old one and not surely of another installation. It is only looked at.
-/// `owned`: the files and folders that were updated.
-pub(crate) fn old_daemon(owned: &[PathBuf], version: &str) -> Option<String> {
+/// A daemon that goes on after an update.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum OldDaemon {
+    Version(String),
+    /// The process of one that does not answer, so its version is not known
+    Silent(u32),
+}
+
+/// The daemon that goes on after an update to `version` if it is an old one
+/// and not surely of another installation. It is only looked at. `owned`: the
+/// files and folders that were updated.
+pub(crate) fn old_daemon(owned: &[PathBuf], version: &str) -> Option<OldDaemon> {
     let paths = crate::daemon::DaemonPaths::resolve().ok()?;
-    let daemon = daemon_that_answers(&paths, Duration::ZERO)?;
-    let old = daemon.version != version && whose_daemon(&daemon, owned, false) != Whose::Another;
-    old.then_some(daemon.version)
+    match ask_daemon(&paths) {
+        Ok(daemon) => {
+            let old =
+                daemon.version != version && whose_daemon(&daemon, owned, false) != Whose::Another;
+            old.then_some(OldDaemon::Version(daemon.version))
+        }
+        Err(NotStopped::Stuck) => {
+            // Only what is surely a daemon of ours: the person may end it.
+            let pid = paths.read_pid()?;
+            let ours = whose_executable(&executable_of(pid)?, "", owned, false) == Whose::Ours;
+            ours.then_some(OldDaemon::Silent(pid))
+        }
+        Err(NotStopped::Other(_)) => None,
+    }
 }
 
 /// Of which installation is a daemon?

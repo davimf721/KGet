@@ -195,6 +195,48 @@ async fn an_old_daemon_that_goes_on_is_told_and_not_stopped() {
     assert!(said_of_the_daemon(&out).is_empty(), "{}", text(&out));
 }
 
+/// What is said of a daemon that does not answer: the one of the kget that is
+/// updated, or of another. Gives its process too.
+#[cfg(unix)]
+async fn said_of_a_frozen_daemon(of_another: bool) -> (Vec<String>, u32) {
+    let server = MockServer::start().await;
+    fake_release(&server, &sha256(NEW)).await;
+    let (_dir, exe) = standalone();
+    let (_other_dir, other) = standalone();
+    let owner = if of_another { &other } else { &exe };
+    std::fs::copy(common::kget().path(), owner).unwrap();
+    let config = tempfile::Builder::new().prefix("ku").tempdir().unwrap();
+    let running = daemon(owner, config.path());
+    let pid = running.0.id();
+    // SAFETY: a signal to a child of this test that was not waited for.
+    assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGSTOP) }, 0);
+    let env = [
+        ("KGET_CONFIG_DIR", config.path()),
+        ("KGET_RUNTIME_DIR", config.path()),
+    ];
+    let out = update_with(&server, &exe, &["--jsonl", "--yes"], &env);
+    assert!(out.status.success(), "{}", text(&out));
+    assert_eq!(std::fs::read(&exe).unwrap(), NEW);
+    (said_of_the_daemon(&out), pid)
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_daemon_that_does_not_answer_is_told_with_its_process() {
+    let (said, pid) = said_of_a_frozen_daemon(false).await;
+    assert_eq!(said.len(), 1, "{said:?}");
+    let process = format!("(process {pid}) does not answer");
+    assert!(said[0].contains(&process), "{said:?}");
+    assert!(said[0].contains("kget daemon stop"), "{said:?}");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_frozen_daemon_of_another_kget_is_not_told() {
+    let (said, _) = said_of_a_frozen_daemon(true).await;
+    assert!(said.is_empty(), "{said:?}");
+}
+
 fn text(o: &Output) -> String {
     format!(
         "{}{}",

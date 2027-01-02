@@ -34,6 +34,7 @@
 //! The macOS app updates itself through `app_update.rs`, which gets the new
 //! app ready while the old one is open and swaps them after it quits.
 
+use crate::app_update::OldDaemon;
 use crate::config::ProxyConfig;
 use crate::update::{LatestRelease, ReleaseAsset, UpdateError};
 use sha2::{Digest, Sha256};
@@ -1096,7 +1097,7 @@ pub(crate) fn execute_steps(
         }
     }
     let old = crate::app_update::old_daemon(&updated_files(steps), &release.info.latest);
-    if let Some(notice) = daemon_notice(old.as_deref(), &outcome, extension) {
+    if let Some(notice) = daemon_notice(old.as_ref(), &outcome, extension) {
         status(notice);
     }
     Ok(outcome)
@@ -1114,13 +1115,25 @@ fn updated_files(steps: &[Step]) -> Vec<PathBuf> {
 }
 
 /// What `kget update` says about the daemon, which it does not stop. `old`:
-/// the version of one that is running, if it is not the latest release. After
+/// one that is running, if it is not of the latest release. After
 /// [`Outcome::Started`] an installer goes on, and the browser `extension`, if it
 /// is in use, may start the old daemon again meanwhile.
-fn daemon_notice(old: Option<&str>, outcome: &Outcome, extension: bool) -> Option<String> {
+fn daemon_notice(old: Option<&OldDaemon>, outcome: &Outcome, extension: bool) -> Option<String> {
     let started = *outcome == Outcome::Started;
     let restart =
         "run kget daemon stop. It starts again when it is needed, and its downloads go on.";
+    let old = match old {
+        // `kget daemon stop` does not reach it either.
+        Some(OldDaemon::Silent(pid)) => {
+            return Some(format!(
+                "The KGet daemon that is running (process {pid}) does not answer, and may go on \
+                 in the old version until it is restarted: end that process or, if it answers \
+                 again, {restart}"
+            ));
+        }
+        Some(OldDaemon::Version(version)) => Some(version),
+        None => None,
+    };
     if let (Some(old), Outcome::Finished { .. }) = (old, outcome) {
         // The package manager may not have had the new version: then the
         // daemon is as new as `kget`.
@@ -2267,7 +2280,8 @@ mod tests {
     #[test]
     fn tells_about_a_daemon_that_goes_on_in_the_old_version() {
         let (updated, started) = (Outcome::Updated, Outcome::Started);
-        let running = daemon_notice(Some("1.0"), &updated, false).unwrap();
+        let old = OldDaemon::Version("1.0".into());
+        let running = daemon_notice(Some(&old), &updated, false).unwrap();
         assert!(running.contains("still 1.0"), "{running}");
         // Now, not once something ends.
         assert!(
@@ -2275,7 +2289,7 @@ mod tests {
             "{running}"
         );
         // With an installer, also about one that may come back.
-        for old in [Some("1.0"), None] {
+        for old in [Some(&old), None] {
             let later = daemon_notice(old, &started, true).unwrap();
             assert!(
                 later.contains("once the update ends, run kget daemon stop."),
@@ -2295,7 +2309,8 @@ mod tests {
         let brew = Outcome::Finished {
             program: "brew".into(),
         };
-        let notice = daemon_notice(Some("1.0"), &brew, true).unwrap();
+        let old = OldDaemon::Version("1.0".into());
+        let notice = daemon_notice(Some(&old), &brew, true).unwrap();
         assert!(!notice.contains("still"), "{notice}");
         assert!(
             notice.contains("If kget --version shows another"),
