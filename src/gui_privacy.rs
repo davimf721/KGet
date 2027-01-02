@@ -13,6 +13,10 @@ use super::Colors;
 pub(super) const COPY_HINT: &str = "Has *** in place of its secret, which KGet does not keep, for \
                                     your safety: the copy does not download.";
 
+/// Error of an unfinished download that was saved without the secret of its link.
+pub(super) const LINK_NEEDED: &str = "For your safety, KGet does not keep the secret of this link. \
+                                      Copy the link from the site again and paste it.";
+
 /// Why the file of a link without its secret cannot be downloaded again.
 pub(super) fn why_not_again(name: &str) -> String {
     format!(
@@ -62,6 +66,11 @@ impl Notices {
                 ctx.request_repaint();
             });
         self.counting = read.is_ok().then_some(rx);
+    }
+
+    #[cfg(test)]
+    pub fn asks_for_link(&self) -> bool {
+        self.needs_link.is_some()
     }
 
     /// `name` cannot be downloaded again without its link.

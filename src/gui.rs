@@ -1264,7 +1264,7 @@ impl DownloadItem {
         let (output_path, filename) = (self.before_saved.clone())
             .unwrap_or_else(|| (self.output_path.clone(), self.filename.clone()));
         Some(saved::SavedDownload {
-            url: saved::without_password(&self.url),
+            url: saved::without_secrets(&self.url),
             output_path,
             filename,
             is_advanced: self.is_advanced,
@@ -1274,7 +1274,7 @@ impl DownloadItem {
             torrent: self.options.torrent.clone(),
             scheduled_at: self.scheduled_at,
             state,
-            error: self.error.clone(),
+            error: self.error.as_deref().map(kget::queue::redact_urls_in_text),
             total: self.total_bytes,
             percent: (self.progress.clamp(0.0, 1.0) * 100.0).floor() as u8,
             recording,
@@ -1313,6 +1313,11 @@ impl DownloadItem {
         if let Some(r) = kept.recording {
             item.run_saved = Some((r.path, r.bytes, true));
             item.show_saved();
+        }
+        if kget::privacy::link_secret_removed(&item.url) && item.status != DownloadStatus::Cancelled
+        {
+            item.status = DownloadStatus::Failed;
+            item.error = Some(privacy::LINK_NEEDED.into());
         }
         item
     }
@@ -2506,6 +2511,11 @@ impl KGetGui {
     /// starts a new one.
     fn resume_download(&mut self, id: u64) {
         if let Some(download) = self.downloads.iter_mut().find(|d| d.id == id) {
+            // The daemon has the whole link of its own.
+            if download.local && kget::privacy::link_secret_removed(&download.url) {
+                self.link_notices.ask_for_link(&download.filename);
+                return;
+            }
             download.status = DownloadStatus::Pending;
             download.forget_saved();
             download.error = None;
@@ -4751,6 +4761,92 @@ mod tests {
         item.status = DownloadStatus::Paused;
         item.local = false;
         assert!(item.saved().is_none());
+    }
+
+    #[test]
+    fn a_link_is_kept_without_its_secret_and_comes_back_asking_for_it() {
+        let config = TestConfig::new();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(saved::FILE_NAME);
+        let on_disk = || std::fs::read_to_string(&path).unwrap();
+        let row = |url: &str, status| {
+            let mut item = DownloadItem::new(1, url.into(), "/d/a.zip".into(), true, false, None);
+            item.local = true;
+            item.status = status;
+            item
+        };
+        let token = format!("https://example.com/a.zip?token={GUI_FIXTURE}&v=2");
+
+        // A list of 1.11.0 has the whole link. It works this once, and the
+        // file is written again without the secret.
+        let mut old = row(&token, DownloadStatus::Paused).saved().unwrap();
+        old.url = token.clone();
+        saved::save(&path, &[old]).unwrap();
+        assert!(on_disk().contains(GUI_FIXTURE));
+        let mut app = AppScreen::new(&config, [1280.0, 800.0], 1.0).gui;
+        app.saved = SavedList::new(Some(path.clone()));
+        app.restore_saved();
+        assert_eq!(app.downloads[0].url, token);
+        assert_eq!(app.downloads[0].status, DownloadStatus::Paused);
+        app.persist_saved(false);
+        assert!(!on_disk().contains(GUI_FIXTURE), "{}", on_disk());
+
+        // The next time it asks for the link, and never starts without it.
+        let mut app = AppScreen::new(&config, [1280.0, 800.0], 1.0).gui;
+        app.saved = SavedList::new(Some(path.clone()));
+        app.restore_saved();
+        let id = app.downloads[0].id;
+        assert_eq!(app.downloads[0].status, DownloadStatus::Failed);
+        assert_eq!(
+            app.downloads[0].error.as_deref(),
+            Some(privacy::LINK_NEEDED)
+        );
+        app.resume_download(id);
+        assert!(app.link_notices.asks_for_link());
+        assert_eq!(app.downloads[0].status, DownloadStatus::Failed);
+
+        // Common links go on, and a secret after the # is not part of one.
+        for (url, kept) in [
+            (
+                "https://www.youtube.com/watch?v=abc",
+                "https://www.youtube.com/watch?v=abc",
+            ),
+            (
+                "https://example.com/a.zip?id=5&file=a.zip",
+                "https://example.com/a.zip?id=5&file=a.zip",
+            ),
+            (
+                "https://example.com/a.zip?v=2#token=abc",
+                "https://example.com/a.zip?v=2#token=***",
+            ),
+            (
+                "magnet:?xt=urn:btih:abc&dn=a",
+                "magnet:?xt=urn:btih:abc&dn=a",
+            ),
+        ] {
+            let saved = row(url, DownloadStatus::Downloading).saved().unwrap();
+            assert_eq!(saved.url, kept);
+            assert_eq!(
+                DownloadItem::restored(2, saved).status,
+                DownloadStatus::Paused,
+                "{url}"
+            );
+        }
+
+        // An error can hold the link too. A cancelled one stays cancelled.
+        let mut failed = row(&token, DownloadStatus::Failed);
+        failed.error = Some(format!("HTTP error 403 for {token}"));
+        let text = serde_json::to_string(&failed.saved().unwrap()).unwrap();
+        assert!(!text.contains(GUI_FIXTURE), "{text}");
+        let cancelled = row(&token, DownloadStatus::Cancelled).saved().unwrap();
+        let back = DownloadItem::restored(3, cancelled);
+        assert_eq!((back.status, back.error), (DownloadStatus::Cancelled, None));
+
+        // Turned off in the settings: the whole link, as in the history.
+        kget::privacy::set_hide_link_secrets(false);
+        let whole = row(&token, DownloadStatus::Paused).saved().unwrap();
+        kget::privacy::set_hide_link_secrets(true);
+        assert_eq!(whole.url, token);
     }
 
     #[test]
