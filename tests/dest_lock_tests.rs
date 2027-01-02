@@ -24,7 +24,8 @@ fn pattern(len: usize) -> Vec<u8> {
 
 /// A range server that sends the first half of what is asked and then only
 /// a byte now and then, until `go` is set: the download it serves is still
-/// running for as long as the test needs.
+/// running for as long as the test needs, and for two minutes at most. It
+/// counts the requests for `a.bin?second`.
 struct Slow {
     url: String,
     go: Arc<AtomicBool>,
@@ -71,7 +72,9 @@ fn answer(
             range = Some((a.parse::<usize>().unwrap_or(0), b.parse::<usize>().ok()));
         }
     }
-    requests.fetch_add(1, Ordering::SeqCst);
+    if first.contains("?second") {
+        requests.fetch_add(1, Ordering::SeqCst);
+    }
     let (start, end) = match range {
         Some((a, b)) => (
             a.min(body.len()),
@@ -104,7 +107,11 @@ fn answer(
         sent = start + (end - start) / 2;
         stream.write_all(&body[start..sent])?;
         stream.flush()?;
-        while !go.load(Ordering::SeqCst) && sent + 1 < end {
+        let begun = Instant::now();
+        while !go.load(Ordering::SeqCst)
+            && sent + 1 < end
+            && begun.elapsed() < Duration::from_secs(120)
+        {
             stream.write_all(&body[sent..sent + 1])?;
             stream.flush()?;
             sent += 1;
@@ -172,10 +179,12 @@ fn a_second_kget_on_the_same_file_is_refused_at_once() {
             || dir.path().join("a.bin.part").exists(),
             "the first one's .part",
         );
-        let asked = srv.requests.load(Ordering::SeqCst);
 
         let begun = Instant::now();
-        let refused = kget(&srv.url, &out, mode).args(second).output().unwrap();
+        // The first one asks more than once in turbo mode: the second one's
+        // requests are told apart by their link.
+        let again = format!("{}?second", srv.url);
+        let refused = kget(&again, &out, mode).args(second).output().unwrap();
         let stdout = String::from_utf8_lossy(&refused.stdout);
         assert!(!refused.status.success(), "{case}: {stdout}");
         assert!(
@@ -189,7 +198,7 @@ fn a_second_kget_on_the_same_file_is_refused_at_once() {
         assert!(stdout.contains(&who), "{case}: no {who} in {stdout}");
         assert!(!stdout.contains("\"completed\""), "{case}: {stdout}");
         assert!(begun.elapsed() < Duration::from_secs(30), "{case}");
-        assert_eq!(srv.requests.load(Ordering::SeqCst), asked, "{case}");
+        assert_eq!(srv.requests.load(Ordering::SeqCst), 0, "{case}");
         assert!(
             first.try_wait().unwrap().is_none(),
             "{case}: the first ended"
