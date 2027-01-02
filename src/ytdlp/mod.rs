@@ -480,12 +480,20 @@ pub fn parse_ytdlp_line(line: &str) -> VideoEvent {
 /// folder wrote to the same `.part`, and the first one ended well with a
 /// broken file. The link is in it as a hash alone, of the form that
 /// [`normalize_url`](crate::dedupe::normalize_url) gives.
-pub(crate) fn lock_key(output_dir: &str, url: &str) -> PathBuf {
+///
+/// The audio alone is another file, with another name: it is downloaded
+/// next to the video, and has a lock of its own. Every other quality goes to
+/// the same file.
+pub(crate) fn lock_key(output_dir: &str, url: &str, quality: &VideoQuality) -> PathBuf {
     use sha2::Digest;
     let link = crate::dedupe::normalize_url(url);
     let hash = sha2::Sha256::digest(link.as_bytes());
+    let kind = match quality {
+        VideoQuality::AudioOnly => "audio",
+        _ => "video",
+    };
     Path::new(&crate::utils::expand_tilde(output_dir))
-        .join(format!("kget-video-{}", hex::encode(&hash[..8])))
+        .join(format!("kget-{kind}-{}", hex::encode(&hash[..8])))
 }
 
 /// The line yt-dlp prints before it downloads, saying whether the video is a
@@ -556,7 +564,7 @@ where
     // Before yt-dlp is started: a second download of this link to this
     // folder ends here, and touches nothing.
     let mut lock = Some(
-        crate::dest_lock::acquire(&lock_key(&output_dir, url)).map_err(|e| {
+        crate::dest_lock::acquire(&lock_key(&output_dir, url, quality)).map_err(|e| {
             // Whole, for the message: `.` says nothing in an app.
             let folder = std::path::absolute(&output_dir);
             e.of_video(&folder.unwrap_or_else(|_| PathBuf::from(&output_dir)))
@@ -755,6 +763,8 @@ mod tests {
     /// its lock file has a hash of it, and nothing of the link.
     #[test]
     fn a_video_in_a_folder_is_locked_by_a_hash_of_its_link() {
+        let best = VideoQuality::Best;
+        let lock_key = |dir, link| lock_key(dir, link, &best);
         let key = lock_key("/d", "https://vimeo.com/123?h=abcdef");
         assert_eq!(
             key,
@@ -762,6 +772,18 @@ mod tests {
         );
         assert_ne!(key, lock_key("/d", "https://vimeo.com/124?h=abcdef"));
         assert_ne!(key, lock_key("/e", "https://vimeo.com/123?h=abcdef"));
+        // Another resolution is the same file; the audio alone is another.
+        let link = "https://vimeo.com/123?h=abcdef";
+        let of = |quality: &str| super::lock_key("/d", link, &VideoQuality::parse(quality));
+        assert_eq!(of("1080p"), key);
+        assert_eq!(of("360p"), key);
+        assert_ne!(of("audio"), key);
+        let audio = of("audio");
+        let audio = audio.file_name().unwrap().to_str().unwrap();
+        assert!(
+            audio.starts_with("kget-audio-") && audio.len() == 27,
+            "{audio}"
+        );
         assert_eq!(key.parent(), Some(Path::new("/d")));
         let lock = crate::dest_lock::lock_path_for(&key).unwrap();
         let name = lock.file_name().unwrap().to_str().unwrap();

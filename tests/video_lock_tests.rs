@@ -23,7 +23,7 @@ const WHOLE: u64 = 30 * PIECE as u64;
 /// `live` is a live stream: it says so, and records to a file with its own
 /// name. A link with `old` is read by a yt-dlp that does not say whether the
 /// video is live. Any other goes to `film.mp4`, continuing `film.mp4.part`
-/// as yt-dlp does.
+/// as yt-dlp does; asked for the audio alone, to `film.m4a`.
 const FAKE: &str = r#"
 use std::io::Write;
 use std::path::Path;
@@ -43,7 +43,14 @@ fn main() {
     if !url.contains("old") {
         println!("KGETLIVE {}", if live { "True" } else { "NA" });
     }
-    let name = if live { format!("live-{}.mp4", std::process::id()) } else { "film.mp4".to_string() };
+    let audio = args.iter().position(|a| a == "-f").is_some_and(|i| args[i + 1].starts_with("bestaudio"));
+    let name = if live {
+        format!("live-{}.mp4", std::process::id())
+    } else if audio {
+        "film.m4a".to_string()
+    } else {
+        "film.mp4".to_string()
+    };
     let part = dir.join(format!("{name}.part"));
     for _ in 0..30 {
         add(&part, &[b'v'; 1000]);
@@ -201,6 +208,39 @@ fn a_second_kget_on_the_same_video_is_refused_at_once() {
         assert_eq!(len, WHOLE, "{link}");
         assert_eq!(starts(dir), 1, "{link}");
     }
+}
+
+/// The video and its audio alone, at the same time, to the same folder: two
+/// files, and neither is refused. Another resolution is the same file as the
+/// video, and is refused.
+#[test]
+fn the_video_and_its_audio_alone_are_two_downloads() {
+    let dir = TempDir::new().unwrap();
+    let dir = dir.path();
+    let link = "https://vimeo.com/123";
+    let mut video = downloading(link, dir, |n| n == "film.mp4.part");
+
+    let smaller = kget(link, dir)
+        .args(["--quality", "360p"])
+        .output()
+        .unwrap();
+    let out = String::from_utf8_lossy(&smaller.stdout);
+    assert!(out.contains(r#""code":"destination_in_use""#), "{out}");
+    assert_eq!(starts(dir), 1);
+
+    let audio = kget(link, dir)
+        .args(["--quality", "audio"])
+        .output()
+        .unwrap();
+    let out = String::from_utf8_lossy(&audio.stdout);
+    assert!(audio.status.success(), "{out}");
+    assert!(video.wait().unwrap().success());
+
+    assert_eq!(names(dir), ["film.m4a", "film.mp4", "started"]);
+    for name in ["film.m4a", "film.mp4"] {
+        assert_eq!(std::fs::metadata(dir.join(name)).unwrap().len(), WHOLE);
+    }
+    assert_eq!(starts(dir), 2);
 }
 
 /// Two recordings of the same live stream to the same folder are two files,

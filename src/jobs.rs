@@ -2127,8 +2127,15 @@ mod tests {
             }))
             .unwrap()
         };
-        let key = crate::ytdlp::lock_key(dir.path().to_str().unwrap(), url);
+        let folder = dir.path().to_str().unwrap();
+        let key = crate::ytdlp::lock_key(folder, url, &crate::ytdlp::VideoQuality::Best);
         assert_eq!(runner::video_lock(&saved().job), Some(key.clone()));
+        // The audio alone has another lock file: the one of its job.
+        let mut audio = saved().job;
+        audio.quality = crate::ytdlp::VideoQuality::AudioOnly;
+        let audio_key = crate::ytdlp::lock_key(folder, url, &audio.quality);
+        assert_ne!(audio_key, key);
+        assert_eq!(runner::video_lock(&audio), Some(audio_key));
         assert_eq!(
             runner::video_lock(&DownloadJob::new("http://h/a.bin")),
             None

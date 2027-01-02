@@ -1757,8 +1757,10 @@ pub(crate) fn target_file(job: &DownloadJob) -> Option<PathBuf> {
 /// What a video job locks while it runs (see [`crate::ytdlp::lock_key`]);
 /// `None` for any other job.
 pub(crate) fn video_lock(job: &DownloadJob) -> Option<PathBuf> {
-    matches!(job.protocol(), Protocol::Video)
-        .then(|| crate::ytdlp::lock_key(job.output.as_deref().unwrap_or("."), &job.url))
+    matches!(job.protocol(), Protocol::Video).then(|| {
+        let folder = job.output.as_deref().unwrap_or(".");
+        crate::ytdlp::lock_key(folder, &job.url, &job.quality)
+    })
 }
 
 fn absolute(p: &str) -> PathBuf {
