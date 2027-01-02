@@ -227,7 +227,7 @@ after old links were cleaned:
 
 | Event | Fields | Meaning |
 |-------|--------|---------|
-| `privacy` | `hide_link_secrets`, `link_secrets_cleaned` | The setting, and how many saved links lost their secret and the user was not told about (0 = nothing to say). After telling, run `kget config privacy --seen <that number>` |
+| `privacy` | `hide_link_secrets`, `link_secrets_cleaned`, `setting_sure` | The setting, and how many saved links lost their secret and the user was not told about (0 = nothing to say). After telling, run `kget config privacy --seen <that number>`. `setting_sure` is false when `config.json` could not be read, or has a name that looks like the setting written wrong: the setting shown may not be what the user wants, and no saved link is cleaned until the file is corrected. `hide_link_secrets` is always the value KGet uses now: when the file could not be read that is the default, `true`, so new links are saved without their secrets. With it false the command still answers (exit 0) |
 
 ### Secrets in links
 

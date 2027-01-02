@@ -510,7 +510,10 @@ enum ConfigAction {
         /// The user was told about this many cleaned links: do not count them again
         #[arg(long = "seen", value_name = "COUNT")]
         seen: Option<u64>,
-        /// Print one JSON line
+        /// Print one JSON line: hide_link_secrets (the setting KGet uses), link_secrets_cleaned,
+        /// and setting_sure, false when config.json could not be read or has the name of the
+        /// setting written wrong (hide_link_secrets is still what KGet uses, the default when
+        /// the file could not be read, and no saved link is cleaned until it is corrected)
         #[arg(long = "json")]
         json: bool,
     },

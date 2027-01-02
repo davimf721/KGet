@@ -803,17 +803,26 @@ pub fn tell_link_secrets_cleaned() {
 /// `kget config privacy`: the setting, and how many links the user was not
 /// told about yet. `seen`: that many were told.
 pub fn privacy(seen: Option<u64>, json: bool) -> Result<(), BoxError> {
-    let hide_link_secrets = crate::Config::load_strict()?.privacy.hide_link_secrets;
+    let setting_sure = crate::privacy::setting_sure();
+    let hide_link_secrets = match crate::Config::load_strict() {
+        Ok(config) => config.privacy.hide_link_secrets,
+        // An app asks to know exactly this: it gets an answer, not an error.
+        Err(_) if json => crate::privacy::hide_link_secrets(),
+        Err(e) => return Err(e),
+    };
     if let Some(count) = seen.filter(|n| *n > 0) {
         DownloadHistory::link_secrets_cleaned_seen(count)?;
     }
     let link_secrets_cleaned = DownloadHistory::link_secrets_cleaned()?;
     if json {
-        crate::events::PrivacyEvent::Privacy {
+        let event = crate::events::PrivacyEvent::Privacy {
             hide_link_secrets,
             link_secrets_cleaned,
-        }
-        .emit();
+        };
+        // `setting_sure` is of this command, not of the event of the library.
+        let mut line: serde_json::Value = serde_json::from_str(&event.to_line())?;
+        line["setting_sure"] = setting_sure.into();
+        println!("{line}");
         return Ok(());
     }
     println!("privacy.hide_link_secrets = {hide_link_secrets}");

@@ -626,3 +626,87 @@ fn a_misspelled_setting_cleans_nothing_and_is_told() {
         assert_eq!(dirs.cleaned(), 40);
     }
 }
+
+/// `kget config privacy --json` says whether the setting was read for sure,
+/// for the apps, which do not read the text. It is the answer that decides
+/// whether old links are cleaned: they are exactly when the setting is on
+/// and sure.
+#[test]
+fn the_command_says_whether_the_setting_was_read_for_sure() {
+    let cases: [(Option<&str>, bool, bool); 9] = [
+        (None, true, true),
+        (Some("{}"), true, true),
+        (
+            Some(r#"{"privacy": {"hide_link_secrets": true}}"#),
+            true,
+            true,
+        ),
+        (
+            Some(r#"{"privacy": {"hide_link_secrets": false}}"#),
+            false,
+            true,
+        ),
+        // Not `true` or `false`, cut in the middle, empty.
+        (
+            Some(r#"{"privacy": {"hide_link_secrets": "no"}}"#),
+            true,
+            false,
+        ),
+        (Some("{\"privacy\""), true, false),
+        (Some(""), true, false),
+        // The name written wrong, or in the wrong place.
+        (
+            Some(r#"{"privacy": {"hide_link_secret": false}}"#),
+            true,
+            false,
+        ),
+        (Some(r#"{"hide_link_secrets": false}"#), true, false),
+    ];
+    for (config, hide, sure) in cases {
+        let dirs = Dirs::new();
+        dirs.old_files();
+        if let Some(config) = config {
+            dirs.config(config);
+        }
+        let out = dirs
+            .command(&["config", "privacy", "--json"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{config:?}: {out:?}");
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(text.lines().count(), 1, "{config:?}: {text}");
+        let line: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(line["v"], 1, "{config:?}");
+        assert_eq!(line["event"], "privacy", "{config:?}");
+        assert_eq!(line["hide_link_secrets"], hide, "{config:?}");
+        assert_eq!(line["setting_sure"], sure, "{config:?}");
+        // The same answer as the cleaning itself.
+        let cleaned = !dirs.with_secret().contains(&"history.db".to_string());
+        assert_eq!(cleaned, hide && sure, "{config:?}");
+        assert_eq!(
+            line["link_secrets_cleaned"].as_u64().unwrap() > 0,
+            hide && sure,
+            "{config:?}"
+        );
+    }
+}
+
+/// A `config.json` that may not be read: not sure, and an answer all the same.
+#[cfg(unix)]
+#[test]
+fn a_setting_that_may_not_be_read_is_not_sure() {
+    use std::os::unix::fs::PermissionsExt;
+    let dirs = Dirs::new();
+    dirs.config(r#"{"privacy": {"hide_link_secrets": true}}"#);
+    let file = dirs.path("c/config.json");
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read(&file).is_ok() {
+        // Root reads anything.
+        return;
+    }
+    let text = dirs.run(&["config", "privacy", "--json"]);
+    let line: Value = serde_json::from_str(&text).unwrap_or_else(|e| panic!("{e}: {text}"));
+    assert_eq!(line["setting_sure"], false, "{text}");
+    // No path of the file, and nothing else, in what an app reads.
+    assert_eq!(line.as_object().unwrap().len(), 5, "{text}");
+}
