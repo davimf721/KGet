@@ -121,12 +121,9 @@ impl Drop for Daemon {
 
 /// The daemon of `exe`, once it answers in `config`.
 fn daemon(exe: &Path, config: &Path) -> Daemon {
-    let daemon = std::process::Command::new(exe)
+    let daemon = common::isolated(exe)
         .args(["daemon", "--foreground"])
-        .env("KGET_TEST", "1")
         .env("KGET_CONFIG_DIR", config)
-        .env("KGET_KEYCHAIN", "off")
-        .env_remove("KGET_RUNTIME_DIR")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -161,7 +158,7 @@ async fn an_old_daemon_that_goes_on_is_told_and_not_stopped() {
     let server = MockServer::start().await;
     fake_release(&server, &sha256(NEW)).await;
     let (_dir, exe) = standalone();
-    std::fs::copy(env!("CARGO_BIN_EXE_kget"), &exe).unwrap();
+    std::fs::copy(common::kget().path(), &exe).unwrap();
     // A short path: on Unix a socket goes in there.
     let config = tempfile::Builder::new().prefix("ku").tempdir().unwrap();
     let env = [
@@ -183,7 +180,7 @@ async fn an_old_daemon_that_goes_on_is_told_and_not_stopped() {
 
     // The daemon of another kget is not its business.
     let (_other_dir, other) = standalone();
-    std::fs::copy(env!("CARGO_BIN_EXE_kget"), &other).unwrap();
+    std::fs::copy(common::kget().path(), &other).unwrap();
     let running = daemon(&other, config.path());
     std::fs::write(&exe, b"old kget").unwrap();
     let out = update_with(&server, &exe, &["--jsonl", "--yes"], &env);
