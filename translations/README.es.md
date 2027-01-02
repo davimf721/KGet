@@ -90,6 +90,7 @@ La imagen se actualiza cada semana.
 | Magnet / BitTorrent | *(auto-detectado)* | Cliente torrent nativo (feature `torrent-native`) |
 | Metalink `.meta4` / `.metalink` | *(auto)* o `--metalink` | Múltiples mirrors con fallback, SHA-256/512/MD5 verificado (RFC 5854) |
 | Sitios de video | `--ytdlp` o *(auto-detectado)* | YouTube, Vimeo, Twitch, TikTok, Instagram… via yt-dlp |
+| Streams HLS | *(auto-detectado)* | Listas `.m3u8` via yt-dlp; `--http` guarda el propio enlace |
 | Hugging Face | `hf://` o `huggingface.co/…` *(auto)* | Modelos, datasets, spaces; `--include`/`--exclude`, `--revision`, `--hf-cache`; SHA-256 de LFS verificado |
 | Ollama | `ollama://` *(auto)* | Descarga al directorio de modelos de Ollama (o archivos normales con `-O`); digests verificados |
 
@@ -318,7 +319,20 @@ kget --ytdlp --quality 1080p https://vimeo.com/123456
 kget --ytdlp --quality audio https://www.youtube.com/watch?v=dQw4w9WgXcQ
 
 # Calidades: best, 1080p, 720p, 480p, 360p, audio
+
+# Stream HLS (.m3u8); -O es una carpeta
+kget -H "Authorization: Bearer TOKEN" -O videos https://example.com/live/index.m3u8
+
+# Guardar el propio .m3u8, como una lista de canales de TV o radio
+kget --http -O canales.m3u8 https://example.com/channels.m3u8
 ```
+
+En los videos, `-O` es siempre una carpeta: `-O video.mp4` crea una carpeta con ese nombre. El nombre de un stream HLS
+termina con un código corto hecho a partir de su enlace, porque muchos sitios llaman `index.m3u8` a todas sus listas.
+
+yt-dlp usa el proxy de KGet y las cabeceras de `-H`. Envía esas cabeceras a todos los servidores que usa el video, excepto
+`Cookie`. No están en la línea de comandos de yt-dlp, pero en un stream en vivo yt-dlp las pone en la de ffmpeg, que otros
+programas del equipo pueden leer. Los streams en vivo solo funcionan sin proxy o con uno `http://`.
 
 yt-dlp se busca en `PATH` y después en `/opt/homebrew/bin`, `/usr/local/bin`, `/opt/local/bin` y `~/.local/bin` (así la
 app de macOS encuentra el de Homebrew cuando se abre desde el Dock). En Windows, después de `PATH` se
@@ -669,7 +683,8 @@ Ejecuta `kget --help` para la lista completa.
 | `--check-update` | Indica si hay una versión nueva de KGet (consulta GitHub, 3 s como máximo; con `--jsonl`, un evento `update`) |
 | `update [--check] [--yes]` | Actualiza KGet de la forma en que se instaló (Homebrew, Scoop, winget/.msi, cargo, .deb, AppImage, app de macOS o binario suelto), verificando el SHA256 de cada archivo; `--check` solo muestra los pasos; `--yes` reemplaza un binario suelto sin preguntar (obligatorio sin terminal o con `--jsonl`) |
 | `--ftp`, `--sftp`, `--webdav` | Fuerza FTP / SFTP / WebDAV |
-| `--ytdlp` | Enrutar por yt-dlp (auto-detectado para sitios de video) |
+| `--ytdlp` | Enrutar por yt-dlp (auto-detectado para sitios de video y enlaces `.m3u8`) |
+| `--http` | Descargar el propio enlace como archivo, sin yt-dlp (una lista de canales `.m3u8`, por ejemplo) |
 | `--quality <q>` | Calidad yt-dlp: `best`, `1080p`, `720p`, `480p`, `360p`, `audio` |
 | `--metalink` | Descargar desde manifiesto Metalink |
 | `--history` | Mostrar historial (filtros: `--status`, `--domain`, `--type`, `--protocol`, `--since`, `--until`, `--search`, `--tag`, `--sort`, `--history-limit`, `--history-offset`, `--json`) |

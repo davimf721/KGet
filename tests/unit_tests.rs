@@ -662,6 +662,8 @@ mod release_171_tests {
             ("/home/me/file.torrent", Protocol::Torrent),
             ("https://host/ubuntu.meta4", Protocol::Metalink),
             ("https://www.youtube.com/watch?v=x", Protocol::Video),
+            ("https://cdn.example.com/a/Master.M3U8?t=1", Protocol::Video),
+            ("https://example.com/f.zip?next=a.m3u8", Protocol::Http),
         ];
         for (url, want) in table {
             assert_eq!(detect(url), want, "{url}");

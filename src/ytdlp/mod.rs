@@ -32,7 +32,7 @@
 
 use std::collections::VecDeque;
 use std::error::Error;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
@@ -69,10 +69,16 @@ const VIDEO_HOSTS: &[&str] = &[
     "odysee.com/@",
 ];
 
-/// Returns `true` if the URL points to a known video platform.
+/// Returns `true` if the URL points to a known video platform or an HLS
+/// playlist (`.m3u8`).
 pub fn is_video_url(url: &str) -> bool {
     let lower = url.to_lowercase();
-    VIDEO_HOSTS.iter().any(|h| lower.contains(h))
+    VIDEO_HOSTS.iter().any(|h| lower.contains(h)) || is_hls_url(&lower)
+}
+
+fn is_hls_url(lower: &str) -> bool {
+    let path = lower.split(['?', '#']).next().unwrap_or(lower);
+    path.starts_with("http") && path.ends_with(".m3u8")
 }
 
 fn is_executable(p: &Path) -> bool {
@@ -497,6 +503,66 @@ fn live_name(now: chrono::DateTime<chrono::Local>) -> String {
     format!("%(is_live&live|)s%(fulltitle)s {stamp}:(?s)^live(?P<kget_name>.+)$")
 }
 
+/// The name of the file for `url`.
+///
+/// yt-dlp takes the title of an HLS stream from the name of its playlist,
+/// which is `index.m3u8` or `master.m3u8` on most sites. Two streams in one
+/// folder then had one name: the second was taken for the first, or continued
+/// its `.part`. A part of the link's hash keeps them apart, and the same link
+/// still continues its own download.
+fn output_template(url: &str) -> String {
+    use sha2::Digest as _;
+    if !is_hls_url(&url.to_lowercase()) {
+        return OUTPUT_TEMPLATE.to_string();
+    }
+    let hash = hex::encode(sha2::Sha256::digest(url.as_bytes()));
+    OUTPUT_TEMPLATE.replace(".%(ext)s", &format!(" [{}].%(ext)s", &hash[..8]))
+}
+
+/// Options of [`download_video_with_options`].
+///
+/// Build it with `..Default::default()`, so that fields added in future
+/// versions do not break your code.
+#[derive(Clone, Default)]
+pub struct VideoOptions {
+    /// Setting it to `true` stops yt-dlp, with the ffmpeg it started
+    pub cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// Proxy for every request of yt-dlp
+    pub proxy: crate::config::ProxyConfig,
+    /// Extra HTTP headers. yt-dlp sends them to every host that the video
+    /// uses, except `Cookie`, which stays with the host of the link.
+    pub headers: Vec<(String, String)>,
+}
+
+/// Quote `value` for a yt-dlp configuration file, which is split like a
+/// line of a POSIX shell.
+fn quoted(value: &str) -> String {
+    format!("'{}'", value.replace('\'', r#"'"'"'"#))
+}
+
+/// The options that may hold a secret, as a yt-dlp configuration. It goes to
+/// the standard input of yt-dlp: any program of the computer can read a
+/// command line. Empty when there is nothing to say.
+fn private_config(
+    proxy: Option<&url::Url>,
+    headers: &[(String, String)],
+) -> Result<String, String> {
+    let mut config = String::new();
+    if let Some(proxy) = proxy {
+        config += &format!("--proxy {}\n", quoted(proxy.as_str()));
+    }
+    for (name, value) in headers {
+        // Also what keeps a line break out of the configuration.
+        if reqwest::header::HeaderName::from_bytes(name.as_bytes()).is_err()
+            || reqwest::header::HeaderValue::from_str(value).is_err()
+        {
+            return Err(format!("The header {name:?} is not valid in HTTP"));
+        }
+        config += &format!("--add-headers {}\n", quoted(&format!("{name}:{value}")));
+    }
+    Ok(config)
+}
+
 /// Download a video URL using yt-dlp and return the path of the saved file.
 ///
 /// stdout is parsed into [`VideoEvent`]s; stderr is drained on a separate
@@ -520,6 +586,8 @@ where
 
 /// Like [`download_video`]; setting `cancel` to `true` stops yt-dlp, with
 /// the ffmpeg it started, and returns [`KgetError::Cancelled`](crate::KgetError::Cancelled).
+///
+/// It uses no proxy of KGet: see [`download_video_with_options`].
 pub fn download_video_with_cancel<F>(
     url: &str,
     output_dir: &str,
@@ -530,11 +598,40 @@ pub fn download_video_with_cancel<F>(
 where
     F: Fn(VideoEvent) + Send + Sync,
 {
+    let options = VideoOptions {
+        cancel,
+        ..Default::default()
+    };
+    download_video_with_options(url, output_dir, quality, options, on_event)
+}
+
+/// Like [`download_video`], with a proxy, extra HTTP headers and a way to
+/// stop it (then the error is [`KgetError::Cancelled`](crate::KgetError::Cancelled)).
+///
+/// The proxy and the headers are not in the command line of yt-dlp. For a live
+/// stream, yt-dlp itself puts the headers in the one of ffmpeg.
+///
+/// ffmpeg, which records live streams, only knows `http://` proxies and
+/// connects directly with any other: a live stream is an error then.
+pub fn download_video_with_options<F>(
+    url: &str,
+    output_dir: &str,
+    quality: &VideoQuality,
+    options: VideoOptions,
+    on_event: F,
+) -> Result<String, Box<dyn Error + Send + Sync>>
+where
+    F: Fn(VideoEvent) + Send + Sync,
+{
     use std::sync::atomic::Ordering;
+    let cancel = options.cancel;
+    let proxy = crate::http::proxy_url(&options.proxy)?;
+    let private = private_config(proxy.as_ref(), &options.headers)?;
+    let no_live = proxy.is_some_and(|p| p.scheme() != "http");
     let bin = ytdlp_binary().ok_or_else(ytdlp_not_found_message)?;
     let output_dir = crate::utils::expand_tilde(output_dir);
     std::fs::create_dir_all(&output_dir)?;
-    let template = Path::new(&output_dir).join(OUTPUT_TEMPLATE);
+    let template = Path::new(&output_dir).join(output_template(url));
 
     let ffmpeg = ffmpeg_binary();
     let format = if ffmpeg.is_some() {
@@ -568,10 +665,26 @@ where
             cmd.arg("--merge-output-format").arg("mp4");
         }
     }
+    if is_hls_url(&url.to_lowercase()) {
+        // By default a missing segment is skipped and reported as success
+        cmd.arg("--abort-on-unavailable-fragments");
+    }
+    if no_live {
+        // Several filters are alternatives: one of the user's would let a
+        // live stream through.
+        cmd.args(["--no-match-filters", "--match-filters", "!is_live"]);
+    }
+    if !private.is_empty() {
+        cmd.args(["--config-locations", "-"]);
+    }
     // "--" keeps a URL starting with "-" from being read as a flag
     cmd.arg("--")
         .arg(url)
-        .stdin(Stdio::null())
+        .stdin(if private.is_empty() {
+            Stdio::null()
+        } else {
+            Stdio::piped()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
@@ -579,6 +692,12 @@ where
     // live stream, for one), and that ffmpeg holds the same output pipes.
     let (mut child, started) =
         crate::process::spawn(&mut cmd).map_err(|e| format!("Failed to start {bin}: {e}"))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        // On a thread: with many headers the pipe can fill up. An error means
+        // that yt-dlp ended, and its own output says why.
+        std::thread::spawn(move || stdin.write_all(private.as_bytes()));
+    }
 
     let stderr = child.stderr.take().ok_or("yt-dlp stderr unavailable")?;
     // Each is set when that output ended: nothing that holds it is left.
@@ -671,6 +790,14 @@ where
         )
         .into());
     }
+    if saved.is_none() && no_live {
+        // The filter above leaves no message in the output.
+        return Err(
+            "yt-dlp downloaded nothing. A live stream can only be recorded through an \
+             http:// proxy: ffmpeg would ignore the configured one and connect directly"
+                .into(),
+        );
+    }
     let saved = saved.ok_or("yt-dlp finished but did not report the output file")?;
     // yt-dlp reports the merged name even when the merge did not happen.
     if !Path::new(&saved).is_file() {
@@ -687,6 +814,48 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `index.m3u8` of two sites are two files, and the same link is always
+    /// the same one. Other videos keep the name they had.
+    #[test]
+    fn the_name_of_an_hls_stream_depends_on_its_link() {
+        let a = output_template("https://a.example/1/index.m3u8?t=1");
+        assert_eq!(a, output_template("https://a.example/1/index.m3u8?t=1"));
+        for other in [
+            "https://a.example/2/index.m3u8?t=1",
+            "https://a.example/1/index.m3u8?t=2",
+            // A path can differ by its case alone.
+            "https://a.example/1/INDEX.m3u8?t=1",
+        ] {
+            assert_ne!(a, output_template(other), "{other}");
+        }
+        let (title, rest) = a.split_once(" [").unwrap();
+        assert_eq!(title, "%(kget_name,title)s");
+        let (hash, ext) = rest.split_once(']').unwrap();
+        assert_eq!((hash.len(), ext), (8, ".%(ext)s"));
+        assert!(hash.bytes().all(|b| b.is_ascii_hexdigit()), "{hash}");
+        assert_eq!(output_template("https://youtu.be/x"), OUTPUT_TEMPLATE);
+    }
+
+    #[test]
+    fn the_private_configuration_is_quoted_and_checked() {
+        let header = |n: &str, v: &str| [(n.to_string(), v.to_string())];
+        assert_eq!(private_config(None, &[]).unwrap(), "");
+        let proxy = url::Url::parse("socks5h://u:p%27w@h:1").unwrap();
+        assert_eq!(
+            private_config(Some(&proxy), &header("X-A", r#"it's # "b" \"#)).unwrap(),
+            "--proxy 'socks5h://u:p%27w@h:1'\n--add-headers 'X-A:it'\"'\"'s # \"b\" \\'\n"
+        );
+        // A line break would be an option of its own. The value is a secret.
+        for (name, value) in [
+            ("A", "secret\n--exec x"),
+            ("A\nB", "secret"),
+            ("", "secret"),
+        ] {
+            let error = private_config(None, &header(name, value)).unwrap_err();
+            assert!(!error.contains("secret"), "{error}");
+        }
+    }
 
     /// The date and time of a live recording's name are one reading of
     /// the clock: the minute cannot be of one moment and the second of
