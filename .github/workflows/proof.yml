@@ -13,7 +13,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        name: [old-broken, new-broken, new-vanish]
+        name: [old-broken, new-broken, old-vanish, new-vanish]
     steps:
       - uses: actions/checkout@v7
         with:
@@ -25,7 +25,7 @@ jobs:
         shell: pwsh
         run: |
           $s = 'scripts/run-with-limit.ps1'
-          if ('${{ matrix.name }}' -eq 'old-broken') { git show origin/main:$s | Set-Content $s }
+          if ('${{ matrix.name }}' -like 'old-*') { git show origin/main:$s | Set-Content $s }
           $t = Get-Content -Raw $s
           if ('${{ matrix.name }}' -like '*broken') {
             # An error outside the parts, as an unreadable temporary folder gives.
@@ -38,7 +38,7 @@ jobs:
           Set-Content $s $n
           New-Item -ItemType Directory "$env:TEMP/kget-proof" | Out-Null
           Set-Content hang.ps1 'Start-Process python -ArgumentList "-c", "import time; time.sleep(500)" -NoNewWindow; Start-Process msiexec -ArgumentList "/?" ; Start-Sleep 500'
-          ./$s -Seconds 15 -LogDir "$env:RUNNER_TEMP/logs" -Script hang.ps1
+          & "./$s" -Seconds 15 -LogDir "$env:RUNNER_TEMP/logs" -Script hang.ps1
       - name: What is left
         shell: pwsh
         run: |
