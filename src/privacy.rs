@@ -166,11 +166,15 @@ pub fn follow_config() {
     }
 }
 
-/// Whether the secrets of links saved whole may be removed now. There is no way
+/// Whether the secrets of links saved whole may be removed now: `true` only if
+/// the user surely wants them hidden, `false` when in doubt. There is no way
 /// back, so the default is not enough: `config.json` is read again. One that
 /// cannot be read, or that [has the setting written wrong](setting_in_doubt),
 /// may be from someone who wants it off.
-pub(crate) fn may_clean_links() -> bool {
+///
+/// It is about links that are already on disk. New ones follow
+/// [`hide_link_secrets`].
+pub fn may_clean_links() -> bool {
     hide_link_secrets()
         && crate::Config::saved_hide_link_secrets() == Some(true)
         && setting_in_doubt().is_none()
