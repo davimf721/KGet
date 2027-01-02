@@ -17,8 +17,13 @@ enum LinkSecrets {
 
     /// For a link that did not go through the engine: without its query.
     static func shown(_ link: String) -> String {
+        areHidden ? withoutQuery(link) : UrlPattern.shown(link)
+    }
+
+    /// `shown`, whatever the setting says.
+    static func withoutQuery(_ link: String) -> String {
         let link = UrlPattern.shown(link)
-        guard areHidden, !link.lowercased().hasPrefix("magnet:"), let query = link.firstIndex(where: { "?#".contains($0) }),
+        guard !link.lowercased().hasPrefix("magnet:"), let query = link.firstIndex(where: { "?#".contains($0) }),
               link[query...].contains("=") else { return link }
         return link[...query] + "…"
     }
@@ -91,6 +96,64 @@ extension DownloadManager {
             let answer = Self.run(binary, ["config", "privacy", "--json"], environment, events: ["privacy"])
             guard answer?.bool("hide_link_secrets") == true, answer?.bool("setting_sure") == true else { return }
             DispatchQueue.main.async(execute: clean)
+        }
+    }
+
+    /// The setting was turned on: what the saved list has whole loses its
+    /// secrets once the engine is sure. In memory the links stay whole, so
+    /// Resume goes on until the app quits.
+    func cleanSavedLinks() {
+        var rows = downloads
+        for index in rows.indices where rows[index].queueJobId == nil && !rows[index].linkSecretRemoved
+            && !rows[index].secretCleaned && rows[index].withoutLinkSecret != nil {
+            rows[index].keepsWholeLink = true
+        }
+        let whole = Set(rows.filter(\.keepsWholeLink).map(\.id))
+        guard !whole.isEmpty else { return }
+        downloads = rows // at once: each change saves the list
+        cleanWhenSure(whole)
+    }
+
+    /// `rows` have `keepsWholeLink` until then.
+    func cleanWhenSure(_ rows: Set<UUID>) {
+        whenOldLinksMayBeCleaned { [weak self] in
+            // Turned off again while the engine answered.
+            guard let self, self.hideLinkSecrets else { return }
+            for index in self.downloads.indices where rows.contains(self.downloads[index].id) {
+                self.downloads[index].secretCleaned = true
+                self.downloads[index].keepsWholeLink = false
+            }
+        }
+    }
+
+    /// Turns the setting on. There is no way back from the cleaning, so it is
+    /// on only when the engine saved it.
+    func startHidingLinkSecrets() {
+        guard let binary = kgetBinaryPath() else {
+            settingNotices[.hideSecrets] = SettingNotice(
+                message: "Not turned on: kget-bin is missing. Install KGet again.", canRestart: false)
+            return
+        }
+        settingEdits[.hideSecrets, default: 0] += 1 // over a change that still waits
+        let edit = settingEdits[.hideSecrets], environment = buildEnvironment()
+        isHidingLinkSecrets = true
+        settingWrites.async { [weak self] in
+            let answer = Self.run(binary, ["config", "set", "--json", "--", SharedSetting.hideSecrets.rawValue, "true"], environment)
+            DispatchQueue.main.async {
+                self?.isHidingLinkSecrets = false
+                guard let self, self.settingEdits[.hideSecrets] == edit else { return }
+                guard answer?.event == "config" else {
+                    let reason = answer?.string("message") ?? "kget-bin gave no answer."
+                    self.settingNotices[.hideSecrets] = SettingNotice(message: "Not turned on: \(reason)", canRestart: false)
+                    return
+                }
+                SharedSetting.hideSecrets.sync = .saved
+                self.hideLinkSecrets = true
+                self.saveSettings()
+                self.settingNotices[.hideSecrets] = Self.notice(for: answer)
+                self.loadHistory() // the engine cleaned it
+                self.countCleanedLinks()
+            }
         }
     }
 

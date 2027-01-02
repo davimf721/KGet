@@ -254,7 +254,14 @@ class DownloadManager: ObservableObject {
     @Published var ytdlpPath = ""
     /// Send the address of the file's own site as `Referer`.
     @Published var autoReferer = true
-    @Published var hideLinkSecrets = true { didSet { LinkSecrets.areHidden = hideLinkSecrets } }
+    @Published var hideLinkSecrets = true {
+        didSet {
+            LinkSecrets.areHidden = hideLinkSecrets
+            if hideLinkSecrets, !oldValue { cleanSavedLinks() }
+        }
+    }
+    /// Waits for the engine to save that they are hidden.
+    @Published var isHidingLinkSecrets = false
     /// Links cleaned that the person was not told about.
     @Published var cleanedLinks = 0
     /// The file that needs its link again (see LinkSecrets.swift).
@@ -1054,6 +1061,7 @@ class DownloadManager: ObservableObject {
             dl.forgetSavedFile()
             dl.isVideo = ev.string("protocol") == "video"
             dl.engineURL = ev.string("url")
+            dl.engineURLIsWhole = !dl.runHidesSecrets
             if dl.status == .pending { dl.status = .downloading }
         case "meta":
             if let total = ev.int64("total") {
@@ -1250,6 +1258,7 @@ class DownloadManager: ObservableObject {
                 self.processes[download.id] = process
                 self.earlierRecordings.removeValue(forKey: download.id)
                 if let index = self.downloads.firstIndex(where: { $0.id == download.id }) {
+                    self.downloads[index].runHidesSecrets = LinkSecrets.areHidden
                     self.downloads[index].status = .downloading
                 }
             } catch {
@@ -1340,6 +1349,9 @@ struct Download: Identifiable {
     /// secrets. Only in memory.
     var wholeURL: String?
     var engineURL: String?           // from `started` events, without secrets
+    var engineURLIsWhole = false     // but that run did not hide them
+    var runHidesSecrets = true       // the setting when its kget started
+    var secretCleaned = false        // the saved list lost it: turning the setting off does not bring it back
     var linkSecretRemoved = false    // the queue, or the saved list, no longer has the whole link
     var keepsWholeLink = false       // the list had it whole, until `whenOldLinksMayBeCleaned`
     var cameBackCut = false          // the saved list had no password or secret of its link
@@ -1364,6 +1376,7 @@ struct Download: Identifiable {
     /// For the screen; `url` may have a user, a password and other secrets.
     var shownURL: String {
         if queueJobId != nil { return UrlPattern.shown(url) }
+        if LinkSecrets.areHidden, engineURLIsWhole { return LinkSecrets.shown(url) }
         return engineURL ?? LinkSecrets.shown(url)
     }
 
@@ -1374,9 +1387,9 @@ struct Download: Identifiable {
     /// Only the engine knows the names: until it gave its form, any query counts.
     var withoutLinkSecret: String? {
         if linkSecretRemoved { return url }
-        guard LinkSecrets.areHidden, !keepsWholeLink else { return nil }
-        if let engineURL { return engineURL.contains("***") ? engineURL : nil }
-        let shown = LinkSecrets.shown(url)
+        guard LinkSecrets.areHidden || secretCleaned, !keepsWholeLink else { return nil }
+        if let engineURL, !engineURLIsWhole { return engineURL.contains("***") ? engineURL : nil }
+        let shown = LinkSecrets.withoutQuery(url)
         return shown == UrlPattern.shown(url) ? nil : shown
     }
 

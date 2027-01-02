@@ -279,6 +279,8 @@ struct SavedDownload: Codable, Equatable {
     let engineURL: String?
     /// `url` lost its secret (`?token=...`), so it does not download.
     let secretRemoved: Bool?
+    /// `engineURL` is of a run that did not hide secrets.
+    let engineURLIsWhole: Bool?
     /// Its kget was running since then when the app ended without quitting,
     /// and may have gone on.
     let runningSince: Date?
@@ -346,7 +348,8 @@ extension DownloadManager {
             progress: download.progress, isISO: download.isISO, isTorrent: download.isTorrent,
             verifyIntegrity: download.verifyIntegrity, isAdvanced: download.isAdvanced,
             expectedSHA256: download.expectedSHA256, wasRunning: wasRunning, recording: recording,
-            engineURL: row.engineURL, secretRemoved: secretless != nil, runningSince: runningSince ?? row.leftRunningSince)
+            engineURL: secretless != nil && row.engineURLIsWhole ? nil : row.engineURL, secretRemoved: secretless != nil,
+            engineURLIsWhole: row.engineURLIsWhole, runningSince: runningSince ?? row.leftRunningSince)
     }
 
     /// Saves the paused downloads, and those that run, when they change, in
@@ -421,6 +424,7 @@ extension DownloadManager {
                 isTorrent: item.isTorrent, verifyIntegrity: item.verifyIntegrity,
                 expectedSHA256: item.expectedSHA256, isAdvanced: item.isAdvanced)
             download.engineURL = item.engineURL
+            download.engineURLIsWhole = item.engineURLIsWhole == true
             download.leftRunningSince = item.runningSince
             download.linkSecretRemoved = item.secretRemoved == true // Resume and Retry ask for the link
             if !download.linkSecretRemoved, download.withoutLinkSecret != nil {
@@ -439,13 +443,7 @@ extension DownloadManager {
             downloads.insert(download, at: 0)
             if item.wasRunning && !item.hadAccessData { resumeDownload(download) }
         }
-        guard !whole.isEmpty else { return }
-        whenOldLinksMayBeCleaned { [weak self] in
-            guard let self else { return }
-            for index in self.downloads.indices where whole.contains(self.downloads[index].id) {
-                self.downloads[index].keepsWholeLink = false
-            }
-        }
+        if !whole.isEmpty { cleanWhenSure(whole) }
     }
 }
 

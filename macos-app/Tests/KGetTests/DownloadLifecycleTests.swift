@@ -822,7 +822,7 @@ final class DownloadLifecycleTests: KGetTestCase {
             id: id, url: "https://example.com/a.bin", hadAccessData: false, outputPath: dir.path, fullFilePath: file.path,
             progress: 0, isISO: false, isTorrent: false, verifyIntegrity: false, isAdvanced: false, expectedSHA256: nil,
             wasRunning: false, recording: nil, engineURL: "https://example.com/a.bin", secretRemoved: false,
-            runningSince: Date())]), forKey: "downloadsToResumeAfterUpdate")
+            engineURLIsWhole: nil, runningSince: Date())]), forKey: "downloadsToResumeAfterUpdate")
         try useProgress(url: "https://example.com/a.bin")
         manager.resumeAfterUpdate(defaults: defaults)
         manager.resumeDownload(download(id))

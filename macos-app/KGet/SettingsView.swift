@@ -74,8 +74,8 @@ struct SettingsView: View {
         }
     }
 
-    private func hideSecrets(_ on: Bool) {
-        downloadManager.hideLinkSecrets = on
+    private func showSecrets() {
+        downloadManager.hideLinkSecrets = false
         downloadManager.sharedSettingChanged(.hideSecrets)
     }
 
@@ -195,15 +195,16 @@ struct SettingsView: View {
                         Toggle("Hide secrets in links", isOn: Binding(
                             get: { downloadManager.hideLinkSecrets },
                             // There is no way back from the cleaning.
-                            set: { if $0 { asksToClean = true } else { hideSecrets(false) } }
-                        )).labelsHidden()
+                            set: { if $0 { asksToClean = true } else { showSecrets() } }
+                        )).labelsHidden().disabled(downloadManager.isHidingLinkSecrets)
                     }
                     .alert("Hide secrets in links?", isPresented: $asksToClean) {
-                        Button("Hide and Clean", role: .destructive) { hideSecrets(true) }
+                        Button("Hide and Clean", role: .destructive) { downloadManager.startHidingLinkSecrets() }
                         Button("Cancel", role: .cancel) {}
                     } message: {
-                        Text("This also removes the secrets from the links already in the history, now. It cannot be "
-                            + "undone: to download one of those files again, you need its link from the site.")
+                        Text("This also removes the secrets from the links already in the history and in the list of "
+                            + "unfinished downloads, now. It cannot be undone: to download one of those files again, "
+                            + "you need its link from the site.")
                     }
                     SettingNoticeRow(notice: downloadManager.settingNotices[.hideSecrets])
                 }
