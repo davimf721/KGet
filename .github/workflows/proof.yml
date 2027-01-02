@@ -1,0 +1,72 @@
+# Temporary: what Windows says of a daemon whose kget.exe an update replaced.
+name: Proof of the old daemon
+on:
+  push:
+    branches: [update-old-daemon]
+permissions:
+  contents: read
+jobs:
+  look:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Get the published versions
+        shell: pwsh
+        run: |
+          gh release download v1.10.0 -R davimf721/KGet -p '*windows-x64.msi' -D old
+          gh release download v1.11.0 -R davimf721/KGet -p '*windows-x64.msi' -D new
+          Get-ChildItem old, new | Select-Object -ExpandProperty Name
+      - name: Look
+        shell: pwsh
+        timeout-minutes: 6
+        env:
+          KGET_CONFIG_DIR: ${{ runner.temp }}\cfg
+          GH_TOKEN: ''
+        run: |
+          Add-Type -TypeDefinition @'
+          using System; using System.Text; using System.Runtime.InteropServices;
+          public static class Q {
+            [DllImport("kernel32")] static extern IntPtr OpenProcess(uint a, bool b, uint p);
+            [DllImport("kernel32")] static extern bool CloseHandle(IntPtr h);
+            [DllImport("kernel32", CharSet=CharSet.Unicode, SetLastError=true)] static extern bool QueryFullProcessImageNameW(IntPtr h, uint f, StringBuilder s, ref uint n);
+            public static string Path(uint pid) {
+              var h = OpenProcess(0x1000, false, pid); if (h == IntPtr.Zero) return "no handle";
+              var s = new StringBuilder(4096); uint n = 4096;
+              var ok = QueryFullProcessImageNameW(h, 0, s, ref n); var e = Marshal.GetLastWin32Error(); CloseHandle(h);
+              return ok ? s.ToString() : "error " + e;
+            }
+          }
+          '@
+          New-Item -ItemType Directory $env:KGET_CONFIG_DIR | Out-Null
+          function Kgets { @(Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like '*daemon*--foreground*' }) }
+          function Show($when) { foreach ($p in Kgets) { Write-Host "PROOF $when | PID $($p.ProcessId) $($p.Name) | query: $([Q]::Path($p.ProcessId)) | cim: $($p.ExecutablePath)" } }
+          function Install($msi, $log) { Start-Process msiexec -PassThru -ArgumentList '/i', "`"$msi`"", '/passive', '/norestart', '/l*v', $log }
+          $msiOld = (Get-ChildItem old/*.msi).FullName; $msiNew = (Get-ChildItem new/*.msi).FullName
+          $p = Install $msiOld "$pwd\old.log"; if (-not $p.WaitForExit(120000)) { throw 'old install' }
+          $k = 'C:\Program Files\KGet\kget.exe'
+          Write-Host "PROOF installed: $(& $k --version)"
+          # 1: only renamed, to another folder
+          New-Item -ItemType Directory t, t2 | Out-Null; Copy-Item $k t\kget.exe
+          $a = Start-Process "$pwd\t\kget.exe" -ArgumentList 'daemon','--foreground' -PassThru -WindowStyle Hidden; Start-Sleep 4
+          Show 'before the rename'
+          Move-Item t\kget.exe t2\7e3bf.rbf; Show 'after the rename'
+          $a.Kill(); $a.WaitForExit(); Start-Sleep 1
+          # 2: the real installer, with a daemon that comes back at once
+          $a = Start-Process $k -ArgumentList 'daemon','--foreground' -PassThru -WindowStyle Hidden; Start-Sleep 3
+          $i = Install $msiNew "$pwd\new.log"; $n = 0; $end = (Get-Date).AddSeconds(150)
+          while (-not $i.HasExited -and (Get-Date) -lt $end) {
+            if ($a.HasExited -and (Test-Path $k)) { try { $a = Start-Process $k -ArgumentList 'daemon','--foreground' -PassThru -WindowStyle Hidden; $n++ } catch {} }
+            Start-Sleep -Milliseconds 30
+          }
+          Write-Host "PROOF installer exit $($i.ExitCode), daemon started again $n times; on disk $(& $k --version)"
+          Start-Sleep 3; Show 'after the installer'
+          Write-Host "PROOF daemon status: $((& $k daemon status 2>&1 | Out-String).Trim() -replace '\s+', ' ')"
+          Write-Host "PROOF daemon.log: $((Get-Content $env:KGET_CONFIG_DIR\daemon.log -ErrorAction SilentlyContinue | Select-String 'daemon started').Line -join ' // ')"
+          $pend = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager').PendingFileRenameOperations
+          Write-Host "PROOF left for the restart: $(@($pend | Where-Object { $_ }) -join ' ; ')"
+          Write-Host "PROOF Config.Msi: $((Get-ChildItem C:\Config.Msi -Force -ErrorAction SilentlyContinue | ForEach-Object { "$($_.Name) $($_.Length)" }) -join ' ; ')"
+          Write-Host "PROOF folder: $((Get-ChildItem 'C:\Program Files\KGet' | ForEach-Object Name) -join ' ')"
+          Select-String -Path new.log -Pattern 'rbf|Error 1903|MainEngineThread is returning' | ForEach-Object { Write-Host "PROOF log: $($_.Line.Trim())" }
+          Kgets | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
