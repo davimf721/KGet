@@ -331,6 +331,50 @@ final class DaemonQueueTests: KGetTestCase {
         }
     }
 
+    /// After a crash its kget goes on, and then completes the file.
+    func testResumeDoesNotTouchTheFileOfAKgetThatWasLeftRunning() throws {
+        try useRealDaemon()
+        let name = dir.path + "/prefs", defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let folder = try newFolder("own"), file = folder.appendingPathComponent("slow.bin")
+        let link = "http://127.0.0.1:\(port)/slow.bin"
+        let left = Process()
+        left.executableURL = URL(fileURLWithPath: binary)
+        left.arguments = ["--jsonl", "-O", file.path, "--", link]
+        left.standardOutput = FileHandle.nullDevice
+        let since = Date()
+        try left.run()
+        defer { left.terminate() }
+        XCTAssertTrue(waitUntil { FileManager.default.fileExists(atPath: file.path + ".part") })
+        let list = [SavedDownload(
+            id: UUID(), url: link, hadAccessData: false, outputPath: folder.path, fullFilePath: file.path, progress: 0,
+            isISO: false, isTorrent: false, verifyIntegrity: false, isAdvanced: false, expectedSHA256: nil,
+            wasRunning: false, recording: nil, engineURL: link, secretRemoved: false, runningSince: since)]
+        defaults.set(try JSONEncoder().encode(list), forKey: "downloadsToResumeAfterUpdate")
+        manager.resumeAfterUpdate(defaults: defaults)
+        XCTAssertEqual(row("slow.bin")?.status, .paused)
+
+        manager.resumeDownload(row("slow.bin")!)
+        XCTAssertTrue(waitUntil { self.row("slow.bin")?.status == .failed }, "\(String(describing: row("slow.bin")))")
+        XCTAssertTrue(left.isRunning)
+        XCTAssertEqual(row("slow.bin")?.shownError?.hasPrefix("Another download is already saving this file."), true)
+
+        left.waitUntilExit()
+        XCTAssertEqual(left.terminationStatus, 0)
+        let whole = try Data(contentsOf: file)
+        XCTAssertEqual(whole.count, 1 << 20)
+        func number() throws -> Int? {
+            try FileManager.default.attributesOfItem(atPath: file.path)[.systemFileNumber] as? Int
+        }
+        let before = try number()
+        manager.retryDownload(row("slow.bin")!)
+        _ = waitUntil(1) { self.row("slow.bin")?.status != .failed }
+        XCTAssertEqual(row("slow.bin")?.status, .failed, "never Completed: the app did not see it end")
+        XCTAssertEqual(row("slow.bin")?.error?.contains("is already in the folder"), true)
+        XCTAssertEqual(try number(), before, "the same file")
+        XCTAssertEqual(try Data(contentsOf: file), whole)
+    }
+
     func testConnectsAgainAfterADisconnectWhileStarting() throws {
         try useRealDaemon()
         manager.startQueue()

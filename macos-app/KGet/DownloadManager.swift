@@ -406,6 +406,7 @@ class DownloadManager: ObservableObject {
     func resumeDownload(_ download: Download) {
         if let job = download.queueJobId { return queueAction("resume", job) }
         if download.linkSecretRemoved { return needsLinkFor = download.filename }
+        if endedMeanwhile(download) { return }
         DispatchQueue.main.async {
             guard let index = self.downloads.firstIndex(where: { $0.id == download.id }),
                   self.downloads[index].canResume else { return }
@@ -428,6 +429,7 @@ class DownloadManager: ObservableObject {
     func retryDownload(_ download: Download) {
         if download.linkSecretRemoved { return needsLinkFor = download.filename }
         if let job = download.queueJobId { return queueAction("resume", job) }
+        if endedMeanwhile(download) { return }
         DispatchQueue.main.async {
             // The daemon may still take it (cancelled before its answer).
             guard self.unconfirmed[download.id] == nil,
@@ -1202,6 +1204,10 @@ class DownloadManager: ObservableObject {
         let stderrError = lastStderrError.removeValue(forKey: downloadId)
         guard let index = downloads.firstIndex(where: { $0.id == downloadId }) else { return }
         let status = downloads[index].status
+        // It had the file for itself, so no other kget was left with it.
+        if downloads[index].error == nil || downloads[index].error != downloads[index].inUseError {
+            downloads[index].leftRunningSince = nil
+        }
         // The engine reports the stop itself as an error.
         if status == .paused, exitCode == 130 { downloads[index].error = nil }
         if status == .cancelled || status == .paused { return }
@@ -1340,6 +1346,7 @@ struct Download: Identifiable {
     var linkSecretRemoved = false    // the queue, or the saved list, no longer has the whole link
     var keepsWholeLink = false       // the list had it whole, until `whenOldLinksMayBeCleaned`
     var cameBackCut = false          // the saved list had no password or secret of its link
+    var leftRunningSince: Date?      // the app ended without stopping its kget, which may have gone on
 
     /// The engine's text of a refusal because another download writes to the
     /// file. Known by the event's code: the daemon's list has only the text.
