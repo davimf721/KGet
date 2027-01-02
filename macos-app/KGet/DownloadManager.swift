@@ -1204,15 +1204,12 @@ class DownloadManager: ObservableObject {
         let stderrError = lastStderrError.removeValue(forKey: downloadId)
         guard let index = downloads.firstIndex(where: { $0.id == downloadId }) else { return }
         let status = downloads[index].status
-        // It had the file for itself, so no other kget was left with it.
-        if downloads[index].error == nil || downloads[index].error != downloads[index].inUseError {
-            downloads[index].leftRunningSince = nil
-        }
         // The engine reports the stop itself as an error.
         if status == .paused, exitCode == 130 { downloads[index].error = nil }
         if status == .cancelled || status == .paused { return }
 
         if exitCode == 0 {
+            downloads[index].leftRunningSince = nil // the file is of this one
             handleSuccessfulCompletion(at: index)
         } else if exitCode == 130 {
             downloads[index].status = .cancelled
