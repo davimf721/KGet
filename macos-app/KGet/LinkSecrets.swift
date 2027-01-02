@@ -81,6 +81,19 @@ extension DownloadManager {
         }
     }
 
+    /// Calls `clean` if the engine is sure that links saved whole may lose
+    /// their secrets, as it does for the history. Removing has no way back:
+    /// without a clear answer nothing is called.
+    func whenOldLinksMayBeCleaned(_ clean: @escaping () -> Void) {
+        guard let binary = kgetBinaryPath() else { return }
+        let environment = buildEnvironment()
+        settingWrites.async {
+            let answer = Self.run(binary, ["config", "privacy", "--json"], environment, events: ["privacy"])
+            guard answer?.bool("hide_link_secrets") == true, answer?.bool("setting_sure") == true else { return }
+            DispatchQueue.main.async(execute: clean)
+        }
+    }
+
     /// The person was told about those shown, not about any cleaned since.
     func cleanedLinksSeen() {
         let count = cleanedLinks

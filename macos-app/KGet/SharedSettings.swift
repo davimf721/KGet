@@ -94,13 +94,6 @@ extension DownloadManager {
         return (try? Data(contentsOf: file)).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
     }
 
-    /// The person may have turned `hideSecrets` off in a config.json that does
-    /// not say it well. Links saved whole stay so: removing has no way back.
-    static var hidingIsInDoubt: Bool {
-        guard let config = storedConfig() else { return true }
-        return storedValue(of: .hideSecrets, in: config).map { !($0 is Bool) } ?? false
-    }
-
     /// Writes what was changed here, and takes what another program changed.
     /// `done` runs when nothing is left to write.
     func syncSharedSettings(then done: @escaping () -> Void = {}) {
