@@ -1498,6 +1498,7 @@ fn dispatch(
                 options,
                 jsonl.then_some(&status as &(dyn Fn(String) + Send + Sync)),
                 &mut on_name,
+                None,
             )?;
 
             let is_iso = path

@@ -184,6 +184,28 @@ pub fn download_to_path(
         options,
         status_callback,
         &mut keep_name,
+        None,
+    )
+}
+
+/// [`download_to_path`] for a download that has the lock of its destination
+/// already: the turbo engine, when it goes on with one connection.
+pub(crate) fn download_to_path_locked(
+    target: &str,
+    proxy: ProxyConfig,
+    optimizer: Optimizer,
+    options: DownloadOptions,
+    status_callback: Option<&(dyn Fn(String) + Send + Sync)>,
+    lock: crate::dest_lock::DestLock,
+) -> Result<PathBuf, Box<dyn Error + Send + Sync>> {
+    download_to_path_with(
+        target,
+        proxy,
+        optimizer,
+        options,
+        status_callback,
+        &mut keep_name,
+        Some(lock),
     )
 }
 
@@ -230,6 +252,7 @@ pub(crate) fn download_to_path_with(
     options: DownloadOptions,
     status_callback: Option<&(dyn Fn(String) + Send + Sync)>,
     on_name: &mut NameHook<'_>,
+    held: Option<crate::dest_lock::DestLock>,
 ) -> Result<PathBuf, Box<dyn Error + Send + Sync>> {
     let quiet_mode = options.quiet_mode;
     let max_attempts = options.retries.max(1);
@@ -261,8 +284,11 @@ pub(crate) fn download_to_path_with(
     }
 
     // One writer for each destination, from before its `.part` is looked at.
-    let mut locks = crate::dest_lock::DestLocks::default();
-    locks.take(&pre_path)?;
+    // Without a name asked for, the server may give another one: only with
+    // `resume`, which uses the `.part` of this one now, is it a reason to
+    // stop here that another download has it.
+    let mut locks = crate::dest_lock::DestLocks::holding(held);
+    locks.take_first(&pre_path, explicit_file.is_some() || options.resume)?;
 
     let mut downloaded: u64 = if options.resume {
         std::fs::metadata(part_path_for(&pre_path))
@@ -690,7 +716,9 @@ pub(crate) fn download_to_path_with(
                     }
                 }
                 ensure_parent_dir(&path, quiet_mode)?;
-                // The name may be another one now, and its folder a new one.
+                // The name may be another one now, and its folder a new one:
+                // the lock follows it, and the one of the first name is let
+                // go for another link that starts with the same name.
                 locks.take(&path)?;
                 print(&format!("Saving to: {}", path.display()), quiet_mode);
                 let needed = match range_total {

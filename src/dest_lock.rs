@@ -67,12 +67,37 @@ impl std::fmt::Display for DestinationInUse {
 
 impl std::error::Error for DestinationInUse {}
 
-/// The lock file of `dest`: `.<name>.kget-lock`, next to it.
+/// The longest name of a file, in bytes, on the file systems KGet writes to.
+const NAME_MAX: usize = 255;
+
+/// How many times a lock that another one has is asked for again, and how
+/// long between two of them: a KGet that only looks at a lock file left
+/// behind has it for an instant, and that is not a download.
+const BUSY_TRIES: u32 = 15;
+const BUSY_WAIT: std::time::Duration = std::time::Duration::from_millis(10);
+
+/// The lock file of `dest`: `.<name>.kget-lock`, next to it. A name too long
+/// for that gets its start and a hash of the whole of it, so that it has a
+/// lock file too.
 pub(crate) fn lock_path_for(dest: &Path) -> Option<PathBuf> {
-    let mut name = OsString::from(".");
-    name.push(dest.file_name()?);
-    name.push(LOCK_SUFFIX);
-    Some(dest.with_file_name(name))
+    let name = dest.file_name()?;
+    let mut lock = OsString::from(".");
+    if 1 + name.len() + LOCK_SUFFIX.len() <= NAME_MAX {
+        lock.push(name);
+    } else {
+        use sha2::Digest;
+        let text = name.to_string_lossy();
+        let mut cut = text.len().min(200);
+        while !text.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        let hash = sha2::Sha256::digest(name.as_encoded_bytes());
+        lock.push(&text[..cut]);
+        lock.push(".");
+        lock.push(hex::encode(&hash[..8]));
+    }
+    lock.push(LOCK_SUFFIX);
+    Some(dest.with_file_name(lock))
 }
 
 /// The lock of one destination, held until this is dropped. It may hold
@@ -88,8 +113,19 @@ struct Held {
 
 impl DestLock {
     /// Whether the destination is really locked.
+    #[cfg(test)]
     pub(crate) fn is_held(&self) -> bool {
         self.0.is_some()
+    }
+
+    /// Whether this is the lock of `dest` too: another way to write the same
+    /// name (its case, the form of its accents) leads to the same lock file
+    /// where it leads to the same file.
+    fn covers(&self, dest: &Path) -> bool {
+        match (&self.0, lock_path_for(dest)) {
+            (Some(held), Some(path)) => same_file(&held.file, &path),
+            _ => false,
+        }
     }
 }
 
@@ -106,36 +142,55 @@ impl Drop for Held {
 
 /// Take the lock of `dest`. An error only when another one has it.
 pub(crate) fn acquire(dest: &Path) -> Result<DestLock, DestinationInUse> {
-    acquire_with(dest, || {})
+    acquire_with(dest, BUSY_TRIES, || {}, try_lock)
 }
 
 /// Delete the lock file that a KGet that was killed left for `dest`. One that
 /// is held is left alone, and none is made.
 pub(crate) fn clear_stale(dest: &Path) {
     if lock_path_for(dest).is_some_and(|path| path.exists()) {
-        drop(acquire(dest));
+        drop(acquire_with(dest, 1, || {}, try_lock));
     }
 }
 
-/// [`acquire`], with `opened` called each time the lock file was opened and
-/// before its lock is asked for (for the tests).
-fn acquire_with(dest: &Path, mut opened: impl FnMut()) -> Result<DestLock, DestinationInUse> {
+/// [`acquire`], asking `tries` times for a lock that another one has, with
+/// `opened` called each time the lock file was opened and before its lock is
+/// asked for, and `lock` in place of the system's (both for the tests).
+fn acquire_with(
+    dest: &Path,
+    tries: u32,
+    mut opened: impl FnMut(),
+    lock: impl Fn(&File) -> std::io::Result<()>,
+) -> Result<DestLock, DestinationInUse> {
     let Some(path) = lock_path_for(dest) else {
         return Ok(DestLock(None));
     };
+    let mut busy = 0;
     for _ in 0..100 {
         let Ok(file) = open(&path) else {
             return Ok(DestLock(None));
         };
         opened();
-        if let Err(e) = try_lock(&file) {
+        if let Err(e) = lock(&file) {
             if e.raw_os_error() == fs2::lock_contended_error().raw_os_error() {
+                busy += 1;
+                if busy < tries {
+                    drop(file);
+                    std::thread::sleep(BUSY_WAIT);
+                    continue;
+                }
                 return Err(DestinationInUse {
                     path: dest.to_path_buf(),
                     holder: holder_of(&path),
                 });
             }
-            // A file system without locks.
+            // A file system without locks. The file just made locks nothing
+            // and would stay for ever; one with a number in it is of
+            // another KGet, whose lock the system did give.
+            if file.metadata().is_ok_and(|m| m.len() == 0) {
+                drop(file);
+                let _ = std::fs::remove_file(&path);
+            }
             return Ok(DestLock(None));
         }
         // The one that had the lock may have deleted this file between the
@@ -248,20 +303,40 @@ fn same_file(_file: &File, path: &Path) -> bool {
     path.exists()
 }
 
-/// The locks of one download: of the name it was asked for and, when the
-/// server chose another, of that one too.
+/// The lock of one download, which follows its name: the one known before
+/// the server answers, then the one the server gave.
 #[derive(Debug, Default)]
-pub(crate) struct DestLocks(Vec<(PathBuf, DestLock)>);
+pub(crate) struct DestLocks(Option<DestLock>);
 
 impl DestLocks {
-    /// Take the lock of `dest`, unless this download has it already.
+    /// A download that has the lock of its destination already.
+    pub(crate) fn holding(lock: Option<DestLock>) -> Self {
+        Self(lock)
+    }
+
+    /// Take the lock of `dest`, the name of this download from now on. The
+    /// lock it has is kept when it is the one of `dest` too, and let go
+    /// when `dest` is another file: another link may have the same first
+    /// name.
     pub(crate) fn take(&mut self, dest: &Path) -> Result<(), DestinationInUse> {
-        if self.0.iter().any(|(p, l)| p == dest && l.is_held()) {
+        if self.0.as_ref().is_some_and(|held| held.covers(dest)) {
             return Ok(());
         }
         let lock = acquire(dest)?;
-        self.0.push((dest.to_path_buf(), lock));
+        self.0 = Some(lock);
         Ok(())
+    }
+
+    /// Take the lock of `dest`, the name known before the server answers.
+    /// `last`: it is the name the file will have, or its `.part` is about to
+    /// be used. When it is not, another download that has this name is not
+    /// a reason to stop: the server may give another name, and the lock of
+    /// that one is what says whether two of them write to the same file.
+    pub(crate) fn take_first(&mut self, dest: &Path, last: bool) -> Result<(), DestinationInUse> {
+        match self.take(dest) {
+            Err(e) if last => Err(e),
+            _ => Ok(()),
+        }
     }
 }
 
@@ -424,14 +499,19 @@ mod tests {
         let mut first = Some(acquire(&dest).unwrap());
         let mut third = None;
         let mut opens = 0;
-        let second = acquire_with(&dest, || {
-            opens += 1;
-            if opens == 1 {
-                // Between the open and the lock of the second one.
-                first = None;
-                third = Some(acquire(&dest).unwrap());
-            }
-        });
+        let second = acquire_with(
+            &dest,
+            1,
+            || {
+                opens += 1;
+                if opens == 1 {
+                    // Between the open and the lock of the second one.
+                    first = None;
+                    third = Some(acquire(&dest).unwrap());
+                }
+            },
+            try_lock,
+        );
         assert!(third.as_ref().unwrap().is_held());
         assert!(second.is_err(), "two of them have the lock");
         assert_eq!(opens, 2, "the second one looked again");
@@ -440,10 +520,15 @@ mod tests {
         // And with nobody left, the one that looked again gets it.
         let mut first = Some(acquire(&dir.path().join("b.bin")).unwrap());
         let mut opens = 0;
-        let second = acquire_with(&dir.path().join("b.bin"), || {
-            opens += 1;
-            first = None;
-        })
+        let second = acquire_with(
+            &dir.path().join("b.bin"),
+            1,
+            || {
+                opens += 1;
+                first = None;
+            },
+            try_lock,
+        )
         .unwrap();
         assert!(second.is_held());
         assert_eq!(opens, 2);
@@ -478,16 +563,140 @@ mod tests {
         assert!(lock.is_ok());
     }
 
+    /// The name of a download changes when the server gives one. The lock
+    /// follows it: the one of the first name is let go, for another link
+    /// that has the same first name.
     #[test]
-    fn one_download_takes_each_of_its_names_once() {
+    fn the_lock_of_a_download_follows_its_name() {
         let dir = TempDir::new().unwrap();
         let mut locks = DestLocks::default();
-        locks.take(&dir.path().join("a.bin")).unwrap();
-        locks.take(&dir.path().join("a.bin")).unwrap();
-        locks.take(&dir.path().join("b.bin")).unwrap();
-        assert_eq!(names(&dir), [".a.bin.kget-lock", ".b.bin.kget-lock"]);
-        assert!(acquire(&dir.path().join("b.bin")).is_err());
-        drop(locks);
+        locks
+            .take_first(&dir.path().join("download"), false)
+            .unwrap();
+        locks.take(&dir.path().join("download")).unwrap();
+        assert_eq!(names(&dir), [".download.kget-lock"]);
+        locks.take(&dir.path().join("a.zip")).unwrap();
+        assert_eq!(names(&dir), [".a.zip.kget-lock"]);
+        assert!(acquire(&dir.path().join("a.zip")).is_err());
+
+        // Another link with the same first name, while the first one waits
+        // for its server: it goes on, and stops only at a name that is taken.
+        let first = acquire(&dir.path().join("download")).unwrap();
+        let mut other = DestLocks::default();
+        assert!(
+            other
+                .take_first(&dir.path().join("download"), true)
+                .is_err()
+        );
+        other
+            .take_first(&dir.path().join("download"), false)
+            .unwrap();
+        assert!(other.take(&dir.path().join("download")).is_err());
+        assert!(other.take(&dir.path().join("a.zip")).is_err());
+        other.take(&dir.path().join("b.zip")).unwrap();
+        drop((locks, other, first));
         assert_eq!(names(&dir), Vec::<String>::new());
+    }
+
+    /// The server gives the same name written in another way. Where that is
+    /// the same file, it is the same lock, and the download has it.
+    #[test]
+    fn a_download_is_not_refused_by_its_own_lock() {
+        let dir = TempDir::new().unwrap();
+        for (first, then) in [
+            ("File.zip", "file.zip"),
+            ("caf\u{e9}.zip", "cafe\u{301}.zip"),
+        ] {
+            let mut locks = DestLocks::default();
+            locks.take_first(&dir.path().join(first), false).unwrap();
+            locks.take(&dir.path().join(then)).unwrap();
+            assert_eq!(names(&dir).len(), 1, "{first}: {:?}", names(&dir));
+            // It is the lock of the name the file has.
+            assert!(acquire(&dir.path().join(then)).is_err(), "{first}");
+            drop(locks);
+            assert_eq!(names(&dir), Vec::<String>::new(), "{first}");
+        }
+    }
+
+    /// Where the system gives no lock the download goes on, and the file
+    /// made to ask for it does not stay.
+    #[test]
+    fn no_lock_file_is_left_where_the_system_has_no_locks() {
+        let dir = TempDir::new().unwrap();
+        let dest = dir.path().join("a.bin");
+        let no_locks = |_: &File| Err(std::io::Error::from(std::io::ErrorKind::Unsupported));
+        let lock = acquire_with(&dest, BUSY_TRIES, || {}, no_locks).unwrap();
+        assert!(!lock.is_held());
+        assert_eq!(names(&dir), Vec::<String>::new());
+
+        // The one of a KGet that has a lock is not touched.
+        let held = acquire(&dest).unwrap();
+        let lock = acquire_with(&dest, BUSY_TRIES, || {}, no_locks).unwrap();
+        assert!(!lock.is_held());
+        assert_eq!(names(&dir), [".a.bin.kget-lock"]);
+        assert!(acquire(&dest).is_err());
+        drop(held);
+    }
+
+    /// A name so long that `.<name>.kget-lock` is not a name any more has a
+    /// lock all the same.
+    #[test]
+    fn a_long_name_has_a_lock_too() {
+        let dir = TempDir::new().unwrap();
+        for len in [244, 245, 255] {
+            let dest = dir.path().join("n".repeat(len - 4) + ".bin");
+            let same_start = dir.path().join("n".repeat(len - 4) + ".iso");
+            let path = lock_path_for(&dest).unwrap();
+            assert!(path.file_name().unwrap().len() <= NAME_MAX, "{len}");
+            assert_ne!(path, lock_path_for(&same_start).unwrap(), "{len}");
+
+            let held = acquire(&dest).unwrap();
+            assert!(held.is_held(), "{len}");
+            assert_eq!(names(&dir).len(), 1, "{len}");
+            assert!(acquire(&dest).is_err(), "{len}");
+            assert!(acquire(&same_start).unwrap().is_held(), "{len}");
+            drop(held);
+            assert_eq!(names(&dir), Vec::<String>::new(), "{len}");
+        }
+        // The name that fits is the one it always had.
+        let short = lock_path_for(&dir.path().join("n".repeat(244))).unwrap();
+        assert_eq!(short.file_name().unwrap().len(), 255);
+        assert!(short.to_string_lossy().ends_with("n.kget-lock"));
+        // And one that is not cut in the middle of a letter.
+        let accents = lock_path_for(&dir.path().join("\u{e9}".repeat(150))).unwrap();
+        assert!(accents.file_name().unwrap().len() <= NAME_MAX);
+    }
+
+    /// A KGet that clears a lock file left behind has the lock for an
+    /// instant: a download that starts then is not refused for that.
+    #[test]
+    fn a_look_at_a_lock_left_behind_refuses_no_download() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = TempDir::new().unwrap();
+        let dest = dir.path().join("a.bin");
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                while !stop.load(Ordering::SeqCst) {
+                    let _ = std::fs::write(lock_path_for(&dest).unwrap(), "4242");
+                    clear_stale(&dest);
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            });
+            let refused = (0..2_000).filter(|_| acquire(&dest).is_err()).count();
+            stop.store(true, Ordering::SeqCst);
+            assert_eq!(refused, 0);
+        });
+    }
+
+    /// And a download that has the lock is refused for good, soon.
+    #[test]
+    fn a_real_refusal_takes_no_time() {
+        let dir = TempDir::new().unwrap();
+        let dest = dir.path().join("a.bin");
+        let _held = acquire(&dest).unwrap();
+        let begun = std::time::Instant::now();
+        assert!(acquire(&dest).is_err());
+        assert!(begun.elapsed() < std::time::Duration::from_millis(900));
     }
 }

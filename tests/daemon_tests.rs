@@ -1925,10 +1925,13 @@ fn a_daemon_killed_while_a_job_connects_takes_no_file_of_another_program() {
             Arc::new(AtomicBool::new(false)),
         );
         let (count, answer, sent) = (asked.clone(), open.clone(), body.clone());
+        // What the server did with each request, for the message of a failure.
+        let served = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let notes = served.clone();
         std::thread::spawn(move || {
             for mut stream in listener.incoming().flatten() {
                 count.fetch_add(1, Ordering::SeqCst);
-                let (answer, sent) = (answer.clone(), sent.clone());
+                let (answer, sent, notes) = (answer.clone(), sent.clone(), notes.clone());
                 std::thread::spawn(move || {
                     let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
                     let first = lines.next().and_then(Result::ok).unwrap_or_default();
@@ -1962,10 +1965,14 @@ fn a_daemon_killed_while_a_job_connects_takes_no_file_of_another_program() {
                          Connection: close\r\n\r\n",
                         to - from
                     );
-                    let _ = stream.write_all(head.as_bytes());
-                    if !first.starts_with("HEAD") {
-                        let _ = stream.write_all(&sent[from..to]);
-                    }
+                    let wrote = stream.write_all(head.as_bytes()).and_then(|()| {
+                        if first.starts_with("HEAD") {
+                            return Ok(());
+                        }
+                        stream.write_all(&sent[from..to])
+                    });
+                    let note = format!("{} {range:?}: {from}..{to} {wrote:?}", first.trim());
+                    notes.lock().unwrap().push(note);
                 });
             }
         });
@@ -2013,7 +2020,12 @@ fn a_daemon_killed_while_a_job_connects_takes_no_file_of_another_program() {
         let _daemon = Daemon::start(&dirs, &[], &[]);
         let c = client(&dirs);
         let done = wait_state(&c, id, &["completed", "failed"]);
-        assert_eq!(done["state"], "completed", "{case}: {done}");
+        assert_eq!(
+            done["state"],
+            "completed",
+            "{case}: {done}\nthe server: {:#?}",
+            served.lock().unwrap()
+        );
         let path = PathBuf::from(done["path"].as_str().unwrap());
         assert!(
             std::fs::read(&path).unwrap() == body,

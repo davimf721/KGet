@@ -25,38 +25,58 @@ fn pattern(len: usize) -> Vec<u8> {
 /// A range server that sends the first half of what is asked and then only
 /// a byte now and then, until `go` is set: the download it serves is still
 /// running for as long as the test needs, and for two minutes at most. It
-/// counts the requests for `a.bin?second`.
+/// counts the requests for `a.bin?second`. In the query of a link: `name=x`
+/// is the name the server gives to the file, `fast` a body sent at once, and
+/// `hold` an answer that does not begin until `head` is set.
 struct Slow {
     url: String,
+    /// The address, for links to other names.
+    base: String,
     go: Arc<AtomicBool>,
+    head: Arc<AtomicBool>,
     requests: Arc<AtomicUsize>,
+    /// Every request.
+    seen: Arc<AtomicUsize>,
 }
 
 fn slow(body: Vec<u8>) -> Slow {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}/a.bin", listener.local_addr().unwrap());
-    let go = Arc::new(AtomicBool::new(false));
-    let requests = Arc::new(AtomicUsize::new(0));
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let srv = Slow {
+        url: format!("{base}/a.bin"),
+        base,
+        go: Arc::new(AtomicBool::new(false)),
+        head: Arc::new(AtomicBool::new(false)),
+        requests: Arc::new(AtomicUsize::new(0)),
+        seen: Arc::new(AtomicUsize::new(0)),
+    };
     let body = Arc::new(body);
     {
-        let (go, requests) = (go.clone(), requests.clone());
+        let gates = (
+            srv.go.clone(),
+            srv.head.clone(),
+            srv.requests.clone(),
+            srv.seen.clone(),
+        );
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
-                let (go, requests, body) = (go.clone(), requests.clone(), body.clone());
+                let ((go, head, requests, seen), body) = (gates.clone(), body.clone());
                 std::thread::spawn(move || {
-                    let _ = answer(stream, &body, &go, &requests);
+                    let _ = answer(stream, &body, &go, &head, &requests, &seen);
                 });
             }
         });
     }
-    Slow { url, go, requests }
+    srv
 }
 
 fn answer(
     mut stream: std::net::TcpStream,
     body: &[u8],
     go: &AtomicBool,
+    head_gate: &AtomicBool,
     requests: &AtomicUsize,
+    seen: &AtomicUsize,
 ) -> std::io::Result<()> {
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut first = String::new();
@@ -74,6 +94,17 @@ fn answer(
     }
     if first.contains("?second") {
         requests.fetch_add(1, Ordering::SeqCst);
+    }
+    seen.fetch_add(1, Ordering::SeqCst);
+    let link = first.split(' ').nth(1).unwrap_or_default();
+    let query = link.split_once('?').map_or("", |(_, q)| q);
+    let has = |word: &str| query.split('&').any(|q| q == word);
+    let waiting = Instant::now();
+    while has("hold")
+        && !head_gate.load(Ordering::SeqCst)
+        && waiting.elapsed() < Duration::from_secs(120)
+    {
+        std::thread::sleep(Duration::from_millis(20));
     }
     let (start, end) = match range {
         Some((a, b)) => (
@@ -94,6 +125,11 @@ fn answer(
             body.len()
         ));
     }
+    if let Some(name) = query.split('&').find_map(|q| q.strip_prefix("name=")) {
+        head.push_str(&format!(
+            "Content-Disposition: attachment; filename=\"{name}\"\r\n"
+        ));
+    }
     head.push_str(&format!(
         "Content-Length: {}\r\nAccept-Ranges: bytes\r\nETag: \"x\"\r\nConnection: close\r\n\r\n",
         end - start
@@ -103,7 +139,7 @@ fn answer(
         return Ok(());
     }
     let mut sent = start;
-    if end - start >= 1000 {
+    if end - start >= 1000 && !has("fast") {
         sent = start + (end - start) / 2;
         stream.write_all(&body[start..sent])?;
         stream.flush()?;
@@ -304,4 +340,91 @@ fn two_downloads_of_one_process_are_two_writers() {
     });
     assert!(std::fs::read(&out).unwrap() == body, "another file");
     assert_eq!(names(dir.path()), ["a.bin"]);
+}
+
+/// `kget <link>` in `dir`, with no name asked for: the name comes from the
+/// link and then from the server.
+fn kget_in(dir: &Path, link: &str) -> std::process::Command {
+    let mut cmd = common::command();
+    cmd.arg(link)
+        .arg("--jsonl")
+        .current_dir(dir)
+        .stdin(Stdio::null());
+    cmd
+}
+
+fn said(out: &std::process::Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
+}
+
+/// The server gives the name of the link written in another way (`File.zip`,
+/// then `file.zip`). Where that is the same file it is the same lock, and
+/// one `kget` alone is not refused by the lock it has itself.
+#[test]
+fn a_kget_alone_is_not_refused_by_its_own_lock() {
+    let body = pattern(50_000);
+    let srv = slow(body.clone());
+    let dir = TempDir::new().unwrap();
+    let link = format!("{}/File.zip?name=file.zip&fast", srv.base);
+    let out = kget_in(dir.path(), &link).output().unwrap();
+    assert!(out.status.success(), "{}", said(&out));
+    let left = names(dir.path());
+    assert_eq!(left.len(), 1, "{left:?}");
+    assert!(left[0].eq_ignore_ascii_case("file.zip"), "{left:?}");
+    assert!(std::fs::read(dir.path().join(&left[0])).unwrap() == body);
+}
+
+/// Two links that start with the same name (`download`) and get another
+/// one from the server are two files. The second one is not refused while
+/// the first one downloads, nor while it still waits for its server; and
+/// the second one of the same file still is.
+#[test]
+fn two_links_with_the_same_first_name_are_two_downloads() {
+    let body = pattern(400_000);
+    for hold in [false, true] {
+        let srv = slow(body.clone());
+        let dir = TempDir::new().unwrap();
+        let mark = if hold { "&hold" } else { "" };
+        let mut first = kget_in(
+            dir.path(),
+            &format!("{}/download?name=a.zip{mark}", srv.base),
+        )
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+        if hold {
+            until(|| srv.seen.load(Ordering::SeqCst) > 0, "the first request");
+            assert!(!dir.path().join("a.zip.part").exists(), "hold: {hold}");
+        } else {
+            until(|| dir.path().join("a.zip.part").exists(), "a.zip.part");
+        }
+
+        let other = format!("{}/download?name=b.zip&fast", srv.base);
+        let second = kget_in(dir.path(), &other).output().unwrap();
+        assert!(second.status.success(), "hold: {hold}: {}", said(&second));
+        assert!(std::fs::read(dir.path().join("b.zip")).unwrap() == body);
+        assert!(first.try_wait().unwrap().is_none(), "hold: {hold}");
+
+        srv.head.store(true, Ordering::SeqCst);
+        until(|| dir.path().join("a.zip.part").exists(), "a.zip.part");
+        // The same file again, through another link: that one is refused.
+        let same = format!("{}/download?name=a.zip&fast&again", srv.base);
+        let refused = kget_in(dir.path(), &same).output().unwrap();
+        assert!(!refused.status.success(), "hold: {hold}");
+        assert!(
+            said(&refused).contains("destination_in_use"),
+            "{}",
+            said(&refused)
+        );
+
+        srv.go.store(true, Ordering::SeqCst);
+        assert!(first.wait().unwrap().success(), "hold: {hold}");
+        assert!(std::fs::read(dir.path().join("a.zip")).unwrap() == body);
+        assert_eq!(names(dir.path()), ["a.zip", "b.zip"], "hold: {hold}");
+    }
 }

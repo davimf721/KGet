@@ -127,6 +127,7 @@ impl WebDavDownloader {
             options,
             status_callback,
             on_name,
+            None,
         )?;
         if let Some((r, t)) = creds {
             r.accepted(t);
