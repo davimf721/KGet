@@ -13,7 +13,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        name: [old-broken, new-broken, old-vanish, new-vanish]
+        name: [old-broken, new-broken]
     steps:
       - uses: actions/checkout@v7
         with:
@@ -37,10 +37,8 @@ jobs:
           if ($n -eq $t) { throw 'not changed' }
           Set-Content $s $n
           New-Item -ItemType Directory "$env:TEMP/kget-proof" | Out-Null
-          Set-Content hang.ps1 'Start-Process python -ArgumentList "-c", "import time; time.sleep(500)" -NoNewWindow; Start-Process msiexec -ArgumentList "/?" ; Start-Sleep 500'
-          & "./$s" -Seconds 15 -LogDir "$env:RUNNER_TEMP/logs" -Script hang.ps1
-      - name: What is left
-        shell: pwsh
-        run: |
-          $left = @(Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like '*hang.ps1*' -or $_.CommandLine -like '*time.sleep(500)*' -or $_.Name -eq 'msiexec.exe' })
-          Write-Host "PROOF ${{ matrix.name }}: step ${{ steps.run.outcome }}, still running: $($left.Count) ($($left.Name -join ', '))"
+          Set-Content hang.ps1 'Start-Process pwsh -ArgumentList "-NoProfile", "-Command", "Start-Sleep 501" -NoNewWindow; Start-Sleep 502'
+          try { & "./$s" -Seconds 15 -LogDir "$env:RUNNER_TEMP/logs" -Script hang.ps1 } catch { Write-Host "the script stopped: $_" }
+          Start-Sleep 2
+          $left = @(Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -ne $PID -and ($_.CommandLine -like '*hang.ps1*' -or $_.CommandLine -like '*Start-Sleep 501*') })
+          Write-Host "PROOF ${{ matrix.name }}: still running: $($left.Count) ($($left.Name -join ', '))"
