@@ -15,8 +15,8 @@ jobs:
       - name: Get the published versions
         shell: pwsh
         run: |
-          gh release download v1.10.0 -R davimf721/KGet -p '*windows-x64.msi' -D old
-          gh release download v1.11.0 -R davimf721/KGet -p '*windows-x64.msi' -D new
+          gh release download v1.10.0 -R davimf721/KGet -p 'KGet-1*windows-x64.msi' -D old
+          gh release download v1.11.0 -R davimf721/KGet -p 'KGet-1*windows-x64.msi' -D new
           Get-ChildItem old, new | Select-Object -ExpandProperty Name
       - name: Look
         shell: pwsh
