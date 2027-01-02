@@ -1305,7 +1305,7 @@ pub fn old_path(target: &Path) -> PathBuf {
 
 /// Is `name` one of the files a replaced `base` was moved to
 /// (`base.old` or `base.old.N`)?
-fn is_old_of(name: &str, base: &str) -> bool {
+pub(crate) fn is_old_of(name: &str, base: &str) -> bool {
     let Some(rest) = name.strip_prefix(base).and_then(|r| r.strip_prefix(".old")) else {
         return false;
     };

@@ -833,7 +833,9 @@ class Msi(Round):
         """The installer closes the kget of the browser, which downloads
         nothing itself; the extension starts the new one at its next request.
         Here it follows a download: when the app stops the daemon, the
-        extension makes its kget start it again."""
+        extension makes its kget start it again. Whether that happens before
+        the installer replaces the files depends on which is faster, so it is
+        made to happen: the old daemon is there when they are replaced."""
         print("-- the update, with the browser extension on", flush=True)
         self.env["KGET_NATIVE_HOST_DIR"] = str(self.work / "nh")
         run(self.kget, "native-host", "install", "--browser", "firefox", env=self.env)
@@ -849,12 +851,19 @@ class Msi(Round):
             check(self.daemon_of(extension) == self.old, f"it follows a daemon {self.old}")
             pid = self.open_app()
             if self.click_update(pid):
-                self.check_updated(*self.result(300))
+                before = self.daemon_starts().count(self.old)
+                done = threading.Event()
+                again = threading.Thread(target=self.asks_again, args=(extension, launcher, done))
+                again.start()
+                try:
+                    updated = self.result(300)
+                finally:
+                    done.set()
+                    again.join(60)
+                self.check_updated(*updated)
                 check(extension.ended.wait(20), "the browser sees that its kget ended")
-                # Again during the update? It depends on which is faster, the
-                # extension or the installer that closes its kget.
-                again = self.daemon_starts().count(self.old) > 2
-                print(f"    the extension started the daemon again during the update: {again}", flush=True)
+                again = self.daemon_starts().count(self.old) - before
+                check(again > 0, f"the extension started the old daemon during the update: {again} time(s)")
                 self.reopened(self.new)
             extension.close()
             extension = Extension([launcher], self.env)
@@ -868,6 +877,20 @@ class Msi(Round):
             extension.close()
             self.close_all()
             run(self.kget, "daemon", "stop", ok=False, env=self.env)
+
+    def asks_again(self, extension, launcher, done):
+        """As the browser does once the installer closed its kget, but at once
+        and until the new kget is there."""
+        extension.ended.wait(300)
+        end = time.monotonic() + 120
+        while not done.is_set() and time.monotonic() < end and version_of(self.kget) != self.new:
+            with contextlib.suppress(OSError):
+                next_one = Extension([launcher], self.env)
+                try:
+                    next_one.ask("version", 5)
+                    next_one.ended.wait(5)
+                finally:
+                    next_one.close()
 
     @staticmethod
     def daemon_of(extension):

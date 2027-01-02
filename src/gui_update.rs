@@ -233,7 +233,15 @@ impl Updater {
             self.step = Some(Step::RestartWindows);
         } else {
             self.step = None;
-            self.news = Some(format!("KGet was updated to {}", last.version));
+            self.news = Some(if code == "update_old_daemon" {
+                format!(
+                    "KGet was updated to {}, but the downloads still run in the old version. To \
+                     change it, run kget daemon stop or restart the computer.",
+                    last.version
+                )
+            } else {
+                format!("KGet was updated to {}", last.version)
+            });
         }
     }
 
