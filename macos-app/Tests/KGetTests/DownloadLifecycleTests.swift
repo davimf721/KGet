@@ -589,7 +589,7 @@ final class DownloadLifecycleTests: KGetTestCase {
 
     func testAPausedLiveStreamComesBackWithoutTheEarlierRecording() throws {
         _ = try pausedRecording()
-        let name = "kget-\(UUID().uuidString)", defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        let name = dir.appendingPathComponent("preferences").path, defaults = try XCTUnwrap(UserDefaults(suiteName: name))
         defer { defaults.removePersistentDomain(forName: name) }
         var stopped = false
         manager.stopOwn(goOnLater: false, defaults: defaults) { stopped = true }
@@ -606,7 +606,7 @@ final class DownloadLifecycleTests: KGetTestCase {
 
     func testAPausedRecordingCanBeOpenedAfterTheAppOpensAgain() throws {
         let id = try pausedRecording(kept: "")
-        let name = "kget-\(UUID().uuidString)", defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        let name = dir.appendingPathComponent("preferences").path, defaults = try XCTUnwrap(UserDefaults(suiteName: name))
         defer { defaults.removePersistentDomain(forName: name) }
         func reopen() {
             var stopped = false
@@ -649,7 +649,7 @@ final class DownloadLifecycleTests: KGetTestCase {
     }
 
     func testDownloadsSavedByAnOlderVersionComeBack() throws {
-        let name = "kget-\(UUID().uuidString)", defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        let name = dir.appendingPathComponent("preferences").path, defaults = try XCTUnwrap(UserDefaults(suiteName: name))
         defer { defaults.removePersistentDomain(forName: name) }
         let old = """
         [{"id":"\(UUID().uuidString)","url":"https://example.com/a.bin","hadAccessData":false,"outputPath":"\(dir.path)",
