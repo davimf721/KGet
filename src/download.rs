@@ -284,9 +284,9 @@ pub(crate) fn download_to_path_with(
     }
 
     // One writer for each destination, from before its `.part` is looked at.
-    // Without a name asked for, the server may give another one: only with
-    // `resume`, which uses the `.part` of this one now, is it a reason to
-    // stop here that another download has it.
+    // Without a name asked for, the server may give another one, and this
+    // one is not used before it does: it is locked now only with `resume`,
+    // which uses its `.part`.
     let mut locks = crate::dest_lock::DestLocks::holding(held);
     locks.take_first(&pre_path, explicit_file.is_some() || options.resume)?;
 

@@ -327,16 +327,16 @@ impl DestLocks {
         Ok(())
     }
 
-    /// Take the lock of `dest`, the name known before the server answers.
-    /// `last`: it is the name the file will have, or its `.part` is about to
-    /// be used. When it is not, another download that has this name is not
-    /// a reason to stop: the server may give another name, and the lock of
-    /// that one is what says whether two of them write to the same file.
+    /// Take the lock of `dest`, the name known before the server answers,
+    /// when it is `last`: the name the file will have, or one whose `.part`
+    /// is about to be used. When it is not, nothing of that name is used
+    /// before the server gives the real one, and no lock is taken: the name
+    /// may be the one another link ends with.
     pub(crate) fn take_first(&mut self, dest: &Path, last: bool) -> Result<(), DestinationInUse> {
-        match self.take(dest) {
-            Err(e) if last => Err(e),
-            _ => Ok(()),
+        if !last {
+            return Ok(());
         }
+        self.take(dest)
     }
 }
 
@@ -570,8 +570,14 @@ mod tests {
     fn the_lock_of_a_download_follows_its_name() {
         let dir = TempDir::new().unwrap();
         let mut locks = DestLocks::default();
+        // A first name that may change takes no lock: it may be the name
+        // another link ends with.
         locks
             .take_first(&dir.path().join("download"), false)
+            .unwrap();
+        assert_eq!(names(&dir), Vec::<String>::new());
+        locks
+            .take_first(&dir.path().join("download"), true)
             .unwrap();
         locks.take(&dir.path().join("download")).unwrap();
         assert_eq!(names(&dir), [".download.kget-lock"]);
@@ -579,8 +585,8 @@ mod tests {
         assert_eq!(names(&dir), [".a.zip.kget-lock"]);
         assert!(acquire(&dir.path().join("a.zip")).is_err());
 
-        // Another link with the same first name, while the first one waits
-        // for its server: it goes on, and stops only at a name that is taken.
+        // Another link with the same first name: it goes on, and stops only
+        // at a name that is taken.
         let first = acquire(&dir.path().join("download")).unwrap();
         let mut other = DestLocks::default();
         assert!(
@@ -608,7 +614,7 @@ mod tests {
             ("caf\u{e9}.zip", "cafe\u{301}.zip"),
         ] {
             let mut locks = DestLocks::default();
-            locks.take_first(&dir.path().join(first), false).unwrap();
+            locks.take_first(&dir.path().join(first), true).unwrap();
             locks.take(&dir.path().join(then)).unwrap();
             assert_eq!(names(&dir).len(), 1, "{first}: {:?}", names(&dir));
             // It is the lock of the name the file has.

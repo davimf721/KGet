@@ -428,3 +428,37 @@ fn two_links_with_the_same_first_name_are_two_downloads() {
         assert_eq!(names(dir.path()), ["a.zip", "b.zip"], "hold: {hold}");
     }
 }
+
+/// The name a link starts with may be the one another link ends with
+/// (`/download` that becomes `b.zip`, and `/download` that stays): while the
+/// first one waits for its server it has no lock, and the second one is not
+/// refused for a file that nobody else writes.
+#[test]
+fn a_name_that_may_change_is_not_locked() {
+    let body = pattern(50_000);
+    let srv = slow(body.clone());
+    let dir = TempDir::new().unwrap();
+    let mut first = kget_in(
+        dir.path(),
+        &format!("{}/download?name=b.zip&hold", srv.base),
+    )
+    .stdout(Stdio::null())
+    .stderr(Stdio::null())
+    .spawn()
+    .unwrap();
+    until(|| srv.seen.load(Ordering::SeqCst) > 0, "the first request");
+    assert_eq!(names(dir.path()), Vec::<String>::new());
+
+    let second = kget_in(dir.path(), &format!("{}/download?fast", srv.base))
+        .output()
+        .unwrap();
+    assert!(second.status.success(), "{}", said(&second));
+    assert!(std::fs::read(dir.path().join("download")).unwrap() == body);
+    assert!(first.try_wait().unwrap().is_none());
+
+    srv.head.store(true, Ordering::SeqCst);
+    srv.go.store(true, Ordering::SeqCst);
+    assert!(first.wait().unwrap().success());
+    assert!(std::fs::read(dir.path().join("b.zip")).unwrap() == body);
+    assert_eq!(names(dir.path()), ["b.zip", "download"]);
+}
