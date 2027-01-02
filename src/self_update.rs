@@ -612,6 +612,21 @@ const WINGET_ANSWER: Duration = Duration::from_secs(20);
 /// Windows, which `/passive` alone does when a file was in use, with no warning.
 pub(crate) const MSI_OPTIONS: [&str; 2] = ["/passive", "/norestart"];
 
+/// The least an update must download to go on. The time limit of the client is
+/// for each read, so one byte now and then would go on for ever.
+const SLOWEST: Pace = Pace {
+    bytes: 60 * 1024,
+    within: Duration::from_secs(60),
+};
+
+/// `bytes` in every `within`. There is no limit for the whole download: a slow
+/// connection that goes on is not stopped.
+#[derive(Debug, Clone, Copy)]
+struct Pace {
+    bytes: u64,
+    within: Duration,
+}
+
 /// Why [`execute_steps`] did not update.
 #[derive(Debug)]
 pub(crate) enum NotUpdated {
@@ -1286,7 +1301,19 @@ fn download_text(url: &str, proxy: &ProxyConfig) -> Result<String, UpdateFailed>
 
 /// Download `url` into a new temporary file in `dir`. `progress` gets the
 /// bytes so far and the total, and stops the download by returning `false`.
+/// One slower than [`SLOWEST`] fails.
 fn download_to(
+    url: &str,
+    dir: &Path,
+    proxy: &ProxyConfig,
+    progress: &mut dyn FnMut(u64, Option<u64>) -> bool,
+) -> Result<tempfile::NamedTempFile, UpdateFailed> {
+    download_at(SLOWEST, url, dir, proxy, progress)
+}
+
+/// [`download_to`] with another limit, for the tests.
+fn download_at(
+    slowest: Pace,
     url: &str,
     dir: &Path,
     proxy: &ProxyConfig,
@@ -1299,6 +1326,7 @@ fn download_to(
     let mut resp = get(url, proxy)?;
     let (mut bytes, total) = (0, resp.content_length());
     let mut buffer = vec![0; 64 * 1024];
+    let (mut since, mut before) = (std::time::Instant::now(), 0);
     loop {
         let n = match resp.read(&mut buffer) {
             Ok(0) => break,
@@ -1312,6 +1340,16 @@ fn download_to(
         bytes += n as u64;
         if !progress(bytes, total) {
             return fail("the update was cancelled");
+        }
+        if since.elapsed() >= slowest.within {
+            if bytes - before < slowest.bytes {
+                return fail(format!(
+                    "cannot download {url}: too slow, less than {} KB in {} s; try again later",
+                    slowest.bytes / 1024,
+                    slowest.within.as_secs()
+                ));
+            }
+            (since, before) = (std::time::Instant::now(), bytes);
         }
     }
     file.as_file_mut()
@@ -2086,6 +2124,54 @@ mod tests {
         assert!(!has && said.is_empty(), "{said:?}");
         let (has, said, _) = ask(&program(&["--list", "--exact", "none"]), long);
         assert!(has && said.is_empty(), "{said:?}");
+    }
+
+    /// A server that sends one byte every 50 ms, `size` in all.
+    #[test]
+    fn a_download_that_only_drips_is_stopped_and_a_slow_one_is_not() {
+        let download = |size: usize, slowest: Pace| {
+            let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/file", server.local_addr().unwrap());
+            std::thread::spawn(move || {
+                let (mut client, _) = server.accept().unwrap();
+                let _ = client.read(&mut [0; 4096]);
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {size}\r\n\r\n");
+                let _ = client.write_all(head.as_bytes());
+                for _ in 0..size {
+                    std::thread::sleep(Duration::from_millis(50));
+                    if client.write_all(b"x").is_err() {
+                        break;
+                    }
+                }
+            });
+            let dir = tempfile::tempdir().unwrap();
+            let start = std::time::Instant::now();
+            let proxy = ProxyConfig::default();
+            let done = download_at(slowest, &url, dir.path(), &proxy, &mut |_, _| true)
+                .map(|file| std::fs::metadata(file.path()).unwrap().len());
+            let left = std::fs::read_dir(dir.path()).unwrap().count();
+            (done, start.elapsed(), left)
+        };
+        let within = Duration::from_secs(1);
+        // At most 20 bytes a second; the whole file would take 30 s.
+        let (done, took, left) = download(
+            600,
+            Pace {
+                bytes: 1024,
+                within,
+            },
+        );
+        let message = done.unwrap_err().to_string();
+        assert!(
+            message.ends_with("too slow, less than 1 KB in 1 s; try again later"),
+            "{message}"
+        );
+        assert!(took < Duration::from_secs(15), "{took:?}");
+        assert_eq!(left, 0, "the part that was downloaded is removed");
+        // Longer than `within`, and never below the limit.
+        let (done, took, _) = download(50, Pace { bytes: 2, within });
+        assert_eq!(done.unwrap(), 50);
+        assert!(took > 2 * within, "{took:?}");
     }
 
     #[test]
