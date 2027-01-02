@@ -349,7 +349,8 @@ final class DaemonQueueTests: KGetTestCase {
         let list = [SavedDownload(
             id: UUID(), url: link, hadAccessData: false, outputPath: folder.path, fullFilePath: file.path, progress: 0,
             isISO: false, isTorrent: false, verifyIntegrity: false, isAdvanced: false, expectedSHA256: nil,
-            wasRunning: false, recording: nil, engineURL: link, secretRemoved: false, runningSince: since)]
+            wasRunning: false, recording: nil, engineURL: link, secretRemoved: false,
+            engineURLIsWhole: nil, runningSince: since)]
         defaults.set(try JSONEncoder().encode(list), forKey: "downloadsToResumeAfterUpdate")
         manager.resumeAfterUpdate(defaults: defaults)
         XCTAssertEqual(row("slow.bin")?.status, .paused)
@@ -1810,8 +1811,8 @@ final class DaemonQueueTests: KGetTestCase {
         let row = manager.downloads[0]
         XCTAssertTrue(row.shownURL.hasSuffix("token=abc") && !row.linkSecretRemoved)
 
-        manager.hideLinkSecrets = true
-        manager.sharedSettingChanged(.hideSecrets)
+        manager.startHidingLinkSecrets()
+        XCTAssertTrue(waitUntil { self.manager.hideLinkSecrets })
         XCTAssertTrue(isSaved(.hideSecrets))
         XCTAssertTrue(waitUntil { self.manager.cleanedLinks > 0 })
         XCTAssertTrue(manager.cleanedLinksText.contains("1 old link"), manager.cleanedLinksText)
@@ -1825,6 +1826,160 @@ final class DaemonQueueTests: KGetTestCase {
         manager.settingWrites.sync {}
         RunLoop.main.run(until: Date().addingTimeInterval(0.2))
         XCTAssertEqual(manager.cleanedLinks, 0, "told once")
+    }
+
+    // MARK: Hiding secrets, with downloads already saved
+
+    /// The list as it is on the disk, whatever the app has in memory.
+    private func listFile(_ defaults: String) -> String {
+        String(decoding: (try? Data(contentsOf: URL(fileURLWithPath: defaults + ".plist"))) ?? Data(), as: UTF8.self)
+    }
+
+    private static let sure = #"{"v":1,"event":"privacy","hide_link_secrets":true,"link_secrets_cleaned":0,"setting_sure":true}"#
+    private static let unsure = sure.replacingOccurrences(of: #""setting_sure":true"#, with: #""setting_sure":false"#)
+    private static let isSet = #"{"v":1,"event":"config","key":"privacy.hide_link_secrets","value":true}"#
+
+    /// A kget that answers `config set` and `config privacy`, and runs `download`.
+    private func useFake(set: String, privacy: String, download: String = "") throws {
+        let file = dir.appendingPathComponent("fake-\(UUID().uuidString)")
+        try """
+        #!/bin/sh
+        case "$1 $2" in
+        "config set") \(set);;
+        "config privacy") echo '\(privacy)';;
+        *) \(download);;
+        esac
+        """.write(to: file, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: file.path)
+        manager.kgetBinaryPath = { file.path }
+    }
+
+    /// Paused, as it is after a run with the setting off.
+    private func wholeRow(_ link: String) -> Download {
+        var row = Download(id: UUID(), url: link, outputPath: dir.path, fullFilePath: dir.path + "/a.bin",
+                           status: .paused, progress: 5, speed: "", eta: "")
+        (row.engineURL, row.engineURLIsWhole) = (link, true)
+        return row
+    }
+
+    func testHidingSecretsCleansTheSavedDownloadsAtOnce() throws {
+        try useRealDaemon()
+        let name = dir.path + "/prefs", defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        try write(config: ["privacy": ["hide_link_secrets": false]])
+        manager.syncSharedSettings()
+        XCTAssertFalse(manager.hideLinkSecrets)
+        manager.resumeAfterUpdate(defaults: defaults)
+        let own = try newFolder("own"), link = "http://127.0.0.1:\(port)/slow.bin?token=s3cret"
+        XCTAssertTrue(manager.startDownload(url: link, outputPath: own.path, advanced: false))
+        XCTAssertTrue(waitUntil { self.listFile(name).contains("s3cret") })
+
+        manager.startHidingLinkSecrets()
+        XCTAssertFalse(manager.hideLinkSecrets, "not before the engine saved it")
+        XCTAssertTrue(waitUntil { self.manager.hideLinkSecrets })
+        XCTAssertEqual((try config()["privacy"] as? [String: Any])?["hide_link_secrets"] as? Bool, true)
+        XCTAssertTrue(waitUntil { !self.listFile(name).contains("s3cret") })
+        XCTAssertTrue(listFile(name).contains("slow.bin"))
+        XCTAssertFalse(manager.downloads[0].shownURL.contains("s3cret"))
+        XCTAssertEqual(manager.downloads[0].status, .downloading, "it goes on")
+        let id = manager.downloads[0].id
+        manager.pauseDownload(manager.downloads[0])
+        XCTAssertTrue(waitUntil { !self.manager.hasProcess(id) })
+        XCTAssertFalse(listFile(name).contains("s3cret"))
+
+        // Off again: nothing comes back, and the row still asks for its link.
+        manager.hideLinkSecrets = false
+        manager.sharedSettingChanged(.hideSecrets)
+        XCTAssertTrue(waitUntil { (try? self.config()["privacy"] as? [String: Any])?["hide_link_secrets"] as? Bool == false })
+        manager.resumeDownload(manager.downloads[0])
+        XCTAssertTrue(waitUntil { self.manager.downloads[0].status == .downloading && self.manager.hasProcess(id) })
+        XCTAssertTrue(listFile(name).contains("slow.bin"))
+        XCTAssertFalse(listFile(name).contains("s3cret"))
+        let copy = dir.path + "/prefs-copy", kept = try XCTUnwrap(UserDefaults(suiteName: copy)), next = DownloadManager()
+        defer { kept.removePersistentDomain(forName: copy) }
+        kept.set(defaults.data(forKey: "downloadsToResumeAfterUpdate"), forKey: "downloadsToResumeAfterUpdate")
+        next.kgetBinaryPath = { nil }
+        next.resumeAfterUpdate(defaults: kept)
+        XCTAssertEqual(next.downloads.map(\.asksForLink), [true])
+        next.retryDownload(try XCTUnwrap(next.downloads.first))
+        XCTAssertEqual(next.needsLinkFor, "slow.bin")
+
+        // The link is whole in memory.
+        XCTAssertTrue(waitUntil { self.manager.downloads[0].status == .completed }, "\(manager.downloads[0])")
+        XCTAssertEqual(try Data(contentsOf: own.appendingPathComponent("slow.bin")).count, 1 << 20)
+    }
+
+    func testNothingIsCleanedUntilTheEngineSavedTheSetting() throws {
+        let name = dir.path + "/prefs", defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        manager.hideLinkSecrets = false
+        manager.resumeAfterUpdate(defaults: defaults)
+        manager.downloads = [wholeRow("https://example.com/a.bin?token=s3cret")]
+        XCTAssertTrue(listFile(name).contains("s3cret"))
+        for answer in ["exit 1", "echo", "echo '{\"v\":1,\"event\":\"error\",\"message\":\"no\"}'"] {
+            try useFake(set: answer, privacy: Self.sure)
+            manager.startHidingLinkSecrets()
+            XCTAssertTrue(waitUntil { !self.manager.isHidingLinkSecrets }, answer)
+            XCTAssertFalse(manager.hideLinkSecrets, answer)
+            XCTAssertEqual(manager.settingNotices[.hideSecrets]?.message.hasPrefix("Not turned on: "), true, answer)
+            XCTAssertTrue(listFile(name).contains("s3cret"), answer)
+        }
+
+        // Late: as before until it answers.
+        let go = dir.path + "/go"
+        try useFake(set: "until [ -e '\(go)' ] || ! kill -0 $PPID; do sleep 0.02; done; echo '\(Self.isSet)'", privacy: Self.unsure)
+        manager.startHidingLinkSecrets()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+        XCTAssertTrue(manager.isHidingLinkSecrets)
+        XCTAssertFalse(manager.hideLinkSecrets)
+        XCTAssertTrue(listFile(name).contains("s3cret"))
+        try Data().write(to: URL(fileURLWithPath: go))
+        XCTAssertTrue(waitUntil { self.manager.hideLinkSecrets && !self.manager.isHidingLinkSecrets })
+        XCTAssertNil(manager.settingNotices[.hideSecrets])
+
+        // On, but not sure: the old one stays whole, a new one is not saved so.
+        manager.settingWrites.sync {}
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+        manager.downloads.append(wholeRow("https://example.com/b.bin?token=n3w"))
+        XCTAssertTrue(listFile(name).contains("s3cret"))
+        XCTAssertTrue(listFile(name).contains("b.bin"))
+        XCTAssertFalse(listFile(name).contains("n3w"))
+
+        // Sure the next time the app opens.
+        try useFake(set: "exit 1", privacy: Self.sure)
+        let path = manager.kgetBinaryPath(), next = DownloadManager()
+        manager.keepsPausedIn = nil // that app ended
+        next.kgetBinaryPath = { path }
+        next.resumeAfterUpdate(defaults: defaults)
+        XCTAssertTrue(waitUntil { !self.listFile(name).contains("s3cret") })
+        XCTAssertTrue(listFile(name).contains("a.bin"))
+        XCTAssertEqual(next.downloads.count, 2)
+    }
+
+    /// Its kget started with the setting off, and says so when it is on.
+    func testARunThatStartedBeforeTheChangeIsNotTakenAsHidden() throws {
+        let name = dir.path + "/prefs", defaults = try XCTUnwrap(UserDefaults(suiteName: name)), go = dir.path + "/go"
+        defer { defaults.removePersistentDomain(forName: name) }
+        let link = "https://example.com/a.bin?token=s3cret"
+        try useFake(set: "echo '\(Self.isSet)'", privacy: Self.sure, download: """
+            trap 'exit 130' INT; until [ -e '\(go)' ] || ! kill -0 $PPID; do sleep 0.02; done
+            echo '{"v":1,"event":"started","url":"\(link)","protocol":"http","output":""}'
+            echo '{"v":1,"event":"progress","bytes":300,"total":1000,"percent":30}'
+            while kill -0 $PPID 2>/dev/null; do sleep 0.05; done
+            """)
+        manager.hideLinkSecrets = false
+        manager.resumeAfterUpdate(defaults: defaults)
+        XCTAssertTrue(manager.startDownload(url: link, outputPath: dir.path, advanced: false))
+        XCTAssertTrue(waitUntil { self.manager.downloads.first.map { self.manager.hasProcess($0.id) } == true })
+        manager.startHidingLinkSecrets()
+        XCTAssertTrue(waitUntil { self.manager.hideLinkSecrets })
+        try Data().write(to: URL(fileURLWithPath: go))
+        XCTAssertTrue(waitUntil { self.manager.downloads[0].progress == 30 })
+        XCTAssertTrue(listFile(name).contains("a.bin"))
+        XCTAssertFalse(listFile(name).contains("s3cret"))
+        XCTAssertFalse(manager.downloads[0].shownURL.contains("s3cret"))
+        manager.cancelDownload(manager.downloads[0])
+        XCTAssertTrue(waitUntil { !self.manager.hasProcess(self.manager.downloads[0].id) })
     }
 
     func testTheRefererSetElsewhereIsTakenOver() throws {
