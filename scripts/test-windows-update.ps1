@@ -15,7 +15,8 @@
 # .msi with another kget open (only this checkout), and Scoop. Not covered:
 # cargo install (it compiles KGet from crates.io) and winget, which is hidden
 # from the .msi rounds: a package there can be behind the GitHub release, so
-# the version to expect would not be known.
+# the version to expect would not be known. One of them has a fake winget that
+# never answers.
 #
 # GITHUB_TOKEN, if set, is used only to read the latest release.
 
@@ -151,16 +152,34 @@ function Test-Standalone([string] $name, [string] $exe, [bool] $asks) {
     Check ($left.Count -eq 0) "no old or temporary file left ($($left.Name -join ', '))"
 }
 
-function Test-Msi([string] $name, [string] $file) {
+# A winget.exe that never answers, whatever it is asked. Windows PowerShell
+# builds it: PowerShell 7 cannot make programs.
+function New-HungWinget {
+    $dir = Join-Path $Work 'hung-winget'
+    New-Item -ItemType Directory $dir | Out-Null
+    $code = 'public class P { public static void Main() { System.Threading.Thread.Sleep(600000); } }'
+    powershell -NoProfile -Command "Add-Type -OutputType ConsoleApplication -OutputAssembly '$dir\winget.exe' -TypeDefinition '$code'"
+    if (-not (Test-Path "$dir\winget.exe")) { throw 'the winget that hangs was not built' }
+    return $dir
+}
+
+# -HungWinget: with a winget that never answers, instead of none.
+function Test-Msi([string] $name, [string] $file, [switch] $HungWinget) {
     Write-Host "== Windows installer, $name"
     Invoke-Msiexec @('/i', "`"$file`"")
     $cli = Join-Path $InstallDir 'kget.exe'
     Check ((VersionOf $cli) -eq $OldVersion) "starts at $OldVersion"
     $path = $env:PATH
     $env:PATH = ($path -split ';' | Where-Object { $_ -and -not (Test-Path (Join-Path $_ 'winget.exe')) }) -join ';'
+    if ($HungWinget) { $env:PATH = "$(New-HungWinget);$env:PATH" }
     try { $r = Invoke-Update $cli } finally { $env:PATH = $path }
     Check ($r.Code -eq 0) "kget update exit code $($r.Code)"
     Check ($r.Text.Contains('Starting the installer: msiexec')) 'it started the installer'
+    if ($HungWinget) {
+        Check ($r.Text -match 'winget did not finish in \d+ s and was stopped; using the installer') 'it gave up on a winget that hangs'
+        Check (-not (Get-Process winget -ErrorAction SilentlyContinue)) 'and ended it'
+        Check ($r.Text -match 'msiexec /i .* /passive /norestart') 'the installer may not restart Windows'
+    }
     # Nothing in Program Files is touched until the installer is done: running
     # kget.exe to ask its version would get in its way.
     $done = Wait-Until {
@@ -415,7 +434,7 @@ try {
     Test-Standalone "published $OldVersion" $OldCli ([version] $OldVersion -ge [version] '1.9.2')
     Test-Standalone 'this checkout' $Kget $true
     Test-Msi "published $OldVersion" $OldMsi
-    Test-Msi 'this checkout' $Msi
+    Test-Msi 'this checkout' $Msi -HungWinget
     Test-InUse $Msi
     Install-Scoop
     Test-Scoop "published $OldVersion" $OldCli ([version] $OldVersion -gt [version] '1.9.2')
