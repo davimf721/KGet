@@ -3,17 +3,20 @@
 ### en
 - **`kget update` tells you when the old daemon goes on:** the daemon that runs your queue keeps its version until it is
   restarted. If one is running after the update, or the browser extension may start the old one during the
-  installation, the command says so and how to restart it: `kget daemon stop`.
+  installation, the command says so and how to restart it: `kget daemon stop`. If it does not answer, you get its
+  process number too.
 
 ### pt-BR
 - **O `kget update` avisa quando o daemon antigo continua:** o daemon que cuida da fila mantém a versão dele até ser
   reiniciado. Se houver um rodando depois da atualização, ou se a extensão do navegador puder abrir o antigo durante a
-  instalação, o comando avisa e diz como reiniciá-lo: `kget daemon stop`.
+  instalação, o comando avisa e diz como reiniciá-lo: `kget daemon stop`. Se ele não responder, o aviso traz também o
+  número do processo.
 
 ### es
 - **`kget update` avisa cuando el daemon antiguo sigue:** el daemon que lleva la cola mantiene su versión hasta que se
   reinicia. Si hay uno en marcha después de la actualización, o si la extensión del navegador puede abrir el antiguo
-  durante la instalación, el comando lo avisa y dice cómo reiniciarlo: `kget daemon stop`.
+  durante la instalación, el comando lo avisa y dice cómo reiniciarlo: `kget daemon stop`. Si no responde, el aviso
+  incluye también el número del proceso.
 
 ## Fixed
 
