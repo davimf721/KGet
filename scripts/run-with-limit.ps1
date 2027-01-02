@@ -37,8 +37,10 @@ function Show-New([string[]] $files) {
     }
 }
 
-# One part that fails must not hide the others.
+# One part that fails must not hide the others, nor one file that goes away
+# meanwhile the rest of its part: inside a part an error is only skipped.
 function Show-Part([string] $title, [scriptblock] $part) {
+    $ErrorActionPreference = 'SilentlyContinue'
     Write-Host "-- $title"
     try { & $part | Out-String -Width 400 | ForEach-Object { Write-Host $_.Trim() } }
     catch { Write-Host "could not be read: $_" }
@@ -60,7 +62,7 @@ function Show-State {
         $busy
     }
     # test-windows-update.ps1 names its folder kget-update-test-*; test-app-update.py, ku*.
-    $work = @(Get-ChildItem $Temp -Directory | Where-Object { $_.Name -match '^(kget-|ku)' } | ForEach-Object FullName)
+    $work = @(Get-ChildItem $Temp -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^(kget-|ku)' } | ForEach-Object FullName)
     Show-Part 'Files of the test and of the update' {
         Get-ChildItem $Temp -Force -File | Where-Object { $_.Name -like '.kget-update-*' -or $_.Name -like 'KGet-*.msi' } |
             ForEach-Object { "$($_.Length) $($_.LastWriteTime.ToString('HH:mm:ss')) $($_.FullName)" }
@@ -117,10 +119,14 @@ while (-not $ended -and ((Get-Date) - $Start).TotalSeconds -lt $Seconds) {
 if (-not $ended) {
     Write-Host ''
     Write-Host "::error::$(Split-Path -Leaf $Script) did not end in $Seconds s; what was running follows"
-    Show-State *>&1 | Tee-Object -FilePath (Join-Path $LogDir 'state.txt') | Out-Host
-    $p.Kill($true)
-    # Windows Installer's service too: it holds the log.
-    Stop-Process -Name kget, kget-gui, msiexec -Force -ErrorAction SilentlyContinue
+    try { Show-State *>&1 | Tee-Object -FilePath (Join-Path $LogDir 'state.txt') | Out-Host }
+    catch { Write-Host "the rest could not be shown: $_" }
+    finally {
+        # Whatever happened above, nothing is left running.
+        try { $p.Kill($true) } catch { Write-Host "the test could not be ended: $_" }
+        # Windows Installer's service too: it holds the log.
+        Stop-Process -Name kget, kget-gui, msiexec -Force -ErrorAction SilentlyContinue
+    }
     Start-Sleep 1
 }
 Get-ChildItem $Temp -File -Filter 'MSI*.LOG' | Copy-Item -Destination $LogDir -ErrorAction SilentlyContinue
