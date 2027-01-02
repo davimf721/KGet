@@ -373,7 +373,7 @@ extension DownloadManager {
         guard let data = defaults.data(forKey: Self.savedKey) else { return }
         defaults.removeObject(forKey: Self.savedKey)
         guard let saved = try? JSONDecoder().decode([SavedDownload].self, from: data) else { return }
-        let inDoubt = Self.hidingIsInDoubt
+        var whole: Set<UUID> = []
         for item in saved.reversed() {
             // Still in the list when the update stopped before the app quit.
             if let download = downloads.first(where: { $0.id == item.id }) {
@@ -387,7 +387,10 @@ extension DownloadManager {
                 expectedSHA256: item.expectedSHA256, isAdvanced: item.isAdvanced)
             download.engineURL = item.engineURL
             download.linkSecretRemoved = item.secretRemoved == true // Resume and Retry ask for the link
-            download.keepsWholeLink = inDoubt && !download.linkSecretRemoved
+            if !download.linkSecretRemoved, download.withoutLinkSecret != nil {
+                download.keepsWholeLink = true
+                whole.insert(download.id)
+            }
             if let recording = item.recording, !item.hadAccessData || download.linkSecretRemoved {
                 download.showRecording(path: recording.path, bytes: recording.bytes)
             } else if item.hadAccessData {
@@ -399,6 +402,13 @@ extension DownloadManager {
             }
             downloads.insert(download, at: 0)
             if item.wasRunning && !item.hadAccessData { resumeDownload(download) }
+        }
+        guard !whole.isEmpty else { return }
+        whenOldLinksMayBeCleaned { [weak self] in
+            guard let self else { return }
+            for index in self.downloads.indices where whole.contains(self.downloads[index].id) {
+                self.downloads[index].keepsWholeLink = false
+            }
         }
     }
 }

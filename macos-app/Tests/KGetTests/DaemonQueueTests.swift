@@ -303,6 +303,34 @@ final class DaemonQueueTests: KGetTestCase {
         }
     }
 
+    /// The app's old list follows the engine, whatever is wrong in config.json.
+    func testAnOldListIsCleanedOnlyWhenTheEngineIsSure() throws {
+        try useRealDaemon()
+        let name = dir.path + "/prefs", defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let key = "downloadsToResumeAfterUpdate", file = dir.appendingPathComponent("config.json")
+        func saved() -> String { String(decoding: defaults.data(forKey: key) ?? Data(), as: UTF8.self) }
+        for (settings, cleans) in [("{", false), ("", false), (#"{"privacy": {"hide_link_secret": false}}"#, false),
+                                   (#"{"privacy": {"hide_link_secrets": "false"}}"#, false),
+                                   (#"{"privacy": {"hide_link_secrets": false}}"#, false),
+                                   (#"{"privacy": {"hide_link_secrets": true}}"#, true), ("{}", true)] {
+            manager.downloads = [] // first: it empties the saved list
+            try Data(settings.utf8).write(to: file)
+            defaults.set(Data("""
+            [{"id":"\(UUID().uuidString)","url":"https://example.com/a.bin?token=s3cret","hadAccessData":false,
+            "outputPath":"/x","fullFilePath":"/x/a.bin","progress":5,"isISO":false,"isTorrent":false,
+            "verifyIntegrity":false,"isAdvanced":false,"wasRunning":false}]
+            """.utf8), forKey: key)
+            manager.resumeAfterUpdate(defaults: defaults)
+            var answered = false
+            manager.settingWrites.async { DispatchQueue.main.async { answered = true } } // after the question
+            XCTAssertTrue(waitUntil { answered })
+            XCTAssertEqual(saved().contains("s3cret"), !cleans, settings)
+            XCTAssertTrue(saved().contains("a.bin"), settings)
+            XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), settings)
+        }
+    }
+
     func testConnectsAgainAfterADisconnectWhileStarting() throws {
         try useRealDaemon()
         manager.startQueue()

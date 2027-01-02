@@ -1338,7 +1338,7 @@ struct Download: Identifiable {
     var wholeURL: String?
     var engineURL: String?           // from `started` events, without secrets
     var linkSecretRemoved = false    // the queue, or the saved list, no longer has the whole link
-    var keepsWholeLink = false       // the list had it whole, with `hidingIsInDoubt`
+    var keepsWholeLink = false       // the list had it whole, until `whenOldLinksMayBeCleaned`
     var cameBackCut = false          // the saved list had no password or secret of its link
 
     /// The engine's text of a refusal because another download writes to the
