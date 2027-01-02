@@ -1,0 +1,46 @@
+# Temporary: run-with-limit.ps1 ends everything even when its dump fails.
+name: Proof of the safe dump
+on:
+  push:
+    branches: [limit-dump-safe]
+permissions:
+  contents: read
+jobs:
+  dump:
+    name: dump ${{ matrix.name }}
+    runs-on: windows-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        name: [old-broken, new-broken, new-vanish]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Run
+        id: run
+        continue-on-error: true
+        timeout-minutes: 4
+        shell: pwsh
+        run: |
+          $s = 'scripts/run-with-limit.ps1'
+          if ('${{ matrix.name }}' -eq 'old-broken') { git show origin/main:$s | Set-Content $s }
+          $t = Get-Content -Raw $s
+          if ('${{ matrix.name }}' -like '*broken') {
+            # An error outside the parts, as an unreadable temporary folder gives.
+            $n = $t.Replace("function Show-State {", "function Show-State {`n    throw 'broken on purpose'")
+          } else {
+            # A file of the list that is gone when it is read, before one that is there.
+            $n = $t.Replace("Show-Part 'daemon.pid and the lock files of kget' {", "Show-Part 'vanish' { Get-Item C:\gone-1.txt; Get-Content C:\gone-2.txt; 'PROOF after the file that is gone' }`n        Show-Part 'daemon.pid and the lock files of kget' {")
+          }
+          if ($n -eq $t) { throw 'not changed' }
+          Set-Content $s $n
+          New-Item -ItemType Directory "$env:TEMP/kget-proof" | Out-Null
+          Set-Content hang.ps1 'Start-Process python -ArgumentList "-c", "import time; time.sleep(500)" -NoNewWindow; Start-Process msiexec -ArgumentList "/?" ; Start-Sleep 500'
+          ./$s -Seconds 15 -LogDir "$env:RUNNER_TEMP/logs" -Script hang.ps1
+      - name: What is left
+        shell: pwsh
+        run: |
+          $left = @(Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like '*hang.ps1*' -or $_.CommandLine -like '*time.sleep(500)*' -or $_.Name -eq 'msiexec.exe' })
+          Write-Host "PROOF ${{ matrix.name }}: step ${{ steps.run.outcome }}, still running: $($left.Count) ($($left.Name -join ', '))"
