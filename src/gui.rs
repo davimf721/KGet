@@ -1088,6 +1088,9 @@ pub struct DownloadItem {
     run_saved: Option<(String, u64, bool)>,
     /// Path and name from before the card showed what a stopped run saved
     before_saved: Option<(String, String)>,
+    /// The list had this link whole, and whether to clean it was in doubt
+    /// when the app opened: it stays whole there.
+    keeps_link: bool,
     /// The engine downloads it with yt-dlp
     is_video: bool,
     /// The card shows a closed recording: whether its file is there (see
@@ -1172,6 +1175,7 @@ impl DownloadItem {
             rule_command: None,
             run_saved: None,
             before_saved: None,
+            keeps_link: false,
             is_video,
             recording: None,
         }
@@ -1264,7 +1268,11 @@ impl DownloadItem {
         let (output_path, filename) = (self.before_saved.clone())
             .unwrap_or_else(|| (self.output_path.clone(), self.filename.clone()));
         Some(saved::SavedDownload {
-            url: saved::without_secrets(&self.url),
+            url: if self.keeps_link {
+                saved::without_password(&self.url)
+            } else {
+                saved::without_secrets(&self.url)
+            },
             output_path,
             filename,
             is_advanced: self.is_advanced,
@@ -1314,7 +1322,10 @@ impl DownloadItem {
             item.run_saved = Some((r.path, r.bytes, true));
             item.show_saved();
         }
-        if kget::privacy::link_secret_removed(&item.url) && item.status != DownloadStatus::Cancelled
+        // A paused recording can still be opened: only Resume asks for the link.
+        if kget::privacy::link_secret_removed(&item.url)
+            && item.status != DownloadStatus::Cancelled
+            && item.recording.is_none()
         {
             item.status = DownloadStatus::Failed;
             item.error = Some(privacy::LINK_NEEDED.into());
@@ -2561,6 +2572,7 @@ impl KGetGui {
         new_download.options = download.options.clone();
         new_download.save_login = download.save_login.clone();
         new_download.local = self.daemon.is_none();
+        new_download.keeps_link = download.keeps_link;
         if scheduled_at.is_none() {
             new_download.status = DownloadStatus::Downloading;
             new_download.start_time = Some(Instant::now());
@@ -2589,8 +2601,11 @@ impl KGetGui {
         match self.saved.take_kept() {
             Ok(kept) if !kept.is_empty() => {
                 let n = kept.len();
+                let in_doubt =
+                    kget::privacy::hide_link_secrets() && !kget::privacy::may_clean_links();
                 for k in kept {
-                    let item = DownloadItem::restored(self.next_download_id, k);
+                    let mut item = DownloadItem::restored(self.next_download_id, k);
+                    item.keeps_link = in_doubt;
                     self.next_download_id += 1;
                     self.downloads.push(item);
                 }
@@ -4849,6 +4864,74 @@ mod tests {
         assert_eq!(whole.url, token);
     }
 
+    /// Cleaning has no way back: not when the user may want the secrets kept.
+    #[test]
+    fn an_old_list_is_not_cleaned_while_the_setting_is_in_doubt() {
+        let config = TestConfig::new();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(saved::FILE_NAME);
+        let on_disk = || std::fs::read_to_string(&path).unwrap();
+        let settings = kget::Config::path().unwrap();
+        let opened = || {
+            let mut app = AppScreen::new(&config, [1280.0, 800.0], 1.0).gui;
+            app.saved = SavedList::new(Some(path.clone()));
+            app
+        };
+        let token = format!("https://example.com/a.zip?token={GUI_FIXTURE}");
+        let row = |url: &str| {
+            let mut item = DownloadItem::new(9, url.into(), "/d/a.zip".into(), true, false, None);
+            item.local = true;
+            item.status = DownloadStatus::Paused;
+            item
+        };
+        for wrong in ["{", r#"{"privacy": {"hide_link_secret": false}}"#] {
+            let mut old = row(&token).saved().unwrap();
+            old.url = token.clone();
+            saved::save(&path, &[old]).unwrap();
+            // Twice: what was kept whole is still whole the next time.
+            for _ in 0..2 {
+                let mut app = opened();
+                std::fs::write(&settings, wrong).unwrap();
+                app.restore_saved();
+                assert_eq!(app.downloads[0].url, token, "{wrong}");
+                assert_eq!(app.downloads[0].status, DownloadStatus::Paused);
+                // A new one is saved without its secret all the same.
+                app.downloads
+                    .push(row("https://example.com/b.zip?token=new-one"));
+                app.persist_saved(true);
+                assert!(on_disk().contains(GUI_FIXTURE), "{wrong}: {}", on_disk());
+                assert!(on_disk().contains("b.zip?token=***"), "{}", on_disk());
+                assert!(!on_disk().contains("new-one"), "{}", on_disk());
+                app.downloads.pop();
+                // Resume: the queue does not know it, so a new card takes its
+                // place. The same happens after a login.
+                for logs_in in [false, true] {
+                    let id = app.downloads[0].id;
+                    if logs_in {
+                        let login = kget::app::Login {
+                            user: "me".into(),
+                            password: "pw".into(),
+                        };
+                        app.log_in(id, login, None);
+                    } else {
+                        app.restart_download(id);
+                    }
+                    assert_ne!(app.downloads[0].id, id, "another card");
+                    app.downloads[0].status = DownloadStatus::Paused;
+                    app.persist_saved(true);
+                    assert!(on_disk().contains(GUI_FIXTURE), "{wrong}: {}", on_disk());
+                }
+            }
+
+            // Corrected: cleaned, as any old list.
+            let mut app = opened();
+            std::fs::write(&settings, "{}").unwrap();
+            app.restore_saved();
+            app.persist_saved(true);
+            assert!(!on_disk().contains(GUI_FIXTURE), "{wrong}: {}", on_disk());
+        }
+    }
+
     #[test]
     fn the_name_of_a_download_never_holds_its_password() {
         let item = |url: &str| {
@@ -6413,6 +6496,22 @@ mod tests {
             ("/dl/watch", "watch")
         );
         assert_eq!(card.saved().unwrap().recording, None);
+
+        // Its link was saved without a secret: it opens, and Resume asks.
+        let mut kept = stopped(WorkerToGuiMessage::Paused { id: 1 });
+        kept.url = "https://example.com/live?token=***".into();
+        screen.gui.downloads = vec![DownloadItem::restored(1, kept.clone())];
+        for _ in 0..2 {
+            let card = &screen.gui.downloads[0];
+            assert_eq!(
+                (card.status.clone(), card.error.clone()),
+                (DownloadStatus::Paused, None)
+            );
+            assert_eq!(card.saved().unwrap().recording, kept.recording);
+            assert!(opens(&mut screen));
+            screen.gui.resume_download(1);
+            assert!(screen.gui.link_notices.asks_for_link());
+        }
 
         // A cancelled one comes back as before, without it.
         let kept = stopped(WorkerToGuiMessage::Cancelled { id: 1 });
