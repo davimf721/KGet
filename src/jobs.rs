@@ -1037,6 +1037,11 @@ impl JobManager {
     /// job had when it was saved.
     pub(crate) fn restore_saved(&self, (mut info, partial): Saved) -> bool {
         let id = info.id;
+        // The lock file of a job that was running when KGet was killed: it
+        // locks nothing, and a job that will not run again would leave it.
+        if let Some(file) = runner::target_file(&info.job) {
+            crate::dest_lock::clear_stale(&file);
+        }
         let queued = matches!(
             info.state,
             DownloadState::Queued | DownloadState::Running | DownloadState::Verifying

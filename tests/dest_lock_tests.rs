@@ -183,6 +183,10 @@ fn a_second_kget_on_the_same_file_is_refused_at_once() {
             "{case}: {stdout}{}",
             String::from_utf8_lossy(&refused.stderr)
         );
+        // It read who has the lock, which the lock itself must not keep it
+        // from reading.
+        let who = format!("(process {})", first.id());
+        assert!(stdout.contains(&who), "{case}: no {who} in {stdout}");
         assert!(!stdout.contains("\"completed\""), "{case}: {stdout}");
         assert!(begun.elapsed() < Duration::from_secs(30), "{case}");
         assert_eq!(srv.requests.load(Ordering::SeqCst), asked, "{case}");

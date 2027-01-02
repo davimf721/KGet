@@ -1989,11 +1989,24 @@ fn a_daemon_killed_while_a_job_connects_takes_no_file_of_another_program() {
         std::thread::sleep(Duration::from_millis(1_100));
         daemon.child.kill().unwrap();
         drop(daemon);
-        assert_eq!(
-            std::fs::read_dir(&dirs.downloads).unwrap().count(),
-            0,
-            "{case}"
+        // No `.part`, no `.kget`, no data. The lock of the destination is
+        // all that a kill may leave: one file with that name, holding the
+        // number of the process and nothing else. It locks nothing.
+        let left: Vec<String> = std::fs::read_dir(&dirs.downloads)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            left.iter().all(|n| n == ".f.bin.kget-lock"),
+            "{case}: {left:?}"
         );
+        for name in &left {
+            let text = std::fs::read_to_string(dirs.downloads.join(name)).unwrap();
+            assert!(
+                (1..=10).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_digit()),
+                "{case}: {text:?}"
+            );
+        }
         std::fs::write(dirs.downloads.join(there), "theirs").unwrap();
 
         open.store(true, Ordering::SeqCst);
@@ -2011,6 +2024,19 @@ fn a_daemon_killed_while_a_job_connects_takes_no_file_of_another_program() {
             let kept = std::fs::read(dirs.downloads.join(there)).unwrap();
             assert_eq!(kept, b"theirs", "{case}");
         }
+        // The download after the kill went on to the end, and the lock that
+        // the kill left is gone: the folder has the file of the link and
+        // the one of the other program, nothing else.
+        let end: Vec<String> = std::fs::read_dir(&dirs.downloads)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        let saved = path.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(end.contains(&saved), "{case}: {end:?}");
+        assert!(
+            end.iter().all(|n| *n == saved || n == there),
+            "{case}: {end:?}"
+        );
     }
 }
 

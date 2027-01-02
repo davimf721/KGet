@@ -20,8 +20,6 @@ use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use fs2::FileExt;
-
 /// End of the name of the lock file of a destination.
 pub(crate) const LOCK_SUFFIX: &str = ".kget-lock";
 
@@ -102,13 +100,21 @@ impl Drop for Held {
         if same_file(&self.file, &self.path) {
             let _ = std::fs::remove_file(&self.path);
         }
-        let _ = FileExt::unlock(&self.file);
+        // The lock goes when `file` is closed.
     }
 }
 
 /// Take the lock of `dest`. An error only when another one has it.
 pub(crate) fn acquire(dest: &Path) -> Result<DestLock, DestinationInUse> {
     acquire_with(dest, || {})
+}
+
+/// Delete the lock file that a KGet that was killed left for `dest`. One that
+/// is held is left alone, and none is made.
+pub(crate) fn clear_stale(dest: &Path) {
+    if lock_path_for(dest).is_some_and(|path| path.exists()) {
+        drop(acquire(dest));
+    }
 }
 
 /// [`acquire`], with `opened` called each time the lock file was opened and
@@ -122,7 +128,7 @@ fn acquire_with(dest: &Path, mut opened: impl FnMut()) -> Result<DestLock, Desti
             return Ok(DestLock(None));
         };
         opened();
-        if let Err(e) = file.try_lock_exclusive() {
+        if let Err(e) = try_lock(&file) {
             if e.raw_os_error() == fs2::lock_contended_error().raw_os_error() {
                 return Err(DestinationInUse {
                     path: dest.to_path_buf(),
@@ -157,10 +163,51 @@ fn open(path: &Path) -> std::io::Result<File> {
     options.open(path)
 }
 
-/// The process written in the lock file at `path`. Not on Windows, where a
-/// locked file cannot be read by another process.
+/// Ask for the lock of `file`, without waiting for it.
+#[cfg(not(windows))]
+fn try_lock(file: &File) -> std::io::Result<()> {
+    fs2::FileExt::try_lock_exclusive(file)
+}
+
+/// Ask for the lock of `file`, without waiting for it. A lock there keeps
+/// the other processes from reading the bytes it covers, so it is of one
+/// byte far after the number of the process, which they read.
+#[cfg(windows)]
+fn try_lock(file: &File) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx,
+    };
+    use windows_sys::Win32::System::IO::{OVERLAPPED, OVERLAPPED_0, OVERLAPPED_0_0};
+    let mut at = OVERLAPPED {
+        Internal: 0,
+        InternalHigh: 0,
+        Anonymous: OVERLAPPED_0 {
+            Anonymous: OVERLAPPED_0_0 {
+                Offset: 0,
+                OffsetHigh: 1,
+            },
+        },
+        hEvent: std::ptr::null_mut(),
+    };
+    let flags = LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY;
+    let ok = unsafe { LockFileEx(file.as_raw_handle() as _, flags, 0, 1, 0, &mut at) };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// The process written in the lock file at `path`, for the message only:
+/// whether the destination is in use is what the lock says, never this
+/// number, which the system gives again to another process. `None` when the
+/// file is empty or holds anything else.
 fn holder_of(path: &Path) -> Option<u32> {
-    std::fs::read_to_string(path).ok()?.trim().parse().ok()
+    let text = std::fs::read(path).ok()?;
+    std::str::from_utf8(text.get(..text.len().min(16))?)
+        .ok()?
+        .parse()
+        .ok()
 }
 
 /// Whether `path` is, now, the file open in `file`.
@@ -256,7 +303,6 @@ mod tests {
 
     /// The message says who has it, when that can be read, and never tells to
     /// end a process that was not looked at.
-    #[cfg(unix)]
     #[test]
     fn the_refusal_names_the_process_and_how_to_look_at_it() {
         let dir = TempDir::new().unwrap();
@@ -301,6 +347,71 @@ mod tests {
         assert!(lock.is_held());
         drop(lock);
         assert_eq!(names(&dir), Vec::<String>::new());
+    }
+
+    /// Explorer does not show it: the name with a dot hides nothing there.
+    #[cfg(windows)]
+    #[test]
+    fn the_lock_file_is_a_hidden_file() {
+        use std::os::windows::fs::MetadataExt;
+        let dir = TempDir::new().unwrap();
+        let dest = dir.path().join("a.bin");
+        let held = acquire(&dest).unwrap();
+        assert!(held.is_held());
+        let attributes = std::fs::metadata(lock_path_for(&dest).unwrap())
+            .unwrap()
+            .file_attributes();
+        let hidden = windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_HIDDEN;
+        assert_eq!(attributes & hidden, hidden, "{attributes:#x}");
+    }
+
+    /// The number in the lock file is for the message only. Held, with no
+    /// number in it or with anything else: the refusal is the same, and
+    /// says no number.
+    #[test]
+    fn a_lock_file_with_no_number_in_it_is_still_a_lock() {
+        let dir = TempDir::new().unwrap();
+        let dest = dir.path().join("a.bin");
+        let _held = acquire(&dest).unwrap();
+        let path = lock_path_for(&dest).unwrap();
+        let long = vec![b'7'; 5_000];
+        for text in [
+            &b""[..],
+            b"not a number",
+            b"\xff\xfe\x00",
+            b"-1",
+            b"12 34",
+            &long,
+        ] {
+            std::fs::write(&path, text).unwrap();
+            let refused = acquire(&dest).unwrap_err();
+            assert_eq!(refused.holder, None, "{text:?}");
+            let said = refused.to_string();
+            assert!(said.contains("Another KGet is already"), "{said}");
+            assert!(!said.contains("process"), "{said}");
+        }
+        // One that is not of a process that runs is a lock all the same:
+        // nobody looks for the process.
+        std::fs::write(&path, "4294967295").unwrap();
+        assert_eq!(acquire(&dest).unwrap_err().holder, Some(u32::MAX));
+    }
+
+    #[test]
+    fn what_a_killed_one_left_is_cleared_and_what_is_held_is_not() {
+        let dir = TempDir::new().unwrap();
+        let dest = dir.path().join("a.bin");
+        // Nothing there: nothing is made.
+        clear_stale(&dest);
+        assert_eq!(names(&dir), Vec::<String>::new());
+        std::fs::write(lock_path_for(&dest).unwrap(), "4242").unwrap();
+        clear_stale(&dest);
+        assert_eq!(names(&dir), Vec::<String>::new());
+
+        let held = acquire(&dest).unwrap();
+        clear_stale(&dest);
+        assert_eq!(names(&dir), [".a.bin.kget-lock"]);
+        assert!(acquire(&dest).is_err());
+        drop(held);
     }
 
     /// The first one ends and deletes the lock file after the second one
